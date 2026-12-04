@@ -10,6 +10,9 @@ class VideoGeneratorGemini : public AbstractVideoGenerator
 public:
     QString getId() const override;
     QString getName() const override;
+    int defaultPriority() const override;
+    int defaultUsageWeight() const override;
+    Capabilities capabilities() const override;
     QList<SettingSpec> availableSettings() const override;
     double continuationDurationSeconds(const QVariantMap &settings) const override;
     QCoro::Task<Result> generate(const QString &prompt,

@@ -6,6 +6,7 @@
 
 #include "AbstractCli.h"
 #include "model/TableAccounts.h"
+#include "model/research/AiInspirationScout.h"
 #include "model/research/ProductSource.h"
 #include "model/research/ResearchStore.h"
 #include "model/research/ReferenceAssessor.h"
@@ -648,6 +649,7 @@ QWidget *PaneResearch::buildReferences()
     const QList<QPair<QString, QString>> filterSpecs{
         {QStringLiteral("pending"), tr("Pending")},
         {QStringLiteral("approved"), tr("Approved")},
+        {QStringLiteral("ai_approved"), tr("🤖 AI Picked")},
         {QStringLiteral("rejected"), tr("Rejected")},
         {QStringLiteral("auto_discarded"), tr("Auto-discarded")},
         {QString{}, tr("All")}
@@ -1140,6 +1142,7 @@ void PaneResearch::refreshReferences()
     int totalForAccount = 0;
     int pendingCount = 0;
     int approvedCount = 0;
+    int aiApprovedCount = 0;
     int rejectedCount = 0;
     int autoDiscardedCount = 0;
     QList<QJsonObject> filteredRefs;
@@ -1154,6 +1157,7 @@ void PaneResearch::refreshReferences()
         ++totalForAccount;
         const QString st = text(r, "status");
         if (st == QLatin1String("approved")) ++approvedCount;
+        else if (st == QLatin1String("ai_approved")) ++aiApprovedCount;
         else if (st == QLatin1String("rejected")) ++rejectedCount;
         else if (st == QLatin1String("auto_discarded")) ++autoDiscardedCount;
         else ++pendingCount;
@@ -1171,6 +1175,7 @@ void PaneResearch::refreshReferences()
 
     if (auto *b = m_filterButtons.value(QStringLiteral("pending"))) b->setText(tr("Pending (%1)").arg(pendingCount));
     if (auto *b = m_filterButtons.value(QStringLiteral("approved"))) b->setText(tr("Approved (%1)").arg(approvedCount));
+    if (auto *b = m_filterButtons.value(QStringLiteral("ai_approved"))) b->setText(tr("🤖 AI Picked (%1)").arg(aiApprovedCount));
     if (auto *b = m_filterButtons.value(QStringLiteral("rejected"))) b->setText(tr("Rejected (%1)").arg(rejectedCount));
     if (auto *b = m_filterButtons.value(QStringLiteral("auto_discarded"))) b->setText(tr("Auto-discarded (%1)").arg(autoDiscardedCount));
     if (auto *b = m_filterButtons.value(QString{})) b->setText(tr("All (%1)").arg(totalForAccount));
@@ -1341,9 +1346,20 @@ void PaneResearch::refreshReferences()
         {
             statusLine += QStringLiteral(" · video");
         }
-        const QString statusLabelText = (st == QLatin1String("auto_discarded"))
-            ? tr("⚡ auto-discarded (≥4 flops, ≥2 products)")
-            : st;
+        QString statusLabelText = st;
+        if (st == QLatin1String("auto_discarded"))
+        {
+            statusLabelText = tr("⚡ auto-discarded (≥4 flops, ≥2 products)");
+        }
+        else if (st == QLatin1String("ai_approved"))
+        {
+            const QJsonObject aiMeta = r.value(QStringLiteral("aiPicker")).toObject();
+            const double sc = aiMeta.value(QStringLiteral("overallScore")).toDouble(0.0);
+            const bool pp = aiMeta.value(QStringLiteral("postProcessed")).toBool(false);
+            statusLabelText = sc > 0.0
+                ? tr("🤖 AI picked (%1/10%2)").arg(QString::number(sc, 'f', 1), pp ? tr(" · post-processed") : QString{})
+                : tr("🤖 AI picked");
+        }
         statusLine += QStringLiteral(" · ") + statusLabelText;
         if (usedCount > 0)
         {
@@ -1361,6 +1377,10 @@ void PaneResearch::refreshReferences()
         if (st == QLatin1String("auto_discarded"))
         {
             caption->setStyleSheet(QStringLiteral("color: #f59e0b; font-weight: 600;"));
+        }
+        else if (st == QLatin1String("ai_approved"))
+        {
+            caption->setStyleSheet(QStringLiteral("color: #60a5fa; font-weight: 600;"));
         }
         layout->addWidget(caption);
 
@@ -1444,7 +1464,9 @@ void PaneResearch::refreshReferences()
             ? tr("auto_discarded (Automatically discarded after ≥4 low-performing posts across ≥2 products)")
             : ((curStatusStr == QLatin1String("rejected"))
                    ? tr("rejected (Rejected by human)")
-                   : curStatusStr);
+                   : ((curStatusStr == QLatin1String("ai_approved"))
+                          ? tr("ai_approved (Autonomous AI Pick)")
+                          : curStatusStr));
         QString evidence = tr("Status: %1\nSource: %2\nCreated: %3\nStatistics: %4\nProjects created for: %5\nReview: %6")
             .arg(statusExplain,
                  text(current, "url"),
@@ -1452,6 +1474,22 @@ void PaneResearch::refreshReferences()
                  statsSummary.isEmpty() ? tr("—") : statsSummary,
                  usedNames.isEmpty() ? tr("None yet (reusable with any allowed product)") : usedNames.join(QStringLiteral("; ")),
                  text(current, "reviewReason"));
+        const QJsonObject aiMeta = current.value(QStringLiteral("aiPicker")).toObject();
+        if (!aiMeta.isEmpty())
+        {
+            evidence += tr("\n\n🤖 AI Picker Scores: overall=%1/10 (productMatch=%2, femaleAppeal=%3, productSpotlight=%4)"
+                           "\nScout source: %5 (%6)\nPost-processed: %7%8")
+                .arg(QString::number(aiMeta.value(QStringLiteral("overallScore")).toDouble(), 'f', 1))
+                .arg(QString::number(aiMeta.value(QStringLiteral("productMatch")).toDouble(), 'f', 1))
+                .arg(QString::number(aiMeta.value(QStringLiteral("femaleAppeal")).toDouble(), 'f', 1))
+                .arg(QString::number(aiMeta.value(QStringLiteral("productSpotlight")).toDouble(), 'f', 1))
+                .arg(aiMeta.value(QStringLiteral("sourceKind")).toString(),
+                     aiMeta.value(QStringLiteral("sourceQuery")).toString())
+                .arg(aiMeta.value(QStringLiteral("postProcessed")).toBool() ? tr("Yes") : tr("No (clean raw source)"))
+                .arg(aiMeta.value(QStringLiteral("postProcessInstruction")).toString().isEmpty()
+                         ? QString{}
+                         : tr(" — ") + aiMeta.value(QStringLiteral("postProcessInstruction")).toString());
+        }
         for (const auto &v : current.value("assessments").toArray())
         {
             const auto a = v.toObject();
@@ -1493,7 +1531,7 @@ void PaneResearch::updateCreateProjectButton()
     }
     const QString st = text(ref, "status");
     m_createProjectBtn->setEnabled(true);
-    if (st == QLatin1String("approved"))
+    if (st == QLatin1String("approved") || st == QLatin1String("ai_approved"))
     {
         m_createProjectBtn->setText(tr("Create generation project"));
     }
@@ -3382,7 +3420,8 @@ void PaneResearch::createProject()
 
     // Auto-approve a pending/selected reference when the user clicks Create generation project
     auto reference = m_store->reference(refId);
-    if (text(reference, "status") != QLatin1String("approved"))
+    if (text(reference, "status") != QLatin1String("approved")
+        && text(reference, "status") != QLatin1String("ai_approved"))
     {
         if (!m_store->review({refId}, QStringLiteral("approved"), tr("Approved when creating project")))
         {
@@ -3482,11 +3521,17 @@ QJsonObject PaneResearch::buildAutoBatchSpec(
         selectedProducts.append(prod);
     }
 
+    const auto aiCfg = AiInspirationScout::Config::fromProfile(profile);
     QList<QJsonObject> approvedRefs;
     for (const QJsonValue &v : m_store->references())
     {
         const QJsonObject r = v.toObject();
-        if (text(r, "accountId") == curAccount && text(r, "status") == QLatin1String("approved"))
+        if (text(r, "accountId") != curAccount)
+        {
+            continue;
+        }
+        const QString st = text(r, "status");
+        if (st == QLatin1String("approved") || (aiCfg.enabled && st == QLatin1String("ai_approved")))
         {
             approvedRefs.append(r);
         }
@@ -3518,6 +3563,9 @@ QJsonObject PaneResearch::buildAutoBatchSpec(
         {QStringLiteral("profile"), profile},
         {QStringLiteral("products"), selectedProducts},
         {QStringLiteral("approvedReferences"), refPool},
+        {QStringLiteral("aiPickerEnabled"), aiCfg.enabled},
+        {QStringLiteral("aiShareMode"), aiCfg.splitMode},
+        {QStringLiteral("manualAiSharePct"), aiCfg.manualAiSharePct},
         {QStringLiteral("generationsPerProduct"), qMax(1, generationsPerProduct)},
         {QStringLiteral("includeImage"), includeImage},
         {QStringLiteral("includeCarousel"), includeCarousel},

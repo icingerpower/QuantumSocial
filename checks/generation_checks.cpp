@@ -18,7 +18,9 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QTableView>
+#include <QTableWidget>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
@@ -38,6 +40,7 @@
 #include "gui/panes/PaneGeneration.h"
 #include "gui/panes/PaneInspiration.h"
 #include "gui/panes/PaneProperties.h"
+#include "gui/panes/PaneSettings.h"
 #include "gui/panes/PaneStatistics.h"
 #include "AvailableCliTable.h"
 #include "model/FavoriteHooks.h"
@@ -57,6 +60,8 @@
 #include "model/videogen/VideoGenerationRecipe.h"
 #include "model/videogen/VideoClipProcessing.h"
 #include "model/videogen/VideoGeneratorGemini.h"
+#include "model/videogen/VideoGeneratorGoogleFlow.h"
+#include "model/videogen/VideoGeneratorRouter.h"
 #include "model/videogen/AbstractMultiVideoWorkflow.h"
 #include "model/videogen/ProductShowcaseMultiVideoWorkflow.h"
 #include "gui/MultiVideoStepWidget.h"
@@ -162,7 +167,8 @@ static void checkPlan(SavedPrompts &saved)
     {
         auto *section = dynamic_cast<GenerationPlanSection *>(group);
         if (!section) continue;
-        const bool selected = !section->title().contains("Gemini");
+        const bool selected = !section->title().contains("Gemini")
+            && !section->title().contains("Google Flow");
         section->setChecked(selected);
         section->setGenerationCount(section->title().startsWith("One") ? 3
             : section->title().startsWith("Several") ? 2 : 4);
@@ -334,11 +340,16 @@ static void checkExtraPromptPhrase()
     require(PaneGeneration::appendExtraPromptPhrase(QStringLiteral("A cute puppy Video format: vertical (9:16)."), QStringLiteral("wearing sunglasses."))
             == QStringLiteral("A cute puppy. wearing sunglasses. Video format: vertical (9:16)."), "inserts cleanly when base lacks period before format suffix");
 
-    // DialogGenerateAgain extra prompt getter/setter
-    DialogGenerateAgain repeatDlg(QStringLiteral("Test configuration"));
+    // DialogGenerateAgain extra prompt + Recorder-backed video generator selector
+    DialogGenerateAgain repeatDlg(QStringLiteral("Test configuration"), QStringLiteral("google-flow-browser"));
     require(repeatDlg.extraPrompt().isEmpty(), "DialogGenerateAgain default extraPrompt is empty");
     repeatDlg.setExtraPrompt(QStringLiteral("warm sunset lighting"));
     require(repeatDlg.extraPrompt() == QStringLiteral("warm sunset lighting"), "DialogGenerateAgain setExtraPrompt");
+    require(repeatDlg.videoGeneratorId() == QStringLiteral("google-flow-browser"),
+            "DialogGenerateAgain preselects requested registered video generator");
+    repeatDlg.setVideoGeneratorId(QStringLiteral("gemini-browser"));
+    require(repeatDlg.videoGeneratorId() == QStringLiteral("gemini-browser"),
+            "DialogGenerateAgain allows switching between registered video generators");
 
     // DialogPickIntroVideo extra prompt
     AbstractMultiVideoWorkflow::TakeInfo sampleTake;
@@ -1358,10 +1369,11 @@ static void checkInspirationModelsAndPane(const QDir &parentRoot)
             PaneInspiration pane(&hashtags, &hooks, &prompts, &cliTable);
             auto *tabWidget = pane.findChild<QTabWidget *>("tabWidgetInspiration");
             require(tabWidget != nullptr, "PaneInspiration has tabWidgetInspiration");
-            require(tabWidget->count() == 3, "PaneInspiration has 3 tabs");
+            require(tabWidget->count() == 4, "PaneInspiration has 4 tabs");
             require(pane.findChild<QTableView *>("tableViewHashtags") != nullptr, "has tableViewHashtags");
             require(pane.findChild<QTableView *>("tableViewHooks") != nullptr, "has tableViewHooks");
             require(pane.findChild<QTableView *>("tableViewPrompts") != nullptr, "has tableViewPrompts");
+            require(pane.findChild<QTableView *>("tableViewCreatorSearchKeywords") != nullptr, "has tableViewCreatorSearchKeywords");
             require(pane.findChild<QComboBox *>("comboCliHashtag") != nullptr, "has comboCliHashtag");
             require(pane.findChild<QPlainTextEdit *>("editPromptHashtag") != nullptr, "has editPromptHashtag");
             require(!pane.findChild<QPlainTextEdit *>("editPromptHashtag")->toPlainText().isEmpty(), "editPromptHashtag prefilled with default prompt");
@@ -1910,6 +1922,401 @@ static void checkLastUpdateColumn(const QDir &root)
 
 void checkResearch(const QDir &root);
 
+static void checkMultiGeneratorRoutingAndFlow(const QDir &root)
+{
+    // 1. Google Flow backend is auto-registered via DECLARE_VIDEO_GENERATOR (Recorder pattern)
+    const auto &allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
+    require(allGens.contains(QStringLiteral("gemini-browser")),
+            "Gemini browser generator registered");
+    require(allGens.contains(QStringLiteral("google-flow-browser")),
+            "Google Flow browser generator registered");
+    require(allGens.value(QStringLiteral("gemini-browser"))->defaultPriority()
+                < allGens.value(QStringLiteral("google-flow-browser"))->defaultPriority(),
+            "Gemini defaults to higher priority than Google Flow for sequential failover");
+    const auto flowCaps = allGens.value(QStringLiteral("google-flow-browser"))->capabilities();
+    require(flowCaps.supportsSubjectReferenceImages
+                && flowCaps.supportsStartEndFrames
+                && flowCaps.supportsNativeContinuation
+                && flowCaps.supportsTimelineExtensions
+                && flowCaps.minDurationSec == 3
+                && flowCaps.maxDurationSec == 15,
+            "Google Flow declares full Capabilities (Ingredients, Start+End frames, native Extend, 3-15s)");
+    require(AbstractVideoGenerator::imageInputModeFromString(
+                AbstractVideoGenerator::imageInputModeToString(
+                    AbstractVideoGenerator::ImageInputMode::SubjectReference))
+                == AbstractVideoGenerator::ImageInputMode::SubjectReference
+            && AbstractVideoGenerator::imageInputModeFromString(
+                   AbstractVideoGenerator::imageInputModeToString(
+                       AbstractVideoGenerator::ImageInputMode::StartAndEndFrames))
+                   == AbstractVideoGenerator::ImageInputMode::StartAndEndFrames,
+            "ImageInputMode round-trips cleanly through string serialization");
+
+    // 2. Ponderation math + persistence in working directory (video_generation_settings.json)
+    const QString settingsDirPath = root.filePath(QStringLiteral("routing_settings_test"));
+    QDir{}.mkpath(settingsDirPath);
+    {
+        TableGenerationSettings settings(settingsDirPath);
+        require(settings.routingMode() == TableGenerationSettings::RoutingMode::SequentialFailover,
+                "Default routing mode is SequentialFailover");
+        const QStringList pair{QStringLiteral("gemini-browser"), QStringLiteral("google-flow-browser")};
+
+        // 80 and 80 -> ponderated to 50% / 50%
+        settings.setUsageWeight(QStringLiteral("gemini-browser"), 80);
+        settings.setUsageWeight(QStringLiteral("google-flow-browser"), 80);
+        const auto equalShares = settings.effectivePercentages({}, pair);
+        require(qAbs(equalShares.value(QStringLiteral("gemini-browser")) - 50.0) < 0.01
+                    && qAbs(equalShares.value(QStringLiteral("google-flow-browser")) - 50.0) < 0.01,
+                "Weights 80 and 80 ponderate to 50% / 50%");
+
+        // 75 and 25 -> 75% / 25%
+        settings.setUsageWeight(QStringLiteral("gemini-browser"), 75);
+        settings.setUsageWeight(QStringLiteral("google-flow-browser"), 25);
+        const auto skewedShares = settings.effectivePercentages({}, pair);
+        require(qAbs(skewedShares.value(QStringLiteral("gemini-browser")) - 75.0) < 0.01
+                    && qAbs(skewedShares.value(QStringLiteral("google-flow-browser")) - 25.0) < 0.01,
+                "Weights 75 and 25 ponderate to 75% / 25%");
+
+        // 0 disables one backend and gives 100% to the active backend
+        settings.setUsageWeight(QStringLiteral("google-flow-browser"), 0);
+        const auto singleShares = settings.effectivePercentages({}, pair);
+        require(qAbs(singleShares.value(QStringLiteral("gemini-browser")) - 100.0) < 0.01
+                    && qAbs(singleShares.value(QStringLiteral("google-flow-browser")) - 0.0) < 0.01,
+                "Weight 0 disables Flow and ponderates Gemini to 100%");
+
+        // Save 80 / 80 + WeightedSplit and verify reload from working directory
+        settings.setRoutingMode(TableGenerationSettings::RoutingMode::WeightedSplit);
+        settings.setUsageWeight(QStringLiteral("gemini-browser"), 80);
+        settings.setUsageWeight(QStringLiteral("google-flow-browser"), 80);
+
+        // Verify PaneSettings UI binds spinboxes, live effective share, and presets
+        PaneSettings paneSettings(&settings);
+        auto *comboMode = paneSettings.findChild<QComboBox *>(QStringLiteral("comboVideoRoutingMode"));
+        auto *tableWeights = paneSettings.findChild<QTableWidget *>(QStringLiteral("tableVideoRoutingWeights"));
+        auto *spinGemini = paneSettings.findChild<QSpinBox *>(QStringLiteral("spinVideoWeight_gemini-browser"));
+        auto *spinFlow = paneSettings.findChild<QSpinBox *>(QStringLiteral("spinVideoWeight_google-flow-browser"));
+        auto *btnFailover = paneSettings.findChild<QPushButton *>(QStringLiteral("btnPresetFailover"));
+        auto *btnEqual = paneSettings.findChild<QPushButton *>(QStringLiteral("btnPresetEqualSplit"));
+        require(comboMode && tableWeights && spinGemini && spinFlow && btnFailover && btnEqual,
+                "PaneSettings exposes routing mode combo, per-generator weight table, and preset buttons");
+        require(spinGemini->value() == 80 && spinFlow->value() == 80,
+                "PaneSettings initializes spinboxes from TableGenerationSettings");
+
+        // Click presets and verify updates
+        btnFailover->click();
+        QApplication::processEvents();
+        require(settings.routingMode() == TableGenerationSettings::RoutingMode::SequentialFailover,
+                "Failover preset switches routing mode to SequentialFailover");
+        btnEqual->click();
+        QApplication::processEvents();
+        require(settings.routingMode() == TableGenerationSettings::RoutingMode::WeightedSplit,
+                "Equal split preset switches routing mode to WeightedSplit");
+
+        // Restore 80/80 weighted split for reload check
+        spinGemini->setValue(80);
+        spinFlow->setValue(80);
+        QApplication::processEvents();
+    }
+    {
+        TableGenerationSettings reloaded(settingsDirPath);
+        require(reloaded.routingMode() == TableGenerationSettings::RoutingMode::WeightedSplit,
+                "Reloaded routing mode matches saved WeightedSplit");
+        require(reloaded.usageWeight(QStringLiteral("gemini-browser")) == 80
+                    && reloaded.usageWeight(QStringLiteral("google-flow-browser")) == 80,
+                "Reloaded per-generator weights match saved 80 / 80");
+    }
+
+    // 3. VideoGeneratorRouter unit checks with 2 fake registered backends
+    class RoutingFakeGen final : public AbstractVideoGenerator
+    {
+    public:
+        RoutingFakeGen(QString id, QString name, int prio)
+            : m_id(std::move(id)), m_name(std::move(name)), m_prio(prio) {}
+        QString getId() const override { return m_id; }
+        QString getName() const override { return m_name; }
+        int defaultPriority() const override { return m_prio; }
+        int defaultUsageWeight() const override { return 100; }
+
+        mutable int callCount = 0;
+        mutable int quotaAfterSuccesses = -1;
+        mutable int successes = 0;
+        mutable QStringList seenChatModes;
+        mutable QStringList seenImageCounts;
+        QString color = QStringLiteral("red");
+
+        QCoro::Task<Result> generate(const QString &prompt, const QStringList &images,
+                                     const QString &outputDir, const QVariantMap &settings) const override
+        {
+            ++callCount;
+            seenChatModes << settings.value(QStringLiteral("chatMode"), QStringLiteral("fresh")).toString();
+            seenImageCounts << QString::number(images.size());
+            co_await QCoro::sleepFor(std::chrono::milliseconds(10));
+            Result res;
+            if (quotaAfterSuccesses >= 0 && successes >= quotaAfterSuccesses)
+            {
+                res.quotaExceeded = true;
+                res.retryable = false;
+                res.errorMessage = QStringLiteral("%1 daily limit reached (quota exhausted).").arg(m_name);
+                co_return res;
+            }
+            ++successes;
+            QDir{}.mkpath(outputDir);
+            const QString outPath = QDir{outputDir}.filePath(
+                QStringLiteral("%1_take_%2.mp4").arg(m_id).arg(successes));
+            const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+            if (!ffmpeg.isEmpty())
+            {
+                QProcess proc;
+                proc.start(ffmpeg, {
+                    QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("lavfi"),
+                    QStringLiteral("-i"), QStringLiteral("color=c=%1:s=160x288:d=1.0:r=15").arg(color),
+                    QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                    outPath
+                });
+                proc.waitForFinished(10000);
+            }
+            if (!QFileInfo::exists(outPath))
+            {
+                writeFile(outPath, "fake-video-bytes");
+            }
+            writeFile(QDir{outputDir}.filePath(QStringLiteral("generation_prompt.txt")), prompt.toUtf8());
+            res.videoPath = outPath;
+            res.conversationUrl = QStringLiteral("https://example.test/%1/chat/%2").arg(m_id).arg(successes);
+            res.promptSubmitted = true;
+            co_return res;
+        }
+
+    private:
+        QString m_id;
+        QString m_name;
+        int m_prio;
+    };
+
+    RoutingFakeGen genA(QStringLiteral("routing-primary"), QStringLiteral("Fake Gemini"), 10);
+    RoutingFakeGen genB(QStringLiteral("routing-secondary"), QStringLiteral("Fake Flow"), 20);
+    genA.color = QStringLiteral("red");
+    genB.color = QStringLiteral("blue");
+    AbstractVideoGenerator::Recorder regA(&genA);
+    AbstractVideoGenerator::Recorder regB(&genB);
+    const QStringList abPool{genA.getId(), genB.getId()};
+
+    {
+        QDir{}.mkpath(root.filePath(QStringLiteral("rt_unit")));
+        TableGenerationSettings rtSettings(root.filePath(QStringLiteral("rt_unit")));
+
+        // Sequential failover
+        rtSettings.setRoutingMode(TableGenerationSettings::RoutingMode::SequentialFailover);
+        rtSettings.setUsageWeight(genA.getId(), 100);
+        rtSettings.setUsageWeight(genB.getId(), 100);
+        auto rFailover = VideoGeneratorRouter::fromSettings(&rtSettings, abPool);
+        require(rFailover.pickNext() == genA.getId() && rFailover.pickNext() == genA.getId(),
+                "SequentialFailover stays on primary while available");
+        require(rFailover.failOverFrom(genA.getId()) == genB.getId(),
+                "SequentialFailover switches to secondary when primary hits quota");
+        require(rFailover.failOverFrom(genB.getId()).isEmpty() && !rFailover.hasAvailable(),
+                "SequentialFailover reports exhausted only after all backends hit quota");
+
+        // Weighted 80 / 80 -> exact 50 / 50 + quota failover
+        rtSettings.setRoutingMode(TableGenerationSettings::RoutingMode::WeightedSplit);
+        rtSettings.setUsageWeight(genA.getId(), 80);
+        rtSettings.setUsageWeight(genB.getId(), 80);
+        auto rWeighted = VideoGeneratorRouter::fromSettings(&rtSettings, abPool);
+        QStringList seq;
+        for (int i = 0; i < 4; ++i) seq << rWeighted.pickNext();
+        require(seq.count(genA.getId()) == 2 && seq.count(genB.getId()) == 2,
+                "WeightedSplit 80/80 yields exact 50/50 split over 4 slots");
+        require(rWeighted.failOverFrom(genA.getId()) == genB.getId()
+                    && rWeighted.pickNext() == genB.getId(),
+                "WeightedSplit routes 100% to remaining backend after primary hits quota");
+
+        // Weighted 75 / 25 -> exact 3 / 1 over 4 slots
+        rtSettings.setUsageWeight(genA.getId(), 75);
+        rtSettings.setUsageWeight(genB.getId(), 25);
+        auto rSkewed = VideoGeneratorRouter::fromSettings(&rtSettings, abPool);
+        QStringList seqSkewed;
+        for (int i = 0; i < 4; ++i) seqSkewed << rSkewed.pickNext();
+        require(seqSkewed.count(genA.getId()) == 3 && seqSkewed.count(genB.getId()) == 1,
+                "WeightedSplit 75/25 yields exact 3:1 split over 4 slots");
+    }
+
+    // 4. End-to-end Auto-Batch integration: Sequential failover + 50/50 Weighted split
+    const QString cliScriptPath = root.filePath(QStringLiteral("routing_test_cli.py"));
+    writeFile(cliScriptPath,
+              "import os, sys, shutil\n"
+              "prompt = sys.stdin.read()\n"
+              "if 'generation_source.png' in prompt or 'starting frame' in prompt.lower():\n"
+              "    src = os.path.join(os.getcwd(), 'my_product.png')\n"
+              "    dst = os.path.join(os.getcwd(), 'generation_source.png')\n"
+              "    if os.path.exists(src):\n"
+              "        shutil.copyfile(src, dst)\n"
+              "if 'femaleSaveable' in prompt:\n"
+              "    print('{\"ok\": true, \"femaleSaveable\": true, \"fix\": \"\"}')\n"
+              "elif '\"slots\"' in prompt or 'hookPool' in prompt:\n"
+              "    print('{\"slots\": ['\n"
+              "          '{\"hook\": \"Hook A\", \"description\": \"Desc A\", \"prompt\": \"Smooth editorial reveal of ruby heels.\", \"hookCategory\": \"editorial\"},'\n"
+              "          '{\"hook\": \"Hook B\", \"description\": \"Desc B\", \"prompt\": \"Close-up sparkle pan on ruby heels.\", \"hookCategory\": \"editorial\"},'\n"
+              "          '{\"hook\": \"Hook C\", \"description\": \"Desc C\", \"prompt\": \"Runway walk wearing ruby heels.\", \"hookCategory\": \"editorial\"},'\n"
+              "          '{\"hook\": \"Hook D\", \"description\": \"Desc D\", \"prompt\": \"Boutique mirror showcase of ruby heels.\", \"hookCategory\": \"editorial\"}],'\n"
+              "          ' \"hookPool\": [{\"hook\": \"Hook A\", \"description\": \"Desc A\"}]}')\n"
+              "else:\n"
+              "    print('{\"ok\": true, \"reason\": \"looks great\", \"causedByImage\": false}')\n");
+
+    class MinimalAutoBatchCli final : public AbstractCli
+    {
+    public:
+        QString scriptPath;
+        QString getName() const override { return QStringLiteral("Routing Test CLI"); }
+        QString getDescription() const override { return QStringLiteral("Offline routing test CLI"); }
+        bool canGenSvg() const override { return false; }
+        bool canGenImages() const override { return true; }
+        bool canGenVideosFromText() const override { return false; }
+        bool canGenVideoFromImages() const override { return false; }
+        QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+        QStringList promptArgs() const override { return {scriptPath}; }
+    };
+
+    MinimalAutoBatchCli testCli;
+    testCli.scriptPath = cliScriptPath;
+    const QString prodImg = root.filePath(QStringLiteral("routing_prod.png"));
+    {
+        QImage img(160, 288, QImage::Format_RGB32);
+        img.fill(Qt::red);
+        require(img.save(prodImg), "save routing test product image");
+    }
+
+    auto makeBatchSpec = [&](int gensPerProduct) {
+        return QJsonObject{
+            {QStringLiteral("accountId"), QStringLiteral("routing-acc")},
+            {QStringLiteral("accountLabel"), QStringLiteral("TikTok · @routing.test")},
+            {QStringLiteral("profile"), QJsonObject{
+                {QStringLiteral("brands"), QJsonArray{QStringLiteral("Pradize")}},
+                {QStringLiteral("categories"), QJsonArray{QStringLiteral("Heels")}}
+            }},
+            {QStringLiteral("products"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("rt-prod-1")},
+                    {QStringLiteral("title"), QStringLiteral("Pradize Velvet Stiletto")},
+                    {QStringLiteral("color"), QStringLiteral("Velvet")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("Heels")}},
+                    {QStringLiteral("localImage"), prodImg}
+                }
+            }},
+            {QStringLiteral("approvedReferences"), QJsonArray{}},
+            {QStringLiteral("generationsPerProduct"), gensPerProduct},
+            {QStringLiteral("includeImage"), false},
+            {QStringLiteral("includeCarousel"), false},
+            {QStringLiteral("includeVideo"), true},
+            {QStringLiteral("videoGeneratorId"), QStringLiteral("auto")},
+            {QStringLiteral("allowedVideoGenerators"), QJsonArray{genA.getId(), genB.getId()}},
+            {QStringLiteral("suppressModalProgressDialog"), true}
+        };
+    };
+
+    // Scenario A: Sequential Failover (primary hits quota after 1 video -> switches to secondary, completes all 3!)
+    {
+        QTemporaryDir workTmp;
+        const QDir work(workTmp.path());
+        const QString prevWd = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+        WorkingDirectoryManager::instance()->setWorkingDir(work);
+
+        genA.callCount = 0; genA.successes = 0; genA.quotaAfterSuccesses = 1; genA.seenChatModes.clear();
+        genB.callCount = 0; genB.successes = 0; genB.quotaAfterSuccesses = -1; genB.seenChatModes.clear();
+
+        TreeProperties props(work.filePath("props.json"));
+        const QModelIndex pIdx = props.addProperty(QStringLiteral("Setting"));
+        props.addValue(pIdx, QStringLiteral("Boutique"), QStringLiteral("luxury boutique"));
+        TreeProperties arch(work.filePath("arch.json"));
+        TableVideos vids(work.path());
+        TableGenerationSettings gSettings(work.path());
+        gSettings.setRoutingMode(TableGenerationSettings::RoutingMode::SequentialFailover);
+        gSettings.setUsageWeight(genA.getId(), 100);
+        gSettings.setUsageWeight(genB.getId(), 100);
+        PreferredHashtags hashtags(work.path());
+        PromptLessons lessons(work.path());
+        FavoriteHooks hooks(work.path());
+        FavoriteVideoPrompts favPrompts(work.path());
+        SavedPrompts saved(work.path());
+
+        PaneGeneration genPane(&props, &arch, &vids, &gSettings, &hashtags,
+                               &lessons, &hooks, &favPrompts, &saved);
+        genPane.setAvailableClis({&testCli});
+
+        require(genPane.startAutoBatch(makeBatchSpec(3)), "start sequential failover auto-batch");
+        QElapsedTimer timer;
+        timer.start();
+        while (genPane.isAutoBatchRunning() && timer.elapsed() < 45000)
+        {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        require(!genPane.isAutoBatchRunning() && !genPane.hasPausedAutoBatch(),
+                "Sequential failover batch finished without pausing on primary quota");
+        require(vids.rowCount() == 3,
+                "Sequential failover batch produced all 3 videos across primary + fallback");
+        require(genA.successes == 1 && genB.successes >= 2,
+                "Primary produced 1 video before quota, secondary picked up all remaining videos");
+
+        if (!prevWd.isEmpty()) WorkingDirectoryManager::instance()->setWorkingDir(prevWd);
+    }
+
+    // Scenario B: Weighted 80 / 80 (50/50 split) across 4 slots
+    {
+        QTemporaryDir workTmp;
+        const QDir work(workTmp.path());
+        const QString prevWd = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+        WorkingDirectoryManager::instance()->setWorkingDir(work);
+
+        genA.callCount = 0; genA.successes = 0; genA.quotaAfterSuccesses = -1; genA.seenChatModes.clear();
+        genB.callCount = 0; genB.successes = 0; genB.quotaAfterSuccesses = -1; genB.seenChatModes.clear();
+
+        TreeProperties props(work.filePath("props.json"));
+        const QModelIndex pIdx = props.addProperty(QStringLiteral("Setting"));
+        props.addValue(pIdx, QStringLiteral("Boutique"), QStringLiteral("luxury boutique"));
+        TreeProperties arch(work.filePath("arch.json"));
+        TableVideos vids(work.path());
+        TableGenerationSettings gSettings(work.path());
+        gSettings.setRoutingMode(TableGenerationSettings::RoutingMode::WeightedSplit);
+        gSettings.setUsageWeight(genA.getId(), 80);
+        gSettings.setUsageWeight(genB.getId(), 80);
+        PreferredHashtags hashtags(work.path());
+        PromptLessons lessons(work.path());
+        FavoriteHooks hooks(work.path());
+        FavoriteVideoPrompts favPrompts(work.path());
+        SavedPrompts saved(work.path());
+
+        PaneGeneration genPane(&props, &arch, &vids, &gSettings, &hashtags,
+                               &lessons, &hooks, &favPrompts, &saved);
+        genPane.setAvailableClis({&testCli});
+
+        require(genPane.startAutoBatch(makeBatchSpec(4)), "start 50/50 weighted auto-batch");
+        QElapsedTimer timer;
+        timer.start();
+        while (genPane.isAutoBatchRunning() && timer.elapsed() < 45000)
+        {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        require(!genPane.isAutoBatchRunning() && vids.rowCount() == 4,
+                "50/50 weighted batch produced all 4 videos");
+        int countA = 0, countB = 0;
+        for (int r = 0; r < vids.rowCount(); ++r)
+        {
+            const auto *rec = vids.recordAt(r);
+            const QDir gDir = genPane.projectsModel()->generationDir(0, rec->shortCode, false);
+            const QJsonObject dna = QJsonDocument::fromJson(readFile(gDir.filePath("creative_dna.json"))).object();
+            const QString usedGen = dna.value(QStringLiteral("videoGeneratorId")).toString();
+            if (usedGen == genA.getId()) ++countA;
+            else if (usedGen == genB.getId()) ++countB;
+        }
+        require(countA == 2 && countB == 2,
+                "Weighted 80/80 auto-batch distributed 4 videos 50/50 (2 primary + 2 secondary) and recorded videoGeneratorId in creative_dna.json");
+
+        if (!prevWd.isEmpty()) WorkingDirectoryManager::instance()->setWorkingDir(prevWd);
+    }
+
+    std::cout << "Multi-generator routing, ponderation, Google Flow registration, and failover checks passed.\n";
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -2135,6 +2542,7 @@ int main(int argc, char **argv)
         checkStepSelectionGates();
         checkVideoClips(root);
         checkMultiVideoIdentity(pane, videos, root);
+        checkMultiGeneratorRoutingAndFlow(root);
 
         std::cout << "Generation checks passed: counts, persistence, replay, isolation, failure and cancellation.\n";
     }

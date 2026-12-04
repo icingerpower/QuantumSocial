@@ -3,9 +3,11 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSaveFile>
 
 #include "TableVideos.h"
 
@@ -86,7 +88,7 @@ QList<QUuid> uuidsFromJson(const QJsonArray &array)
 
 QJsonObject statsToJson(const AbstractSocialAccount::VideoStatistics &stats)
 {
-    return QJsonObject{
+    QJsonObject obj{
         {QStringLiteral("views"), stats.views},
         {QStringLiteral("likes"), stats.likes},
         {QStringLiteral("comments"), stats.comments},
@@ -96,6 +98,39 @@ QJsonObject statsToJson(const AbstractSocialAccount::VideoStatistics &stats)
         {QStringLiteral("avgWatchPercent"), stats.avgWatchPercent},
         {QStringLiteral("follows"), stats.followsFromVideo},
     };
+    if (stats.saves >= 0)
+    {
+        obj.insert(QStringLiteral("saves"), stats.saves);
+    }
+    if (stats.avgWatchSeconds >= 0.0)
+    {
+        obj.insert(QStringLiteral("avgWatchSeconds"), stats.avgWatchSeconds);
+    }
+    if (stats.uniqueViewers >= 0)
+    {
+        obj.insert(QStringLiteral("uniqueViewers"), stats.uniqueViewers);
+    }
+    if (stats.femalePercent >= 0.0)
+    {
+        obj.insert(QStringLiteral("femalePercent"), stats.femalePercent);
+    }
+    if (stats.malePercent >= 0.0)
+    {
+        obj.insert(QStringLiteral("malePercent"), stats.malePercent);
+    }
+    if (stats.newViewerPercent >= 0.0)
+    {
+        obj.insert(QStringLiteral("newViewerPercent"), stats.newViewerPercent);
+    }
+    if (stats.forYouPercent >= 0.0)
+    {
+        obj.insert(QStringLiteral("forYouPercent"), stats.forYouPercent);
+    }
+    if (stats.searchPercent >= 0.0)
+    {
+        obj.insert(QStringLiteral("searchPercent"), stats.searchPercent);
+    }
+    return obj;
 }
 
 AbstractSocialAccount::VideoStatistics statsFromJson(const QJsonObject &obj)
@@ -105,11 +140,19 @@ AbstractSocialAccount::VideoStatistics statsFromJson(const QJsonObject &obj)
     stats.likes = static_cast<qint64>(obj.value(QStringLiteral("likes")).toDouble(-1));
     stats.comments = static_cast<qint64>(obj.value(QStringLiteral("comments")).toDouble(-1));
     stats.shares = static_cast<qint64>(obj.value(QStringLiteral("shares")).toDouble(-1));
+    stats.saves = static_cast<qint64>(obj.value(QStringLiteral("saves")).toDouble(-1));
     stats.impressions = static_cast<qint64>(obj.value(QStringLiteral("impressions")).toDouble(-1));
     stats.watchTimeSeconds
         = static_cast<qint64>(obj.value(QStringLiteral("watchTimeSeconds")).toDouble(-1));
+    stats.avgWatchSeconds = obj.value(QStringLiteral("avgWatchSeconds")).toDouble(-1.0);
     stats.avgWatchPercent = obj.value(QStringLiteral("avgWatchPercent")).toDouble(-1.0);
     stats.followsFromVideo = static_cast<qint64>(obj.value(QStringLiteral("follows")).toDouble(-1));
+    stats.uniqueViewers = static_cast<qint64>(obj.value(QStringLiteral("uniqueViewers")).toDouble(-1));
+    stats.femalePercent = obj.value(QStringLiteral("femalePercent")).toDouble(-1.0);
+    stats.malePercent = obj.value(QStringLiteral("malePercent")).toDouble(-1.0);
+    stats.newViewerPercent = obj.value(QStringLiteral("newViewerPercent")).toDouble(-1.0);
+    stats.forYouPercent = obj.value(QStringLiteral("forYouPercent")).toDouble(-1.0);
+    stats.searchPercent = obj.value(QStringLiteral("searchPercent")).toDouble(-1.0);
     return stats;
 }
 
@@ -136,7 +179,18 @@ AbstractSocialAccount::VideoStatistics latestEffectiveStats(
     QDateTime bestLikesDate;
     QDateTime bestCommentsDate;
     QDateTime bestSharesDate;
+    QDateTime bestSavesDate;
     QDateTime bestImpressionsDate;
+    QDateTime bestWatchTimeDate;
+    QDateTime bestAvgWatchSecDate;
+    QDateTime bestAvgWatchPctDate;
+    QDateTime bestFollowsDate;
+    QDateTime bestUniqueViewersDate;
+    QDateTime bestFemaleDate;
+    QDateTime bestMaleDate;
+    QDateTime bestNewViewerDate;
+    QDateTime bestForYouDate;
+    QDateTime bestSearchDate;
 
     for (const TableVideos::StatSnapshot &snapshot : publication.snapshots)
     {
@@ -164,11 +218,77 @@ AbstractSocialAccount::VideoStatistics latestEffectiveStats(
             merged.shares = snapshot.stats.shares;
             bestSharesDate = snapshot.fetchDate;
         }
+        if (snapshot.stats.saves >= 0
+            && (!bestSavesDate.isValid() || snapshot.fetchDate >= bestSavesDate))
+        {
+            merged.saves = snapshot.stats.saves;
+            bestSavesDate = snapshot.fetchDate;
+        }
         if (snapshot.stats.impressions >= 0
             && (!bestImpressionsDate.isValid() || snapshot.fetchDate >= bestImpressionsDate))
         {
             merged.impressions = snapshot.stats.impressions;
             bestImpressionsDate = snapshot.fetchDate;
+        }
+        if (snapshot.stats.watchTimeSeconds >= 0
+            && (!bestWatchTimeDate.isValid() || snapshot.fetchDate >= bestWatchTimeDate))
+        {
+            merged.watchTimeSeconds = snapshot.stats.watchTimeSeconds;
+            bestWatchTimeDate = snapshot.fetchDate;
+        }
+        if (snapshot.stats.avgWatchSeconds >= 0.0
+            && (!bestAvgWatchSecDate.isValid() || snapshot.fetchDate >= bestAvgWatchSecDate))
+        {
+            merged.avgWatchSeconds = snapshot.stats.avgWatchSeconds;
+            bestAvgWatchSecDate = snapshot.fetchDate;
+        }
+        if (snapshot.stats.avgWatchPercent >= 0.0
+            && (!bestAvgWatchPctDate.isValid() || snapshot.fetchDate >= bestAvgWatchPctDate))
+        {
+            merged.avgWatchPercent = snapshot.stats.avgWatchPercent;
+            bestAvgWatchPctDate = snapshot.fetchDate;
+        }
+        if (snapshot.stats.followsFromVideo >= 0
+            && (!bestFollowsDate.isValid() || snapshot.fetchDate >= bestFollowsDate))
+        {
+            merged.followsFromVideo = snapshot.stats.followsFromVideo;
+            bestFollowsDate = snapshot.fetchDate;
+        }
+        if (snapshot.stats.uniqueViewers >= 0
+            && (!bestUniqueViewersDate.isValid() || snapshot.fetchDate >= bestUniqueViewersDate))
+        {
+            merged.uniqueViewers = snapshot.stats.uniqueViewers;
+            bestUniqueViewersDate = snapshot.fetchDate;
+        }
+        if (snapshot.stats.femalePercent >= 0.0
+            && (!bestFemaleDate.isValid() || snapshot.fetchDate >= bestFemaleDate))
+        {
+            merged.femalePercent = snapshot.stats.femalePercent;
+            bestFemaleDate = snapshot.fetchDate;
+        }
+        if (snapshot.stats.malePercent >= 0.0
+            && (!bestMaleDate.isValid() || snapshot.fetchDate >= bestMaleDate))
+        {
+            merged.malePercent = snapshot.stats.malePercent;
+            bestMaleDate = snapshot.fetchDate;
+        }
+        if (snapshot.stats.newViewerPercent >= 0.0
+            && (!bestNewViewerDate.isValid() || snapshot.fetchDate >= bestNewViewerDate))
+        {
+            merged.newViewerPercent = snapshot.stats.newViewerPercent;
+            bestNewViewerDate = snapshot.fetchDate;
+        }
+        if (snapshot.stats.forYouPercent >= 0.0
+            && (!bestForYouDate.isValid() || snapshot.fetchDate >= bestForYouDate))
+        {
+            merged.forYouPercent = snapshot.stats.forYouPercent;
+            bestForYouDate = snapshot.fetchDate;
+        }
+        if (snapshot.stats.searchPercent >= 0.0
+            && (!bestSearchDate.isValid() || snapshot.fetchDate >= bestSearchDate))
+        {
+            merged.searchPercent = snapshot.stats.searchPercent;
+            bestSearchDate = snapshot.fetchDate;
         }
     }
     return merged;
@@ -258,11 +378,13 @@ bool metricAtCanonicalAge(const TableVideos::Publication &publication,
             const qint64 likes = stats.likes >= 0 ? stats.likes : mergedLatest.likes;
             const qint64 comments = stats.comments >= 0 ? stats.comments : mergedLatest.comments;
             const qint64 shares = stats.shares >= 0 ? stats.shares : mergedLatest.shares;
-            if (metric.views > 0.0 && (likes >= 0 || comments >= 0 || shares >= 0))
+            const qint64 saves = stats.saves >= 0 ? stats.saves : mergedLatest.saves;
+            if (metric.views > 0.0 && (likes >= 0 || comments >= 0 || shares >= 0 || saves >= 0))
             {
                 const double interactions = std::max<qint64>(likes, 0)
                     + std::max<qint64>(comments, 0)
-                    + std::max<qint64>(shares, 0);
+                    + std::max<qint64>(shares, 0)
+                    + std::max<qint64>(saves, 0);
                 metric.engagement = interactions / metric.views;
             }
             return true;
@@ -273,11 +395,13 @@ bool metricAtCanonicalAge(const TableVideos::Publication &publication,
     {
         metric.views = static_cast<double>(mergedLatest.views);
         if (metric.views > 0.0
-            && (mergedLatest.likes >= 0 || mergedLatest.comments >= 0 || mergedLatest.shares >= 0))
+            && (mergedLatest.likes >= 0 || mergedLatest.comments >= 0
+                || mergedLatest.shares >= 0 || mergedLatest.saves >= 0))
         {
             const double interactions = std::max<qint64>(mergedLatest.likes, 0)
                 + std::max<qint64>(mergedLatest.comments, 0)
-                + std::max<qint64>(mergedLatest.shares, 0);
+                + std::max<qint64>(mergedLatest.shares, 0)
+                + std::max<qint64>(mergedLatest.saves, 0);
             metric.engagement = interactions / metric.views;
         }
         return true;
@@ -749,10 +873,20 @@ QList<TableVideos::DuePublication> TableVideos::duePublications(const QDateTime 
 
 namespace {
 
+struct AggregateSampleBuckets
+{
+    QList<QPair<double, double>> normViews;
+    QList<QPair<double, double>> engagement;
+    QList<QPair<double, double>> femalePct;
+    QList<QPair<double, double>> malePct;
+    QList<QPair<double, double>> avgWatchSec;
+    QList<QPair<double, double>> fullWatchPct;
+    QList<QPair<double, double>> forYouPct;
+};
+
 void accumulateRecordPublications(const TableVideos::VideoRecord &record,
                                   TableVideos::AggregateStats &aggregate,
-                                  QList<QPair<double, double>> &normViewsSamples,
-                                  QList<QPair<double, double>> &engagementSamples)
+                                  AggregateSampleBuckets &buckets)
 {
     ++aggregate.videoCount;
     if (!aggregate.lastUsed.isValid() || record.generatedDate > aggregate.lastUsed)
@@ -783,9 +917,42 @@ void accumulateRecordPublications(const TableVideos::VideoRecord &record,
             aggregate.totalComments
                 = std::max<qint64>(aggregate.totalComments, 0) + latest.comments;
         }
-        if (latest.shares >= 0)
+        if (latest.shares >= 0 || latest.saves >= 0)
         {
-            aggregate.totalShares = std::max<qint64>(aggregate.totalShares, 0) + latest.shares;
+            const qint64 combinedSharesSaves = std::max<qint64>(latest.shares, 0)
+                + std::max<qint64>(latest.saves, 0);
+            aggregate.totalShares
+                = std::max<qint64>(aggregate.totalShares, 0) + combinedSharesSaves;
+        }
+        if (latest.followsFromVideo >= 0)
+        {
+            aggregate.totalFollows
+                = std::max<qint64>(aggregate.totalFollows, 0) + latest.followsFromVideo;
+        }
+        if (latest.watchTimeSeconds >= 0)
+        {
+            aggregate.totalWatchTimeSeconds
+                = std::max<qint64>(aggregate.totalWatchTimeSeconds, 0) + latest.watchTimeSeconds;
+        }
+        if (latest.femalePercent >= 0.0)
+        {
+            buckets.femalePct << qMakePair(latest.femalePercent, weight);
+        }
+        if (latest.malePercent >= 0.0)
+        {
+            buckets.malePct << qMakePair(latest.malePercent, weight);
+        }
+        if (latest.avgWatchSeconds >= 0.0)
+        {
+            buckets.avgWatchSec << qMakePair(latest.avgWatchSeconds, weight);
+        }
+        if (latest.avgWatchPercent >= 0.0)
+        {
+            buckets.fullWatchPct << qMakePair(latest.avgWatchPercent, weight);
+        }
+        if (latest.forYouPercent >= 0.0)
+        {
+            buckets.forYouPct << qMakePair(latest.forYouPercent, weight);
         }
 
         PublicationMetric metric;
@@ -795,14 +962,26 @@ void accumulateRecordPublications(const TableVideos::VideoRecord &record,
         }
         if (metric.views >= 0.0 && publication.followersAtPublish > 0)
         {
-            normViewsSamples << qMakePair(
+            buckets.normViews << qMakePair(
                 metric.views / publication.followersAtPublish, weight);
         }
         if (metric.engagement >= 0.0)
         {
-            engagementSamples << qMakePair(metric.engagement, weight);
+            buckets.engagement << qMakePair(metric.engagement, weight);
         }
     }
+}
+
+void finalizeAggregateMedians(TableVideos::AggregateStats &aggregate,
+                              const AggregateSampleBuckets &buckets)
+{
+    aggregate.medianNormViews = weightedMedian(buckets.normViews);
+    aggregate.medianEngagement = weightedMedian(buckets.engagement);
+    aggregate.medianFemalePercent = weightedMedian(buckets.femalePct);
+    aggregate.medianMalePercent = weightedMedian(buckets.malePct);
+    aggregate.medianAvgWatchSeconds = weightedMedian(buckets.avgWatchSec);
+    aggregate.medianFullWatchPercent = weightedMedian(buckets.fullWatchPct);
+    aggregate.medianForYouPercent = weightedMedian(buckets.forYouPct);
 }
 
 } // namespace
@@ -810,8 +989,7 @@ void accumulateRecordPublications(const TableVideos::VideoRecord &record,
 TableVideos::AggregateStats TableVideos::aggregateForValue(const QUuid &valueId) const
 {
     AggregateStats aggregate;
-    QList<QPair<double, double>> normViewsSamples;    // (value, weight)
-    QList<QPair<double, double>> engagementSamples;
+    AggregateSampleBuckets buckets;
 
     for (const VideoRecord &record : m_videos)
     {
@@ -819,23 +997,25 @@ TableVideos::AggregateStats TableVideos::aggregateForValue(const QUuid &valueId)
         {
             continue;
         }
-        accumulateRecordPublications(record, aggregate, normViewsSamples, engagementSamples);
+        accumulateRecordPublications(record, aggregate, buckets);
     }
 
-    aggregate.medianNormViews = weightedMedian(normViewsSamples);
-    aggregate.medianEngagement = weightedMedian(engagementSamples);
+    finalizeAggregateMedians(aggregate, buckets);
     return aggregate;
 }
 
 TableVideos::AggregateStats TableVideos::aggregateForRecord(const VideoRecord &record)
 {
     AggregateStats aggregate;
-    QList<QPair<double, double>> normViewsSamples;
-    QList<QPair<double, double>> engagementSamples;
-    accumulateRecordPublications(record, aggregate, normViewsSamples, engagementSamples);
-    aggregate.medianNormViews = weightedMedian(normViewsSamples);
-    aggregate.medianEngagement = weightedMedian(engagementSamples);
+    AggregateSampleBuckets buckets;
+    accumulateRecordPublications(record, aggregate, buckets);
+    finalizeAggregateMedians(aggregate, buckets);
     return aggregate;
+}
+
+AbstractSocialAccount::VideoStatistics TableVideos::mergedLatestStats(const Publication &publication)
+{
+    return latestEffectiveStats(publication);
 }
 
 TableVideos::AggregateStats TableVideos::aggregateForVideo(const QUuid &videoId) const
@@ -901,13 +1081,37 @@ void TableVideos::_emitRowChanged(int row)
 
 void TableVideos::_loadFromFile()
 {
-    QFile file{m_filePath};
-    if (!file.open(QFile::ReadOnly))
+    auto readJsonObject = [](const QString &path, QJsonObject &outRoot) -> bool {
+        QFile file{path};
+        if (!file.open(QFile::ReadOnly))
+        {
+            return false;
+        }
+        const QByteArray raw = file.readAll();
+        file.close();
+        if (raw.trimmed().isEmpty())
+        {
+            return false;
+        }
+        QJsonParseError err;
+        const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject())
+        {
+            return false;
+        }
+        outRoot = doc.object();
+        return true;
+    };
+
+    QJsonObject root;
+    if (!readJsonObject(m_filePath, root))
     {
-        return;
+        const QString backupPath = m_filePath + QStringLiteral(".bak");
+        if (!readJsonObject(backupPath, root))
+        {
+            return;
+        }
     }
-    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
-    file.close();
 
     m_nextShortCode = static_cast<qint64>(
         root.value(QStringLiteral("nextShortCode")).toDouble(1));
@@ -1011,14 +1215,37 @@ void TableVideos::_saveInFile()
         };
     }
 
-    QFile file{m_filePath};
-    if (!file.open(QFile::WriteOnly))
-    {
-        return;
-    }
-    file.write(QJsonDocument{QJsonObject{
+    const QByteArray bytes = QJsonDocument{QJsonObject{
         {QStringLiteral("nextShortCode"), m_nextShortCode},
         {QStringLiteral("videos"), videos},
-    }}.toJson(QJsonDocument::Indented));
-    file.close();
+    }}.toJson(QJsonDocument::Indented);
+
+    // Keep a backup of the previous non-empty file before atomically replacing it.
+    if (QFileInfo{m_filePath}.size() > 0)
+    {
+        QFile prev{m_filePath};
+        if (prev.open(QFile::ReadOnly))
+        {
+            const QByteArray prevBytes = prev.readAll();
+            prev.close();
+            QJsonParseError prevErr;
+            const QJsonDocument prevDoc = QJsonDocument::fromJson(prevBytes, &prevErr);
+            if (prevErr.error == QJsonParseError::NoError && prevDoc.isObject())
+            {
+                QSaveFile bak{m_filePath + QStringLiteral(".bak")};
+                if (bak.open(QIODevice::WriteOnly) && bak.write(prevBytes) == prevBytes.size())
+                {
+                    bak.commit();
+                }
+            }
+        }
+    }
+
+    QSaveFile file{m_filePath};
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size())
+    {
+        file.cancelWriting();
+        return;
+    }
+    file.commit();
 }

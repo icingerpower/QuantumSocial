@@ -7,6 +7,8 @@ include(${CMAKE_CURRENT_LIST_DIR}/videos/videos.cmake)
 SET(MODEL_FILES
     ${CMAKE_CURRENT_LIST_DIR}/research/ResearchCommand.h
     ${CMAKE_CURRENT_LIST_DIR}/research/ResearchCommand.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/research/AutopilotCommand.h
+    ${CMAKE_CURRENT_LIST_DIR}/research/AutopilotCommand.cpp
     ${CMAKE_CURRENT_LIST_DIR}/research/ProductSource.h
     ${CMAKE_CURRENT_LIST_DIR}/research/ProductSource.cpp
     ${CMAKE_CURRENT_LIST_DIR}/research/ResearchStore.h
@@ -15,14 +17,22 @@ SET(MODEL_FILES
     ${CMAKE_CURRENT_LIST_DIR}/research/ReferenceAssessor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/research/InspirationAdaptationMethod.h
     ${CMAKE_CURRENT_LIST_DIR}/research/InspirationAdaptationMethod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/research/AiInspirationScout.h
+    ${CMAKE_CURRENT_LIST_DIR}/research/AiInspirationScout.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/research/StrategyEvolution.h
+    ${CMAKE_CURRENT_LIST_DIR}/research/StrategyEvolution.cpp
     ${CMAKE_CURRENT_LIST_DIR}/research/ResearchProject.h
     ${CMAKE_CURRENT_LIST_DIR}/research/ResearchProject.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/research/ProductVideoIndex.h
+    ${CMAKE_CURRENT_LIST_DIR}/research/ProductVideoIndex.cpp
     ${CMAKE_CURRENT_LIST_DIR}/TableAccounts.h
     ${CMAKE_CURRENT_LIST_DIR}/TableAccounts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/TableProjects.h
     ${CMAKE_CURRENT_LIST_DIR}/TableProjects.cpp
     ${CMAKE_CURRENT_LIST_DIR}/PreferredHashtags.h
     ${CMAKE_CURRENT_LIST_DIR}/PreferredHashtags.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/CreatorSearchKeywords.h
+    ${CMAKE_CURRENT_LIST_DIR}/CreatorSearchKeywords.cpp
     ${CMAKE_CURRENT_LIST_DIR}/PromptLessons.h
     ${CMAKE_CURRENT_LIST_DIR}/PromptLessons.cpp
     ${CMAKE_CURRENT_LIST_DIR}/FavoriteHooks.h

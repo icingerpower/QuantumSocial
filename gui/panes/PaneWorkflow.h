@@ -27,6 +27,7 @@ class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
 class QRadioButton;
+class QSlider;
 class QSpinBox;
 class QStackedWidget;
 class QTableWidget;
@@ -68,6 +69,7 @@ public:
     void setCurrentStep(int stepIndex);
 
     void setUploadUrlOverride(const QString &url) { m_uploadUrlOverride = url; }
+    void setScoutSpyUrlOverride(const QString &url) { m_scoutSpyUrlOverride = url; }
     void setGeminiVideoGeneratorOverride(AbstractVideoGenerator *generator)
     {
         m_geminiGeneratorOverride = generator;
@@ -93,6 +95,9 @@ public slots:
     void runAiSelectInStep2();
     void syncAccountStatisticsNow();
     void openClearGeminiChatsDialog();
+    void openAiScoutSettingsDialog();
+    void openStrategyArchiveDialog();
+    void scoutAiInspirationsNow();
     void startStep1Generation();
     void addSelectedStep2ToPublishQueue();
     void startStep3PublishJob();
@@ -117,7 +122,11 @@ private:
     void _onGenerationDaemonTimerTick();
     void _armContinuousStatsTimer();
     void _onContinuousStatsTimerTick();
-    QCoro::Task<void> _syncStatsCoroutine(bool startGenerationAfter);
+    QCoro::Task<void> _syncStatsCoroutine(bool startGenerationAfter, bool allowInteractiveLogin = true);
+    void _syncAiPickerControlsFromProfile();
+    void _persistAiPickerControlsToProfile();
+    bool _needsAiScoutBeforeBatch() const;
+    QCoro::Task<void> _runAiScoutCoroutine(bool startGenerationAfter);
 
     PanePublishing::PublishJobConfig _currentPublishConfig() const;
     void _saveStep3Settings() const;
@@ -170,6 +179,14 @@ private:
     QCheckBox *m_chkCarouselOverlay = nullptr;
     QCheckBox *m_chkFormatImage = nullptr;
     QCheckBox *m_chkAutoSyncStats = nullptr;
+    QCheckBox *m_chkAutoArchiveStrategies = nullptr;
+    QPushButton *m_btnManageStrategies = nullptr;
+    QCheckBox *m_chkAiPicker = nullptr;
+    QComboBox *m_comboAiShareMode = nullptr;
+    QSlider *m_sliderAiShare = nullptr;
+    QSpinBox *m_spinAiSharePct = nullptr;
+    QPushButton *m_btnAiScoutSettings = nullptr;
+    QPushButton *m_btnAiScoutNow = nullptr;
     QComboBox *m_comboAspectFormat = nullptr;
     QFrame *m_limitBanner = nullptr;
     QLabel *m_limitBannerLabel = nullptr;
@@ -203,6 +220,10 @@ private:
     bool m_statsSyncCancelled = false;
     std::shared_ptr<bool> m_statsSyncCancelToken;
     std::unique_ptr<QCoro::Task<void>> m_statsSyncTask;
+    bool m_scoutingAi = false;
+    std::shared_ptr<bool> m_aiScoutCancelToken;
+    std::unique_ptr<QCoro::Task<void>> m_aiScoutTask;
+    QString m_scoutSpyUrlOverride;
 
     // Step 2: Review Generated Content
     QSpinBox *m_spinMaxDaysOld = nullptr;

@@ -10,6 +10,7 @@ QT_END_NAMESPACE
 class PreferredHashtags;
 class FavoriteHooks;
 class FavoriteVideoPrompts;
+class CreatorSearchKeywords;
 class AvailableCliTable;
 class AvailableCliList;
 class QTableView;
@@ -30,13 +31,15 @@ public:
         Hashtags,
         Hooks,
         VideoPrompts,
+        CreatorSearchKeywords,
     };
 
     explicit PaneInspiration(PreferredHashtags *hashtags,
                              FavoriteHooks *favoriteHooks,
                              FavoriteVideoPrompts *favoriteVideoPrompts,
                              AvailableCliTable *availableClis,
-                             QWidget *parent = nullptr);
+                             QWidget *parent = nullptr,
+                             CreatorSearchKeywords *creatorSearchKeywords = nullptr);
     ~PaneInspiration() override;
 
 private slots:
@@ -46,10 +49,13 @@ private slots:
     void _removeSelectedHooks();
     void _addPromptRow();
     void _removeSelectedPrompts();
+    void _addCreatorSearchRow();
+    void _removeSelectedCreatorSearchKeywords();
 
     void _generateHashtagIdea();
     void _generateHookIdea();
     void _generatePromptIdea();
+    void _generateCreatorSearchIdea();
 
 private:
     void _setupViews();
@@ -65,11 +71,13 @@ private:
     PreferredHashtags *m_hashtags;
     FavoriteHooks *m_favoriteHooks;
     FavoriteVideoPrompts *m_favoriteVideoPrompts;
+    CreatorSearchKeywords *m_creatorSearchKeywords;
     AvailableCliTable *m_availableCliTable;
     AvailableCliList *m_cliList;
     QString m_savedCliHashtag;
     QString m_savedCliHook;
     QString m_savedCliPrompt;
+    QString m_savedCliCreatorSearch;
 };
 
 #endif // PANEINSPIRATION_H

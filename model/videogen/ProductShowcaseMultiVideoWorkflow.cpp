@@ -8,6 +8,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSet>
 #include <QTimer>
 
@@ -15,6 +17,7 @@
 #include "AbstractVideoGenerator.h"
 #include "VideoClipProcessing.h"
 #include "model/imagegen/AbstractImageGenerator.h"
+#include "model/research/ProductVideoIndex.h"
 
 namespace
 {
@@ -580,7 +583,14 @@ QCoro::Task<void> ProductShowcaseMultiVideoWorkflow::_runWorkflow()
         if (!step.images.isEmpty())
         {
             const auto &primary = step.images.at(0);
+            const bool hasComposedSingleStartFrame = (take.stepIndex == 0
+                                                      && step.images.size() == 1
+                                                      && !primary.processedPath.isEmpty()
+                                                      && QFileInfo::exists(primary.processedPath));
             request.imagePath = !primary.processedPath.isEmpty() ? primary.processedPath : primary.originalPath;
+            request.imageInputMode = hasComposedSingleStartFrame
+                ? AbstractVideoGenerator::ImageInputMode::ComposedStartFrame
+                : AbstractVideoGenerator::ImageInputMode::SubjectReference;
             for (int imgIdx = 1; imgIdx < step.images.size(); ++imgIdx)
             {
                 const auto &extra = step.images.at(imgIdx);
@@ -997,6 +1007,28 @@ QCoro::Task<void> ProductShowcaseMultiVideoWorkflow::_mergeSelectedVideos()
             m_mergedVideoPath = result.path;
             m_mergedSources = sources;
             _saveState();
+            if (!m_projectDir.isEmpty())
+            {
+                QFile ctxFile{QDir{m_projectDir}.filePath(QStringLiteral("research_context.json"))};
+                if (ctxFile.open(QIODevice::ReadOnly))
+                {
+                    const QJsonObject ctx = QJsonDocument::fromJson(ctxFile.readAll()).object();
+                    const QJsonObject prod = ctx.value(QStringLiteral("product")).toObject();
+                    if (!prod.isEmpty())
+                    {
+                        const QString code = m_generationShortCode.isEmpty()
+                            ? generationDir.dirName() : m_generationShortCode;
+                        const QString projId = ctx.value(QStringLiteral("projectId")).toString().trimmed();
+                        ProductVideoIndex::writeGenerationMetadata(generationDir, prod, code, projId);
+                        QDir projParent{m_projectDir};
+                        if (projParent.cdUp() && projParent.dirName() == QLatin1String("projects")
+                            && projParent.cdUp())
+                        {
+                            ProductVideoIndex::syncWorkingDirectory(projParent.absolutePath());
+                        }
+                    }
+                }
+            }
             emit progress(tr("Final video ready: %1").arg(result.path));
         }
         else

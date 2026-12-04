@@ -45,6 +45,24 @@ SocialAccountTiktok::fetchAccountVideoStatistics(
         QStringLiteral("fetch_account_videos_tiktok.py"), profileUrl, knownShortCodes);
 }
 
+bool SocialAccountTiktok::supportsAccountAnalyticsStatistics() const
+{
+    return true;
+}
+
+QCoro::Task<AbstractSocialAccount::AccountAnalyticsResult>
+SocialAccountTiktok::fetchAccountAnalyticsStatistics(
+    const AccountAnalyticsRequest &request,
+    const std::function<void(const QString &)> &onLog,
+    std::shared_ptr<bool> cancelFlag) const
+{
+    return runAccountAnalyticsScript(
+        QStringLiteral("fetch_account_analytics_tiktok.py"),
+        request,
+        onLog,
+        std::move(cancelFlag));
+}
+
 bool SocialAccountTiktok::supportsSpyScrollAndSave() const
 {
     return true;

@@ -86,9 +86,16 @@ public:
         qint64 totalLikes = -1;
         qint64 totalComments = -1;
         qint64 totalShares = -1;
+        qint64 totalFollows = -1;            // new followers / subscribers from Analytics
+        qint64 totalWatchTimeSeconds = -1;   // total play time in seconds from Analytics
         QDateTime lastUsed;
-        double medianNormViews = -1.0;   // views / followers at publish
-        double medianEngagement = -1.0;  // (likes+comments+shares) / views
+        double medianNormViews = -1.0;       // views / followers at publish
+        double medianEngagement = -1.0;      // (likes+comments+shares) / views
+        double medianFemalePercent = -1.0;   // women viewer proportion (0..100) from Analytics
+        double medianMalePercent = -1.0;     // men viewer proportion (0..100) from Analytics
+        double medianAvgWatchSeconds = -1.0; // avg watch time per view (seconds) from Analytics
+        double medianFullWatchPercent = -1.0;// watched full video % (0..100) from Analytics
+        double medianForYouPercent = -1.0;   // For You feed traffic % (0..100) from Analytics
     };
 
     struct DuePublication
@@ -168,6 +175,10 @@ public:
     AggregateStats aggregateForValue(const QUuid &valueId) const;
     AggregateStats aggregateForVideo(const QUuid &videoId) const;
     static AggregateStats aggregateForRecord(const VideoRecord &record);
+    // Merges the freshest available metric across PublicView and Analytics
+    // snapshots for one publication (so Step-1 public counts and Step-2 creator
+    // analytics combine into one complete VideoStatistics reading).
+    static AbstractSocialAccount::VideoStatistics mergedLatestStats(const Publication &publication);
 
     // True once at least one publication of this video has at least one
     // fetched statistics snapshot — the signal that it was actually

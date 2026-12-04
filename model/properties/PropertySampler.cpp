@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include <QRandomGenerator>
 
 #include "TreeProperties.h"
@@ -78,7 +80,20 @@ QList<QList<PropertySampler::SampledValue>> PropertySampler::sampleVariants(
         for (Candidate &candidate : candidates)
         {
             const double score = candidate.aggregate.medianNormViews;
-            candidate.weight = (score >= 0.0 ? score : base) + floor;
+            double effectiveScore = (score >= 0.0 ? score : base);
+            // When Step-2 creator analytics measured real Women % or new followers,
+            // steer weighted A/B property sampling toward female-audience & subscriber winners.
+            if (candidate.aggregate.medianFemalePercent >= 0.0)
+            {
+                const double femaleMult = std::clamp(
+                    0.40 + 1.20 * (candidate.aggregate.medianFemalePercent / 100.0), 0.45, 1.60);
+                effectiveScore *= femaleMult;
+            }
+            if (candidate.aggregate.totalFollows > 0)
+            {
+                effectiveScore *= (1.0 + std::min(0.40, 0.08 * double(candidate.aggregate.totalFollows)));
+            }
+            candidate.weight = effectiveScore + floor;
             total += candidate.weight;
         }
 

@@ -52,7 +52,10 @@ int ResearchProject::create(TableProjects &projects, QJsonObject context, const 
     const auto reference = context.value("reference").toObject();
     const auto product = context.value("product").toObject();
     const QString restriction = ResearchStore::productRestriction(product, context.value("profile").toObject());
-    if (!restriction.isEmpty() || reference.value("status").toString() != "approved"
+    const QString refStatus = reference.value("status").toString();
+    const bool validApprovedStatus = (refStatus == QLatin1String("approved")
+                                      || refStatus == QLatin1String("ai_approved"));
+    if (!restriction.isEmpty() || !validApprovedStatus
         || reference.value("accountId") != context.value("accountId")
         || product.value("id").toString().isEmpty()
         || !QImageReader(imagePath).canRead())

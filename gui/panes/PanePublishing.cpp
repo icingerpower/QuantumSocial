@@ -13,6 +13,7 @@
 #include "model/TableProjects.h"
 #include "model/accounts/AbstractSocialAccount.h"
 #include "model/research/InspirationAdaptationMethod.h"
+#include "model/research/ProductVideoIndex.h"
 #include "model/videos/SocialStatistics.h"
 #include "model/videos/TableVideos.h"
 
@@ -687,10 +688,25 @@ QString readCaptionFromGenDir(const QDir &genDir,
     {
         *outHook = hook;
     }
+    const auto normalizePrefix = [](QString s) {
+        s = s.trimmed().toLower();
+        s.remove(QRegularExpression{QStringLiteral("[^a-z0-9]+")});
+        return s;
+    };
     QString combined;
     if (!hook.isEmpty() && !desc.isEmpty())
     {
-        combined = hook + QStringLiteral(" — ") + desc;
+        const QString normHook = normalizePrefix(hook);
+        const QString normDesc = normalizePrefix(desc);
+        // Prevent duplicated "Hook? — Hook? Body..." when the description already opens with the hook.
+        if (!normHook.isEmpty() && normDesc.startsWith(normHook))
+        {
+            combined = desc;
+        }
+        else
+        {
+            combined = hook + QStringLiteral(" — ") + desc;
+        }
     }
     else if (!desc.isEmpty())
     {
@@ -848,6 +864,10 @@ PanePublishing::PanePublishing(TableAccounts *accounts,
             }
         }
     });
+
+    m_externalPublishCheckTimer = new QTimer(this);
+    m_externalPublishCheckTimer->setInterval(m_externalPublishPollIntervalMs);
+    connect(m_externalPublishCheckTimer, &QTimer::timeout, this, &PanePublishing::_triggerExternalPublishPoll);
 
     connect(m_btnNewJob, &QPushButton::clicked, this, &PanePublishing::openAutoPublishDialog);
     connect(m_btnPublishNextNow, &QPushButton::clicked, this, &PanePublishing::publishNextNow);
@@ -1200,6 +1220,7 @@ QList<PanePublishing::EligibleCreative> PanePublishing::_collectEligibleCreative
             item.strategy = dna.value(QStringLiteral("strategy")).toString();
             item.referenceUrl = dna.value(QStringLiteral("referenceUrl")).toString();
             item.dnaAccountId = dna.value(QStringLiteral("accountId")).toString();
+            item.overlayPolicy = dna.value(QStringLiteral("overlayPolicy")).toString().trimmed().toLower();
             item.outcomeQualityScore = dna.value(QStringLiteral("outcomeQualityScore")).toInt(-1);
         }
         else
@@ -1630,22 +1651,28 @@ void PanePublishing::applySpacingSchedule(QList<ScheduledItem> &queue, const Pub
             }
             else if (config.spacingMode == SpacingMode::FixedInterval)
             {
+                // Add bounded human-like jitter (+/- up to 18 min, capped at 25% of base interval)
+                // seeded deterministically from the creative shortCode so posts never fire at :30:11 sharp.
+                const int maxJitter = qMin(18, qMax(1, baseIntervalMins / 4));
+                const uint hashSeed = qHash(it.creative.shortCode + QString::number(i));
+                const int rawJitter = int(hashSeed % uint(2 * maxJitter + 1)) - maxJitter;
                 if (newDayForAcc)
                 {
                     const QDateTime dayStart = accDayWindowStart.value(accKey, batchStart);
                     const qint64 elapsedMins = qMax<qint64>(0, dayStart.secsTo(prevAccTime) / 60);
-                    waitMins = qMax(baseIntervalMins, int(1440 - elapsedMins));
+                    waitMins = qMax(baseIntervalMins, int(1440 - elapsedMins) + rawJitter);
                     accDayWindowStart.insert(accKey, prevAccTime.addSecs(qint64(waitMins) * 60));
                 }
                 else
                 {
-                    waitMins = baseIntervalMins;
+                    waitMins = qMax(5, baseIntervalMins + rawJitter);
                 }
             }
             else
             {
-                const int maxJitter = qMin(15, qMax(2, baseIntervalMins / 5));
-                const int rawJitter = (((i * 37) % (2 * maxJitter + 1)) - maxJitter);
+                const int maxJitter = qMin(28, qMax(4, baseIntervalMins / 4));
+                const uint hashSeed = qHash(it.creative.shortCode + QString::number(i));
+                const int rawJitter = int(hashSeed % uint(2 * maxJitter + 1)) - maxJitter;
                 waitMins = newDayForAcc
                     ? (720 + qMax(0, rawJitter))
                     : qMax(15, baseIntervalMins + rawJitter);
@@ -1678,6 +1705,137 @@ void PanePublishing::applySpacingSchedule(QList<ScheduledItem> &queue, const Pub
             queue[i].delayMinutesFromPrevious = qMax(1, int((secs + 30) / 60));
         }
     }
+}
+
+bool PanePublishing::adjustQueueForExternalPublish(QList<ScheduledItem> &queue,
+                                                   const PublishJobConfig &config,
+                                                   const QString &platformId,
+                                                   const QString &accountUrl,
+                                                   const QDateTime &externalPublishTime,
+                                                   QString *outSummary)
+{
+    if (outSummary)
+    {
+        outSummary->clear();
+    }
+    if (queue.isEmpty() || !externalPublishTime.isValid())
+    {
+        return false;
+    }
+
+    const QString targetKey = QStringLiteral("%1|%2")
+        .arg(platformId.trimmed().toLower(), accountUrl.trimmed().toLower());
+    const int requiredSpacingMins = baseIntervalMinutesForConfig(config);
+    const QDateTime extLocal = externalPublishTime.toLocalTime();
+    const QDateTime minAllowed = extLocal.addSecs(qint64(requiredSpacingMins) * 60);
+
+    int firstQueuedIdx = -1;
+    for (int i = 0; i < queue.size(); ++i)
+    {
+        if (queue[i].status != QLatin1String("Queued"))
+        {
+            continue;
+        }
+        const QString itemKey = QStringLiteral("%1|%2")
+            .arg(queue[i].target.platformId.trimmed().toLower(),
+                 queue[i].target.accountUrl.trimmed().toLower());
+        if (itemKey == targetKey)
+        {
+            firstQueuedIdx = i;
+            break;
+        }
+    }
+    if (firstQueuedIdx < 0)
+    {
+        return false;
+    }
+
+    const QDateTime oldFirstTime = queue[firstQueuedIdx].scheduledAt;
+    if (oldFirstTime.isValid() && oldFirstTime >= minAllowed)
+    {
+        return false;
+    }
+
+    const qint64 shiftSecs = oldFirstTime.isValid()
+        ? oldFirstTime.secsTo(minAllowed)
+        : 0;
+    QDateTime prevAdjustedOnAcc = minAllowed;
+
+    for (int i = firstQueuedIdx; i < queue.size(); ++i)
+    {
+        if (queue[i].status != QLatin1String("Queued"))
+        {
+            continue;
+        }
+        const QString itemKey = QStringLiteral("%1|%2")
+            .arg(queue[i].target.platformId.trimmed().toLower(),
+                 queue[i].target.accountUrl.trimmed().toLower());
+        if (itemKey != targetKey)
+        {
+            continue;
+        }
+
+        if (i == firstQueuedIdx)
+        {
+            queue[i].scheduledAt = minAllowed;
+        }
+        else if (queue[i].scheduledAt.isValid() && shiftSecs > 0)
+        {
+            queue[i].scheduledAt = queue[i].scheduledAt.addSecs(shiftSecs);
+        }
+        else
+        {
+            const QDateTime minFollow = prevAdjustedOnAcc.addSecs(qint64(requiredSpacingMins) * 60);
+            if (!queue[i].scheduledAt.isValid() || queue[i].scheduledAt < minFollow)
+            {
+                queue[i].scheduledAt = minFollow;
+            }
+        }
+        prevAdjustedOnAcc = queue[i].scheduledAt;
+    }
+
+    for (int i = 0; i < queue.size(); ++i)
+    {
+        if (i == 0)
+        {
+            queue[i].delayMinutesFromPrevious = 0;
+        }
+        else if (queue[i - 1].scheduledAt.isValid() && queue[i].scheduledAt.isValid())
+        {
+            const qint64 secs = queue[i - 1].scheduledAt.secsTo(queue[i].scheduledAt);
+            queue[i].delayMinutesFromPrevious = qMax(0, int((secs + 30) / 60));
+        }
+    }
+
+    if (outSummary)
+    {
+        const qint64 deltaMins = oldFirstTime.isValid()
+            ? qMax<qint64>(1, (oldFirstTime.secsTo(minAllowed) + 30) / 60)
+            : requiredSpacingMins;
+        *outSummary = tr("shifted #%1 (%2) from %3 to %4 (+%5 min, keeping %6 min after %7 external publish)")
+            .arg(firstQueuedIdx + 1)
+            .arg(queue[firstQueuedIdx].creative.shortCode,
+                 oldFirstTime.isValid() ? oldFirstTime.toString(QStringLiteral("yyyy-MM-dd HH:mm")) : tr("now"),
+                 minAllowed.toString(QStringLiteral("yyyy-MM-dd HH:mm")))
+            .arg(deltaMins)
+            .arg(requiredSpacingMins)
+            .arg(extLocal.toString(QStringLiteral("HH:mm")));
+    }
+    return true;
+}
+
+void PanePublishing::setExternalPublishPollIntervalMs(int intervalMs)
+{
+    m_externalPublishPollIntervalMs = qMax(50, intervalMs);
+    if (m_externalPublishCheckTimer)
+    {
+        m_externalPublishCheckTimer->setInterval(m_externalPublishPollIntervalMs);
+    }
+}
+
+void PanePublishing::setExternalPublishFetcherForTests(ExternalPublishFetcher fetcher)
+{
+    m_externalPublishFetcherForTests = std::move(fetcher);
 }
 
 QList<PanePublishing::ScheduledItem> PanePublishing::buildDeterministicDefaultQueue(
@@ -1732,24 +1890,82 @@ QList<PanePublishing::ScheduledItem> PanePublishing::buildDeterministicDefaultQu
 
     const int targetTotal = qMin(qMax(1, effectiveCfg.totalPosts), int(candidates.size()));
     QList<EligibleCreative> remaining = candidates;
+    if (videos)
+    {
+        const auto refExp = SocialStatistics::summarizeReferenceExperiment(videos);
+        QHash<QString, int> tierByRefUrl;
+        for (const auto &rp : refExp.references)
+        {
+            if (rp.referenceUrl.isEmpty()) continue;
+            const bool maleSkewed = (rp.femaleMeasuredCount >= 2 && rp.avgFemalePercent >= 0.0 && rp.avgFemalePercent < 38.0);
+            if (rp.isRetired || maleSkewed)
+            {
+                tierByRefUrl.insert(rp.referenceUrl, -2);
+            }
+            else if (rp.isWinner && (rp.avgFemalePercent < 0.0 || rp.avgFemalePercent >= 55.0))
+            {
+                tierByRefUrl.insert(rp.referenceUrl, 2);
+            }
+            else if (rp.avgFemalePercent >= 50.0)
+            {
+                tierByRefUrl.insert(rp.referenceUrl, 1);
+            }
+            else if (rp.femaleMeasuredCount >= 1 && rp.avgFemalePercent >= 0.0 && rp.avgFemalePercent < 45.0)
+            {
+                tierByRefUrl.insert(rp.referenceUrl, -1);
+            }
+        }
+        if (!tierByRefUrl.isEmpty())
+        {
+            std::stable_sort(remaining.begin(), remaining.end(), [&](const EligibleCreative &a, const EligibleCreative &b) {
+                return tierByRefUrl.value(a.referenceUrl, 0) > tierByRefUrl.value(b.referenceUrl, 0);
+            });
+        }
+    }
     int plannedVideoOrdinal = 0;
 
+    // Track recently used (productSummary, referenceUrl) pairs within the queue so near-duplicate
+    // clones (same shoe + same reference) are never scheduled back-to-back.
+    QSet<QString> usedProdRefPairs;
     while (queue.size() < targetTotal && !remaining.isEmpty())
     {
-        int pickIdx = 0;
-        if (!queue.isEmpty())
+        int pickIdx = -1;
+        const QString prevProd = queue.isEmpty() ? QString{} : queue.last().creative.productSummary;
+        const QString prevRef = queue.isEmpty() ? QString{} : queue.last().creative.referenceUrl;
+        // Pass 1: different product, different source reference, AND fresh (product, reference) pair
+        for (int i = 0; i < remaining.size(); ++i)
         {
-            const QString prevProd = queue.last().creative.productSummary;
+            const QString pairKey = remaining[i].productSummary + QLatin1Char('|') + remaining[i].referenceUrl;
+            const bool diffProd = prevProd.isEmpty() || remaining[i].productSummary != prevProd;
+            const bool diffRef = prevRef.isEmpty() || remaining[i].referenceUrl.isEmpty() || remaining[i].referenceUrl != prevRef;
+            const bool freshPair = remaining[i].referenceUrl.isEmpty() || !usedProdRefPairs.contains(pairKey);
+            if (diffProd && diffRef && freshPair)
+            {
+                pickIdx = i;
+                break;
+            }
+        }
+        // Pass 2: at least different product or different reference
+        if (pickIdx < 0)
+        {
             for (int i = 0; i < remaining.size(); ++i)
             {
-                if (remaining[i].productSummary != prevProd)
+                if (prevProd.isEmpty() || remaining[i].productSummary != prevProd)
                 {
                     pickIdx = i;
                     break;
                 }
             }
         }
+        if (pickIdx < 0)
+        {
+            pickIdx = 0;
+        }
         const EligibleCreative picked = remaining.takeAt(pickIdx);
+        if (!picked.referenceUrl.isEmpty())
+        {
+            usedProdRefPairs.insert(picked.productSummary + QLatin1Char('|') + picked.referenceUrl);
+        }
         const int slotNum = int(queue.size());
 
         ScheduledItem item;
@@ -1757,9 +1973,23 @@ QList<PanePublishing::ScheduledItem> PanePublishing::buildDeterministicDefaultQu
         item.target = effectiveCfg.targets[slotNum % effectiveCfg.targets.size()];
         if (picked.format == QLatin1String("video"))
         {
-            item.addVideoText = defaultVideoTextFlag(plannedVideoOrdinal);
+            const QString pol = picked.overlayPolicy.trimmed().toLower();
+            if (pol == QLatin1String("clean"))
+            {
+                item.addVideoText = false;
+                item.videoTextStyle = defaultVideoTextStyle(plannedVideoOrdinal);
+            }
+            else if (!pol.isEmpty() && pol != QLatin1String("auto"))
+            {
+                item.addVideoText = true;
+                item.videoTextStyle = normalizeVideoTextStyleId(pol);
+            }
+            else
+            {
+                item.addVideoText = defaultVideoTextFlag(plannedVideoOrdinal);
+                item.videoTextStyle = defaultVideoTextStyle(plannedVideoOrdinal);
+            }
             item.aiSuggestedVideoText = item.addVideoText;
-            item.videoTextStyle = defaultVideoTextStyle(plannedVideoOrdinal);
             item.videoOverlayText = cleanShortHookForOverlay(picked.hook, picked.productSummary);
             ++plannedVideoOrdinal;
         }
@@ -1774,9 +2004,14 @@ QList<PanePublishing::ScheduledItem> PanePublishing::buildDeterministicDefaultQu
 
 QCoro::Task<int> PanePublishing::_syncLivePublicationsForTargets(
     const PublishJobConfig &config,
-    std::shared_ptr<bool> cancelToken)
+    std::shared_ptr<bool> cancelToken,
+    QList<ExternalPublishEvent> *outLivePosts)
 {
-    if (!config.uploadUrlOverride.isEmpty() || !m_videos)
+    if (outLivePosts)
+    {
+        outLivePosts->clear();
+    }
+    if ((config.uploadUrlOverride.isEmpty() == false && !m_externalPublishFetcherForTests) || !m_videos)
     {
         co_return 0;
     }
@@ -1795,6 +2030,20 @@ QCoro::Task<int> PanePublishing::_syncLivePublicationsForTargets(
     int syncedPublishedCount = 0;
     for (const AccountTarget &target : config.targets)
     {
+        if (m_externalPublishFetcherForTests)
+        {
+            QList<ExternalPublishEvent> testPosts;
+            testPosts = co_await m_externalPublishFetcherForTests(target, cancelToken);
+            if (cancelToken && *cancelToken)
+            {
+                co_return syncedPublishedCount;
+            }
+            if (outLivePosts)
+            {
+                outLivePosts->append(testPosts);
+            }
+            continue;
+        }
         AbstractSocialAccount *platform = AbstractSocialAccount::ALL_SOCIAL_ACCOUNTS()
             .value(target.platformId);
         if (!platform || !platform->supportsAccountVideoStatistics() || target.accountUrl.isEmpty())
@@ -1812,6 +2061,16 @@ QCoro::Task<int> PanePublishing::_syncLivePublicationsForTargets(
         const qint64 liveFollowers = syncRes.followers > 0 ? syncRes.followers : target.followers;
         for (const auto &post : syncRes.posts)
         {
+            if (outLivePosts)
+            {
+                ExternalPublishEvent ev;
+                ev.platformId = target.platformId;
+                ev.accountUrl = target.accountUrl;
+                ev.postUrl = post.postUrl;
+                ev.shortCode = post.shortCode;
+                ev.publishDateUtc = post.publishDate;
+                outLivePosts->append(ev);
+            }
             const TableVideos::VideoRecord *matched = SocialStatistics::matchVideoRecord(m_videos, post);
             if (!matched)
             {
@@ -1838,6 +2097,213 @@ QCoro::Task<int> PanePublishing::_syncLivePublicationsForTargets(
         }
     }
     co_return syncedPublishedCount;
+}
+
+QCoro::Task<QList<PanePublishing::ExternalPublishEvent>>
+PanePublishing::_fetchRecentLivePostsForTarget(AccountTarget target,
+                                               std::shared_ptr<bool> cancelToken)
+{
+    QList<ExternalPublishEvent> events;
+    if (m_externalPublishFetcherForTests)
+    {
+        auto fetcher = m_externalPublishFetcherForTests;
+        events = co_await fetcher(target, cancelToken);
+        co_return events;
+    }
+    if (!m_activeConfig.uploadUrlOverride.isEmpty() || target.accountUrl.trimmed().isEmpty())
+    {
+        co_return events;
+    }
+    AbstractSocialAccount *platform = AbstractSocialAccount::ALL_SOCIAL_ACCOUNTS()
+        .value(target.platformId);
+    if (!platform || !platform->supportsAccountVideoStatistics())
+    {
+        co_return events;
+    }
+    const QStringList recentOnlyMarker{QStringLiteral("__RECENT_ONLY__")};
+    AbstractSocialAccount::AccountVideosResult res;
+    res = co_await platform->fetchAccountVideoStatistics(target.accountUrl, recentOnlyMarker);
+    if (cancelToken && *cancelToken)
+    {
+        co_return events;
+    }
+    for (const auto &post : res.posts)
+    {
+        ExternalPublishEvent ev;
+        ev.platformId = target.platformId;
+        ev.accountUrl = target.accountUrl;
+        ev.postUrl = post.postUrl;
+        ev.shortCode = post.shortCode;
+        ev.publishDateUtc = post.publishDate;
+        events.append(ev);
+    }
+    co_return events;
+}
+
+bool PanePublishing::_applyExternalPostsToQueue(const AccountTarget &target,
+                                                const QList<ExternalPublishEvent> &posts,
+                                                const QString &contextTag)
+{
+    if (posts.isEmpty())
+    {
+        return false;
+    }
+
+    const QString targetKey = QStringLiteral("%1|%2")
+        .arg(target.platformId.trimmed().toLower(), target.accountUrl.trimmed().toLower());
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+    const QDateTime ownLastUtc = m_ownLastPublishUtc.value(targetKey);
+
+    bool queueChanged = false;
+    ExternalPublishEvent newestExternal;
+
+    for (const auto &ev : posts)
+    {
+        const QString urlNorm = ev.postUrl.trimmed().toLower();
+        const QString codeUpper = ev.shortCode.trimmed().toUpper();
+
+        // If an unpublished creative from our own queue appeared live (e.g. uploaded from phone
+        // or another app), mark it Published so we never duplicate-upload it.
+        if (!codeUpper.isEmpty() && !m_ownPublishedShortCodes.contains(codeUpper))
+        {
+            if (m_videos)
+            {
+                if (const auto *rec = m_videos->recordFromShortCode(codeUpper))
+                {
+                    if (!rec->published)
+                    {
+                        const QString pUrl = !ev.postUrl.isEmpty()
+                            ? ev.postUrl
+                            : QStringLiteral("%1#%2").arg(target.accountUrl, codeUpper);
+                        const QDateTime pubDt = ev.publishDateUtc.isValid() ? ev.publishDateUtc : nowUtc;
+                        m_videos->addPublication(rec->id, target.platformId, pUrl, pubDt, target.followers);
+                    }
+                }
+            }
+            for (auto &qi : m_queue)
+            {
+                if (qi.status == QLatin1String("Queued")
+                    && qi.creative.shortCode.trimmed().toUpper() == codeUpper)
+                {
+                    qi.status = QStringLiteral("Published");
+                    qi.aiReason = tr("Detected published externally on %1").arg(target.accountUrl);
+                    _appendLog(tr("[%1] %2 was already published externally on %3 — skipping duplicate upload.")
+                        .arg(contextTag, codeUpper, target.accountUrl));
+                    queueChanged = true;
+                }
+            }
+        }
+
+        // Ignore videos published by QuantumSocial itself so we never jitter-shift our own countdown.
+        const bool isOwnUrl = !urlNorm.isEmpty() && m_ownPublishedUrls.contains(urlNorm);
+        const bool isOwnCode = !codeUpper.isEmpty() && m_ownPublishedShortCodes.contains(codeUpper);
+        const bool nearOwnPublish = ownLastUtc.isValid() && ev.publishDateUtc.isValid()
+            && qAbs(ownLastUtc.secsTo(ev.publishDateUtc)) <= 180;
+        if (isOwnUrl || isOwnCode || nearOwnPublish)
+        {
+            continue;
+        }
+
+        if (!ev.publishDateUtc.isValid() || ev.publishDateUtc > nowUtc.addSecs(600))
+        {
+            continue;
+        }
+        if (!newestExternal.publishDateUtc.isValid() || ev.publishDateUtc > newestExternal.publishDateUtc)
+        {
+            newestExternal = ev;
+        }
+    }
+
+    if (newestExternal.publishDateUtc.isValid())
+    {
+        QString shiftSummary;
+        if (adjustQueueForExternalPublish(m_queue,
+                                          m_activeConfig,
+                                          target.platformId,
+                                          target.accountUrl,
+                                          newestExternal.publishDateUtc,
+                                          &shiftSummary))
+        {
+            const QString postRef = !newestExternal.postUrl.isEmpty()
+                ? QStringLiteral(" (%1)").arg(newestExternal.postUrl)
+                : QString{};
+            _appendLog(tr("[%1] Detected external publish on %2%3 — resetting countdown: %4.")
+                .arg(contextTag, target.accountUrl, postRef, shiftSummary));
+            queueChanged = true;
+        }
+    }
+
+    if (queueChanged)
+    {
+        _savePersistedQueue();
+        _refreshQueueTable();
+    }
+    return queueChanged;
+}
+
+void PanePublishing::_triggerExternalPublishPoll()
+{
+    if (!m_jobActive || m_uploadingNow || m_externalCheckInProgress)
+    {
+        return;
+    }
+    if (!m_activeConfig.uploadUrlOverride.isEmpty() && !m_externalPublishFetcherForTests)
+    {
+        return;
+    }
+    m_externalCheckTask = std::make_unique<QCoro::Task<void>>(_pollExternalPublicationsCoroutine());
+}
+
+QCoro::Task<void> PanePublishing::_pollExternalPublicationsCoroutine()
+{
+    if (!m_jobActive || m_uploadingNow || m_externalCheckInProgress)
+    {
+        co_return;
+    }
+    m_externalCheckInProgress = true;
+    const auto cancelToken = m_cancelFlag;
+
+    QList<AccountTarget> activeTargets;
+    QSet<QString> seenKeys;
+    for (const auto &it : m_queue)
+    {
+        if (it.status != QLatin1String("Queued"))
+        {
+            continue;
+        }
+        const QString key = QStringLiteral("%1|%2")
+            .arg(it.target.platformId.trimmed().toLower(), it.target.accountUrl.trimmed().toLower());
+        if (!seenKeys.contains(key))
+        {
+            seenKeys.insert(key);
+            activeTargets.append(it.target);
+        }
+    }
+
+    bool anyAdjusted = false;
+    for (const auto &target : activeTargets)
+    {
+        if (!m_jobActive || m_uploadingNow || (cancelToken && *cancelToken))
+        {
+            break;
+        }
+        QList<ExternalPublishEvent> livePosts;
+        livePosts = co_await _fetchRecentLivePostsForTarget(target, cancelToken);
+        if (!m_jobActive || m_uploadingNow || (cancelToken && *cancelToken))
+        {
+            break;
+        }
+        if (_applyExternalPostsToQueue(target, livePosts, QStringLiteral("EXTERNAL-PUBLISH")))
+        {
+            anyAdjusted = true;
+        }
+    }
+
+    m_externalCheckInProgress = false;
+    if (anyAdjusted && m_jobActive && !m_uploadingNow && !(cancelToken && *cancelToken))
+    {
+        _scheduleNextTimer();
+    }
 }
 
 QCoro::Task<QList<PanePublishing::ScheduledItem>> PanePublishing::buildAiPlannedQueue(
@@ -2119,6 +2585,11 @@ bool PanePublishing::startPlannedPublishJob(const PublishJobConfig &config,
     m_continuousArmed = armContinuous;
     m_needsPreUploadLiveSync = false;
     m_uploadingNow = false;
+    m_manualPublishOverride = false;
+    m_externalCheckInProgress = false;
+    m_ownPublishedUrls.clear();
+    m_ownPublishedShortCodes.clear();
+    m_ownLastPublishUtc.clear();
     m_cancelFlag = std::make_shared<bool>(false);
     _savePersistedQueue();
     _refreshQueueTable();
@@ -2134,7 +2605,8 @@ QCoro::Task<void> PanePublishing::_runPlannedJobCoroutine(
     QList<ScheduledItem> confirmedQueue)
 {
     const auto cancelToken = m_cancelFlag;
-    const int syncedPublishedCount = co_await _syncLivePublicationsForTargets(config, cancelToken);
+    QList<ExternalPublishEvent> livePosts;
+    const int syncedPublishedCount = co_await _syncLivePublicationsForTargets(config, cancelToken, &livePosts);
     if (cancelToken && *cancelToken)
     {
         m_jobActive = false;
@@ -2172,6 +2644,22 @@ QCoro::Task<void> PanePublishing::_runPlannedJobCoroutine(
 
     m_queue = confirmedQueue;
     applySpacingSchedule(m_queue, config);
+    if (!livePosts.isEmpty())
+    {
+        for (const auto &target : config.targets)
+        {
+            QList<ExternalPublishEvent> targetPosts;
+            for (const auto &ev : livePosts)
+            {
+                if (ev.platformId.compare(target.platformId, Qt::CaseInsensitive) == 0
+                    && ev.accountUrl.compare(target.accountUrl, Qt::CaseInsensitive) == 0)
+                {
+                    targetPosts.append(ev);
+                }
+            }
+            _applyExternalPostsToQueue(target, targetPosts, QStringLiteral("EXTERNAL-PUBLISH"));
+        }
+    }
     _savePersistedQueue();
 
     const int baseIntervalMins = baseIntervalMinutesForConfig(config);
@@ -2252,6 +2740,11 @@ bool PanePublishing::startPublishJob(const PublishJobConfig &config)
     m_continuousArmed = false;
     m_needsPreUploadLiveSync = false;
     m_uploadingNow = false;
+    m_manualPublishOverride = false;
+    m_externalCheckInProgress = false;
+    m_ownPublishedUrls.clear();
+    m_ownPublishedShortCodes.clear();
+    m_ownLastPublishUtc.clear();
     m_cancelFlag = std::make_shared<bool>(false);
     _savePersistedQueue();
     _refreshQueueTable();
@@ -2266,7 +2759,8 @@ QCoro::Task<void> PanePublishing::_runJobCoroutine(PublishJobConfig config,
 {
     const auto cancelToken = m_cancelFlag;
 
-    const int syncedPublishedCount = co_await _syncLivePublicationsForTargets(config, cancelToken);
+    QList<ExternalPublishEvent> livePosts;
+    const int syncedPublishedCount = co_await _syncLivePublicationsForTargets(config, cancelToken, &livePosts);
     if (cancelToken && *cancelToken)
     {
         m_jobActive = false;
@@ -2318,6 +2812,22 @@ QCoro::Task<void> PanePublishing::_runJobCoroutine(PublishJobConfig config,
         _savePersistedQueue();
         _updateActionButtons();
         co_return;
+    }
+    if (!livePosts.isEmpty())
+    {
+        for (const auto &target : config.targets)
+        {
+            QList<ExternalPublishEvent> targetPosts;
+            for (const auto &ev : livePosts)
+            {
+                if (ev.platformId.compare(target.platformId, Qt::CaseInsensitive) == 0
+                    && ev.accountUrl.compare(target.accountUrl, Qt::CaseInsensitive) == 0)
+                {
+                    targetPosts.append(ev);
+                }
+            }
+            _applyExternalPostsToQueue(target, targetPosts, QStringLiteral("EXTERNAL-PUBLISH"));
+        }
     }
     _savePersistedQueue();
 
@@ -2456,6 +2966,7 @@ bool PanePublishing::_reviewPlannedSelectionDialog(const PublishJobConfig &confi
         }
         if (m_videos->removeVideo(vidId))
         {
+            ProductVideoIndex::syncWorkingDirectory(m_projects->workingDir().absolutePath());
             reviewWidget->removeCandidateByShortCode(exactCode);
         }
     });
@@ -2565,6 +3076,7 @@ void PanePublishing::_scheduleNextTimer()
     {
         m_jobActive = false;
         m_countdownUiTimer->stop();
+        if (m_externalPublishCheckTimer) m_externalPublishCheckTimer->stop();
         int pubCount = 0;
         for (const auto &it : m_queue)
         {
@@ -2589,6 +3101,7 @@ void PanePublishing::_scheduleNextTimer()
     if (msUntil <= 1500)
     {
         m_countdownUiTimer->stop();
+        if (m_externalPublishCheckTimer) m_externalPublishCheckTimer->stop();
         // Queue via 0ms single-shot timer so we never replace m_uploadTask while
         // a previous _executeItemCoroutine frame is still unwinding before co_return.
         m_waitTimer->start(0);
@@ -2599,6 +3112,14 @@ void PanePublishing::_scheduleNextTimer()
         const int waitMs = int(qMin<qint64>(msUntil, 3'600'000));
         m_waitTimer->start(waitMs);
         m_countdownUiTimer->start();
+        if (m_externalPublishCheckTimer
+            && (m_activeConfig.uploadUrlOverride.isEmpty() || bool(m_externalPublishFetcherForTests)))
+        {
+            if (!m_externalPublishCheckTimer->isActive())
+            {
+                m_externalPublishCheckTimer->start(m_externalPublishPollIntervalMs);
+            }
+        }
         m_statusLabel->setText(
             tr("Scheduled: next post #%1 (%2 → %3) at %4 (%5 min remaining) — or click \"Publish Next Now\".")
                 .arg(nextIdx + 1)
@@ -2618,6 +3139,8 @@ void PanePublishing::publishNextNow()
     }
     m_waitTimer->stop();
     m_countdownUiTimer->stop();
+    if (m_externalPublishCheckTimer) m_externalPublishCheckTimer->stop();
+    m_manualPublishOverride = true;
     for (int i = 0; i < m_queue.size(); ++i)
     {
         if (m_queue[i].status == QLatin1String("Queued"))
@@ -2644,6 +3167,9 @@ void PanePublishing::stopJob()
     }
     m_waitTimer->stop();
     m_countdownUiTimer->stop();
+    if (m_externalPublishCheckTimer) m_externalPublishCheckTimer->stop();
+    m_manualPublishOverride = false;
+    m_externalCheckInProgress = false;
     for (auto &it : m_queue)
     {
         if (it.status == QLatin1String("Queued") || it.status == QLatin1String("Uploading"))
@@ -2701,12 +3227,44 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
 
     m_currentIndex = itemIndex;
     m_uploadingNow = true;
+    const bool manualOverride = m_manualPublishOverride;
+    m_manualPublishOverride = false;
+    if (m_externalPublishCheckTimer) m_externalPublishCheckTimer->stop();
+    const auto cancelToken = m_cancelFlag;
+
+    // Real-time pre-upload guard: check once more whether another app or the user manually
+    // published a video on this account right before our countdown hit zero. If so, defer
+    // this upload so we always maintain the full configured spacing between published videos.
+    if (!manualOverride
+        && (m_activeConfig.uploadUrlOverride.isEmpty() || bool(m_externalPublishFetcherForTests)))
+    {
+        const AccountTarget checkTarget = m_queue[itemIndex].target;
+        QList<ExternalPublishEvent> recentPosts;
+        recentPosts = co_await _fetchRecentLivePostsForTarget(checkTarget, cancelToken);
+        if (cancelToken && *cancelToken)
+        {
+            m_uploadingNow = false;
+            co_return;
+        }
+        if (_applyExternalPostsToQueue(checkTarget, recentPosts, QStringLiteral("EXTERNAL-PUBLISH")))
+        {
+            if (m_queue[itemIndex].status != QLatin1String("Queued")
+                || QDateTime::currentDateTime().msecsTo(m_queue[itemIndex].scheduledAt) > 1500)
+            {
+                m_uploadingNow = false;
+                _savePersistedQueue();
+                _refreshQueueTable();
+                _scheduleNextTimer();
+                co_return;
+            }
+        }
+    }
+
     m_queue[itemIndex].status = QStringLiteral("Uploading");
     _savePersistedQueue();
     _refreshQueueTable();
     _updateActionButtons();
 
-    const auto cancelToken = m_cancelFlag;
     if (m_needsPreUploadLiveSync)
     {
         m_needsPreUploadLiveSync = false;
@@ -2884,7 +3442,16 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
                 hf.commit();
             }
         }
-        effectiveCaption = autoHook + QStringLiteral(" — ") + persistedDesc;
+        const auto normAutoPrefix = [](QString s) {
+            s = s.trimmed().toLower();
+            s.remove(QRegularExpression{QStringLiteral("[^a-z0-9]+")});
+            return s;
+        };
+        const QString nh = normAutoPrefix(autoHook);
+        const QString nd = normAutoPrefix(persistedDesc);
+        effectiveCaption = (!nh.isEmpty() && nd.startsWith(nh))
+            ? persistedDesc
+            : (autoHook + QStringLiteral(" — ") + persistedDesc);
         m_queue[itemIndex].creative.hook = autoHook;
         m_queue[itemIndex].creative.caption = effectiveCaption;
         _appendLog(tr("[CAPTION-AUTO] Ready caption (%1 chars): %2")
@@ -2982,6 +3549,7 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
 
     if (res.published)
     {
+        const QDateTime publishedNowUtc = QDateTime::currentDateTimeUtc();
         m_videos->setPublished(item.creative.videoId, true);
         const QString recordedPostUrl = !res.postUrl.isEmpty()
             ? res.postUrl
@@ -2990,8 +3558,19 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
             item.creative.videoId,
             item.target.platformId,
             recordedPostUrl,
-            QDateTime::currentDateTimeUtc(),
+            publishedNowUtc,
             item.target.followers);
+        const QString ownAccKey = QStringLiteral("%1|%2")
+            .arg(item.target.platformId.trimmed().toLower(), item.target.accountUrl.trimmed().toLower());
+        m_ownLastPublishUtc.insert(ownAccKey, publishedNowUtc);
+        if (!item.creative.shortCode.trimmed().isEmpty())
+        {
+            m_ownPublishedShortCodes.insert(item.creative.shortCode.trimmed().toUpper());
+        }
+        if (!recordedPostUrl.trimmed().isEmpty())
+        {
+            m_ownPublishedUrls.insert(recordedPostUrl.trimmed().toLower());
+        }
 
         // Record publishChannel = "linux-chrome" in creative_dna.json for Linux vs Phone A/B comparison
         const QDir genDir = m_projects->generationDir(item.creative.projectRow, item.creative.shortCode, false);
@@ -3068,6 +3647,7 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
         m_continuousArmed = false;
         m_waitTimer->stop();
         m_countdownUiTimer->stop();
+        if (m_externalPublishCheckTimer) m_externalPublishCheckTimer->stop();
         const QString stopMsg = tr("Job stopped automatically so you can inspect the issue: %1").arg(res.errorMessage);
         m_statusLabel->setText(stopMsg);
         _appendLog(QStringLiteral("[AUTO-STOP] ") + stopMsg);
@@ -3500,6 +4080,16 @@ bool PanePublishing::restorePersistedQueue()
         return false;
     }
 
+    const QJsonArray savedItemsArr = root.value(QStringLiteral("items")).toArray();
+    if (!savedItemsArr.isEmpty() && m_videos->rowCount() == 0)
+    {
+        _appendLog(tr("[CRASH-RECOVERY] Warning: publish_queue.json has %1 saved item(s) "
+                      "but videos.json loaded 0 records — preserving publish_queue.json "
+                      "without overwriting it so you can restore videos.json first.")
+            .arg(savedItemsArr.size()));
+        return false;
+    }
+
     // Index all unpublished creatives + allow reconstructing published history rows
     QHash<QString, EligibleCreative> eligibleByCode;
     for (const auto &ec : _collectEligibleCreatives(0, false))
@@ -3510,8 +4100,9 @@ bool PanePublishing::restorePersistedQueue()
     QList<ScheduledItem> historyItems;
     QList<ScheduledItem> pendingItems;
     bool hadInterruptedUpload = false;
+    int unresolvedCount = 0;
 
-    for (const QJsonValue &iv : root.value(QStringLiteral("items")).toArray())
+    for (const QJsonValue &iv : savedItemsArr)
     {
         const QJsonObject io = iv.toObject();
         const QString code = io.value(QStringLiteral("shortCode")).toString().trimmed();
@@ -3523,6 +4114,7 @@ bool PanePublishing::restorePersistedQueue()
         const auto *rec = m_videos->recordFromShortCode(codeUpper);
         if (!rec)
         {
+            ++unresolvedCount;
             continue;
         }
 
@@ -3577,9 +4169,29 @@ bool PanePublishing::restorePersistedQueue()
         }
     }
 
+    if (!savedItemsArr.isEmpty() && pendingItems.isEmpty() && historyItems.isEmpty() && unresolvedCount > 0)
+    {
+        _appendLog(tr("[CRASH-RECOVERY] Warning: none of the %1 saved queue item(s) matched "
+                      "videos.json — preserving publish_queue.json without overwriting it.")
+            .arg(savedItemsArr.size()));
+        return false;
+    }
+
     m_activeConfig = restoredCfg;
     m_continuousArmed = savedArmed;
     m_uploadingNow = false;
+    m_manualPublishOverride = false;
+    m_externalCheckInProgress = false;
+    m_ownPublishedUrls.clear();
+    m_ownPublishedShortCodes.clear();
+    m_ownLastPublishUtc.clear();
+    for (const auto &hist : historyItems)
+    {
+        if (hist.status == QLatin1String("Published") && !hist.creative.shortCode.trimmed().isEmpty())
+        {
+            m_ownPublishedShortCodes.insert(hist.creative.shortCode.trimmed().toUpper());
+        }
+    }
     m_currentIndex = -1;
     m_cancelFlag = std::make_shared<bool>(false);
 

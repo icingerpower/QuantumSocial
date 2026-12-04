@@ -33,6 +33,13 @@ struct MotionGrade
 
 // Keep short clips unchanged; encode an accurate tail when a download is longer.
 QCoro::Task<Result> trimTail(QString source, double seconds);
+// Trim a clip down to its leading N seconds (e.g. 2.5s "Before / Belief A" beat in an A->B opposition cut).
+QCoro::Task<Result> trimHead(QString source, double seconds);
+// Render a crisp short still-to-video beat clip (e.g. 1.5s Step 1/Step 2 beat in an outfit-upgrade montage)
+// with subtle editorial Ken Burns zoom so it merges seamlessly with animated Flow/Gemini hero clips.
+QCoro::Task<Result> createStillBeatClip(QString imagePath, QString destination,
+                                        double durationSec = 1.5,
+                                        int width = 720, int height = 1280);
 // Detect whether a continuation download prepended previousClip (via duration + prefix SSIM):
 // - Standalone clip (no prepended prefix): returns source untouched (zero re-encode).
 // - Direct 2-clip merge (starts with previousClip): trims from exact previousClip duration

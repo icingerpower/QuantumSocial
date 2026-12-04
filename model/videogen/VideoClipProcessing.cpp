@@ -440,3 +440,76 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::merge(
     const QString error = publish(output, destination);
     co_return Result{error.isEmpty() ? destination : QString{}, error};
 }
+
+QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::trimHead(QString source, double seconds)
+{
+    if (seconds <= 0.0) co_return Result{source, {}};
+    const auto info = co_await inspect(source);
+    if (!info.error.isEmpty()) co_return Result{{}, info.error};
+    if (info.duration <= seconds + 0.15) co_return Result{source, {}};
+    QTemporaryDir temp(QFileInfo(source).absolutePath() + QStringLiteral("/.trimhead-XXXXXX"));
+    if (!temp.isValid()) co_return Result{{}, QObject::tr("Could not create a temporary trim directory.")};
+    const QString output = temp.filePath(QFileInfo(source).fileName());
+    QStringList args{
+        QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-i"), source,
+        QStringLiteral("-t"), QString::number(seconds, 'f', 3),
+        QStringLiteral("-c:v"), QStringLiteral("libx264"),
+        QStringLiteral("-preset"), QStringLiteral("fast"), QStringLiteral("-crf"), QStringLiteral("18"),
+        QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p")
+    };
+    if (info.audio)
+    {
+        args << QStringLiteral("-c:a") << QStringLiteral("aac");
+    }
+    else
+    {
+        args << QStringLiteral("-an");
+    }
+    args << QStringLiteral("-movflags") << QStringLiteral("+faststart") << output;
+    const auto res = co_await run(QStringLiteral("ffmpeg"), args, 120000);
+    if (!res.error.isEmpty()) co_return Result{{}, res.error};
+    const QString err = publish(output, source);
+    co_return Result{err.isEmpty() ? source : QString{}, err};
+}
+
+QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::createStillBeatClip(
+    QString imagePath, QString destination, double durationSec, int width, int height)
+{
+    if (imagePath.isEmpty() || !QFileInfo::exists(imagePath))
+    {
+        co_return Result{{}, QObject::tr("Still beat source image does not exist.")};
+    }
+    const double dur = qBound(0.6, durationSec, 6.0);
+    const int w = (qMax(160, width) + 1) / 2 * 2;
+    const int h = (qMax(160, height) + 1) / 2 * 2;
+    const int totalFrames = qMax(18, qRound(dur * 30.0));
+    QTemporaryDir temp(QFileInfo(destination).absolutePath() + QStringLiteral("/.beat-XXXXXX"));
+    if (!temp.isValid()) co_return Result{{}, QObject::tr("Could not create a temporary beat directory.")};
+    const QString output = temp.filePath(QStringLiteral("beat.mp4"));
+
+    // Crisp editorial subtle slow-zoom (1.00 -> 1.05) across the still beat so it feels alive
+    // and never triggers static-freeze detection when merged with the Flow hero clip.
+    const QString vf = QStringLiteral(
+        "scale=%1:%2:force_original_aspect_ratio=increase,crop=%1:%2,"
+        "zoompan=z='min(1.06,1+0.0012*on)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=%3:s=%1x%2:fps=30,"
+        "setsar=1,format=yuv420p")
+        .arg(w).arg(h).arg(totalFrames);
+
+    QStringList args{
+        QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-loop"), QStringLiteral("1"),
+        QStringLiteral("-i"), imagePath,
+        QStringLiteral("-vf"), vf,
+        QStringLiteral("-t"), QString::number(dur, 'f', 3),
+        QStringLiteral("-c:v"), QStringLiteral("libx264"),
+        QStringLiteral("-preset"), QStringLiteral("fast"), QStringLiteral("-crf"), QStringLiteral("18"),
+        QStringLiteral("-an"),
+        QStringLiteral("-movflags"), QStringLiteral("+faststart"),
+        output
+    };
+    const auto res = co_await run(QStringLiteral("ffmpeg"), args, 120000);
+    if (!res.error.isEmpty()) co_return Result{{}, res.error};
+    const QString err = publish(output, destination);
+    co_return Result{err.isEmpty() ? destination : QString{}, err};
+}

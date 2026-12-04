@@ -532,6 +532,177 @@
        </item>
       </layout>
      </widget>
+     <widget class="QWidget" name="tabCreatorSearchKeywords">
+      <attribute name="title">
+       <string>Creator Search Keywords</string>
+      </attribute>
+      <layout class="QVBoxLayout" name="verticalLayoutCreatorSearchKeywords">
+       <property name="spacing">
+        <number>6</number>
+       </property>
+       <item>
+        <widget class="QLabel" name="labelCreatorSearchInfo">
+         <property name="text">
+          <string>TikTok Creator Search Insights keywords — add high-intent search queries your target audience searches for. Check optional season(s) in column 2 for seasonal keywords (leave unchecked for year-round keywords); generation automatically uses only in-season and year-round keywords.</string>
+         </property>
+         <property name="wordWrap">
+          <bool>true</bool>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="layoutButtonsCreatorSearch">
+         <item>
+          <widget class="QPushButton" name="buttonAddCreatorSearch">
+           <property name="text">
+            <string>Add row</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="buttonRemoveCreatorSearch">
+           <property name="text">
+            <string>Remove row</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <spacer name="spacerCreatorSearch">
+           <property name="orientation">
+            <enum>Qt::Orientation::Horizontal</enum>
+           </property>
+           <property name="sizeHint" stdset="0">
+            <size>
+             <width>40</width>
+             <height>20</height>
+            </size>
+           </property>
+          </spacer>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <widget class="QTableView" name="tableViewCreatorSearchKeywords">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
+           <horstretch>0</horstretch>
+           <verstretch>1</verstretch>
+          </sizepolicy>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QGroupBox" name="groupAiCreatorSearch">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Preferred" vsizetype="Maximum">
+           <horstretch>0</horstretch>
+           <verstretch>0</verstretch>
+          </sizepolicy>
+         </property>
+         <property name="title">
+          <string>AI Idea Suggestion</string>
+         </property>
+         <layout class="QVBoxLayout" name="layoutAiCreatorSearch">
+          <property name="spacing">
+           <number>6</number>
+          </property>
+          <item>
+           <layout class="QHBoxLayout" name="layoutCliRowCreatorSearch">
+            <item>
+             <widget class="QLabel" name="labelCliCreatorSearch">
+              <property name="text">
+               <string>CLI:</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QComboBox" name="comboCliCreatorSearch">
+              <property name="minimumSize">
+               <size>
+                <width>180</width>
+                <height>0</height>
+               </size>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QLabel" name="labelCountCreatorSearch">
+              <property name="text">
+               <string>Count:</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QSpinBox" name="spinCountCreatorSearch">
+              <property name="minimum">
+               <number>1</number>
+              </property>
+              <property name="maximum">
+               <number>100</number>
+              </property>
+              <property name="value">
+               <number>10</number>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QCheckBox" name="checkOnlyHumanCreatorSearch">
+              <property name="text">
+               <string>Send as example only human values</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="buttonGenerateCreatorSearch">
+              <property name="text">
+               <string>Suggest next idea</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QLabel" name="labelStatusCreatorSearch">
+              <property name="text">
+               <string/>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <spacer name="spacerCliCreatorSearch">
+              <property name="orientation">
+               <enum>Qt::Orientation::Horizontal</enum>
+              </property>
+              <property name="sizeHint" stdset="0">
+               <size>
+                <width>40</width>
+                <height>20</height>
+               </size>
+              </property>
+             </spacer>
+            </item>
+           </layout>
+          </item>
+          <item>
+           <widget class="QLabel" name="labelPromptCreatorSearch">
+            <property name="text">
+             <string>Prompt to ask for similar idea:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QPlainTextEdit" name="editPromptCreatorSearch">
+            <property name="maximumSize">
+             <size>
+              <width>16777215</width>
+              <height>70</height>
+             </size>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+      </layout>
+     </widget>
     </widget>
    </item>
   </layout>

@@ -9,6 +9,8 @@
 
 #include <QCoro/QCoroTask>
 
+#include "AbstractVideoGenerator.h"
+
 class AbstractCli;
 
 // Ensures the prompt begins with an explicit imperative command like
@@ -87,6 +89,11 @@ public:
         QString conversationUrl;
         bool multiVideoContinuation = false;
         QString previousStepVideoPath; // Optional prior step clip for exact prefix-overlap detection
+        // Backend-agnostic image semantics & timed extension controls
+        AbstractVideoGenerator::ImageInputMode imageInputMode
+            = AbstractVideoGenerator::ImageInputMode::Auto;
+        int durationSec = 0; // 0 = use backend setting/default
+        QList<AbstractVideoGenerator::TimelineSegment> timelineSegments;
     };
 
     explicit VideoGenerationWorkflow(QObject *parent = nullptr);

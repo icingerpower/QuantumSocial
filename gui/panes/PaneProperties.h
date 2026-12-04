@@ -4,11 +4,14 @@
 #include <QWidget>
 
 #include <QCoro/QCoroTask>
+#include <memory>
 
 QT_BEGIN_NAMESPACE
 namespace Ui { class PaneProperties; }
 QT_END_NAMESPACE
 
+class QLabel;
+class QProgressBar;
 class QPushButton;
 class QTreeView;
 class ResearchStore;
@@ -63,6 +66,11 @@ private:
     QTreeView *m_treeActive;
     QTreeView *m_treeArchive;
     QPushButton *m_buttonRetrieveStatistics = nullptr;
+    QPushButton *m_buttonStopRetrieve = nullptr;
+    QLabel *m_labelRetrieveStatus = nullptr;
+    QProgressBar *m_progressRetrieve = nullptr;
+    bool m_retrieving = false;
+    std::shared_ptr<bool> m_retrieveCancelFlag;
     QCoro::Task<void> m_retrieveStatisticsTask;
 
     QCoro::Task<void> _retrieveStatistics();

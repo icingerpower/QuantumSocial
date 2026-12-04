@@ -46,6 +46,11 @@ public:
     static const int IND_LIKES;
     static const int IND_COMMENTS;
     static const int IND_SHARES;
+    static const int IND_FOLLOWS;
+    static const int IND_FEMALE_PCT;
+    static const int IND_AVG_WATCH;
+    static const int IND_FULL_WATCH;
+    static const int IND_FOR_YOU_PCT;
     static const int IND_NORM_VIEWS;
     static const int IND_ENGAGEMENT;
 

@@ -1,0 +1,1685 @@
+#!/usr/bin/env python3
+"""Generates one video with Google Flow (https://flow.google.com/) via browser.
+
+Google Flow operates on an AI-credit quota separate from the Gemini web app's
+daily video cap. Running this worker alongside generate_video_gemini.py lets
+QuantumSocial combine both quotas (sequential failover or weighted split).
+
+Browser strategy (reuses the same signed-in Google profile as Gemini so no
+second login is required when system Chrome is already open):
+1. system Chrome with the user's DEFAULT profile (~/.config/google-chrome):
+   reuses the existing Google session when Chrome is closed;
+2. fallback: system Chrome with the shared dedicated profile at
+   ~/.cache/quantumsocial/gemini-profile (already signed into the user's
+   Google account from Gemini; VideoGeneratorRouter stops the other worker
+   before switching so the profile lock never collides);
+3. last resort: Playwright's bundled Chromium with the same dedicated profile.
+
+Live Google Flow (flow.google.com) workflow verified end-to-end:
+- Open https://flow.google.com/ (or resume a project URL when continuing).
+- Dismiss cookie banner ("J'ai compris" / "Understood"), click "Create with
+  Google Flow" if redirected to /about, wait for login if signed out.
+- Click "Nouveau projet" / "New project" (for fresh runs) and dismiss any
+  "What's new" onboarding modal ("Commencer" / "Get started").
+- Close the right Flow Agent side panel and toggle "Agent Flow" / "Flow Agent"
+  OFF so the direct generation bar is active.
+- Open the settings popover ("Déclencheur des paramètres" / Settings trigger):
+    * Select "Vidéo" / "Video"
+    * Select "Images" / "Frames" (1 image) or "Ingrédients" / "Ingredients"
+      (0 or 2+ images)
+    * Select aspect ratio "9:16" or "16:9"
+    * Select preferred model (e.g. "Omni 1.2 Flash", "Veo 3.1 - Lite")
+    * Select outputs per prompt ("x1" by default to minimize credit burn)
+- Attach input image(s) via "Début"/"Start" (Frames mode) or "+" (Ingredients
+  mode) -> "Importer un..."/"Upload" -> accept one-time upload rights modal
+  ("J'accepte"/"I agree") -> click "Ajouter au prompt"/"Add to prompt".
+- Fill the ProseMirror prompt textbox and click the submit button.
+- Wait for a new generated video card ("play_circle") on the project grid
+  (resetting stall clock while progress % badges like "33 %" are visible).
+- Open the new video card, click Download ("Télécharger le contenu multimédia")
+  -> "720p" ("Taille d'origine" / "Original size"), and capture the MP4 blob
+  directly via gemini_downloads.install_video_capture (avoiding Chrome's native
+  download UI crash) with Playwright download fallback.
+
+Prints a single JSON line to stdout per request:
+    {"video": <path|null>, "error": <str|null>, "rejected": <bool>,
+     "retryable": <bool>, "browserLost": <bool>, "conversationUrl": <str|null>,
+     "promptSubmitted": <bool>, "quotaExceeded": <bool>}
+Diagnostics are written to stderr and /tmp/quantumsocial/flow_*.log.
+"""
+import base64
+import json
+import os
+import re
+import sys
+import time
+
+from gemini_downloads import install_video_capture
+
+# Reuse QuantumSocial's dedicated Google profile so users already signed into
+# Gemini are automatically signed into Google Flow without a second login.
+PROFILE_DIR = os.path.expanduser("~/.cache/quantumsocial/gemini-profile")
+SYSTEM_CHROME_PROFILE = os.path.expanduser("~/.config/google-chrome")
+DEFAULT_FLOW_URL = "https://flow.google.com/"
+
+LOGGED_OUT_MARKERS = ("Sign in", "Sign in with Google", "Connexion", "Se connecter")
+LOGIN_WAIT_TIMEOUT_S = 300
+LOGIN_POLL_INTERVAL_S = 2
+
+QUOTA_MARKERS = (
+    "reached your usage limit",
+    "you've reached your usage limit",
+    "usage limit reached",
+    "out of credits",
+    "no credits remaining",
+    "not enough credits",
+    "insufficient credits",
+    "no more credits",
+    "no credits left",
+    "daily credit limit",
+    "monthly credit limit",
+    "reached your daily limit",
+    "daily generation limit",
+    "limit reached",
+    "crédits insuffisants",
+    "plus de crédits",
+    "limite d'utilisation",
+    "limite quotidienne",
+    "aucun crédit restant",
+    "upgrade to get more credits",
+    "top up credits",
+    "passer à une offre supérieure pour obtenir plus de crédits",
+)
+
+# Note: do NOT match bare "0 credits" / "0 crédits" because Flow displays
+# generation cost as "0 crédits" on free/Ultra-discounted models! Only match
+# explicit remaining-balance exhaustion with a non-digit boundary.
+ZERO_REMAINING_RE = re.compile(
+    r"(?<!\d)0\s+(?:ai\s+)?(?:credits?\s+(?:remaining|left)|crédits?\s+restants?)\b",
+    re.IGNORECASE,
+)
+
+CAPACITY_MARKERS = (
+    "unusually high traffic",
+    "at full capacity",
+    "high traffic right now",
+    "high demand",
+    "temporarily overloaded",
+    "servers are busy",
+    "please try again in a few moments",
+    "try again later",
+    "trafic inhabituellement élevé",
+    "à pleine capacité",
+    "serveurs sont surchargés",
+    "temporairement indisponible",
+)
+
+REJECTION_MARKERS = (
+    "violates",
+    "might violate",
+    "may violate",
+    "could violate",
+    "against our policy",
+    "safety policy",
+    "content policy",
+    "usage policy",
+    "couldn't generate",
+    "could not generate",
+    "failed to generate",
+    "unable to generate",
+    "can't generate",
+    "cannot generate",
+    "blocked by safety",
+    "prominent people",
+    "real people",
+    "public figures",
+    "try another prompt",
+    "try a different prompt",
+    "try with another prompt",
+    "will be refunded",
+    "unsafe content",
+    "contraire à",
+    "enfreindre nos règles",
+    "pourrait enfreindre",
+    "règles de sécurité",
+    "impossible de générer",
+    "échec de la génération",
+    "essayer avec un autre prompt",
+    "essayez une autre invite",
+    "vous sera remboursée",
+)
+
+PROGRESS_MARKERS = (
+    "generating",
+    "queued",
+    "in queue",
+    "rendering",
+    "processing",
+    "creating video",
+    "génération en cours",
+    "en file d'attente",
+    "traitement",
+)
+
+# Match both English "42%" and French "42 %" (including "0 %" and "100 %").
+PERCENT_RE = re.compile(r"\b(?:100|\d{1,2})\s?%")
+
+IMPERATIVE_PREFIX_RE = re.compile(
+    r"^\s*(?:generate\s+(?:a\s+)?video\s*[:\-–—]\s*|create\s+(?:a\s+)?video\s*[:\-–—]\s*)",
+    re.IGNORECASE,
+)
+
+CREATE_ENTRY_NAMES = (
+    "Create with Google Flow",
+    "Créer avec Google Flow",
+    "Create with Flow",
+    "Créer avec Flow",
+)
+
+NEW_PROJECT_NAMES = (
+    "Nouveau projet",
+    "New project",
+)
+
+COOKIE_ACCEPT_NAMES = ("J'ai compris", "Understood", "Got it")
+CONSENT_ACCEPT_NAMES = ("J'accepte", "I agree", "Accept", "Agree")
+ADD_TO_PROMPT_NAMES = ("Ajouter au prompt", "Add to prompt", "Use image", "Utiliser")
+UPLOAD_MEDIA_NAMES = (
+    "Importer un élément multimédia",
+    "Importer un",
+    "Upload media",
+    "Upload image",
+    "Upload",
+)
+START_FRAME_NAMES = ("Début", "Start", "First frame", "Première image")
+END_FRAME_NAMES = ("Fin", "End", "Last frame", "Dernière image")
+EXTEND_MENU_NAMES = ("Prolonger", "Extend")
+TOTAL_DURATION_RE = re.compile(
+    r"(?:Durée totale|Total duration)\s*[:：]?\s*(\d{2}):(\d{2})(?::(\d{2}))?",
+    re.IGNORECASE,
+)
+
+LOG_DIR = "/tmp/quantumsocial"
+LOG_PATH = os.path.join(LOG_DIR, time.strftime("flow_%Y%m%d_%H%M%S.log"))
+CHROME_LOG_PATH = LOG_PATH[:-4] + "_chrome.log"
+
+_SYSTEM_PROFILE_IN_USE = False
+
+
+def _log(message):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as handle:
+            handle.write(time.strftime("%H:%M:%S ") + message + "\n")
+    except OSError:
+        pass
+
+
+def _dump_state(page, tag):
+    """Best-effort forensic dump next to the log: screenshot + page text."""
+    base = LOG_PATH[:-4] + "_" + tag
+    try:
+        _log(f"dump[{tag}]: url={page.url}")
+    except Exception:
+        pass
+    try:
+        page.screenshot(path=base + ".png", full_page=False, timeout=5000)
+    except Exception:
+        pass
+    try:
+        text = page.locator("body").inner_text(timeout=3000)
+        with open(base + ".txt", "w", encoding="utf-8") as handle:
+            handle.write(text[:20000])
+    except Exception:
+        pass
+
+
+def _respond(result):
+    sys.stdout.write(json.dumps(result) + "\n")
+    sys.stdout.flush()
+
+
+def _is_target_closed_error(exc):
+    msg = str(exc).lower()
+    return any(tok in msg for tok in (
+        "target closed",
+        "target page, context or browser has been closed",
+        "browser has been closed",
+        "context has been closed",
+        "connection closed",
+        "crashed",
+    ))
+
+
+def _recover_page(context):
+    try:
+        for p in list(context.pages):
+            if not p.is_closed():
+                return p
+        return context.new_page()
+    except Exception:
+        return None
+
+
+def _detect_aspect_ratio(prompt, settings):
+    """Return '9:16' (portrait) or '16:9' (landscape) from settings or prompt."""
+    fmt = str((settings or {}).get("videoFormatLabel") or "").lower()
+    combined = f"{fmt}\n{prompt or ''}".lower()
+    if any(tok in combined for tok in ("9:16", "vertical", "portrait", "tiktok", "shorts", "reels")):
+        return "9:16"
+    if any(tok in combined for tok in ("16:9", "horizontal", "landscape", "widescreen")):
+        return "16:9"
+    return "9:16"
+
+
+def _desired_generation_mode(image_paths, settings=None):
+    """Map input images + imageInputMode setting to Google Flow's generation mode.
+
+    Modes returned:
+      - 'text_to_video'        (0 images)
+      - 'ingredients_to_video' (Ingrédients: 1+ subject/product reference images,
+                                does NOT lock Frame 0 to a white cutout)
+      - 'frames_to_video'      (Images / Début: 1 composed starting frame)
+      - 'start_end_frames'     (Images / Début + Fin: 2 keyframe transition)
+    """
+    valid = [p for p in (image_paths or []) if p and os.path.isfile(p)]
+    if not valid:
+        return "text_to_video"
+
+    pref = str((settings or {}).get("imageInputMode") or "auto").strip().lower()
+    if pref in ("ingredients", "subject_reference"):
+        return "ingredients_to_video"
+    if pref in ("start_end_frames", "start_end"):
+        return "start_end_frames" if len(valid) >= 2 else "frames_to_video"
+    if pref in ("frames", "composed_start_frame"):
+        return "frames_to_video"
+
+    # Auto mode: composed scenes (generation_source.png / step1_last_frame.png / start_frame)
+    # use Frames (Début) even if a secondary reference image was appended; raw product cutouts
+    # or multi-product inputs use Ingrédients so Frame 0 starts cleanly in-scene instead of on a white cutout!
+    first_base = os.path.basename(valid[0]).lower()
+    if any(tok in first_base for tok in ("generation_source", "last_frame", "start_frame")):
+        return "frames_to_video"
+    return "ingredients_to_video"
+
+
+def _parse_total_duration_seconds(text):
+    """Parse Flow's 'Durée totale : HH:MM:SS' or 'MM:SS:FF' indicator into seconds."""
+    m = TOTAL_DURATION_RE.search(text or "")
+    if not m:
+        return None
+    a, b, c = int(m.group(1)), int(m.group(2)), int(m.group(3)) if m.group(3) else 0
+    # Flow displays MM:SS:FF (e.g. 00:08:00 = 8.0s, 00:14:00 = 14.0s)
+    return a * 60 + b + (c / 100.0)
+
+
+def _omni_slider_value_for_duration(duration_sec):
+    """Map target seconds (3..15) to Omni 1.2 Flash slider value (0..12)."""
+    sec = max(3, min(15, int(duration_sec)))
+    return sec - 3
+
+
+def _veo_lite_duration_label(duration_sec):
+    """Snap target seconds to Veo 3.1 - Lite's supported radio buttons (4 s / 6 s / 8 s)."""
+    sec = int(duration_sec)
+    if sec <= 5:
+        return "4 s"
+    if sec <= 7:
+        return "6 s"
+    return "8 s"
+
+
+def _clean_prompt_for_flow(prompt):
+    """Strip Gemini chat imperative prefix if present; Flow is already a video box."""
+    text = (prompt or "").strip()
+    cleaned = IMPERATIVE_PREFIX_RE.sub("", text).strip()
+    return cleaned or text
+
+
+def _prompt_variant(prompt, attempt):
+    base = prompt.strip()
+    if attempt <= 0:
+        return base
+    if attempt % 2 == 1:
+        return base[:-1] if base.endswith(".") else base + "."
+    return base + " "
+
+
+def _quota_in(text):
+    low = (text or "").lower()
+    for marker in QUOTA_MARKERS:
+        if marker in low:
+            return marker
+    if ZERO_REMAINING_RE.search(text or ""):
+        return "0 credits remaining"
+    return None
+
+
+def _capacity_in(text):
+    low = (text or "").lower()
+    for marker in CAPACITY_MARKERS:
+        if marker in low:
+            return marker
+    return None
+
+
+def _rejection_in(text):
+    low = (text or "").lower()
+    for marker in REJECTION_MARKERS:
+        if marker in low:
+            return marker
+    return None
+
+
+def _has_progress_indicator(text):
+    low = (text or "").lower()
+    if any(marker in low for marker in PROGRESS_MARKERS):
+        return True
+    return PERCENT_RE.search(text or "") is not None
+
+
+def _is_valid_video_bytes(data):
+    if not data or len(data) < 1024:
+        return False
+    is_mp4 = len(data) >= 8 and data[4:8] == b"ftyp"
+    is_webm = len(data) >= 4 and data[:4] == b"\x1aE\xdf\xa3"
+    return is_mp4 or is_webm
+
+
+def _normalize_flow_url(raw_url):
+    url = (raw_url or "").strip()
+    if not url or "labs.google/fx/tools/flow" in url:
+        return DEFAULT_FLOW_URL
+    return url
+
+
+def _launch_context(playwright, use_system_profile):
+    """Tries system Chrome + default profile, then Chrome + shared dedicated
+    Google profile, then bundled Chromium. Returns (context, note, error)."""
+    base_kwargs = {
+        "headless": False,
+        "viewport": {"width": 1400, "height": 900},
+        "accept_downloads": True,
+        "ignore_default_args": ["--enable-automation"],
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--disable-gpu-compositing",
+            "--disable-accelerated-video-decode",
+            "--disable-accelerated-2d-canvas",
+            "--enable-logging",
+            f"--log-file={CHROME_LOG_PATH}",
+        ],
+    }
+    attempts = []
+    if (use_system_profile and not _SYSTEM_PROFILE_IN_USE
+            and os.path.isdir(SYSTEM_CHROME_PROFILE)):
+        attempts.append((SYSTEM_CHROME_PROFILE, "chrome",
+                         "system Chrome with the default profile"))
+    attempts.append((PROFILE_DIR, "chrome", "system Chrome, shared Google profile"))
+    attempts.append((PROFILE_DIR, None, "bundled Chromium, shared Google profile"))
+
+    errors = []
+    for user_dir, channel, note in attempts:
+        kwargs = dict(base_kwargs)
+        if channel:
+            kwargs["channel"] = channel
+        try:
+            os.makedirs(user_dir, exist_ok=True)
+            context = playwright.chromium.launch_persistent_context(user_dir, **kwargs)
+            _log(f"launched: {note}")
+            return context, note, None
+        except Exception as exc:  # noqa: BLE001
+            _log(f"launch failed: {note}: {exc}")
+            errors.append(f"{note}: {exc}")
+            if user_dir == SYSTEM_CHROME_PROFILE and (
+                "existing browser session" in str(exc)
+                or "session de navigateur existante" in str(exc)
+            ):
+                globals()["_SYSTEM_PROFILE_IN_USE"] = True
+                _log("launch: default Chrome profile is in use — skipping it")
+    return None, None, " | ".join(errors)
+
+
+def _body_text(page):
+    try:
+        return page.locator("body").inner_text(timeout=3000)
+    except Exception:
+        return ""
+
+
+def _find_visible_button(page, names):
+    for name in names:
+        pattern = re.compile(re.escape(name), re.IGNORECASE)
+        for role in ("button", "link", "menuitem", "radio", "option"):
+            try:
+                loc = page.get_by_role(role, name=pattern)
+                for i in range(min(loc.count(), 4)):
+                    cand = loc.nth(i)
+                    if cand.is_visible(timeout=250):
+                        return cand
+            except Exception:
+                continue
+        try:
+            loc = page.get_by_text(pattern)
+            for i in range(min(loc.count(), 4)):
+                cand = loc.nth(i)
+                if cand.is_visible(timeout=250):
+                    return cand
+        except Exception:
+            continue
+    return None
+
+
+def _dismiss_popups(page):
+    """Dismiss cookie banners and 'What's new' onboarding dialogs."""
+    # Cookie banner ("J'ai compris" / "Understood")
+    cookie_btn = _find_visible_button(page, COOKIE_ACCEPT_NAMES)
+    if cookie_btn is not None:
+        try:
+            cookie_btn.click(timeout=2000)
+            time.sleep(0.3)
+        except Exception:
+            pass
+
+    # Onboarding / changelog modal ("Commencer" / "Get started")
+    for _ in range(5):
+        start_btn = _find_visible_button(page, ("Commencer", "Get started"))
+        if start_btn is None:
+            break
+        try:
+            if not start_btn.is_disabled():
+                start_btn.click(timeout=3000)
+                _log("dismissed Flow onboarding modal")
+                time.sleep(1.0)
+                break
+            # Advance modal slide via arrow_forward button inside dialog
+            adv = page.locator(
+                '[role="dialog"] button:has-text("arrow_forward"), '
+                'mat-dialog-container button:has-text("arrow_forward"), '
+                '.cdk-overlay-pane button:has-text("arrow_forward")'
+            )
+            clicked = False
+            for i in range(min(adv.count(), 4)):
+                b = adv.nth(i)
+                if b.is_visible(timeout=250) and not b.is_disabled():
+                    b.click(timeout=2000)
+                    clicked = True
+                    time.sleep(0.8)
+                    break
+            if not clicked:
+                page.keyboard.press("Escape")
+                time.sleep(0.6)
+                break
+        except Exception:
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            break
+
+
+def _find_prompt_editor(page):
+    selectors = (
+        'div[role="textbox"].ProseMirror',
+        'div[role="textbox"][contenteditable="true"]',
+        '[contenteditable="true"][role="textbox"]',
+        'textarea',
+    )
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            count = loc.count()
+            # Prefer the LAST visible textbox (bottom generation bar rather than side panels)
+            for idx in range(count - 1, -1, -1):
+                cand = loc.nth(idx)
+                if cand.is_visible(timeout=300):
+                    return cand
+        except Exception:
+            continue
+    return None
+
+
+def _login_in_progress(page):
+    try:
+        url = (page.url or "").lower()
+    except Exception:
+        url = ""
+    if any(host in url for host in ("accounts.google.com", "myaccount.google.com")):
+        return True
+    text = _body_text(page)
+    has_sign_in = any(m.lower() in text.lower() for m in LOGGED_OUT_MARKERS)
+    if (has_sign_in and not _find_prompt_editor(page)
+            and not _find_visible_button(page, NEW_PROJECT_NAMES)):
+        return True
+    return False
+
+
+def _ensure_direct_generation_bar(page):
+    """Close Flow Agent side panel and toggle Agent Flow OFF for direct generation."""
+    # Close right agent side panel if open
+    try:
+        close_right = page.locator('button:has-text("right_panel_close")')
+        if close_right.count() > 0 and close_right.first.is_visible(timeout=400):
+            close_right.first.click(timeout=3000)
+            _log("closed Flow Agent side panel")
+            time.sleep(0.8)
+    except Exception:
+        pass
+
+    # Toggle Agent Flow switch OFF if currently pressed
+    try:
+        agent_btn = page.locator(
+            'button[aria-label*="Agent Flow" i], button[aria-label*="Flow Agent" i]'
+        )
+        if agent_btn.count() > 0 and agent_btn.first.is_visible(timeout=400):
+            if agent_btn.first.get_attribute("aria-pressed") == "true":
+                agent_btn.first.click(timeout=3000)
+                _log("toggled Flow Agent OFF for direct generation mode")
+                time.sleep(0.8)
+    except Exception:
+        pass
+
+
+def _enter_project_workspace(page, chat_mode, conversation_url, flow_url):
+    target_url = (conversation_url or "").strip() if chat_mode == "conversation" else ""
+    if not target_url:
+        target_url = _normalize_flow_url(flow_url)
+    try:
+        _log(f"navigating to {target_url}")
+        page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+        time.sleep(2.5)
+    except Exception as exc:
+        return f"Could not open Google Flow ({target_url}): {exc}"
+
+    deadline = time.monotonic() + 35
+    login_deadline = None
+    clicked_create_about = False
+    clicked_new_project = False
+
+    while time.monotonic() < deadline or (login_deadline and time.monotonic() < login_deadline):
+        _dismiss_popups(page)
+        url = (page.url or "").lower()
+
+        # If redirected to /about marketing page, click "Create with Google Flow"
+        if "/about" in url and not clicked_create_about:
+            create_btn = _find_visible_button(page, CREATE_ENTRY_NAMES)
+            if create_btn is not None:
+                try:
+                    _log("clicking 'Create with Google Flow' on /about page")
+                    create_btn.click(timeout=8000)
+                    clicked_create_about = True
+                    time.sleep(3.0)
+                    continue
+                except Exception as exc:
+                    _log(f"Create with Google Flow click warning: {exc}")
+
+        if _login_in_progress(page):
+            if login_deadline is None:
+                login_deadline = time.monotonic() + LOGIN_WAIT_TIMEOUT_S
+                _log("login required on Google Flow — waiting up to 300s for user sign-in")
+            time.sleep(LOGIN_POLL_INTERVAL_S)
+            continue
+
+        # If on dashboard (not yet inside /project/<id>), click "Nouveau projet" / "New project"
+        if "/project/" not in url and not clicked_new_project:
+            new_btn = _find_visible_button(page, NEW_PROJECT_NAMES)
+            if new_btn is not None:
+                try:
+                    _log("clicking New project on Google Flow dashboard")
+                    new_btn.click(timeout=8000)
+                    clicked_new_project = True
+                    time.sleep(3.0)
+                    continue
+                except Exception as exc:
+                    _log(f"New project click warning: {exc}")
+
+        if "/edit/" in url:
+            _dismiss_popups(page)
+            if (_find_prompt_editor(page)
+                    or page.locator('button[aria-label="Ajouter un extrait"], button[aria-label*="Add clip" i]').count() > 0):
+                _log(f"Flow edit timeline ready: {page.url}")
+                return None
+
+        if "/project/" in url:
+            _dismiss_popups(page)
+            _ensure_direct_generation_bar(page)
+            if _find_prompt_editor(page):
+                _log(f"Flow workspace ready: {page.url}")
+                return None
+
+        time.sleep(0.8)
+
+    if login_deadline is not None:
+        return "Timed out waiting for Google Flow login."
+    if _quota_in(_body_text(page)):
+        return None
+    _dump_state(page, "no_editor")
+    return "Google Flow prompt editor did not appear (UI may have changed or account may not have Flow access)."
+
+
+def _open_settings_popover(page):
+    triggers = (
+        'button[aria-label="Déclencheur des paramètres"]',
+        'button[aria-label*="Settings trigger" i]',
+        'button[aria-label*="paramètres" i]',
+        'button[aria-label*="Settings" i]',
+    )
+    for sel in triggers:
+        try:
+            loc = page.locator(sel)
+            # Pick the bottom-bar settings pill (y > 600)
+            for idx in range(loc.count() - 1, -1, -1):
+                cand = loc.nth(idx)
+                if not cand.is_visible(timeout=250):
+                    continue
+                box = cand.bounding_box()
+                if box and box["y"] > 600:
+                    pill_text = (cand.inner_text() or "").strip().replace("\n", " ")
+                    _log(f"opening Flow settings popover (pill={pill_text!r})")
+                    cand.click(timeout=4000)
+                    time.sleep(0.6)
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+def _configure_video_settings(page, mode, aspect_ratio, settings):
+    """Configure Video mode, Frames/Ingredients, 9:16/16:9, model, duration, and x1 count."""
+    veo_model = str((settings or {}).get("veoModel") or "").strip()
+    outputs_per_prompt = max(1, min(4, int((settings or {}).get("outputsPerPrompt") or 1)))
+    target_duration = int((settings or {}).get("durationSec") or 0)
+
+    if not _open_settings_popover(page):
+        _log("warning: could not open Flow settings popover")
+        return False
+
+    try:
+        # 1. Select Vidéo / Video radio
+        vid_radio = page.locator(
+            'button[role="radio"]:has-text("Vidéo"), button[role="radio"]:has-text("Video")'
+        ).first
+        if vid_radio.count() > 0 and vid_radio.is_visible(timeout=1500):
+            if vid_radio.get_attribute("aria-checked") != "true":
+                vid_radio.click(timeout=3000)
+                time.sleep(0.5)
+                _log("selected Flow Video radio")
+
+        # 2. Select Frames ("Images") for composed start / start+end frames,
+        #    or Ingredients ("Ingrédients") for product/subject references or text-only
+        if mode in ("frames_to_video", "start_end_frames"):
+            mode_radio = page.locator(
+                'button[role="radio"]:has-text("crop_free"), '
+                'button[role="radio"]:has-text("Frames"), '
+                'button[role="radio"]:has-text("Images")'
+            ).first
+        else:
+            mode_radio = page.locator(
+                'button[role="radio"]:has-text("chrome_extension"), '
+                'button[role="radio"]:has-text("Ingrédients"), '
+                'button[role="radio"]:has-text("Ingredients")'
+            ).first
+        if mode_radio.count() > 0 and mode_radio.is_visible(timeout=1000):
+            if mode_radio.get_attribute("aria-checked") != "true":
+                mode_radio.click(timeout=3000)
+                time.sleep(0.4)
+                _log(f"selected Flow video mode: {mode}")
+
+        # 3. Select aspect ratio (9:16 or 16:9)
+        ar_radio = page.locator(f'button[role="radio"]:has-text("{aspect_ratio}")').first
+        if ar_radio.count() > 0 and ar_radio.is_visible(timeout=1000):
+            if ar_radio.get_attribute("aria-checked") != "true":
+                ar_radio.click(timeout=3000)
+                time.sleep(0.3)
+                _log(f"selected Flow aspect ratio: {aspect_ratio}")
+
+        # 4. Select preferred video model if configured
+        if veo_model:
+            mod_btn = page.locator(
+                'button[aria-label*="modèles" i], button[aria-label*="model" i]'
+            ).first
+            if mod_btn.count() > 0 and mod_btn.is_visible(timeout=1000):
+                cur_text = (mod_btn.inner_text() or "").strip()
+                if veo_model.lower() not in cur_text.lower():
+                    mod_btn.click(timeout=3000)
+                    time.sleep(0.5)
+                    opt = page.locator(
+                        f'button[role="menuitem"]:has-text("{veo_model}")'
+                    ).first
+                    if opt.count() > 0 and opt.is_visible(timeout=1000):
+                        opt.click(timeout=3000)
+                        time.sleep(0.4)
+                        _log(f"selected Flow model: {veo_model}")
+                    else:
+                        page.keyboard.press("Escape")
+                        time.sleep(0.3)
+
+        # 5. Select clip duration if requested (Omni 1.2 Flash 3..15s slider OR Veo 3.1 - Lite 4/6/8s radios)
+        if target_duration > 0:
+            slider = page.locator('input[type="range"]').first
+            if slider.count() > 0 and slider.is_visible(timeout=600):
+                s_val = _omni_slider_value_for_duration(target_duration)
+                try:
+                    slider.fill(str(s_val))
+                    time.sleep(0.3)
+                    _log(f"configured Flow duration slider={s_val} (~{s_val + 3}s)")
+                except Exception as exc:
+                    _log(f"duration slider warning: {exc}")
+            else:
+                dur_label = _veo_lite_duration_label(target_duration)
+                dur_radio = page.locator(f'button[role="radio"]:has-text("{dur_label}")').first
+                if dur_radio.count() > 0 and dur_radio.is_visible(timeout=600):
+                    if dur_radio.get_attribute("aria-checked") != "true":
+                        dur_radio.click(timeout=3000)
+                        time.sleep(0.3)
+                        _log(f"configured Flow duration radio: {dur_label}")
+
+        # 6. Select outputs per prompt (x1 minimizes credit usage!)
+        out_radio = page.locator(
+            f'button[role="radio"]:has-text("x{outputs_per_prompt}")'
+        ).first
+        if out_radio.count() > 0 and out_radio.is_visible(timeout=1000):
+            if out_radio.get_attribute("aria-checked") != "true":
+                out_radio.click(timeout=3000)
+                time.sleep(0.3)
+                _log(f"selected Flow outputs count: x{outputs_per_prompt}")
+    finally:
+        try:
+            page.keyboard.press("Escape")
+            time.sleep(0.4)
+        except Exception:
+            pass
+    return True
+
+
+def _accept_upload_consent_if_present(page):
+    """Accept Google Flow's one-time 'Droits d'utilisation de cette image' modal."""
+    btn = _find_visible_button(page, CONSENT_ACCEPT_NAMES)
+    if btn is not None:
+        try:
+            _log(f"accepting upload rights dialog ({btn.inner_text().strip()})")
+            btn.click(timeout=4000)
+            time.sleep(1.5)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def _attach_single_image_via_picker(page, img_path, open_picker_fn):
+    """Open Flow's media picker, upload img_path, wait for upload, and click 'Ajouter au prompt'."""
+    img_name = os.path.basename(img_path)
+    if not open_picker_fn():
+        return False, "Could not open Google Flow media picker."
+
+    time.sleep(0.8)
+    upload_btn = _find_visible_button(page, UPLOAD_MEDIA_NAMES)
+    if upload_btn is None:
+        _dump_state(page, "no_upload_btn")
+        return False, "Could not find upload button inside Google Flow media picker."
+
+    try:
+        with page.expect_file_chooser(timeout=8000) as fc_info:
+            upload_btn.click(timeout=4000)
+        fc_info.value.set_files(img_path)
+    except Exception as exc:
+        _dump_state(page, "file_chooser_failed")
+        return False, f"Could not choose image file in Google Flow: {exc}"
+
+    # Wait up to 45s for consent dialog + upload completion + attachment!
+    # IMPORTANT: When the project already has earlier uploaded images in the
+    # picker, "Ajouter au prompt" may already be visible for an OLD image while
+    # our new file is still uploading! Wait until img_name itself appears in
+    # the picker and is selected before clicking "Ajouter au prompt".
+    upload_deadline = time.monotonic() + 45.0
+    selected_target_item = False
+    while time.monotonic() < upload_deadline:
+        _accept_upload_consent_if_present(page)
+
+        has_overlay = False
+        try:
+            has_overlay = page.locator('.cdk-overlay-backdrop-showing').count() > 0
+        except Exception:
+            pass
+
+        if has_overlay and not selected_target_item:
+            # Check if the preview pane already shows our exact uploaded filename
+            try:
+                preview_matches = page.evaluate(
+                    """(name) => Array.from(document.querySelectorAll('.cdk-overlay-pane img'))
+                        .some(img => (img.getAttribute('alt') || '').includes(name))""",
+                    img_name,
+                )
+                if preview_matches:
+                    selected_target_item = True
+            except Exception:
+                pass
+
+            if not selected_target_item:
+                try:
+                    row = page.locator(f'.cdk-overlay-pane :text("{img_name}")').first
+                    if row.count() > 0 and row.is_visible(timeout=300):
+                        row.click(timeout=3000)
+                        selected_target_item = True
+                        time.sleep(0.6)
+                        continue
+                except Exception:
+                    pass
+
+        # Click "Ajouter au prompt" ONLY once our target image is selected (or
+        # if upload has waited >12s and Flow renamed the asset internally).
+        if selected_target_item or (time.monotonic() > upload_deadline - 33.0 and has_overlay):
+            add_prompt_btn = _find_visible_button(page, ADD_TO_PROMPT_NAMES)
+            if add_prompt_btn is not None:
+                try:
+                    if not add_prompt_btn.is_disabled():
+                        add_prompt_btn.click(timeout=4000)
+                        _log(f"attached image to prompt via Add-to-prompt button: {img_name}")
+                        time.sleep(1.0)
+                        return True, None
+                except Exception:
+                    pass
+
+        if not has_overlay:
+            # Check if a chip/thumbnail appeared in the prompt bar
+            try:
+                has_chip = page.evaluate(
+                    """() => Array.from(document.querySelectorAll('img')).some(img => {
+                        const r = img.getBoundingClientRect();
+                        return r.width >= 20 && r.height >= 20 && r.y > 650;
+                    })"""
+                )
+                if has_chip and selected_target_item:
+                    _log(f"image auto-attached in prompt bar: {img_name}")
+                    return True, None
+            except Exception:
+                pass
+            # If upload finished on the canvas without attaching, re-open picker to select it!
+            if not PERCENT_RE.search(_body_text(page)):
+                _log(f"re-opening picker to select uploaded image: {img_name}")
+                if open_picker_fn():
+                    time.sleep(1.0)
+                    continue
+
+        time.sleep(0.8)
+
+    # Close any lingering overlay before returning error
+    try:
+        page.keyboard.press("Escape")
+    except Exception:
+        pass
+    _dump_state(page, "attach_timeout")
+    return False, f"Timed out attaching image {img_name} in Google Flow."
+
+
+def _attach_images_in_flow(page, image_paths, mode):
+    valid = [p for p in (image_paths or []) if p and os.path.isfile(p)]
+    if not valid:
+        return True, None
+
+    if mode in ("frames_to_video", "start_end_frames"):
+        def open_start_frame():
+            btn = _find_visible_button(page, START_FRAME_NAMES)
+            if btn is not None:
+                btn.click(timeout=4000)
+                return True
+            return False
+
+        ok, err = _attach_single_image_via_picker(page, valid[0], open_start_frame)
+        if not ok:
+            return False, err
+
+        if mode == "frames_to_video" and len(valid) > 1:
+            _log(
+                f"Flow Frames mode uses {os.path.basename(valid[0])} as pixel-locked Frame 0 "
+                f"(skipping {len(valid) - 1} extra reference image(s))"
+            )
+        if mode == "start_end_frames" and len(valid) >= 2:
+            def open_end_frame():
+                btn = _find_visible_button(page, END_FRAME_NAMES)
+                if btn is not None:
+                    btn.click(timeout=4000)
+                    return True
+                return False
+
+            ok, err = _attach_single_image_via_picker(page, valid[1], open_end_frame)
+            if not ok:
+                return False, err
+        return True, None
+
+    # Ingredients mode: attach each image via '+' button on the prompt bar
+    for img_path in valid:
+        def open_ingredients():
+            loc = page.locator(
+                'button[aria-label*="ingrédients" i], button[aria-label*="ingredients" i]'
+            )
+            for idx in range(loc.count() - 1, -1, -1):
+                cand = loc.nth(idx)
+                if cand.is_visible(timeout=300):
+                    cand.click(timeout=4000)
+                    return True
+            return False
+
+        ok, err = _attach_single_image_via_picker(page, img_path, open_ingredients)
+        if not ok:
+            return False, err
+    return True, None
+
+
+def _count_video_tiles(page):
+    """Count completed video cards (identified by 'play_circle' icon) on the project grid."""
+    try:
+        return int(page.evaluate(
+            """() => Array.from(document.querySelectorAll('*'))
+                .filter(el => el.childNodes.length === 1 && el.textContent.trim() === 'play_circle'
+                    && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0)
+                .length"""
+        ) or 0)
+    except Exception:
+        return 0
+
+
+def _submit_prompt_in_flow(page, prompt):
+    # Ensure no leftover modal/popover blocks the prompt bar
+    try:
+        if page.locator('.cdk-overlay-backdrop-showing').count() > 0:
+            page.keyboard.press("Escape")
+            time.sleep(0.4)
+    except Exception:
+        pass
+
+    editor = _find_prompt_editor(page)
+    if editor is None:
+        return False, "Google Flow prompt box disappeared before submission."
+
+    try:
+        editor.click(timeout=5000)
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        # insert_text handles multi-line & Unicode cleanly inside ProseMirror
+        page.keyboard.insert_text(prompt)
+    except Exception as exc:
+        return False, f"Could not fill Google Flow prompt: {exc}"
+
+    time.sleep(0.5)
+
+    submit = page.locator(
+        'button[type="submit"][aria-label*="génération" i], '
+        'button[type="submit"][aria-label*="Generate" i], '
+        'button[type="submit"]:has-text("arrow_forward"), '
+        'button[type="submit"]'
+    ).last
+    try:
+        if submit.count() > 0 and submit.is_visible(timeout=2000) and not submit.is_disabled():
+            submit.click(timeout=5000)
+            _log("submitted Flow prompt via submit button")
+            return True, None
+    except Exception as exc:
+        _log(f"submit button click warning: {exc}")
+
+    try:
+        editor.press("Enter")
+        _log("submitted Flow prompt via Enter key")
+        return True, None
+    except Exception as exc:
+        return False, f"Could not submit prompt in Google Flow: {exc}"
+
+
+def _wait_edit_view_ready(page, deadline, min_duration_sec=None):
+    """Wait inside Flow's /edit/<id> view until Download is enabled (and total
+    duration increased past min_duration_sec when extending).
+    Returns (ok, error_msg, rejected, quota_exceeded)."""
+    dl_btn = page.locator(
+        'button[aria-label*="Télécharger" i], '
+        'button[aria-label*="Download" i], '
+        'button:has-text("download")'
+    ).first
+
+    while time.monotonic() < deadline:
+        body = _body_text(page)
+        q = _quota_in(body)
+        if q:
+            _dump_state(page, "quota_detail")
+            return False, f"Google Flow quota / credits exhausted ({q}).", False, True
+        rej = _rejection_in(body)
+        if rej:
+            # Flow leaves a frozen "99 %" badge on failed cards — never let a
+            # stale percentage suppress an explicit policy refusal banner!
+            _dump_state(page, "rejected_detail")
+            return False, f"Google Flow refused the prompt ({rej}).", True, False
+
+        dur_ok = True
+        if min_duration_sec is not None:
+            cur_dur = _parse_total_duration_seconds(body)
+            dur_ok = (cur_dur is not None and cur_dur > min_duration_sec + 0.5)
+
+        try:
+            if (dur_ok and dl_btn.count() > 0
+                    and dl_btn.is_visible(timeout=500)
+                    and not dl_btn.is_disabled()):
+                return True, None, False, False
+        except Exception:
+            pass
+        time.sleep(2.0)
+
+    _dump_state(page, "download_btn_disabled")
+    return False, "Download button stayed disabled in Google Flow video view.", False, False
+
+
+def _download_from_edit_view(context, page, capture_state, output_dir):
+    """Download the currently opened /edit/<id> timeline video as 720p MP4."""
+    dl_btn = page.locator(
+        'button[aria-label*="Télécharger" i], '
+        'button[aria-label*="Download" i], '
+        'button:has-text("download")'
+    ).first
+
+    capture_state = install_video_capture(page, output_dir, _log)
+
+    try:
+        dl_btn.click(timeout=5000)
+        time.sleep(0.8)
+    except Exception as exc:
+        return None, f"Could not open Google Flow download menu: {exc}", False, False
+
+    opt = page.locator(
+        '[role="menuitem"]:has-text("720p"), '
+        'button:has-text("720p"), '
+        '[role="menuitem"]:has-text("Original"), '
+        '[role="menuitem"]:has-text("origine")'
+    ).first
+
+    if opt.count() > 0 and opt.is_visible(timeout=3000):
+        _log("clicking 720p Original size download option")
+        opt.click(timeout=5000)
+    else:
+        _log("no quality submenu found; waiting for direct blob capture")
+
+    dl_deadline = time.monotonic() + 60.0
+    while time.monotonic() < dl_deadline:
+        if capture_state.get("video") and os.path.isfile(capture_state["video"]):
+            return capture_state["video"], None, False, False
+        if capture_state.get("error"):
+            return None, capture_state["error"], False, False
+        time.sleep(0.4)
+
+    try:
+        srcs = page.evaluate(
+            """() => Array.from(document.querySelectorAll('video'))
+                .map(v => v.currentSrc || v.src || '').filter(Boolean)"""
+        ) or []
+        for src in srcs:
+            if capture_state.get("video") and os.path.isfile(capture_state["video"]):
+                return capture_state["video"], None, False, False
+            if src.startswith(("http://", "https://")):
+                resp = context.request.get(src, timeout=60000)
+                if resp.ok and _is_valid_video_bytes(resp.body()):
+                    if capture_state.get("video") and os.path.isfile(capture_state["video"]):
+                        return capture_state["video"], None, False, False
+                    target = os.path.abspath(os.path.join(output_dir, "generated_video.mp4"))
+                    with open(target, "wb") as handle:
+                        handle.write(resp.body())
+                    _log(f"fallback HTTP fetch saved Flow video -> {target}")
+                    return target, None, False, False
+    except Exception as exc:
+        _log(f"fallback video src fetch failed: {exc}")
+
+    _dump_state(page, "download_timeout")
+    return None, "Timed out waiting for Google Flow video download.", False, False
+
+
+def _extend_in_edit_view(page, prompt, image_paths, duration_sec, deadline):
+    """Inside Flow's /edit/<id> timeline view, click '+' -> 'Prolonger' (Extend),
+    optionally configure extension duration & attach new ingredient image(s),
+    submit the prompt, and wait for the extended timeline to finish rendering."""
+    prior_dur = _parse_total_duration_seconds(_body_text(page))
+    _log(f"starting Flow Prolonger extension (prior_dur={prior_dur}, ext_dur={duration_sec}, images={len(image_paths or [])})")
+
+    # 1. Click '+' ('Ajouter un extrait' / 'Add clip') at end of timeline
+    add_clip_btn = page.locator(
+        'button[aria-label="Ajouter un extrait"], '
+        'button[aria-label*="Add clip" i], '
+        'button[aria-label*="Extend" i]'
+    ).first
+    if add_clip_btn.count() == 0 or not add_clip_btn.is_visible(timeout=5000):
+        _dump_state(page, "no_extend_trigger")
+        return False, "Could not find timeline Extend ('+') button in Google Flow.", False, False
+    try:
+        add_clip_btn.click(timeout=5000)
+        time.sleep(0.8)
+    except Exception as exc:
+        return False, f"Could not click timeline '+' button: {exc}", False, False
+
+    # 2. Click 'Prolonger' / 'Extend' menuitem inside the open menu (NOT any
+    #    background 'Prolonger de nouveau' button behind the overlay backdrop!)
+    ext_item = page.locator(
+        '[role="menuitem"]:has-text("Prolonger"), [role="menuitem"]:has-text("Extend")'
+    ).first
+    if ext_item.count() == 0 or not ext_item.is_visible(timeout=3000):
+        _dump_state(page, "no_prolonger_item")
+        return False, "Could not find 'Prolonger' / 'Extend' menu option in Google Flow.", False, False
+    try:
+        ext_item.click(timeout=5000)
+        time.sleep(1.0)
+    except Exception as exc:
+        return False, f"Could not enter Flow Prolonger mode: {exc}", False, False
+
+    # 3. Optional extension duration adjustment via settings pill (e.g. '4 s')
+    if duration_sec and duration_sec > 0:
+        cur_pill_sec = None
+        try:
+            pill_loc = page.locator('button[aria-label="Déclencheur des paramètres"], button[aria-label*="Settings" i]').last
+            m_sec = re.search(r"(\d+)\s*s\b", pill_loc.inner_text() or "")
+            if m_sec:
+                cur_pill_sec = int(m_sec.group(1))
+        except Exception:
+            pass
+        if _open_settings_popover(page):
+            try:
+                slider = page.locator('input[type="range"]').first
+                if slider.count() > 0 and slider.is_visible(timeout=600):
+                    s_min = int(slider.get_attribute("min") or 0)
+                    s_max = int(slider.get_attribute("max") or 12)
+                    cur_s_val = int(slider.input_value() or 0)
+                    offset = (cur_pill_sec - cur_s_val) if cur_pill_sec is not None else 0
+                    s_val = max(s_min, min(s_max, int(duration_sec) - offset))
+                    slider.fill(str(s_val))
+                    time.sleep(0.3)
+                    _log(f"configured extension duration slider={s_val} (target={duration_sec}s, offset={offset})")
+                else:
+                    dur_label = _veo_lite_duration_label(duration_sec)
+                    dur_radio = page.locator(f'button[role="radio"]:has-text("{dur_label}")').first
+                    if dur_radio.count() > 0 and dur_radio.is_visible(timeout=600):
+                        dur_radio.click(timeout=3000)
+                        time.sleep(0.3)
+            except Exception as exc:
+                _log(f"extension duration setting warning: {exc}")
+            finally:
+                try:
+                    page.keyboard.press("Escape")
+                    time.sleep(0.3)
+                except Exception:
+                    pass
+
+    # 4. Optional new ingredient image(s) for this timed segment
+    valid_imgs = [p for p in (image_paths or []) if p and os.path.isfile(p)]
+    if valid_imgs:
+        ok, attach_err = _attach_images_in_flow(page, valid_imgs, "ingredients_to_video")
+        if not ok:
+            return False, attach_err, False, False
+
+    # 5. Fill extension prompt and submit
+    clean = _clean_prompt_for_flow(prompt)
+    ok, sub_err = _submit_prompt_in_flow(page, clean)
+    if not ok:
+        return False, sub_err, False, False
+
+    time.sleep(5.0)
+    return _wait_edit_view_ready(page, deadline, min_duration_sec=prior_dur)
+
+
+def _open_newest_video_and_download(context, page, capture_state, output_dir, deadline,
+                                    timeline_segments=None, default_ext_dur=6):
+    """Click the newest play_circle card on the grid, wait until ready, apply any
+    extra timed Prolonger segments, and download the final combined 720p MP4."""
+    try:
+        play_icon = page.locator(':text-is("play_circle")').first
+        box = play_icon.bounding_box()
+        if not box:
+            return None, "Could not locate the generated video card.", False, False
+        _log(f"opening generated video card at ({int(box['x'])}, {int(box['y'])})")
+        page.mouse.click(box["x"] + 30, box["y"] + 40)
+        time.sleep(2.5)
+    except Exception as exc:
+        return None, f"Could not open generated video card: {exc}", False, False
+
+    ok, err, rejected, quota = _wait_edit_view_ready(page, deadline)
+    if not ok:
+        return None, err, rejected, quota
+
+    # Apply any chained timeline extension segments (with optional new images per segment)
+    for idx, seg in enumerate(timeline_segments or []):
+        seg_prompt = str(seg.get("prompt") or "").strip()
+        seg_images = [str(p) for p in (seg.get("images") or []) if p]
+        seg_dur = int(seg.get("durationSec") or default_ext_dur or 6)
+        if not seg_prompt:
+            continue
+        _log(f"applying timed segment {idx + 1}/{len(timeline_segments)} (dur={seg_dur}s, images={len(seg_images)})")
+        ext_ok, ext_err, ext_rej, ext_quota = _extend_in_edit_view(
+            page, seg_prompt, seg_images, seg_dur, deadline
+        )
+        if not ext_ok:
+            return None, ext_err, ext_rej, ext_quota
+
+    return _download_from_edit_view(context, page, capture_state, output_dir)
+
+
+def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
+                 deadline, stall_timeout_s):
+    capture_state = install_video_capture(page, output_dir, _log)
+
+    pre_text = _body_text(page)
+    pre_quota = _quota_in(pre_text)
+    if pre_quota:
+        _dump_state(page, "quota_pre")
+        return {
+            "video": None,
+            "error": f"Google Flow quota / credits exhausted ({pre_quota}).",
+            "rejected": False,
+            "retryable": False,
+            "quotaExceeded": True,
+            "conversationUrl": page.url,
+            "promptSubmitted": False,
+        }
+
+    _ensure_direct_generation_bar(page)
+    mode = _desired_generation_mode(image_paths, settings)
+    aspect_ratio = _detect_aspect_ratio(prompt, settings)
+    _log(f"Flow generation plan: mode={mode}, aspect={aspect_ratio}, duration={settings.get('durationSec', 8)}s")
+    _configure_video_settings(page, mode, aspect_ratio, settings)
+
+    if image_paths:
+        ok, attach_err = _attach_images_in_flow(page, image_paths, mode)
+        if not ok:
+            return {
+                "video": None,
+                "error": attach_err,
+                "rejected": False,
+                "retryable": True,
+                "quotaExceeded": False,
+                "conversationUrl": page.url,
+                "promptSubmitted": False,
+            }
+
+    prior_tile_count = _count_video_tiles(page)
+    _log(f"video tiles before submit: {prior_tile_count}")
+
+    ok, submit_err = _submit_prompt_in_flow(page, prompt)
+    if not ok:
+        return {
+            "video": None,
+            "error": submit_err,
+            "rejected": False,
+            "retryable": True,
+            "quotaExceeded": False,
+            "conversationUrl": page.url,
+            "promptSubmitted": False,
+        }
+
+    # Poll for a new generated video tile ("play_circle") on the grid that is done rendering.
+    # Brief settle wait lets Flow paint the initial "%"-progress badge on the newly queued tile.
+    time.sleep(5.0)
+    last_activity = time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(2.5)
+
+        body = _body_text(page)
+        rej = _rejection_in(body)
+        if rej:
+            _dump_state(page, "rejected")
+            return {
+                "video": None,
+                "error": f"Google Flow refused the prompt ({rej}).",
+                "rejected": True,
+                "retryable": True,
+                "quotaExceeded": False,
+                "conversationUrl": page.url,
+                "promptSubmitted": True,
+            }
+
+        in_progress = _has_progress_indicator(body)
+        cur_tile_count = _count_video_tiles(page)
+        if cur_tile_count > prior_tile_count and not in_progress:
+            _log(f"new video tile ready ({prior_tile_count} -> {cur_tile_count})")
+            time.sleep(1.5)
+            video_path, dl_err, dl_rejected, dl_quota = _open_newest_video_and_download(
+                context, page, capture_state, output_dir, deadline,
+                timeline_segments=settings.get("timelineSegments"),
+                default_ext_dur=int(settings.get("extensionDurationSec", 6)),
+            )
+            if video_path:
+                return {
+                    "video": video_path,
+                    "error": None,
+                    "rejected": False,
+                    "retryable": True,
+                    "quotaExceeded": False,
+                    "conversationUrl": page.url,
+                    "promptSubmitted": True,
+                }
+            return {
+                "video": None,
+                "error": dl_err or "Could not download the generated Google Flow video.",
+                "rejected": dl_rejected,
+                "retryable": not dl_quota,
+                "quotaExceeded": dl_quota,
+                "conversationUrl": page.url,
+                "promptSubmitted": True,
+            }
+
+        q = _quota_in(body)
+        if q:
+            _dump_state(page, "quota_post")
+            return {
+                "video": None,
+                "error": f"Google Flow quota / credits exhausted ({q}).",
+                "rejected": False,
+                "retryable": False,
+                "quotaExceeded": True,
+                "conversationUrl": page.url,
+                "promptSubmitted": True,
+            }
+
+        cap = _capacity_in(body)
+        if cap:
+            return {
+                "video": None,
+                "error": f"Google Flow high traffic / capacity notice ({cap}).",
+                "rejected": False,
+                "retryable": True,
+                "capacity": True,
+                "quotaExceeded": False,
+                "conversationUrl": page.url,
+                "promptSubmitted": True,
+            }
+
+        if in_progress:
+            last_activity = time.monotonic()
+        elif time.monotonic() - last_activity > stall_timeout_s:
+            _dump_state(page, "stalled")
+            return {
+                "video": None,
+                "error": f"Google Flow stalled with no progress for {int(stall_timeout_s)}s.",
+                "rejected": False,
+                "retryable": True,
+                "quotaExceeded": False,
+                "conversationUrl": page.url,
+                "promptSubmitted": True,
+            }
+
+    _dump_state(page, "timeout")
+    return {
+        "video": None,
+        "error": "Timed out waiting for Google Flow video generation.",
+        "rejected": False,
+        "retryable": True,
+        "quotaExceeded": False,
+        "conversationUrl": page.url,
+        "promptSubmitted": True,
+    }
+
+
+def _generate_once(context, page, prompt, image_paths, output_dir, settings,
+                   chat_mode="fresh", conversation_url=None):
+    timeout_s = max(60, int(settings.get("generationTimeoutSec", 900)))
+    stall_timeout_s = max(60, int(settings.get("attemptStallTimeoutSec", 300)))
+    in_page_retries = max(0, int(settings.get("inPageRejectionRetries", 3)))
+    capacity_cooldown = max(5, int(settings.get("capacityCooldownSec", 30)))
+    flow_url = _normalize_flow_url(settings.get("flowUrl"))
+
+    clean_prompt = _clean_prompt_for_flow(prompt)
+    deadline = time.monotonic() + timeout_s
+
+    os.makedirs(output_dir, exist_ok=True)
+    enter_err = _enter_project_workspace(page, chat_mode, conversation_url, flow_url)
+    if enter_err:
+        return {
+            "video": None,
+            "error": enter_err,
+            "rejected": False,
+            "retryable": True,
+            "quotaExceeded": False,
+            "conversationUrl": page.url if page else "",
+            "promptSubmitted": False,
+        }, page
+
+    # Native Flow continuation: if continuing an existing /edit/<id> timeline,
+    # extend it directly with Prolonger (supporting optional new ingredient images!)
+    if (chat_mode == "conversation" and conversation_url
+            and "/edit/" in (page.url or "")):
+        ext_dur = int(settings.get("extensionDurationSec") or settings.get("durationSec") or 6)
+        capture_state = install_video_capture(page, output_dir, _log)
+        ext_ok, ext_err, ext_rej, ext_quota = _extend_in_edit_view(
+            page, clean_prompt, image_paths, ext_dur, deadline
+        )
+        if not ext_ok:
+            return {
+                "video": None,
+                "error": ext_err,
+                "rejected": ext_rej,
+                "retryable": not ext_quota,
+                "quotaExceeded": ext_quota,
+                "conversationUrl": page.url,
+                "promptSubmitted": True,
+            }, page
+        video_path, dl_err, dl_rej, dl_quota = _download_from_edit_view(
+            context, page, capture_state, output_dir
+        )
+        return {
+            "video": video_path,
+            "error": dl_err,
+            "rejected": dl_rej,
+            "retryable": not dl_quota,
+            "quotaExceeded": dl_quota,
+            "conversationUrl": page.url,
+            "promptSubmitted": True,
+        }, page
+
+    project_url = page.url if page else ""
+    capacity_hits = 0
+    for attempt in range(in_page_retries + 1):
+        if time.monotonic() >= deadline:
+            break
+        # If a previous attempt navigated into /edit/<id>, return to the project workspace first
+        if attempt > 0 and page is not None and "/edit/" in (page.url or ""):
+            try:
+                back_btn = page.locator('button:has-text("arrow_back")').first
+                if back_btn.count() > 0 and back_btn.is_visible(timeout=2000):
+                    back_btn.click(timeout=4000)
+                    time.sleep(2.0)
+                elif project_url:
+                    page.goto(project_url, wait_until="domcontentloaded", timeout=30000)
+                    time.sleep(2.0)
+            except Exception as exc:
+                _log(f"return to project workspace warning: {exc}")
+        variant = _prompt_variant(clean_prompt, attempt)
+        res = _run_attempt(
+            context, page, variant, image_paths, output_dir, settings,
+            deadline, stall_timeout_s,
+        )
+        if res.get("video") or res.get("quotaExceeded") or not res.get("retryable", True):
+            return res, page
+        if res.pop("capacity", False):
+            capacity_hits += 1
+            if capacity_hits >= 3:
+                res["quotaExceeded"] = True
+                res["retryable"] = False
+                return res, page
+            wait_s = min(capacity_cooldown * capacity_hits, max(1, int(deadline - time.monotonic())))
+            _log(f"Flow capacity notice (#{capacity_hits}), sleeping {wait_s}s before retry")
+            time.sleep(wait_s)
+            continue
+        if res.get("rejected") and attempt < in_page_retries:
+            _log(f"Flow rejected prompt (in-page retry {attempt + 1}/{in_page_retries})")
+            time.sleep(1.5)
+            continue
+        return res, page
+
+    return {
+        "video": None,
+        "error": "Google Flow did not produce a video within the timeout.",
+        "rejected": False,
+        "retryable": True,
+        "quotaExceeded": False,
+        "conversationUrl": page.url if page else "",
+        "promptSubmitted": True,
+    }, page
+
+
+def _read_request(request):
+    prompt_file = request.get("promptFile")
+    output_dir = request.get("outputDir")
+    if not prompt_file or not os.path.isfile(prompt_file):
+        raise ValueError(f"Prompt file missing: {prompt_file}")
+    if not output_dir:
+        raise ValueError("outputDir missing")
+    with open(prompt_file, encoding="utf-8") as handle:
+        prompt = handle.read()
+    images = [str(p) for p in (request.get("images") or []) if p]
+    settings = dict(request.get("settings") or {})
+    for key in ("imageInputMode", "durationSec", "timelineSegments"):
+        if key in request and request.get(key) is not None:
+            settings[key] = request[key]
+    return prompt, output_dir, images, settings
+
+
+def _worker_main():
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        _respond({
+            "video": None,
+            "rejected": False,
+            "retryable": False,
+            "error": "Playwright is not installed (pip install playwright && playwright install chromium)",
+        })
+        return 1
+
+    _log("flow worker: started, waiting for requests on stdin")
+    context = None
+    page = None
+    try:
+        playwright = sync_playwright().start()
+    except Exception as exc:  # noqa: BLE001
+        _respond({"video": None, "rejected": False, "error": f"Could not start Playwright: {exc}"})
+        return 1
+
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                request = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _respond({"video": None, "rejected": False, "error": f"malformed request: {exc}"})
+                continue
+
+            if request.get("deleteConversation") or request.get("deleteConversations"):
+                _respond({"video": None, "error": None, "rejected": False, "deleted": [], "failed": []})
+                continue
+
+            try:
+                prompt, output_dir, images, settings = _read_request(request)
+            except ValueError as exc:
+                _respond({"video": None, "rejected": False, "error": str(exc)})
+                continue
+
+            chat_mode = request.get("chatMode") or settings.get("chatMode", "fresh")
+            conversation_url = request.get("conversationUrl") or settings.get("conversationUrl")
+
+            try:
+                if context is None:
+                    context, launch_note, launch_error = _launch_context(
+                        playwright, bool(settings.get("useSystemChromeProfile", True))
+                    )
+                    if context is None:
+                        _respond({
+                            "video": None,
+                            "rejected": False,
+                            "error": "Could not launch a browser for Google Flow. If Chrome "
+                                     "is currently open with your default profile, close it first. "
+                                     f"Details: {launch_error}",
+                        })
+                        continue
+                    _log(f"flow worker: browser ready ({launch_note})")
+
+                if page is None or page.is_closed():
+                    page = _recover_page(context)
+                if page is None:
+                    raise RuntimeError("browser context has no openable page")
+
+                result, page = _generate_once(
+                    context, page, prompt, images, output_dir, settings,
+                    chat_mode=chat_mode, conversation_url=conversation_url,
+                )
+                if result.get("browserLost"):
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                    context = None
+                    page = None
+                _respond(result)
+            except Exception as exc:  # noqa: BLE001
+                _log(f"flow worker exception: {exc}")
+                browser_lost = _is_target_closed_error(exc)
+                if browser_lost:
+                    try:
+                        if context is not None:
+                            context.close()
+                    except Exception:
+                        pass
+                    context = None
+                    page = None
+                _respond({
+                    "video": None,
+                    "rejected": False,
+                    "retryable": True,
+                    "browserLost": browser_lost,
+                    "error": f"Google Flow worker error: {exc}",
+                })
+    finally:
+        try:
+            if context is not None:
+                context.close()
+        except Exception:
+            pass
+        try:
+            playwright.stop()
+        except Exception:
+            pass
+    return 0
+
+
+def main():
+    if "--worker" in sys.argv[1:]:
+        return _worker_main()
+    if len(sys.argv) < 4:
+        sys.stderr.write(
+            "Usage: generate_video_flow.py --worker\n"
+            "   or: generate_video_flow.py <prompt-file> <output-dir> <settings-json> [image...]\n"
+        )
+        return 2
+    prompt_file, output_dir, settings_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+    images = sys.argv[4:]
+    settings = json.loads(settings_raw) if settings_raw else {}
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        _respond({"video": None, "rejected": False, "retryable": False,
+                  "error": "Playwright is not installed."})
+        return 1
+    with open(prompt_file, encoding="utf-8") as handle:
+        prompt = handle.read()
+    with sync_playwright() as playwright:
+        context, _, launch_err = _launch_context(
+            playwright, bool(settings.get("useSystemChromeProfile", True))
+        )
+        if context is None:
+            _respond({"video": None, "rejected": False, "error": launch_err})
+            return 1
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            result, _ = _generate_once(context, page, prompt, images, output_dir, settings)
+            _respond(result)
+            return 0 if result.get("video") else 1
+        finally:
+            context.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

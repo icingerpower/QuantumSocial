@@ -254,6 +254,33 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
         }
         QVariantMap settings = request.settings;
         settings.insert(QStringLiteral("preservePrompt"), true);
+        if (!request.videoFormatLabel.isEmpty())
+        {
+            settings.insert(QStringLiteral("videoFormatLabel"), request.videoFormatLabel);
+        }
+        if (request.imageInputMode != AbstractVideoGenerator::ImageInputMode::Auto
+            && settings.value(QStringLiteral("imageInputMode"), QStringLiteral("auto")).toString().trimmed().toLower() == QLatin1String("auto"))
+        {
+            settings.insert(QStringLiteral("imageInputMode"),
+                            AbstractVideoGenerator::imageInputModeToString(request.imageInputMode));
+        }
+        if (request.durationSec > 0)
+        {
+            settings.insert(QStringLiteral("durationSec"), request.durationSec);
+        }
+        if (!request.timelineSegments.isEmpty())
+        {
+            QVariantList segList;
+            for (const auto &seg : request.timelineSegments)
+            {
+                QVariantMap m;
+                m.insert(QStringLiteral("prompt"), seg.prompt);
+                m.insert(QStringLiteral("images"), seg.imagePaths);
+                m.insert(QStringLiteral("durationSec"), seg.durationSec);
+                segList << m;
+            }
+            settings.insert(QStringLiteral("timelineSegments"), segList);
+        }
         if (!request.chatMode.isEmpty())
         {
             settings.insert(QStringLiteral("chatMode"), request.chatMode);
@@ -378,6 +405,33 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
             images << request.extraImagePaths;
             const QString outputDirLocal = request.outputDir;
             QVariantMap settingsLocal = request.settings;
+            if (!request.videoFormatLabel.isEmpty())
+            {
+                settingsLocal.insert(QStringLiteral("videoFormatLabel"), request.videoFormatLabel);
+            }
+            if (request.imageInputMode != AbstractVideoGenerator::ImageInputMode::Auto
+                && settingsLocal.value(QStringLiteral("imageInputMode"), QStringLiteral("auto")).toString().trimmed().toLower() == QLatin1String("auto"))
+            {
+                settingsLocal.insert(QStringLiteral("imageInputMode"),
+                                     AbstractVideoGenerator::imageInputModeToString(request.imageInputMode));
+            }
+            if (request.durationSec > 0)
+            {
+                settingsLocal.insert(QStringLiteral("durationSec"), request.durationSec);
+            }
+            if (!request.timelineSegments.isEmpty())
+            {
+                QVariantList segList;
+                for (const auto &seg : request.timelineSegments)
+                {
+                    QVariantMap m;
+                    m.insert(QStringLiteral("prompt"), seg.prompt);
+                    m.insert(QStringLiteral("images"), seg.imagePaths);
+                    m.insert(QStringLiteral("durationSec"), seg.durationSec);
+                    segList << m;
+                }
+                settingsLocal.insert(QStringLiteral("timelineSegments"), segList);
+            }
             if (!request.chatMode.isEmpty())
             {
                 settingsLocal.insert(QStringLiteral("chatMode"), request.chatMode);
@@ -659,9 +713,52 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
                     .arg(QString::number(motionGrade.openingFreezeSec, 'f', 1));
             }
         }
+        // Inform the Vision QA critic whether the video backend received a pixel-locked
+        // Frame 0 (Google Flow Frames/Début) vs a raw product ingredient (Ingredients),
+        // so opening freezes, jump-cuts, and imageFix decisions are diagnosed accurately.
+        QString effectiveInputMode = request.settings.value(
+            QStringLiteral("imageInputMode"), QStringLiteral("auto")).toString().trimmed().toLower();
+        if (effectiveInputMode.isEmpty() || effectiveInputMode == QLatin1String("auto"))
+        {
+            if (request.imageInputMode != AbstractVideoGenerator::ImageInputMode::Auto)
+            {
+                effectiveInputMode = AbstractVideoGenerator::imageInputModeToString(request.imageInputMode);
+            }
+            else if (!currentImage.isEmpty())
+            {
+                const QString baseLower = QFileInfo{currentImage}.fileName().toLower();
+                effectiveInputMode = (baseLower.contains(QLatin1String("generation_source"))
+                                      || baseLower.contains(QLatin1String("start_frame"))
+                                      || baseLower.contains(QLatin1String("last_frame")))
+                    ? QStringLiteral("frames")
+                    : QStringLiteral("ingredients");
+            }
+        }
+        QString inputModeGuidance;
+        if (effectiveInputMode == QLatin1String("frames")
+            || effectiveInputMode == QLatin1String("start_end_frames")
+            || effectiveInputMode == QLatin1String("composed_start_frame"))
+        {
+            inputModeGuidance = tr(
+                "\nVideo backend input mode: PIXEL-LOCKED FIRST FRAME (Frames/Début — e.g. Google Flow). "
+                "The input image IS literally Frame 0 of the video, NOT loose inspiration. "
+                "If the clip starts frozen (openingFreeze >= 1.2s) or abruptly jump-cuts/morphs away from Frame 0, "
+                "set cause=\"prompt\" and rewrite \"improvedPrompt\" to begin immediate physical motion on frame 1 "
+                "from the exact pose and framing already shown in Frame 0 (remove any opening-cut or scene-setup phrasing). "
+                "Only set cause=\"image\" if the defect is visibly baked into Frame 0 itself.");
+        }
+        else if (effectiveInputMode == QLatin1String("ingredients")
+                 || effectiveInputMode == QLatin1String("subject_reference"))
+        {
+            inputModeGuidance = tr(
+                "\nVideo backend input mode: SUBJECT INGREDIENT (product reference, NOT Frame 0). "
+                "Do NOT set cause=\"image\" just because the source product photo has a plain/studio backdrop — "
+                "use cause=\"prompt\" to refine the generated scene, model, outfit, lighting, or motion.");
+        }
+
         QString checkPrompt = tr(
             "The files %1 in the current working directory are key frames "
-            "extracted from a generated video.%4\n"
+            "extracted from a generated video.%4%5\n"
             "Video brief: %2\n"
             "Prompt used:\n%3\n\n"
             "Look at the frames and judge: is the clip on topic for the brief, "
@@ -698,7 +795,7 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
             "Omit both \"imageFix\" and \"improvedPrompt\" when cause is "
             "\"randomness\".")
             .arg(frameRefs.join(QStringLiteral(", ")),
-                 request.contextSummary, currentPrompt, motionTelemetryNote);
+                 request.contextSummary, currentPrompt, motionTelemetryNote, inputModeGuidance);
         if (!imageFixPossible)
         {
             checkPrompt += tr("\nNo image regeneration is available this run — "

@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
 #include <QTextStream>
 
 SavedPrompts::SavedPrompts(const QString &workingDirectory)
@@ -76,8 +77,8 @@ void SavedPrompts::_loadFromFile()
 
 void SavedPrompts::_saveInFile() const
 {
-    QFile file{m_filePath};
-    if (!file.open(QFile::WriteOnly))
+    QSaveFile file{m_filePath};
+    if (!file.open(QIODevice::WriteOnly))
     {
         return;
     }
@@ -93,4 +94,11 @@ void SavedPrompts::_saveInFile() const
     {
         stream << "## " << entry.name << "\n" << entry.prompt << "\n\n";
     }
+    stream.flush();
+    if (stream.status() != QTextStream::Ok)
+    {
+        file.cancelWriting();
+        return;
+    }
+    file.commit();
 }

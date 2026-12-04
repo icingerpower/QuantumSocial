@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFile>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
 #include <QTextStream>
 
@@ -156,8 +157,8 @@ void PromptLessons::_loadFromFile()
 
 void PromptLessons::_saveInFile() const
 {
-    QFile file{m_filePath};
-    if (!file.open(QFile::WriteOnly))
+    QSaveFile file{m_filePath};
+    if (!file.open(QIODevice::WriteOnly))
     {
         return;
     }
@@ -171,4 +172,11 @@ void PromptLessons::_saveInFile() const
     {
         stream << "- " << lesson << "\n";
     }
+    stream.flush();
+    if (stream.status() != QTextStream::Ok)
+    {
+        file.cancelWriting();
+        return;
+    }
+    file.commit();
 }

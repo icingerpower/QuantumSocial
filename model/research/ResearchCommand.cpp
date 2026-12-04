@@ -1,6 +1,7 @@
 #include "ResearchCommand.h"
 #include "ResearchStore.h"
 #include "ProductSource.h"
+#include "ProductVideoIndex.h"
 #include "ResearchProject.h"
 #include "model/TableAccounts.h"
 #include "model/TableProjects.h"
@@ -18,7 +19,7 @@ int ResearchCommand::run(const QStringList &arguments)
     parser.setApplicationDescription("QuantumSocial research commands (no GUI or browser required).");
     parser.addHelpOption();
     parser.addPositionalArgument("research", "Research command group.");
-    parser.addPositionalArgument("action", "accounts, products, references, influencers, add-influencer, remove-influencer, import-products, add-reference, scroll-and-save, delete-references, link-product, review, or create-project");
+    parser.addPositionalArgument("action", "accounts, products, references, influencers, add-influencer, remove-influencer, import-products, add-reference, scroll-and-save, delete-references, link-product, review, create-project, or sync-product-videos");
     parser.addOption({"workspace", "Existing QuantumSocial working directory.", "directory"});
     parser.addOption({"source", "AmazonTemplate3 directory to import.", "directory"});
     parser.addOption({"account", "Stable account ID (see accounts).", "id"});
@@ -49,10 +50,25 @@ int ResearchCommand::run(const QStringList &arguments)
     const auto positional = parser.positionalArguments();
     if (positional.size() != 2 || positional[0] != "research") return error("Usage: QuantumSocial research <action> --workspace <directory>. See research --help.");
     const QString action = positional[1];
-    if (!QStringList{"accounts", "products", "references", "influencers", "add-influencer", "remove-influencer", "import-products", "add-reference", "scroll-and-save", "delete-references", " link-product", "link-product", "review", "create-project"}.contains(action))
+    if (!QStringList{"accounts", "products", "references", "influencers", "add-influencer", "remove-influencer", "import-products", "add-reference", "scroll-and-save", "delete-references", " link-product", "link-product", "review", "create-project", "sync-product-videos"}.contains(action))
         return error("Unknown research action.");
     const QString workspace = QFileInfo(parser.value("workspace")).canonicalFilePath();
     if (!parser.isSet("workspace") || workspace.isEmpty() || !QFileInfo(workspace).isDir()) return error("--workspace must name an existing directory.");
+    if (action == "sync-product-videos")
+    {
+        const auto res = ProductVideoIndex::syncWorkingDirectory(workspace);
+        if (!res.error.isEmpty()) return error(res.error);
+        return output({
+            {"ok", true},
+            {"generationsScanned", res.generationsScanned},
+            {"productMetadataWritten", res.productMetadataWritten},
+            {"creativeDnaUpdated", res.creativeDnaUpdated},
+            {"indexedVideos", res.indexedVideos},
+            {"indexedSkus", res.indexedSkus},
+            {"indexedAsins", res.indexedAsins},
+            {"indexWritten", res.indexWritten}
+        });
+    }
     TableAccounts accounts(workspace);
     if (!accounts.lastError().isEmpty()) return error(accounts.lastError());
     if (action == "accounts")

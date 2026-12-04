@@ -1,17 +1,25 @@
 #include "model/TableAccounts.h"
 #include "model/TableProjects.h"
+#include "model/research/AiInspirationScout.h"
+#include "model/research/AutopilotCommand.h"
 #include "model/research/InspirationAdaptationMethod.h"
 #include "model/research/ProductSource.h"
+#include "model/research/ProductVideoIndex.h"
+#include "model/research/ResearchCommand.h"
 #include "model/research/ResearchStore.h"
 #include "model/research/ResearchProject.h"
 #include "model/research/ReferenceAssessor.h"
+#include "model/research/StrategyEvolution.h"
 #include "gui/DialogGenerationOptions.h"
 #include "gui/DialogGenerationPlan.h"
 #include "gui/GenerationPlanSection.h"
 #include "gui/panes/PaneGeneration.h"
+#include "gui/panes/PaneInspiration.h"
 #include "gui/panes/PanePublishing.h"
 #include "gui/panes/PaneResearch.h"
+#include "gui/panes/PaneStatistics.h"
 #include "gui/panes/PaneWorkflow.h"
+#include "model/CreatorSearchKeywords.h"
 #include "model/FavoriteHooks.h"
 #include "model/FavoriteVideoPrompts.h"
 #include "model/PreferredHashtags.h"
@@ -20,7 +28,10 @@
 #include "model/properties/TreeProperties.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
+#include "model/videogen/VideoClipProcessing.h"
 #include "model/videos/SocialStatistics.h"
+#include "model/videos/StatisticsScheduler.h"
+#include "model/videos/TableVideoStatistics.h"
 #include "model/videos/TableVideos.h"
 #include "../common/workingdirectory/WorkingDirectoryManager.h"
 #include "AbstractCli.h"
@@ -28,6 +39,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDate>
+#include <QSlider>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QGroupBox>
@@ -1729,6 +1741,22 @@ void checkResearch(const QDir &callerWorkingDir)
             "    print(json.dumps({'plan': plan}))\n"
             "elif 'Write ONE high-converting TikTok post hook and SEO description' in prompt:\n"
             "    print(json.dumps({'hook': 'How do you rate these black heels?', 'description': 'Classic Studio black shoes styled for evening elegance #highheels #shoes #ootdfashion #elegance'}))\n"
+            "elif 'elite luxury women\\'s fashion creative director and conversion analyst' in prompt:\n"
+            "    cand_files = sorted([f for f in os.listdir('.') if f.startswith('candidate_')])\n"
+            "    prod_files = sorted([f for f in os.listdir('.') if f.startswith('our_product_')])\n"
+            "    assert len(cand_files) >= 1 and len(prod_files) >= 1, 'AI Jury must receive staged candidate + product images'\n"
+            "    evals = []\n"
+            "    for idx, cf in enumerate(cand_files, start=1):\n"
+            "        if idx == 1:\n"
+            "            evals.append({'index': 1, 'verdict': 'pick', 'productMatch': 9.0, 'femaleAppeal': 8.8, 'productSpotlight': 9.0, 'seasonalClash': False, 'overallScore': 8.9, 'reason': 'Clear ankle-to-toe framing and aspirational Parisian silhouette', 'adaptationNotes': 'Keep low camera angle and spotlight glossy heel', 'needsPostProcess': True, 'postProcessActions': ['remove_text', 'change_face'], 'postProcessInstruction': 'Keep exact leg pose and camera angle; remove overlaid caption text and unify model face'})\n"
+            "        else:\n"
+            "            evals.append({'index': idx, 'verdict': 'skip', 'productMatch': 4.0, 'femaleAppeal': 5.0, 'productSpotlight': 3.5, 'seasonalClash': False, 'overallScore': 4.2, 'reason': 'Shoes partially occluded'})\n"
+            "    print(json.dumps({'evaluations': evals}))\n"
+            "elif 'post_processed_reference.png' in prompt:\n"
+            "    srcs = [f for f in os.listdir('.') if f.startswith('source_reference.')]\n"
+            "    assert len(srcs) == 1, 'missing source_reference input for AI post-processing'\n"
+            "    shutil.copyfile(srcs[0], 'post_processed_reference.png')\n"
+            "    print('post_processed_reference.png')\n"
             "else:\n"
             "    print('{\"ok\": true, \"reason\": \"Matches brief\"}')\n"
         ));
@@ -4322,6 +4350,667 @@ void checkResearch(const QDir &callerWorkingDir)
                             wcWf4.close();
                         }
                     }
+
+                    // Autonomous AI Inspiration Scout + Registered Accounts + Vision Jury + Source Post-Processing
+                    // + 50/50 Start -> Merit-Based 80% Promotion + Manual Override Slider:
+                    {
+                        QTemporaryDir aiTmp;
+                        const QDir aiWork(aiTmp.path());
+                        WorkingDirectoryManager::instance()->setWorkingDir(aiWork);
+                        SocialStatistics::recordStatisticsRetrievalCompleted(0);
+
+                        TableAccounts aiAccounts(aiWork.path());
+                        aiAccounts.addAccount();
+                        aiAccounts.setData(aiAccounts.index(0, TableAccounts::IND_TYPE), QStringLiteral("TikTok"));
+                        aiAccounts.setData(aiAccounts.index(0, TableAccounts::IND_URL), QStringLiteral("https://www.tiktok.com/@pradize.high.heel"));
+                        const QString aiAccId = aiAccounts.accountId(0).toString(QUuid::WithoutBraces);
+
+                        ResearchStore aiStore(aiWork.path());
+                        requireResearch(aiStore.setProfile(aiAccId, QJsonObject{
+                            {QStringLiteral("brands"), QJsonArray{QStringLiteral("Pradize")}},
+                            {QStringLiteral("categories"), QJsonArray{QStringLiteral("Heels")}}
+                        }), "configure AI scout profile");
+                        requireResearch(aiStore.replaceProducts(QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("id"), QStringLiteral("ai-prod-1")},
+                                {QStringLiteral("asin"), QStringLiteral("B0AIPROD01")},
+                                {QStringLiteral("title"), QStringLiteral("Pradize Black Patent Stiletto Pumps")},
+                                {QStringLiteral("color"), QStringLiteral("Black")},
+                                {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                                {QStringLiteral("categories"), QJsonArray{QStringLiteral("Heels")}},
+                                {QStringLiteral("sizingFolder"), QStringLiteral("APlus")},
+                                {QStringLiteral("localImage"), spyImgPath}
+                            }
+                        }, aiWork.path()), "seed product for AI scout workflow");
+
+                        // Seed 1 human-approved reference so Human vs AI 50/50 split can compete head-to-head
+                        const QString humanRefId = aiStore.addReference(
+                            aiAccId,
+                            QStringLiteral("https://www.pinterest.com/pin/777000111/"),
+                            QStringLiteral("Human Curated Stiletto Pin"),
+                            spyImgPath);
+                        requireResearch(!humanRefId.isEmpty()
+                                            && aiStore.review({humanRefId}, QStringLiteral("approved"), QStringLiteral("Human pick")),
+                                        "seed human approved reference");
+
+                        TreeProperties aiProps(aiWork.filePath("props.json"));
+                        TreeProperties aiArch(aiWork.filePath("arch.json"));
+                        TableVideos aiVideos(aiWork.path());
+                        TableGenerationSettings aiSettings(aiWork.path());
+                        PreferredHashtags aiHashtags(aiWork.path());
+                        PromptLessons aiLessons(aiWork.path());
+                        FavoriteHooks aiHooks(aiWork.path());
+                        FavoriteVideoPrompts aiFavPrompts(aiWork.path());
+                        SavedPrompts aiSaved(aiWork.path());
+
+                        PaneResearch aiRes(&aiAccounts, &aiStore, {&swapCli});
+                        PaneGeneration aiGen(&aiProps, &aiArch, &aiVideos, &aiSettings, &aiHashtags,
+                                             &aiLessons, &aiHooks, &aiFavPrompts, &aiSaved);
+                        aiGen.setAvailableClis({&swapCli});
+                        PanePublishing aiPub(&aiAccounts, aiGen.projectsModel(), &aiVideos, {&swapCli}, nullptr, &aiHashtags, &aiHooks);
+                        PaneWorkflow aiWf(&aiAccounts, &aiStore, &aiRes, &aiGen, &aiPub, &aiVideos, {&swapCli}, &aiHooks, nullptr, &aiHashtags);
+                        aiWf.setScoutSpyUrlOverride(QStringLiteral("file://") + spyHtmlPath);
+                        aiWf.show();
+                        QApplication::processEvents();
+
+                        auto *chkAiPicker = aiWf.findChild<QCheckBox *>("checkWorkflowAiPicker");
+                        auto *comboAiMode = aiWf.findChild<QComboBox *>("comboWorkflowAiShareMode");
+                        auto *sliderAiShare = aiWf.findChild<QSlider *>("sliderWorkflowAiShare");
+                        auto *spinAiShare = aiWf.findChild<QSpinBox *>("spinWorkflowAiSharePct");
+                        auto *btnScoutCfg = aiWf.findChild<QPushButton *>("buttonWorkflowAiScoutSettings");
+                        auto *btnScoutNow = aiWf.findChild<QPushButton *>("buttonWorkflowAiScoutNow");
+                        auto *filterAiBtn = aiRes.findChild<QPushButton *>("researchFilter_ai_approved");
+                        requireResearch(chkAiPicker && comboAiMode && sliderAiShare && spinAiShare
+                                            && btnScoutCfg && btnScoutNow && filterAiBtn,
+                                        "Workflow exposes AI Picker controls, override slider, Scout Settings button, and Research AI Picked filter");
+
+                        // Open Scout Settings dialog and register both a Pinterest account & a TikTok account to browse:
+                        QTimer::singleShot(0, [&]() {
+                            if (auto *dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+                            {
+                                if (dlg->objectName() == QLatin1String("dialogAiScoutSettings"))
+                                {
+                                    auto *comboPlat = dlg->findChild<QComboBox *>("comboAiScoutAddPlatform");
+                                    auto *editHandle = dlg->findChild<QLineEdit *>("editAiScoutAddHandle");
+                                    auto *btnAdd = dlg->findChild<QPushButton *>("buttonAiScoutAddAccount");
+                                    auto *accTbl = dlg->findChild<QTableWidget *>("tableAiScoutAccounts");
+                                    if (comboPlat && editHandle && btnAdd && accTbl)
+                                    {
+                                        comboPlat->setCurrentIndex(0); // Pinterest
+                                        editHandle->setText(QStringLiteral("@parisianheels"));
+                                        btnAdd->click();
+                                        comboPlat->setCurrentIndex(1); // TikTok
+                                        editHandle->setText(QStringLiteral("@luxurywalk"));
+                                        btnAdd->click();
+                                    }
+                                    dlg->accept();
+                                }
+                            }
+                        });
+                        btnScoutCfg->click();
+                        requireResearch(aiStore.influencers(aiAccId, QStringLiteral("pinterest")).size() == 1
+                                            && aiStore.influencers(aiAccId, QStringLiteral("tiktok")).size() == 1,
+                                        "AI Scout Settings registers Pinterest & TikTok accounts for AI browsing");
+
+                        // Verify target rotation alternates registered accounts AND product keyword queries across Pinterest & TikTok:
+                        const auto cfgCheck = AiInspirationScout::Config::fromProfile(aiStore.profile(aiAccId));
+                        const auto t0 = AiInspirationScout::selectNextBrowseTarget(&aiStore, aiAccId, {QStringLiteral("ai-prod-1")}, cfgCheck, 0);
+                        const auto t1 = AiInspirationScout::selectNextBrowseTarget(&aiStore, aiAccId, {QStringLiteral("ai-prod-1")}, cfgCheck, 1);
+                        const auto t2 = AiInspirationScout::selectNextBrowseTarget(&aiStore, aiAccId, {QStringLiteral("ai-prod-1")}, cfgCheck, 2);
+                        requireResearch(!t0.influencerId.isEmpty()
+                                            && t1.influencerId.isEmpty() && !t1.productId.isEmpty()
+                                            && !t2.influencerId.isEmpty() && t2.platformId != t0.platformId,
+                                        "AI Scout rotates across registered Pinterest/TikTok accounts and product keyword searches");
+
+                        // Enable AI Picker (starts in Auto 50% mode) and trigger Scout Now against offline HTML fixture:
+                        chkAiPicker->setChecked(true);
+                        QApplication::processEvents();
+                        requireResearch(spinAiShare->value() == 50 && !sliderAiShare->isEnabled(),
+                                        "Auto mode starts at 50% AI / 50% Human with manual slider locked");
+
+                        btnScoutNow->click();
+                        QElapsedTimer aiWait;
+                        aiWait.start();
+                        while (AiInspirationScout::activeAiReferenceCount(&aiStore, aiAccId) == 0 && aiWait.elapsed() < 30000)
+                        {
+                            QApplication::processEvents();
+                            QThread::msleep(25);
+                        }
+                        // Allow coroutine teardown to finish
+                        for (int k = 0; k < 10; ++k)
+                        {
+                            QApplication::processEvents();
+                            QThread::msleep(15);
+                        }
+
+                        requireResearch(AiInspirationScout::activeAiReferenceCount(&aiStore, aiAccId) == 1
+                                            && filterAiBtn->text().contains("(1)"),
+                                        "AI Scout Vision Jury picks 1 high-scoring inspiration into ai_approved and skips low-scoring candidate");
+
+                        QJsonObject aiPickedRef;
+                        for (const QJsonValue &rv : aiStore.references())
+                        {
+                            if (rv.toObject().value("status").toString() == QLatin1String("ai_approved"))
+                            {
+                                aiPickedRef = rv.toObject();
+                                break;
+                            }
+                        }
+                        const QJsonObject aiPickerMeta = aiPickedRef.value("aiPicker").toObject();
+                        requireResearch(aiPickedRef.value("pickedBy").toString() == QLatin1String("ai")
+                                            && aiPickerMeta.value("postProcessed").toBool()
+                                            && QFileInfo::exists(aiStore.mediaPath(aiPickedRef))
+                                            && QFileInfo::exists(aiStore.originalMediaPath(aiPickedRef))
+                                            && aiStore.mediaPath(aiPickedRef) != aiStore.originalMediaPath(aiPickedRef)
+                                            && aiStore.excludedSpyUrls(aiAccId).size() >= 3,
+                                        "AI Scout runs autonomous post-processing (preserving originalMedia) and records skipped URLs so they are never re-evaluated");
+
+                        // Generate 4 single-image creatives in Auto 50/50 mode -> verify exact 2 Human + 2 AI!
+                        // Raise minActiveAiPool check? Set minActiveAiPool=1 so clicking Generate uses our 1 Human + 1 AI directly!
+                        {
+                            QJsonObject prof = aiStore.profile(aiAccId);
+                            auto scCfg = AiInspirationScout::Config::fromProfile(prof);
+                            scCfg.minActiveAiPool = 1;
+                            scCfg.writeToProfile(prof);
+                            aiStore.setProfile(aiAccId, prof);
+                        }
+                        auto *chkVid = aiWf.findChild<QCheckBox *>("checkWorkflowFormatVideo");
+                        auto *chkCar = aiWf.findChild<QCheckBox *>("checkWorkflowFormatCarousel");
+                        auto *chkImg = aiWf.findChild<QCheckBox *>("checkWorkflowFormatImage");
+                        auto *spinPerProd = aiWf.findChild<QSpinBox *>("spinWorkflowGenPerProduct");
+                        auto *btnGen = aiWf.findChild<QPushButton *>("buttonWorkflowGenerate");
+                        chkVid->setChecked(false);
+                        chkCar->setChecked(false);
+                        chkImg->setChecked(true);
+                        spinPerProd->setValue(4);
+                        QApplication::processEvents();
+
+                        btnGen->click();
+                        aiWait.restart();
+                        while (aiGen.isAutoBatchRunning() && aiWait.elapsed() < 30000)
+                        {
+                            QApplication::processEvents();
+                            QThread::msleep(20);
+                        }
+                        QApplication::processEvents();
+
+                        int humanGenCount = 0;
+                        int aiGenCount = 0;
+                        for (int r = 0; r < aiVideos.rowCount(); ++r)
+                        {
+                            const auto *rec = aiVideos.recordAt(r);
+                            const int pRow = aiGen.projectsModel()->rowOfId(rec->projectId);
+                            const QDir gDir = aiGen.projectsModel()->generationDir(pRow, rec->shortCode, false);
+                            const QJsonObject dna = QJsonDocument::fromJson(readResearch(gDir.filePath("creative_dna.json"))).object();
+                            if (dna.value("referenceOrigin").toString() == QLatin1String("human")) ++humanGenCount;
+                            else if (dna.value("referenceOrigin").toString() == QLatin1String("ai")) ++aiGenCount;
+                        }
+                        requireResearch(aiVideos.rowCount() == 4 && humanGenCount == 2 && aiGenCount == 2,
+                                        "Auto 50/50 mode generates exact half Human-picked (2) and half AI-picked (2) creatives");
+
+                        // Simulate 8 published posts for Human (~250 views) vs 8 published posts for AI (~2,000 views):
+                        // Verify AI beats Human -> recommendedAiSharePct automatically scales up to 80% AI!
+                        spinPerProd->setValue(12); // generate 12 more (6 Human + 6 AI -> total 8 Human + 8 AI!)
+                        aiWf.setCurrentStep(0);
+                        QApplication::processEvents();
+                        btnGen->click();
+                        aiWait.restart();
+                        while (aiGen.isAutoBatchRunning() && aiWait.elapsed() < 40000)
+                        {
+                            QApplication::processEvents();
+                            QThread::msleep(20);
+                        }
+                        QApplication::processEvents();
+                        requireResearch(aiVideos.rowCount() == 16, "16 total creatives generated (8 Human + 8 AI)");
+
+                        for (int r = 0; r < aiVideos.rowCount(); ++r)
+                        {
+                            const auto *rec = aiVideos.recordAt(r);
+                            const int pRow = aiGen.projectsModel()->rowOfId(rec->projectId);
+                            const QDir gDir = aiGen.projectsModel()->generationDir(pRow, rec->shortCode, false);
+                            const QJsonObject dna = QJsonDocument::fromJson(readResearch(gDir.filePath("creative_dna.json"))).object();
+                            const bool fromAi = (dna.value("referenceOrigin").toString() == QLatin1String("ai"));
+                            AbstractSocialAccount::VideoStatistics snap;
+                            snap.views = fromAi ? 2000 : 250;
+                            snap.likes = fromAi ? 180 : 12;
+                            snap.comments = fromAi ? 15 : 1;
+                            snap.shares = fromAi ? 45 : 1;
+                            const QString postUrl = QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/%1").arg(9000 + r);
+                            aiVideos.addPublication(
+                                rec->id,
+                                QStringLiteral("tiktok"),
+                                postUrl,
+                                QDateTime::currentDateTimeUtc(),
+                                1000);
+                            aiVideos.addSnapshot(
+                                rec->id,
+                                postUrl,
+                                AbstractSocialAccount::StatSource::PublicView,
+                                snap);
+                        }
+
+                        const auto leagueSummary = SocialStatistics::summarizeReferenceExperiment(&aiVideos);
+                        aiWf.refreshStep1Products();
+                        QApplication::processEvents();
+                        requireResearch(leagueSummary.humanOriginStats.postCount == 8
+                                            && leagueSummary.aiOriginStats.postCount == 8
+                                            && leagueSummary.aiOriginStats.avgViews > leagueSummary.humanOriginStats.avgViews * 4.0
+                                            && leagueSummary.recommendedAiSharePct == 80
+                                            && spinAiShare->value() == 80,
+                                        "When AI beats Human across >=8 measured posts each, auto-merit scales AI responsibility up to 80%");
+
+                        // Finally test Manual Override Slider set to 100% AI:
+                        comboAiMode->setCurrentIndex(comboAiMode->findData(QStringLiteral("manual")));
+                        QApplication::processEvents();
+                        requireResearch(sliderAiShare->isEnabled(), "Manual override mode unlocks AI share slider");
+                        sliderAiShare->setValue(100);
+                        spinPerProd->setValue(2);
+                        aiWf.setCurrentStep(0);
+                        QApplication::processEvents();
+                        btnGen->click();
+                        aiWait.restart();
+                        while (aiGen.isAutoBatchRunning() && aiWait.elapsed() < 30000)
+                        {
+                            QApplication::processEvents();
+                            QThread::msleep(20);
+                        }
+                        QApplication::processEvents();
+                        requireResearch(aiVideos.rowCount() == 18, "Manual 100% AI batch generates 2 creatives");
+                        for (int r = 16; r < 18; ++r)
+                        {
+                            const auto *rec = aiVideos.recordAt(r);
+                            const int pRow = aiGen.projectsModel()->rowOfId(rec->projectId);
+                            const QDir gDir = aiGen.projectsModel()->generationDir(pRow, rec->shortCode, false);
+                            const QJsonObject dna = QJsonDocument::fromJson(readResearch(gDir.filePath("creative_dna.json"))).object();
+                            requireResearch(dna.value("referenceOrigin").toString() == QLatin1String("ai"),
+                                            "Manual 100% AI slider routes 100% of slots to AI-picked inspirations");
+                        }
+                        aiWf.close();
+                    }
+
+                    // One-Time Cold-Start Strategy Calibration (calibrationTargetCount() = 8 at 50% interleaved priority)
+                    // + Mid-Batch Exact Cap at 8 + 4-Flop / >=2-Product Early-Stop Guardrail:
+                    {
+                        QTemporaryDir calTmp;
+                        const QDir calWork(calTmp.path());
+                        WorkingDirectoryManager::instance()->setWorkingDir(calWork);
+                        SocialStatistics::recordStatisticsRetrievalCompleted(0);
+
+                        for (const auto *m : InspirationAdaptationMethod::all())
+                        {
+                            requireResearch(m && m->calibrationTargetCount() == 8,
+                                            "Every built-in InspirationAdaptationMethod defaults to calibrationTargetCount() == 8");
+                        }
+
+                        TableProjects calProjects(calWork.path());
+                        const int calProjRow1 = calProjects.addProject(spyImgPath, QString{}, QStringLiteral("heels"), QString{});
+                        const int calProjRow2 = calProjects.addProject(spyImgPath, QString{}, QStringLiteral("boots"), QString{});
+                        const QUuid calProjId1 = calProjects.projectId(calProjRow1);
+                        const QUuid calProjId2 = calProjects.projectId(calProjRow2);
+
+                        TableVideos calVideos(calWork.path());
+                        const auto seedStrategyRecord = [&](const QUuid &projId,
+                                                            int projRow,
+                                                            const QString &prodId,
+                                                            const QString &strategyId,
+                                                            qint64 views,
+                                                            bool published) {
+                            const QUuid vid = calVideos.addVideo({}, {}, QStringLiteral("original"), projId);
+                            const auto *rec = calVideos.recordFromId(vid);
+                            const QDir gDir = calProjects.generationDir(projRow, rec->shortCode, true);
+                            QFile::copy(spyImgPath, gDir.filePath("generated.png"));
+                            writeResearch(gDir.filePath("creative_dna.json"), QJsonDocument(QJsonObject{
+                                {QStringLiteral("schemaVersion"), 1},
+                                {QStringLiteral("shortCode"), rec->shortCode},
+                                {QStringLiteral("productId"), prodId},
+                                {QStringLiteral("referenceId"), QStringLiteral("cal-ref-1")},
+                                {QStringLiteral("strategy"), strategyId},
+                                {QStringLiteral("format"), QStringLiteral("image")}
+                            }).toJson(QJsonDocument::Indented));
+                            if (published)
+                            {
+                                calVideos.setPublished(vid, true);
+                                const QString url = QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/%1")
+                                    .arg(calVideos.rowCount() + 50000);
+                                calVideos.addPublication(vid, QStringLiteral("tiktok"), url, QDateTime::currentDateTimeUtc(), 1000);
+                                AbstractSocialAccount::VideoStatistics st;
+                                st.views = views;
+                                st.likes = views / 15;
+                                st.comments = 2;
+                                st.shares = views / 40;
+                                calVideos.addSnapshot(vid, url, AbstractSocialAccount::StatSource::PublicView, st);
+                            }
+                        };
+
+                        // Seed 8 established winning creatives for reference_swap (1,800 views)
+                        // and 8 established creatives for reference_variant (900 views),
+                        // while reference_properties_full has only 5/8 creatives (3 calibration slots remaining)
+                        // and two_step_reveal has 4/8 published creatives that ALL FLOPPED across 2 products (30 views, 0 wins)!
+                        for (int i = 0; i < 8; ++i)
+                        {
+                            seedStrategyRecord(calProjId1, calProjRow1, QStringLiteral("cal-prod-1"),
+                                               QStringLiteral("reference_swap"), 1800, true);
+                            seedStrategyRecord(calProjId1, calProjRow1, QStringLiteral("cal-prod-1"),
+                                               QStringLiteral("reference_variant"), 900, true);
+                        }
+                        for (int i = 0; i < 5; ++i)
+                        {
+                            seedStrategyRecord(calProjId1, calProjRow1, QStringLiteral("cal-prod-1"),
+                                               QStringLiteral("reference_properties_full"), 1100, i < 2);
+                        }
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            const bool secondProd = (i >= 2);
+                            seedStrategyRecord(secondProd ? calProjId2 : calProjId1,
+                                               secondProd ? calProjRow2 : calProjRow1,
+                                               secondProd ? QStringLiteral("cal-prod-2") : QStringLiteral("cal-prod-1"),
+                                               QStringLiteral("two_step_reveal"), 30, true);
+                        }
+
+                        const auto calSummaryBefore = SocialStatistics::summarizeReferenceExperiment(&calVideos);
+                        const QHash<QString, int> countsBefore = SocialStatistics::countGeneratedCreativesByStrategy(&calVideos);
+                        requireResearch(countsBefore.value("reference_swap") == 8
+                                            && countsBefore.value("reference_variant") == 8
+                                            && countsBefore.value("reference_properties_full") == 5
+                                            && countsBefore.value("two_step_reveal") == 4,
+                                        "countGeneratedCreativesByStrategy counts both published and unpublished saved creatives on disk");
+                        requireResearch(calSummaryBefore.winningStrategy == QLatin1String("reference_swap")
+                                            && calSummaryBefore.calibratingStrategies.contains("reference_properties_full")
+                                            && !calSummaryBefore.calibratingStrategies.contains("reference_swap")
+                                            && !calSummaryBefore.calibratingStrategies.contains("two_step_reveal")
+                                            && calSummaryBefore.earlyStoppedStrategies.contains("two_step_reveal"),
+                                        "Strategy at 5/8 enters Cold-Start Calibration while 4-flop/2-product/0-win strategy is early-stopped");
+
+                        // Verify 4-flop early-stopped two_step_reveal is NEVER picked on video slots even though count (4) < 8:
+                        QSet<QString> earlyStopSet;
+                        for (const QString &es : calSummaryBefore.earlyStoppedStrategies) earlyStopSet.insert(es);
+                        for (int slot = 0; slot < 8; ++slot)
+                        {
+                            const auto *pickedVideoMethod = InspirationAdaptationMethod::selectForSlot(
+                                true, slot, 0, false, QString{}, calSummaryBefore.winningStrategy,
+                                /*isVideoFormat=*/true, countsBefore, earlyStopSet);
+                            requireResearch(pickedVideoMethod && pickedVideoMethod->id() != QLatin1String("two_step_reveal"),
+                                            "Early-stopped 4-flop strategy is excluded from slot selection");
+                        }
+
+                        // Verify 50% interleaved calibration in a live 8-slot Auto-Batch:
+                        // With 3 calibration slots remaining (5 -> 8), slots 0..5 interleave:
+                        //   slot 0 -> reference_swap (winner)
+                        //   slot 1 -> reference_properties_full (6/8)
+                        //   slot 2 -> reference_swap (winner)
+                        //   slot 3 -> reference_properties_full (7/8)
+                        //   slot 4 -> reference_swap (winner)
+                        //   slot 5 -> reference_properties_full (8/8 — calibration target reached!)
+                        //   slots 6..7 -> normal post-calibration schedule (calibration permanently done)!
+                        QHash<QString, int> simCounts = countsBefore;
+                        // Mark editorial_ab at 8 as well so only reference_properties_full is calibrating among still methods
+                        simCounts.insert(QStringLiteral("editorial_ab"), 8);
+                        QStringList slotMethodTrace;
+                        for (int slot = 0; slot < 6; ++slot)
+                        {
+                            const auto *m = InspirationAdaptationMethod::selectForSlot(
+                                true, slot, 0, false, QString{}, calSummaryBefore.winningStrategy,
+                                /*isVideoFormat=*/false, simCounts, earlyStopSet);
+                            requireResearch(m != nullptr, "selectForSlot returns valid method during calibration");
+                            slotMethodTrace << m->id();
+                            simCounts[m->id()] = simCounts.value(m->id(), 0) + 1;
+                        }
+                        const QStringList expectedInterleaved{
+                            QStringLiteral("reference_swap"),
+                            QStringLiteral("reference_properties_full"),
+                            QStringLiteral("reference_swap"),
+                            QStringLiteral("reference_properties_full"),
+                            QStringLiteral("reference_swap"),
+                            QStringLiteral("reference_properties_full")
+                        };
+                        requireResearch(slotMethodTrace == expectedInterleaved
+                                            && simCounts.value("reference_properties_full") == 8,
+                                        "50% interleaved Cold-Start Calibration pairs [Winner, New, Winner, New, Winner, New] up to exact 8/8");
+
+                        // Now run a real live Auto-Batch in PaneGeneration to confirm liveStrategyCounts increments mid-batch
+                        // and permanently exits calibration once reference_properties_full hits >= 8 on disk!
+                        for (int i = 0; i < 8; ++i)
+                        {
+                            seedStrategyRecord(calProjId1, calProjRow1, QStringLiteral("cal-prod-1"),
+                                               QStringLiteral("editorial_ab"), 800, true);
+                        }
+                        TreeProperties calProps(calWork.filePath("props.json"));
+                        TreeProperties calArch(calWork.filePath("arch.json"));
+                        TableGenerationSettings calSettings(calWork.path());
+                        PreferredHashtags calHashtags(calWork.path());
+                        PromptLessons calLessons(calWork.path());
+                        FavoriteHooks calHooks(calWork.path());
+                        FavoriteVideoPrompts calFavPrompts(calWork.path());
+                        SavedPrompts calSaved(calWork.path());
+                        PaneGeneration calGen(&calProps, &calArch, &calVideos, &calSettings, &calHashtags,
+                                              &calLessons, &calHooks, &calFavPrompts, &calSaved);
+                        calGen.setAvailableClis({&swapCli});
+
+                        const QJsonObject calBatchSpec{
+                            {QStringLiteral("accountId"), wfAccId},
+                            {QStringLiteral("accountLabel"), QStringLiteral("TikTok · @pradize.high.heel")},
+                            {QStringLiteral("profile"), QJsonObject{
+                                {QStringLiteral("brands"), QJsonArray{QStringLiteral("Pradize")}},
+                                {QStringLiteral("categories"), QJsonArray{QStringLiteral("Heels")}}
+                            }},
+                            {QStringLiteral("products"), QJsonArray{
+                                QJsonObject{
+                                    {QStringLiteral("id"), QStringLiteral("cal-prod-live")},
+                                    {QStringLiteral("asin"), QStringLiteral("B0CALLIVE1")},
+                                    {QStringLiteral("title"), QStringLiteral("Pradize Ruby Stiletto Heel")},
+                                    {QStringLiteral("color"), QStringLiteral("Ruby")},
+                                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("Heels")}},
+                                    {QStringLiteral("localImage"), spyImgPath}
+                                }
+                            }},
+                            {QStringLiteral("approvedReferences"), QJsonArray{
+                                QJsonObject{
+                                    {QStringLiteral("reference"), QJsonObject{
+                                        {QStringLiteral("id"), QStringLiteral("cal-ref-live")},
+                                        {QStringLiteral("accountId"), wfAccId},
+                                        {QStringLiteral("status"), QStringLiteral("approved")},
+                                        {QStringLiteral("url"), QStringLiteral("https://www.pinterest.com/pin/888111222/")},
+                                        {QStringLiteral("title"), QStringLiteral("Ruby heels outfit")}
+                                    }},
+                                    {QStringLiteral("mediaPath"), spyImgPath}
+                                }
+                            }},
+                            {QStringLiteral("generationsPerProduct"), 6},
+                            {QStringLiteral("includeImage"), true},
+                            {QStringLiteral("includeCarousel"), false},
+                            {QStringLiteral("includeVideo"), false},
+                            {QStringLiteral("suppressModalProgressDialog"), true}
+                        };
+                        requireResearch(calGen.startAutoBatch(calBatchSpec), "start live Cold-Start Calibration Auto-Batch");
+                        QElapsedTimer calWait;
+                        calWait.start();
+                        while (calGen.isAutoBatchRunning() && calWait.elapsed() < 30000)
+                        {
+                            QApplication::processEvents();
+                            QThread::msleep(20);
+                        }
+                        QApplication::processEvents();
+
+                        const QHash<QString, int> countsAfter = SocialStatistics::countGeneratedCreativesByStrategy(&calVideos);
+                        const auto calSummaryAfter = SocialStatistics::summarizeReferenceExperiment(&calVideos);
+                        requireResearch(countsAfter.value("reference_properties_full") == 8
+                                            && calSummaryAfter.calibratingStrategies.isEmpty(),
+                                        "Live Auto-Batch completes remaining 3 calibration slots to reach 8/8 and permanently clears calibratingStrategies");
+                    }
+
+                    // Auto-Archive Underperforming Strategies after 8 >=24h Tests (below average & 0 top-10% hits)
+                    // + Default Checked Checkbox + PaneStatistics Archive View + "Put in test again" Round #2 Reset:
+                    {
+                        QTemporaryDir archTmp;
+                        const QDir archWork(archTmp.path());
+                        WorkingDirectoryManager::instance()->setWorkingDir(archWork);
+                        SocialStatistics::recordStatisticsRetrievalCompleted(0);
+
+                        requireResearch(SocialStatistics::isAutoArchiveStrategiesEnabled(),
+                                        "Auto-archive strategies setting defaults to enabled (checked by default)");
+
+                        TableProjects archProjects(archWork.path());
+                        const int archProjRow1 = archProjects.addProject(spyImgPath, QString{}, QStringLiteral("heels"), QString{});
+                        const int archProjRow2 = archProjects.addProject(spyImgPath, QString{}, QStringLiteral("pumps"), QString{});
+                        const QUuid archProjId1 = archProjects.projectId(archProjRow1);
+                        const QUuid archProjId2 = archProjects.projectId(archProjRow2);
+
+                        TableVideos archVideos(archWork.path());
+                        const auto seedAgedStrategyPost = [&](const QUuid &projId,
+                                                              int projRow,
+                                                              const QString &prodId,
+                                                              const QString &strategyId,
+                                                              qint64 views,
+                                                              int ageHours) {
+                            const QUuid vid = archVideos.addVideo({}, {}, QStringLiteral("original"), projId);
+                            const auto *rec = archVideos.recordFromId(vid);
+                            const QDir gDir = archProjects.generationDir(projRow, rec->shortCode, true);
+                            QFile::copy(spyImgPath, gDir.filePath("generated.png"));
+                            writeResearch(gDir.filePath("creative_dna.json"), QJsonDocument(QJsonObject{
+                                {QStringLiteral("schemaVersion"), 1},
+                                {QStringLiteral("shortCode"), rec->shortCode},
+                                {QStringLiteral("productId"), prodId},
+                                {QStringLiteral("referenceId"), QStringLiteral("arch-ref-1")},
+                                {QStringLiteral("strategy"), strategyId},
+                                {QStringLiteral("format"), QStringLiteral("image")}
+                            }).toJson(QJsonDocument::Indented));
+                            archVideos.setPublished(vid, true);
+                            const QString url = QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/%1")
+                                .arg(archVideos.rowCount() + 90000);
+                            const QDateTime pubAt = QDateTime::currentDateTimeUtc().addSecs(-qint64(ageHours) * 3600);
+                            archVideos.addPublication(vid, QStringLiteral("tiktok"), url, pubAt, 1000);
+                            AbstractSocialAccount::VideoStatistics st;
+                            st.views = views;
+                            st.likes = views / 15;
+                            st.comments = 2;
+                            st.shares = views / 40;
+                            archVideos.addSnapshot(vid, url, AbstractSocialAccount::StatSource::PublicView, st);
+                        };
+
+                        // 1) 12 established reference_swap posts (>=24h old, 1,800 views each)
+                        for (int i = 0; i < 12; ++i)
+                        {
+                            seedAgedStrategyPost(archProjId1, archProjRow1, QStringLiteral("arch-prod-1"),
+                                                 QStringLiteral("reference_swap"), 1800, 36);
+                        }
+                        // 2) 8 editorial_ab posts ONLY 3 hours old (<24h, 200 views) -> must NOT be archived prematurely!
+                        for (int i = 0; i < 8; ++i)
+                        {
+                            seedAgedStrategyPost(archProjId1, archProjRow1, QStringLiteral("arch-prod-1"),
+                                                 QStringLiteral("editorial_ab"), 200, 3);
+                        }
+                        // 3) 8 reference_variant posts (>=24h old): 7 low posts (120 views) + 1 BIG TOP-10% HIT (4,500 views)!
+                        //    Even though its 8-post mean (~667 views) is below account >=24h mean, the 4,500-view post is #1 (top 10%) -> spared!
+                        for (int i = 0; i < 7; ++i)
+                        {
+                            seedAgedStrategyPost(archProjId1, archProjRow1, QStringLiteral("arch-prod-1"),
+                                                 QStringLiteral("reference_variant"), 120, 36);
+                        }
+                        seedAgedStrategyPost(archProjId1, archProjRow1, QStringLiteral("arch-prod-1"),
+                                             QStringLiteral("reference_variant"), 4500, 36);
+
+                        // 4) 8 reference_properties_full posts (>=24h old): 2 modest wins (1,150 views) + 6 below-avg (150 views) ->
+                        //    avg = 400 views (below account >=24h avg) AND best = 1,150 views (< top-10% cutoff 1,800 views, 0 top-10% hits) ->
+                        //    must be AUTO-ARCHIVED when checkbox is checked!
+                        for (int i = 0; i < 8; ++i)
+                        {
+                            const bool modestWin = (i < 2);
+                            seedAgedStrategyPost(modestWin ? archProjId1 : archProjId2,
+                                                 modestWin ? archProjRow1 : archProjRow2,
+                                                 modestWin ? QStringLiteral("arch-prod-1") : QStringLiteral("arch-prod-2"),
+                                                 QStringLiteral("reference_properties_full"),
+                                                 modestWin ? 1150 : 150,
+                                                 36);
+                        }
+
+                        const auto preArchSummary = SocialStatistics::summarizeReferenceExperiment(&archVideos);
+                        bool editorialNotCandidate = false;
+                        bool variantProtectedByTop10Hit = false;
+                        bool propsFullIsCandidate = false;
+                        for (const auto &st : preArchSummary.strategyBreakdown)
+                        {
+                            if (st.strategyId == QLatin1String("editorial_ab"))
+                            {
+                                editorialNotCandidate = (st.mature24hCount == 0 && !st.isAutoArchiveCandidate);
+                            }
+                            else if (st.strategyId == QLatin1String("reference_variant"))
+                            {
+                                variantProtectedByTop10Hit = (st.mature24hCount == 8
+                                                              && st.matureTop10HitCount >= 1
+                                                              && !st.isAutoArchiveCandidate);
+                            }
+                            else if (st.strategyId == QLatin1String("reference_properties_full"))
+                            {
+                                propsFullIsCandidate = (st.mature24hCount == 8
+                                                        && st.matureTop10HitCount == 0
+                                                        && st.isAutoArchiveCandidate);
+                            }
+                        }
+                        requireResearch(editorialNotCandidate,
+                                        "Posts younger than 24 hours do not trigger premature strategy auto-archiving");
+                        requireResearch(variantProtectedByTop10Hit,
+                                        "A single top-10% >=24h breakout hit protects a below-average strategy from auto-archiving");
+                        requireResearch(propsFullIsCandidate,
+                                        "Strategy with 8 >=24h tests below average and 0 top-10% hits is flagged for auto-archive");
+
+                        // Unchecking auto-archive prevents archiving; re-checking it in PaneStatistics immediately archives!
+                        TableAccounts archAccs(archWork.path());
+                        StatisticsScheduler archSched(&archVideos);
+                        PaneStatistics statPane(&archVideos, &archSched, &archAccs, &archProjects);
+                        auto *chkStatAutoArch = statPane.findChild<QCheckBox *>("checkAutoArchiveStrategies");
+                        auto *tblActiveStrats = statPane.findChild<QTableWidget *>("tableActiveStrategies");
+                        auto *tblArchivedStrats = statPane.findChild<QTableWidget *>("tableArchivedStrategies");
+                        auto *btnPutAgain = statPane.findChild<QPushButton *>("buttonPutStrategyInTestAgain");
+                        requireResearch(chkStatAutoArch && chkStatAutoArch->isChecked()
+                                            && tblActiveStrats && tblArchivedStrats && btnPutAgain,
+                                        "PaneStatistics exposes checked-by-default auto-archive checkbox, strategy tables, and Put in test again button");
+
+                        chkStatAutoArch->setChecked(false);
+                        requireResearch(!SocialStatistics::isAutoArchiveStrategiesEnabled()
+                                            && SocialStatistics::applyAutoArchiveStrategiesFromExperiment(preArchSummary) == 0,
+                                        "Unchecking Auto-archive checkbox prevents automatic strategy archiving");
+
+                        // Re-check -> auto-archives reference_properties_full and displays it in Archived Strategies table!
+                        chkStatAutoArch->setChecked(true);
+                        QApplication::processEvents();
+                        const auto archivedSummary = SocialStatistics::summarizeReferenceExperiment(&archVideos);
+                        requireResearch(archivedSummary.archivedStrategies == QStringList({QStringLiteral("reference_properties_full")})
+                                            && tblArchivedStrats->rowCount() == 1
+                                            && tblArchivedStrats->item(0, 0)->data(Qt::UserRole).toString() == QLatin1String("reference_properties_full")
+                                            && btnPutAgain->isEnabled(),
+                                        "Checking Auto-archive archives underperforming 8-test >=24h strategy and lists its statistics in Archived Strategies");
+
+                        // Archived strategy is skipped by InspirationAdaptationMethod::selectForSlot:
+                        QSet<QString> archExcluded;
+                        for (const QString &as : archivedSummary.archivedStrategies) archExcluded.insert(as);
+                        const auto roundCountsWhileArchived = SocialStatistics::countRoundGeneratedCreativesByStrategy(&archVideos);
+                        for (int slot = 0; slot < 8; ++slot)
+                        {
+                            const auto *m = InspirationAdaptationMethod::selectForSlot(
+                                true, slot, 0, false, QString{}, archivedSummary.winningStrategy,
+                                /*isVideoFormat=*/false, roundCountsWhileArchived, archExcluded);
+                            requireResearch(m && m->id() != QLatin1String("reference_properties_full"),
+                                            "Archived strategy is excluded from slot selection");
+                        }
+
+                        // Click "Put in test again" -> unarchives, advances to Round #2 (0/8), does NOT immediately re-archive from Round #1 posts,
+                        // and re-enters 50% interleaved Cold-Start Calibration for new products!
+                        btnPutAgain->click();
+                        QApplication::processEvents();
+
+                        const auto retestSummary = SocialStatistics::summarizeReferenceExperiment(&archVideos);
+                        const auto roundCountsAfterRetest = SocialStatistics::countRoundGeneratedCreativesByStrategy(&archVideos);
+                        const auto totalCountsAfterRetest = SocialStatistics::countGeneratedCreativesByStrategy(&archVideos);
+                        requireResearch(tblArchivedStrats->rowCount() == 0
+                                            && retestSummary.archivedStrategies.isEmpty()
+                                            && totalCountsAfterRetest.value("reference_properties_full") == 8
+                                            && roundCountsAfterRetest.value("reference_properties_full") == 0
+                                            && SocialStatistics::applyAutoArchiveStrategiesFromExperiment(retestSummary) == 0
+                                            && retestSummary.calibratingStrategies.contains("reference_properties_full"),
+                                        "Clicking Put in test again unarchives strategy into Round #2 at 0/8 without re-archiving from old Round #1 posts, preserving lifetime history and re-enabling calibration");
+                        statPane.close();
+                    }
                 }
 
                 WorkingDirectoryManager::instance()->setWorkingDir(genWork);
@@ -4335,6 +5024,977 @@ void checkResearch(const QDir &callerWorkingDir)
 
         QSettings().clear();
         WorkingDirectoryManager::instance()->setWorkingDir(callerWorkingDir);
+    }
+
+    // ProductVideoIndex: SKU/ASIN per-generation metadata + top-level index + recursive backfill
+    {
+        const QString idxWork = root.filePath("sku_index_work");
+        QDir idxDir(idxWork);
+        const QString projId1 = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString projId2 = QUuid::createUuid().toString(QUuid::WithoutBraces);
+
+        QJsonObject prodA{
+            {"id", "prod-hash-a"},
+            {"sku", "BOOT-RED-35"},
+            {"asin", "B0TESTA001"},
+            {"brand", "Pradize"},
+            {"color", "Red"},
+            {"title", "Red Thigh Boots"},
+            {"category", "THIGH BOOTS"},
+            {"marketplace", "A1PA6795UKMFR9"},
+            {"source", "amazon-template3"},
+            {"variants", QJsonArray{
+                QJsonObject{{"sku", "BOOT-RED-35"}, {"asin", "B0TESTA001"}, {"sizeValue", "35"}},
+                QJsonObject{{"sku", "BOOT-RED-36"}, {"asin", "B0TESTA002"}, {"sizeValue", "36"}},
+                QJsonObject{{"sku", "BOOT-RED-37"}, {"asin", "B0TESTA003"}, {"sizeValue", "37"}}
+            }}
+        };
+        QJsonObject prodB{
+            {"id", "prod-hash-b"},
+            {"sku", "HEEL-BLK-38"},
+            {"asin", "B0TESTB001"},
+            {"brand", "Pradize"},
+            {"color", "Black"},
+            {"title", "Black Stiletto"},
+            {"variants", QJsonArray{
+                QJsonObject{{"sku", "HEEL-BLK-38"}, {"asin", "B0TESTB001"}},
+                QJsonObject{{"sku", "HEEL-BLK-39"}, {"asin", "B0TESTB002"}}
+            }}
+        };
+
+        // Current layout video generation with research_context.json buried in <projectId>/
+        const QString gen1Path = idxDir.filePath("projects/generations/001-red-thigh-boots/QS-0001");
+        idxDir.mkpath("projects/generations/001-red-thigh-boots/QS-0001/" + projId1);
+        writeResearch(gen1Path + "/final_video.mp4", "fake-mp4-1");
+        writeResearch(gen1Path + "/creative_dna.json", QJsonDocument(QJsonObject{
+            {"schemaVersion", 1}, {"shortCode", "QS-0001"}, {"productId", "prod-hash-a"},
+            {"createdAt", "2026-11-28T01:00:00Z"}, {"format", "video"}
+        }).toJson());
+        writeResearch(gen1Path + "/" + projId1 + "/research_context.json", QJsonDocument(QJsonObject{
+            {"schemaVersion", 1}, {"projectId", projId1}, {"product", prodA}
+        }).toJson());
+
+        // Current layout image-only generation (gets product.json, excluded from product_videos.json)
+        const QString genImgPath = idxDir.filePath("projects/generations/001-red-thigh-boots/QS-0003");
+        idxDir.mkpath("projects/generations/001-red-thigh-boots/QS-0003/" + projId1);
+        writeResearch(genImgPath + "/slide_1.png", "fake-png");
+        writeResearch(genImgPath + "/" + projId1 + "/research_context.json", QJsonDocument(QJsonObject{
+            {"schemaVersion", 1}, {"projectId", projId1}, {"product", prodA}
+        }).toJson());
+
+        // Legacy layout video generation where research_context.json only exists in projects/<projId2>/
+        const QString gen2Path = idxDir.filePath("projects/" + projId2 + "/generations/QS-0002");
+        idxDir.mkpath("projects/" + projId2 + "/generations/QS-0002");
+        writeResearch(idxDir.filePath("projects/" + projId2 + "/research_context.json"), QJsonDocument(QJsonObject{
+            {"schemaVersion", 1}, {"projectId", projId2}, {"product", prodB}
+        }).toJson());
+        writeResearch(gen2Path + "/gemini_video.mp4", "fake-mp4-2");
+
+        const auto sync1 = ProductVideoIndex::syncWorkingDirectory(idxWork);
+        requireResearch(sync1.error.isEmpty()
+                            && sync1.generationsScanned == 3
+                            && sync1.productMetadataWritten == 3
+                            && sync1.creativeDnaUpdated == 1
+                            && sync1.indexedVideos == 2
+                            && sync1.indexedSkus == 5
+                            && sync1.indexedAsins == 5
+                            && sync1.indexWritten,
+                        "syncWorkingDirectory backfills current + legacy layouts and indexes all variant SKUs/ASINs");
+
+        // Verify top-level product.json in gen1
+        const QJsonObject gen1Prod = QJsonDocument::fromJson(readResearch(gen1Path + "/product.json")).object();
+        requireResearch(gen1Prod.value("sku").toString() == "BOOT-RED-35"
+                            && gen1Prod.value("skus").toArray().size() == 3
+                            && gen1Prod.value("videos").toArray().contains(QStringLiteral("final_video.mp4")),
+                        "top-level product.json written next to video with all variant SKUs");
+
+        // Verify creative_dna.json enriched without losing existing fields
+        const QJsonObject gen1Dna = QJsonDocument::fromJson(readResearch(gen1Path + "/creative_dna.json")).object();
+        requireResearch(gen1Dna.value("shortCode").toString() == "QS-0001"
+                            && gen1Dna.value("productSku").toString() == "BOOT-RED-35"
+                            && gen1Dna.value("productSkus").toArray().size() == 3
+                            && gen1Dna.value("productAsin").toString() == "B0TESTA001",
+                        "creative_dna.json enriched with productSku/productSkus/productAsin");
+
+        // Verify top-level product_videos.json lookup by non-primary variant SKU (size 37) and legacy SKU (size 39)
+        const QJsonObject idxJson = QJsonDocument::fromJson(readResearch(idxDir.filePath("product_videos.json"))).object();
+        const QJsonArray byRed37 = idxJson.value("bySku").toObject().value("BOOT-RED-37").toArray();
+        const QJsonArray byBlk39 = idxJson.value("bySku").toObject().value("HEEL-BLK-39").toArray();
+        requireResearch(byRed37.size() == 1
+                            && byRed37.first().toObject().value("videoPath").toString()
+                                   == "projects/generations/001-red-thigh-boots/QS-0001/final_video.mp4"
+                            && byBlk39.size() == 1
+                            && byBlk39.first().toObject().value("shortCode").toString() == "QS-0002",
+                        "product_videos.json maps non-primary variant SKUs to portable relative video paths");
+
+        // Verify idempotency: second sync writes nothing
+        const auto sync2 = ProductVideoIndex::syncWorkingDirectory(idxWork);
+        requireResearch(sync2.error.isEmpty()
+                            && sync2.productMetadataWritten == 0
+                            && sync2.creativeDnaUpdated == 0
+                            && !sync2.indexWritten,
+                        "second syncWorkingDirectory is a clean idempotent no-op");
+
+        // Verify CLI research sync-product-videos works
+        const int cliRc = ResearchCommand::run({"QuantumSocial", "research", "sync-product-videos", "--workspace", idxWork});
+        requireResearch(cliRc == 0, "CLI research sync-product-videos succeeds");
+
+        // Verify deleting a generation removes it from product_videos.json
+        QDir(gen2Path).removeRecursively();
+        const auto sync3 = ProductVideoIndex::syncWorkingDirectory(idxWork);
+        const QJsonObject idxAfterDel = QJsonDocument::fromJson(readResearch(idxDir.filePath("product_videos.json"))).object();
+        requireResearch(sync3.indexedVideos == 1
+                            && sync3.indexWritten
+                            && !idxAfterDel.value("bySku").toObject().contains("HEEL-BLK-39"),
+                        "deleting a generation and re-syncing removes stale SKU entries from product_videos.json");
+    }
+
+    // Verify Save-First Female-Intent scoring, Brand/Male-Gaze triage, StrategyEvolution (1:1),
+    // caption hook deduplication, reach-drop cooldown, and AutopilotCommand headless CLI harness.
+    {
+        // 1. Save-First Female-Intent score: high-save female post MUST outscore high-like zero-save post
+        AbstractSocialAccount::VideoStatistics maleLikeBait;
+        maleLikeBait.views = 500;
+        maleLikeBait.likes = 85;
+        maleLikeBait.comments = 1;
+        maleLikeBait.shares = 0;
+        maleLikeBait.saves = 0;
+
+        AbstractSocialAccount::VideoStatistics femaleWishlist;
+        femaleWishlist.views = 500;
+        femaleWishlist.likes = 35;
+        femaleWishlist.comments = 6;
+        femaleWishlist.shares = 3;
+        femaleWishlist.saves = 12;
+
+        const double maleScore = SocialStatistics::computeFemaleIntentScore(maleLikeBait, 800);
+        const double femaleScore = SocialStatistics::computeFemaleIntentScore(femaleWishlist, 800);
+        requireResearch(femaleScore > maleScore * 1.4,
+                        "Save-First Female-Intent score ranks high-save female wishlist post well above 0-save high-like bait");
+
+        requireResearch(SocialStatistics::inferProductCategory("Pradize Black Patent Thigh-High Boots") == "boots"
+                            && SocialStatistics::inferProductCategory("Beige Stiletto Classic Pumps") == "pumps"
+                            && SocialStatistics::inferProductCategory("Strappy Evening Sandals") == "sandals",
+                        "inferProductCategory classifies boots, pumps, and sandals accurately");
+        requireResearch(SocialStatistics::extractComparisonPairKey("Would you wear 12cm heels with jeans?") == "heels_with_jeans"
+                            && SocialStatistics::extractComparisonPairKey("Flat winter boots or platform thigh boots?") == "stiletto_vs_low_flat"
+                            && SocialStatistics::extractComparisonPairKey("Mirror bronze pumps or classic black?") == "statement_color_vs_classic_black",
+                        "extractComparisonPairKey maps women's debate hooks into stable comparison pairs");
+
+        // 2. Brand-dependency & male-gaze triage fast filter
+        requireResearch(!AiInspirationScout::riskyReferenceReason("Trample, animalier shoes", "@vicentenadal", "https://pinterest.com/pin/1").isEmpty()
+                            && !AiInspirationScout::riskyReferenceReason("Saturday perfect", "@missheels077", "https://tiktok.com/@missheels077/video/1").isEmpty()
+                            && !AiInspirationScout::riskyReferenceReason("Unboxing my new Christian Louboutin Heels", "@jenny", "https://pinterest.com/pin/2").isEmpty()
+                            && AiInspirationScout::riskyReferenceReason("Trying on 1969 Made in Italy Stiletto High Heels", "@1969boutique", "https://tiktok.com/@1969boutique/video/1").isEmpty()
+                            && AiInspirationScout::riskyReferenceReason("Trying on ultra high heels", "@_ayla.kae", "https://tiktok.com/@_ayla.kae/video/1").isEmpty(),
+                        "AiInspirationScout::riskyReferenceReason flags male-gaze/fetish & brand-unboxing refs while allowing boutique try-on creators");
+
+        // 3. End-to-end Autopilot workspace test: saves persistence, reach-drop detection,
+        //    hygiene audit (--apply), 1:1 StrategyEvolution, caption dedup, and plan-queue.
+        const QString prevApWd = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+        const QString apWork = root.filePath("autopilot_work");
+        QDir().mkpath(apWork);
+        WorkingDirectoryManager::instance()->setWorkingDir(apWork);
+
+        TableAccounts apAccounts(apWork);
+        apAccounts.addAccount();
+        apAccounts.setData(apAccounts.index(0, TableAccounts::IND_TYPE), QStringLiteral("TikTok"));
+        apAccounts.setData(apAccounts.index(0, TableAccounts::IND_URL), QStringLiteral("https://www.tiktok.com/@pradize.high.heel"));
+        const QString apAccId = apAccounts.accountId(0).toString(QUuid::WithoutBraces);
+
+        // Seed risky + clean references, risky influencer, and "No outfit" property
+        ResearchStore apStore(apWork);
+        const QString riskyRefId = apStore.addReference(apAccId, "https://www.tiktok.com/@missheels077/video/999", "Your uber driver", spyImgPath);
+        const QString unboxingRefId = apStore.addReference(apAccId, "https://www.pinterest.com/pin/99999", "Unboxing my new Christian Louboutin Heels", spyImgPath);
+        const QString cleanRefId = apStore.addReference(apAccId, "https://www.tiktok.com/@1969boutique/video/7673775501185469718", "Trying on 1969 Made in Italy Stiletto High Heels", spyImgPath);
+        apStore.review({riskyRefId, unboxingRefId, cleanRefId}, QStringLiteral("approved"), QStringLiteral("seed"));
+        apStore.addInfluencer(apAccId, QStringLiteral("tiktok"), QStringLiteral("@missheels077"), QStringLiteral("heels"));
+        apStore.addInfluencer(apAccId, QStringLiteral("tiktok"), QStringLiteral("@1969boutique"), QStringLiteral("boutique"));
+
+        TreeProperties apProps(QDir{apWork}.filePath("properties.json"));
+        const QModelIndex outfitProp = apProps.addProperty(QStringLiteral("Outfit"));
+        apProps.addValue(outfitProp, QStringLiteral("No outfit"), QStringLiteral("Don't highlight any outfit"));
+        apProps.addValue(outfitProp, QStringLiteral("Tailored winter coat"), QStringLiteral("Long wool winter coat"));
+
+        // Verify audit-hygiene dry-run and --apply
+        int rc = -1;
+        const QJsonObject hygDry = AutopilotCommand::runAction(
+            {"QuantumSocial", "autopilot", "audit-hygiene", "--workspace", apWork}, &rc);
+        requireResearch(rc == 0
+                            && hygDry.value("flaggedReferenceCount").toInt() == 2
+                            && hygDry.value("flaggedInfluencerCount").toInt() == 1
+                            && hygDry.value("flaggedPropertyCount").toInt() == 1,
+                        "autopilot audit-hygiene dry-run identifies male-gaze/unboxing refs, risky influencer, and No outfit property");
+
+        const QJsonObject hygApply = AutopilotCommand::runAction(
+            {"QuantumSocial", "autopilot", "audit-hygiene", "--workspace", apWork, "--apply"}, &rc);
+        requireResearch(rc == 0
+                            && hygApply.value("appliedRejectedReferences").toInt() == 2
+                            && hygApply.value("appliedRemovedInfluencers").toInt() == 1
+                            && hygApply.value("appliedArchivedProperties").toInt() == 1,
+                        "autopilot audit-hygiene --apply rejects risky refs, removes risky influencer, and archives No outfit property");
+
+        // Create 12 mature published videos (first 6 strong ~1600v, last 6 dropped ~320v -> 20% < 55% reach drop)
+        // plus 2 unpublished videos with duplicated hook in hook-description.txt to verify dedup & plan-queue!
+        TableProjects apProjects(apWork);
+        TableVideos apVideos(apWork);
+        const int projRow = apProjects.addProject(spyImgPath, QString{}, QStringLiteral("thigh boots"), QString{});
+        const QUuid projId = apProjects.projectId(projRow);
+        const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+
+        for (int i = 0; i < 12; ++i)
+        {
+            const QUuid vid = apVideos.addVideo({}, {}, QStringLiteral("original"), projId);
+            const auto *rec = apVideos.recordFromId(vid);
+            const QDir gDir = apProjects.generationDir(projRow, rec->shortCode, true);
+            writeResearch(gDir.filePath("final_video.mp4"), "fake-mp4");
+            const bool isFirstHalf = (i < 6);
+            QJsonObject dna{
+                {"productId", QStringLiteral("prod-%1").arg(i % 3)},
+                {"productTitle", isFirstHalf ? QStringLiteral("Black Patent Thigh-High Boots") : QStringLiteral("Beige Stiletto Pumps")},
+                {"productCategory", isFirstHalf ? QStringLiteral("boots") : QStringLiteral("pumps")},
+                {"referenceId", cleanRefId},
+                {"referenceUrl", QStringLiteral("https://www.tiktok.com/@1969boutique/video/7673775501185469718")},
+                {"strategy", isFirstHalf ? QStringLiteral("reference_variant") : QStringLiteral("reference_swap")},
+                {"hook", isFirstHalf ? QStringLiteral("Flat winter boots or platform thigh boots?") : QStringLiteral("Would you wear 12cm heels with jeans?")},
+                {"hookCategory", QStringLiteral("style_question")},
+                {"comparisonAxis", QStringLiteral("outfit_pairing")}
+            };
+            writeResearch(gDir.filePath("creative_dna.json"), QJsonDocument(dna).toJson());
+
+            const QString postUrl = QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/%1").arg(9000 + i);
+            apVideos.addPublication(vid, QStringLiteral("tiktok"), postUrl, nowUtc.addDays(-(20 - i)), 750);
+            AbstractSocialAccount::VideoStatistics st;
+            st.views = isFirstHalf ? 1600 : 320;
+            st.likes = isFirstHalf ? 160 : 22;
+            st.comments = isFirstHalf ? 12 : 1;
+            st.shares = isFirstHalf ? 6 : 0;
+            st.saves = isFirstHalf ? 18 : 1;
+            apVideos.addSnapshot(vid, postUrl, AbstractSocialAccount::StatSource::PublicView, st);
+        }
+
+        // Verify TableVideos saves round-trip persistence + SocialStatistics category/pair/reach-drop summaries
+        TableVideos apVideosReloaded(apWork);
+        const auto *firstRec = apVideosReloaded.recordAt(0);
+        requireResearch(firstRec && !firstRec->publications.isEmpty()
+                            && firstRec->publications.first().snapshots.first().stats.saves == 18,
+                        "TableVideos persists and reloads separate saves field cleanly");
+
+        const auto apRefExp = SocialStatistics::summarizeReferenceExperiment(&apVideosReloaded);
+        requireResearch(apRefExp.categoryBreakdown.size() >= 2
+                            && !apRefExp.comparisonPairBreakdown.isEmpty()
+                            && apRefExp.reachHealth.isReachDropDetected
+                            && apRefExp.reachHealth.recommendedCooldownDays == 3,
+                        "SocialStatistics computes per-category, comparison-pair, and <55% reach-drop health accurately");
+
+        // Verify StrategyEvolution 1:1 alternation:
+        // ev1 auto-discards underperforming reference_swap/pumps card(s), fills open trial slot via IMPROVE_WINNER, flips to explore_new
+        auto ev1 = StrategyEvolution::evaluateAndEvolve(apWork, apRefExp, true);
+        requireResearch(ev1.discardedTrials >= 1
+                            && ev1.spawnedCards == 1
+                            && ev1.nextReplacementMode == QLatin1String("explore_new"),
+                        "StrategyEvolution auto-discards failing trial, fills via IMPROVE_WINNER, and flips next mode to explore_new");
+        // Mark another active trial discarded to open a slot and confirm 1:1 alternation spawns EXPLORE_NEW and flips back to improve_winner
+        for (auto &c : ev1.state.cards)
+        {
+            if (c.status == QLatin1String("active_trial"))
+            {
+                c.status = QStringLiteral("discarded");
+                break;
+            }
+        }
+        StrategyEvolution::save(apWork, ev1.state);
+        const auto ev2 = StrategyEvolution::evaluateAndEvolve(apWork, apRefExp, true);
+        requireResearch(ev2.spawnedCards == 1
+                            && ev2.nextReplacementMode == QLatin1String("improve_winner"),
+                        "StrategyEvolution fills next freed trial slot via EXPLORE_NEW and flips next mode back to improve_winner");
+
+        // Add 2 unpublished creatives (with duplicated hook in hook-description.txt)
+        for (int u = 0; u < 2; ++u)
+        {
+            const QUuid uid = apVideos.addVideo({}, {}, QStringLiteral("original"), projId);
+            const auto *urec = apVideos.recordFromId(uid);
+            const QDir uDir = apProjects.generationDir(projRow, urec->shortCode, true);
+            writeResearch(uDir.filePath("final_video.mp4"), "fake-mp4-unpub");
+            writeResearch(uDir.filePath("hook-description.txt"),
+                          "Would you wear 12cm heels with jeans?\n\n"
+                          "Would you wear 12cm heels with jeans? Trying on glossy beige stilettos #shoes #nudeheels\n");
+            QJsonObject udna{
+                {"productId", QStringLiteral("fresh-prod-%1").arg(u)},
+                {"productTitle", QStringLiteral("Fresh Stiletto Pump %1").arg(u)},
+                {"referenceId", QStringLiteral("fresh-ref-%1").arg(u)},
+                {"referenceUrl", QStringLiteral("https://www.tiktok.com/@1969boutique/video/%1").arg(500 + u)},
+                {"strategy", QStringLiteral("reference_swap")},
+                {"hook", QStringLiteral("Would you wear 12cm heels with jeans?")}
+            };
+            writeResearch(uDir.filePath("creative_dna.json"), QJsonDocument(udna).toJson());
+        }
+
+        // Verify PanePublishing caption deduplication (never "Hook? — Hook? ...")
+        PanePublishing apPubPane(&apAccounts, &apProjects, &apVideos, {});
+        const auto eligList = apPubPane.collectEligibleCreatives(10, true);
+        requireResearch(eligList.size() == 2
+                            && !eligList.first().caption.contains(QStringLiteral("jeans? — Would you wear")),
+                        "PanePublishing deduplicates hook when description already starts with hook");
+
+        // Verify autopilot plan-queue pauses automatically on reach drop, and succeeds with --force-during-cooldown
+        const QJsonObject planPaused = AutopilotCommand::runAction(
+            {"QuantumSocial", "autopilot", "plan-queue", "--workspace", apWork}, &rc);
+        requireResearch(rc == 0 && planPaused.value("pausedForReachDrop").toBool()
+                            && planPaused.value("addedCount").toInt() == 0,
+                        "autopilot plan-queue pauses automatically when <55% reach drop is detected");
+
+        const QJsonObject planForced = AutopilotCommand::runAction(
+            {"QuantumSocial", "autopilot", "plan-queue", "--workspace", apWork, "--force-during-cooldown", "--max-posts", "2"}, &rc);
+        requireResearch(rc == 0 && planForced.value("addedCount").toInt() == 2,
+                        "autopilot plan-queue schedules unpublished videos with daytime jitter when forced");
+
+        const QJsonObject statusRes = AutopilotCommand::runAction(
+            {"QuantumSocial", "autopilot", "status", "--workspace", apWork}, &rc);
+        requireResearch(rc == 0 && statusRes.value("queuedPublishCount").toInt() == 2,
+                        "autopilot status reports full JSON dashboard with queued count");
+
+        // ── Double-step Creator Analytics tests (Step 1 Public + Step 2 Analytics) ──
+        {
+            // 1. Score rewards real Women % and +Follows over male-skewed bait with identical views
+            AbstractSocialAccount::VideoStatistics femaleWinner;
+            femaleWinner.views = 500;
+            femaleWinner.likes = 40;
+            femaleWinner.comments = 4;
+            femaleWinner.shares = 2;
+            femaleWinner.saves = 5;
+            femaleWinner.followsFromVideo = 4;
+            femaleWinner.femalePercent = 72.0;
+            femaleWinner.malePercent = 27.0;
+            femaleWinner.avgWatchSeconds = 3.8;
+            femaleWinner.avgWatchPercent = 9.5;
+            femaleWinner.forYouPercent = 82.0;
+
+            AbstractSocialAccount::VideoStatistics maleSkewed = femaleWinner;
+            maleSkewed.followsFromVideo = 0;
+            maleSkewed.femalePercent = 20.0;
+            maleSkewed.malePercent = 79.0;
+            maleSkewed.avgWatchPercent = 1.0;
+
+            requireResearch(SocialStatistics::computeFemaleIntentScore(femaleWinner, 800)
+                                > SocialStatistics::computeFemaleIntentScore(maleSkewed, 800) * 2.0,
+                            "computeFemaleIntentScore strongly favors high-Women% + new-follower creatives over male-skewed bait");
+
+            // 2. Attach Step-2 Analytics snapshot to first video, persist & reload, verify mergedLatestStats + TableVideoStatistics columns/tooltips
+            const QUuid firstVid = apVideos.recordAt(0)->id;
+            const QString firstUrl = apVideos.recordAt(0)->publications.first().postUrl;
+            apVideos.addSnapshot(firstVid, firstUrl, AbstractSocialAccount::StatSource::Analytics, femaleWinner);
+
+            TableVideos reloadedAnalytics(apWork);
+            const auto *reloadedFirst = reloadedAnalytics.recordFromId(firstVid);
+            requireResearch(reloadedFirst && !reloadedFirst->publications.isEmpty(),
+                            "reloaded record has publication");
+            const auto merged = TableVideos::mergedLatestStats(reloadedFirst->publications.first());
+            requireResearch(merged.followsFromVideo == 4
+                                && std::abs(merged.femalePercent - 72.0) < 0.01
+                                && std::abs(merged.malePercent - 27.0) < 0.01
+                                && std::abs(merged.avgWatchSeconds - 3.8) < 0.01
+                                && std::abs(merged.avgWatchPercent - 9.5) < 0.01
+                                && std::abs(merged.forYouPercent - 82.0) < 0.01,
+                            "TableVideos persists, reloads, and merges Step-2 Analytics fields cleanly");
+
+            TableVideoStatistics statsModel(&reloadedAnalytics, &apProjects);
+            int targetRow = -1;
+            for (int r = 0; r < statsModel.rowCount(); ++r)
+            {
+                if (statsModel.videoIdAt(r) == firstVid)
+                {
+                    targetRow = r;
+                    break;
+                }
+            }
+            requireResearch(targetRow >= 0, "TableVideoStatistics includes enriched video");
+            requireResearch(statsModel.data(statsModel.index(targetRow, TableVideoStatistics::IND_FOLLOWS)).toLongLong() == 4
+                                && statsModel.data(statsModel.index(targetRow, TableVideoStatistics::IND_FEMALE_PCT)).toString().contains("72")
+                                && statsModel.data(statsModel.index(targetRow, TableVideoStatistics::IND_FEMALE_PCT), Qt::ToolTipRole).toString().contains("27.0")
+                                && statsModel.data(statsModel.index(targetRow, TableVideoStatistics::IND_AVG_WATCH)).toString().contains("3.8")
+                                && statsModel.data(statsModel.index(targetRow, TableVideoStatistics::IND_FOR_YOU_PCT)).toString().contains("82"),
+                            "TableVideoStatistics displays Follows, Women %, Men % tooltip, Avg Watch, and For You %");
+
+            // 3. Verify ReferenceExperimentSummary aggregates & planner prompt addendum include new creator analytics
+            const auto enrichedExp = SocialStatistics::summarizeReferenceExperiment(&reloadedAnalytics);
+            const QString expAddendum = enrichedExp.plannerPromptAddendum();
+            requireResearch(enrichedExp.analyticsMeasuredPosts >= 1
+                                && enrichedExp.totalNewFollowers >= 4
+                                && enrichedExp.accountAvgFemalePercent >= 71.0
+                                && expAddendum.contains("Women=")
+                                && expAddendum.contains("new followers=+4"),
+                            "ReferenceExperimentSummary aggregates creator analytics and surfaces them in plannerPromptAddendum");
+
+            // 4. Verify SocialAccountTiktok Step-2 abstraction with offline logged-in AND logged-out fixtures
+            AbstractSocialAccount *ttAcc = SocialStatistics::resolveSocialAccount(QStringLiteral("tiktok"));
+            requireResearch(ttAcc && ttAcc->supportsAccountAnalyticsStatistics(),
+                            "SocialAccountTiktok advertises supportsAccountAnalyticsStatistics() == true");
+
+            const QString okFixturePath = QDir(apWork).filePath(QStringLiteral("analytics_ok.html"));
+            writeResearch(okFixturePath,
+                "<!doctype html><html><body><script>"
+                "window.__QS_TEST_ANALYTICS__ = { posts: [{"
+                "  url: 'https://www.tiktok.com/@pradize.high.heel/video/9000',"
+                "  views: 1650, likes: 170, comments: 14, shares: 7, saves: 21,"
+                "  follows: 6, female_percent: 68.0, male_percent: 31.0,"
+                "  watch_time_seconds: 5400, avg_watch_seconds: 3.45, avg_watch_percent: 8.2,"
+                "  unique_viewers: 1510, new_viewer_percent: 74.0, for_you_percent: 79.5"
+                "}] };"
+                "</script></body></html>");
+
+            AbstractSocialAccount::AccountAnalyticsRequest okReq;
+            okReq.profileUrl = QStringLiteral("https://www.tiktok.com/@pradize.high.heel");
+            okReq.postUrls = {QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/9000")};
+            okReq.allowInteractiveLogin = false;
+            okReq.headless = true;
+            okReq.analyticsUrlOverride = QUrl::fromLocalFile(okFixturePath).toString();
+
+            AbstractSocialAccount::AccountAnalyticsResult okRes;
+            {
+                QEventLoop loop;
+                QCoro::connect(ttAcc->fetchAccountAnalyticsStatistics(okReq), &loop,
+                               [&](AbstractSocialAccount::AccountAnalyticsResult r) {
+                                   okRes = std::move(r);
+                                   loop.quit();
+                               });
+                loop.exec();
+            }
+            requireResearch(!okRes.notSupported && !okRes.loginRequired && okRes.errorMessage.isEmpty()
+                                && okRes.posts.size() == 1
+                                && okRes.posts.first().source == AbstractSocialAccount::StatSource::Analytics
+                                && okRes.posts.first().stats.followsFromVideo == 6
+                                && std::abs(okRes.posts.first().stats.femalePercent - 68.0) < 0.01
+                                && std::abs(okRes.posts.first().stats.malePercent - 31.0) < 0.01
+                                && std::abs(okRes.posts.first().stats.avgWatchSeconds - 3.45) < 0.01
+                                && std::abs(okRes.posts.first().stats.forYouPercent - 79.5) < 0.01,
+                            "SocialAccountTiktok::fetchAccountAnalyticsStatistics parses full Step-2 creator metrics");
+
+            const QString loginFixturePath = QDir(apWork).filePath(QStringLiteral("analytics_login.html"));
+            writeResearch(loginFixturePath,
+                "<!doctype html><html><body><div id='loginContainer' style='width:300px;height:200px'>"
+                "Log in to TikTok</div></body></html>");
+            AbstractSocialAccount::AccountAnalyticsRequest loginReq = okReq;
+            loginReq.analyticsUrlOverride = QUrl::fromLocalFile(loginFixturePath).toString();
+            AbstractSocialAccount::AccountAnalyticsResult loginRes;
+            {
+                QEventLoop loop;
+                QCoro::connect(ttAcc->fetchAccountAnalyticsStatistics(loginReq), &loop,
+                               [&](AbstractSocialAccount::AccountAnalyticsResult r) {
+                                   loginRes = std::move(r);
+                                   loop.quit();
+                               });
+                loop.exec();
+            }
+            requireResearch(loginRes.loginRequired && loginRes.posts.isEmpty(),
+                            "SocialAccountTiktok::fetchAccountAnalyticsStatistics cleanly reports loginRequired in non-interactive mode");
+
+            // 5. Verify male-skewed reference auto-discard, generatorBreakdown (Flow vs Gemini),
+            //    FYP% in reachHealth, and autopilot plan-queue skipping male-skewed backlog items.
+            const QString maleTrapRefId = QStringLiteral("male-trap-ref-id");
+            for (int m = 0; m < 3; ++m)
+            {
+                const QUuid mvId = apVideos.addVideo({}, {}, QStringLiteral("original"), projId);
+                const auto *mRec = apVideos.recordFromId(mvId);
+                const QDir mDir = apProjects.generationDir(projRow, mRec->shortCode, true);
+                writeResearch(mDir.filePath("final_video.mp4"), "fake-mp4-male-trap");
+                QJsonObject mdna{
+                    {"productId", QStringLiteral("male-trap-prod-%1").arg(m % 2)},
+                    {"productTitle", QStringLiteral("Black Stiletto Pumps")},
+                    {"productCategory", QStringLiteral("pumps")},
+                    {"referenceId", maleTrapRefId},
+                    {"referenceUrl", QStringLiteral("https://www.tiktok.com/@maletrap/video/1")},
+                    {"videoGeneratorId", (m % 2 == 0) ? QStringLiteral("google-flow-browser") : QStringLiteral("gemini-browser")},
+                    {"strategy", QStringLiteral("reference_swap")},
+                    {"hook", QStringLiteral("Heels check")}
+                };
+                writeResearch(mDir.filePath("creative_dna.json"), QJsonDocument(mdna).toJson());
+                const QString mUrl = QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/%1").arg(9500 + m);
+                apVideos.addPublication(mvId, QStringLiteral("tiktok"), mUrl, nowUtc.addDays(-(4 - m)), 750);
+                AbstractSocialAccount::VideoStatistics mst;
+                mst.views = 2200; // High raw views, but heavily male-skewed!
+                mst.likes = 240;
+                mst.comments = 2;
+                mst.shares = 0;
+                mst.saves = 0;
+                mst.followsFromVideo = 0;
+                mst.femalePercent = 22.0;
+                mst.malePercent = 77.0;
+                mst.avgWatchPercent = 4.0;
+                mst.forYouPercent = 35.0;
+                apVideos.addSnapshot(mvId, mUrl, AbstractSocialAccount::StatSource::Analytics, mst);
+            }
+            const auto afterMaleRefExp = SocialStatistics::summarizeReferenceExperiment(&apVideos);
+            bool foundMaleTrapDiscard = false;
+            for (const auto &rp : afterMaleRefExp.references)
+            {
+                if (rp.referenceId == maleTrapRefId)
+                {
+                    foundMaleTrapDiscard = rp.isMaleSkewedDiscard && rp.isAutoDiscardCandidate && !rp.isWinner;
+                }
+            }
+            requireResearch(foundMaleTrapDiscard,
+                            "SocialStatistics auto-discards high-view male-skewed (<35% women) references and blocks isWinner");
+            requireResearch(afterMaleRefExp.generatorBreakdown.size() >= 2,
+                            "SocialStatistics rolls up per-generator performance (google-flow-browser vs gemini-browser)");
+            requireResearch(afterMaleRefExp.reachHealth.recentAvgForYouPercent >= 0.0,
+                            "SocialStatistics reachHealth reports trailing For You % when analytics are present");
+
+            // Unpublished video using maleTrapRefId must be skipped by autopilot plan-queue
+            const QUuid badUnpubId = apVideos.addVideo({}, {}, QStringLiteral("original"), projId);
+            const auto *badRec = apVideos.recordFromId(badUnpubId);
+            const QDir badDir = apProjects.generationDir(projRow, badRec->shortCode, true);
+            writeResearch(badDir.filePath("final_video.mp4"), "fake-mp4-bad-backlog");
+            writeResearch(badDir.filePath("creative_dna.json"),
+                          QJsonDocument(QJsonObject{
+                              {"productId", QStringLiteral("backlog-prod")},
+                              {"productTitle", QStringLiteral("Backlog Pump")},
+                              {"referenceId", maleTrapRefId},
+                              {"referenceUrl", QStringLiteral("https://www.tiktok.com/@maletrap/video/1")},
+                              {"strategy", QStringLiteral("reference_swap")},
+                              {"hook", QStringLiteral("Backlog hook")}
+                          }).toJson());
+            const QJsonObject planAfterMale = AutopilotCommand::runAction(
+                {"QuantumSocial", "autopilot", "plan-queue", "--workspace", apWork, "--force-during-cooldown", "--max-posts", "3"}, &rc);
+            requireResearch(rc == 0
+                                && planAfterMale.value("addedCount").toInt() == 0
+                                && planAfterMale.value("skippedMaleSkewOrRetiredCount").toInt() >= 1,
+                            "autopilot plan-queue skips unpublished backlog creatives built on male-skewed/retired references");
+
+            // Verify VideoGeneratorGoogleFlow default continuationDurationSeconds aligns with 6s extension
+            if (auto *flowGen = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(QStringLiteral("google-flow-browser")))
+            {
+                requireResearch(std::abs(flowGen->continuationDurationSeconds({}) - 6.0) < 0.01,
+                                "VideoGeneratorGoogleFlow continuationDurationSeconds aligns with 6.0s Flow extension default");
+            }
+
+            // 6. Round 2 Female-First Executable Formats, Education Bank, Per-Card Fast-Kill & Overlay Policy
+            {
+                const auto bootTopics = StrategyEvolution::educationTopicBank(QStringLiteral("boots"));
+                const auto pumpTopics = StrategyEvolution::educationTopicBank(QStringLiteral("pumps"));
+                requireResearch(!bootTopics.isEmpty() && !pumpTopics.isEmpty()
+                                    && bootTopics.first().slideCaptions.size() == 4
+                                    && pumpTopics.first().slideCaptions.size() == 4,
+                                "StrategyEvolution provides curated Fashion Education Topic Bank with 4 slide captions");
+
+                QTemporaryDir r2Tmp;
+                requireResearch(r2Tmp.isValid(), "r2Tmp valid");
+                const QString r2Work = r2Tmp.path();
+                WorkingDirectoryManager::instance()->setWorkingDir(r2Work);
+                const auto r2Seed = StrategyEvolution::loadOrSeed(r2Work);
+                requireResearch(r2Seed.schemaVersion == 2 && r2Seed.cards.size() == 5,
+                                "StrategyEvolution seeds v2 female-first Strategy Cards across all 4 pillars");
+
+                const auto vidCard0 = StrategyEvolution::selectCardForSlot(r2Work, QStringLiteral("boots"), true, 0);
+                const auto vidCard2 = StrategyEvolution::selectCardForSlot(r2Work, QStringLiteral("pumps"), true, 2);
+                const auto carCard0 = StrategyEvolution::selectCardForSlot(r2Work, QStringLiteral("all"), false, 0);
+                requireResearch(vidCard0.status == QLatin1String("proven_winner")
+                                    && vidCard2.status == QLatin1String("active_trial")
+                                    && carCard0.executionFormat == QLatin1String("educational_styling_carousel"),
+                                "StrategyEvolution::selectCardForSlot routes ~65% proven winners / ~35% active trials and carousel education cards");
+
+                // Verify direct per-card fast-kill after 4 male-skewed posts (<45% women)
+                TableProjects r2Projects(r2Work);
+                TableVideos r2Videos(r2Work);
+                const int r2ProjRow = r2Projects.addProject(spyImgPath, QString{}, QStringLiteral("pumps"), QString{});
+                const QUuid r2ProjId = r2Projects.projectId(r2ProjRow);
+                for (int k = 0; k < 4; ++k)
+                {
+                    const QUuid id = r2Videos.addVideo({}, {}, QStringLiteral("original"), r2ProjId);
+                    const auto *rec = r2Videos.recordFromId(id);
+                    const QDir gDir = r2Projects.generationDir(r2ProjRow, rec->shortCode, true);
+                    writeResearch(gDir.filePath("final_video.mp4"), "fake-mp4");
+                    writeResearch(gDir.filePath("creative_dna.json"),
+                                  QJsonDocument(QJsonObject{
+                                      {"productId", QStringLiteral("p-%1").arg(k)},
+                                      {"productTitle", QStringLiteral("Stiletto Pump")},
+                                      {"strategy", QStringLiteral("reference_swap")},
+                                      {"strategyCardId", QStringLiteral("outfit_upgrade_kerina")},
+                                      {"executionFormat", QStringLiteral("outfit_upgrade_steps")},
+                                      {"hook", QStringLiteral("3 steps to upgrade a basic jeans outfit")}
+                                  }).toJson());
+                    const QString u = QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/%1").arg(8800 + k);
+                    r2Videos.addPublication(id, QStringLiteral("tiktok"), u, nowUtc.addDays(-3), 900);
+                    AbstractSocialAccount::VideoStatistics st;
+                    st.views = 600;
+                    st.likes = 45;
+                    st.comments = 2;
+                    st.shares = 1;
+                    st.saves = 2;
+                    st.followsFromVideo = 1;
+                    st.femalePercent = 32.0; // <45% women -> must trigger 4-post fast-kill!
+                    st.malePercent = 67.0;
+                    st.avgWatchPercent = 7.5;
+                    r2Videos.addSnapshot(id, u, AbstractSocialAccount::StatSource::Analytics, st);
+                }
+                const auto r2Exp = SocialStatistics::summarizeReferenceExperiment(&r2Videos);
+                requireResearch(r2Exp.strategyCardBreakdown.size() == 1
+                                    && r2Exp.strategyCardBreakdown.first().cardId == QLatin1String("outfit_upgrade_kerina")
+                                    && r2Exp.strategyCardBreakdown.first().postCount == 4,
+                                "SocialStatistics rolls up direct per-card strategyCardBreakdown from creative_dna.json");
+
+                const auto r2Ev = StrategyEvolution::evaluateAndEvolve(r2Work, r2Exp, true);
+                bool kerinaKilled = false;
+                for (const auto &c : r2Ev.state.cards)
+                {
+                    if (c.id == QLatin1String("outfit_upgrade_kerina") && c.status == QLatin1String("discarded"))
+                    {
+                        kerinaKilled = true;
+                    }
+                }
+                requireResearch(kerinaKilled && r2Ev.discardedTrials >= 1 && r2Ev.spawnedCards >= 1,
+                                "StrategyEvolution fast-kills male-skewed (<45% women) trial card after 4 posts and refills open slot");
+
+                // Verify FFmpeg still-to-video beat clip generator for Belief Opposition & Outfit Upgrade montages
+                const QString beatOut = QDir(r2Work).filePath(QStringLiteral("test_beat.mp4"));
+                VideoClipProcessing::Result beatRes;
+                {
+                    QEventLoop beatLoop;
+                    QCoro::connect(VideoClipProcessing::createStillBeatClip(spyImgPath, beatOut, 1.2, 180, 320),
+                                   &beatLoop,
+                                   [&](VideoClipProcessing::Result r) {
+                                       beatRes = std::move(r);
+                                       beatLoop.quit();
+                                   });
+                    beatLoop.exec();
+                }
+                requireResearch(beatRes.error.isEmpty() && QFileInfo::exists(beatOut) && QFileInfo{beatOut}.size() > 0,
+                                "VideoClipProcessing::createStillBeatClip renders a valid still-beat MP4 clip");
+
+                // Verify PanePublishing honors explicit overlayPolicy="elegance_serif" on 5s inspiring quote videos
+                PanePublishing::PublishJobConfig qCfg;
+                qCfg.totalPosts = 2;
+                PanePublishing::EligibleCreative c1;
+                c1.shortCode = QStringLiteral("QS-Q001");
+                c1.format = QStringLiteral("video");
+                c1.productSummary = QStringLiteral("Black Pumps");
+                c1.hook = QStringLiteral("The sharper the silhouette, the more elegant it looks.");
+                c1.overlayPolicy = QStringLiteral("elegance_serif");
+                PanePublishing::EligibleCreative c2 = c1;
+                c2.shortCode = QStringLiteral("QS-Q002");
+                c2.productSummary = QStringLiteral("Burgundy Boots");
+                const auto qItems = PanePublishing::buildDeterministicDefaultQueue(qCfg, {c1, c2}, nullptr, nullptr);
+                requireResearch(qItems.size() == 2
+                                    && qItems[0].addVideoText && qItems[0].videoTextStyle == QLatin1String("elegance_serif")
+                                    && qItems[1].addVideoText && qItems[1].videoTextStyle == QLatin1String("elegance_serif"),
+                                "PanePublishing honors StrategyCard overlayPolicy (elegance_serif) on every video slot");
+
+                // 7. CreatorSearchKeywords model + optional checkable Seasons + Strategy / Rule + strict gating
+                CreatorSearchKeywords csk(r2Work);
+                csk.addKeyword(QStringLiteral("how to style pointed heels with jeans"), {}, CreatorSearchKeywords::SOURCE_HUMAN);
+                csk.addKeyword(QStringLiteral("winter boots outfit ideas"), {QStringLiteral("Winter"), QStringLiteral("Autumn")}, CreatorSearchKeywords::SOURCE_HUMAN);
+                csk.addKeyword(QStringLiteral("summer wedding sandals"), {QStringLiteral("Summer")}, CreatorSearchKeywords::SOURCE_AI);
+                requireResearch(csk.rowCount() == 3 && csk.columnCount() == 4
+                                    && csk.data(csk.index(0, CreatorSearchKeywords::IND_SEASONS)).toString() == QLatin1String("All seasons")
+                                    && csk.data(csk.index(1, CreatorSearchKeywords::IND_SEASONS)).toString() == QLatin1String("Autumn, Winter"),
+                                "CreatorSearchKeywords stores keywords with optional canonical seasons and Strategy column");
+
+                // Reload from disk to verify persistence and seasonal filtering
+                CreatorSearchKeywords cskReloaded(r2Work);
+                const QStringList decActive = cskReloaded.activeKeywordsForDate(QDate(2026, 12, 4));
+                const QStringList julActive = cskReloaded.activeKeywordsForDate(QDate(2026, 7, 15));
+                requireResearch(decActive.contains(QStringLiteral("how to style pointed heels with jeans"))
+                                    && decActive.contains(QStringLiteral("winter boots outfit ideas"))
+                                    && !decActive.contains(QStringLiteral("summer wedding sandals"))
+                                    && julActive.contains(QStringLiteral("summer wedding sandals"))
+                                    && !julActive.contains(QStringLiteral("winter boots outfit ideas")),
+                                "CreatorSearchKeywords filters seasonal keywords by active date while keeping year-round keywords");
+
+                const QString pickedBootKw = cskReloaded.pickKeywordForProduct(
+                    QStringLiteral("Black Patent Thigh-High Boots"), QStringLiteral("boots"), 0, QDate(2026, 12, 4));
+                requireResearch(pickedBootKw == QStringLiteral("winter boots outfit ideas"),
+                                "CreatorSearchKeywords::pickKeywordForProduct matches in-season boot keyword");
+
+                // Verify PaneInspiration hosts QTableView tableViewCreatorSearchKeywords wired to CreatorSearchKeywords
+                PreferredHashtags tmpTags(r2Work);
+                FavoriteHooks tmpHooks(r2Work);
+                FavoriteVideoPrompts tmpPrompts(r2Work);
+                PaneInspiration inspPane(&tmpTags, &tmpHooks, &tmpPrompts, nullptr, nullptr, &cskReloaded);
+                auto *cskView = inspPane.findChild<QTableView *>(QStringLiteral("tableViewCreatorSearchKeywords"));
+                requireResearch(cskView != nullptr && cskView->model() == &cskReloaded
+                                    && cskView->itemDelegateForColumn(CreatorSearchKeywords::IND_SEASONS) != nullptr
+                                    && cskView->itemDelegateForColumn(CreatorSearchKeywords::IND_STRATEGY) != nullptr,
+                                "PaneInspiration displays CreatorSearchKeywords in QTableView with Seasons and Strategy delegates");
+
+                // Verify checking/unchecking seasons and multi-select Strategies via setData persists cleanly
+                requireResearch(cskReloaded.setData(cskReloaded.index(0, CreatorSearchKeywords::IND_SEASONS),
+                                                    QStringList{QStringLiteral("Spring"), QStringLiteral("Winter")},
+                                                    Qt::EditRole)
+                                    && cskReloaded.data(cskReloaded.index(0, CreatorSearchKeywords::IND_SEASONS)).toString()
+                                           == QLatin1String("Spring, Winter")
+                                    && cskReloaded.setData(cskReloaded.index(0, CreatorSearchKeywords::IND_STRATEGY),
+                                                           QStringList{QStringLiteral("Walking Confidence Stride"),
+                                                                       QStringLiteral("Step-by-Step Upgrade")},
+                                                           Qt::EditRole)
+                                    && cskReloaded.data(cskReloaded.index(0, CreatorSearchKeywords::IND_STRATEGY),
+                                                        CreatorSearchKeywords::RoleStrategiesList).toStringList()
+                                           == QStringList({QStringLiteral("walking_confidence_stride"),
+                                                           QStringLiteral("outfit_upgrade_steps")}),
+                                "CreatorSearchKeywords updates checked seasons and multi-select Strategies cleanly via model setData");
+
+                // 8. Strict product-compatibility gates + dedicated search-intent strategies
+                const QString strictDir = root.filePath(QStringLiteral("strict_csk_test"));
+                QDir().mkpath(strictDir);
+                CreatorSearchKeywords strictCsk(strictDir);
+                strictCsk.addKeyword(QStringLiteral("Outfit with white heels"), {}, CreatorSearchKeywords::SOURCE_HUMAN,
+                                     QStringLiteral("full_outfit_styling"));
+                strictCsk.addKeyword(QStringLiteral("Walking confidently in high heels"), {}, CreatorSearchKeywords::SOURCE_HUMAN,
+                                     QStringLiteral("walking_confidence_stride"));
+                strictCsk.addKeyword(QStringLiteral("Boots styles"), {QStringLiteral("Winter")}, CreatorSearchKeywords::SOURCE_HUMAN,
+                                     QStringLiteral("multi_product_roundup"));
+                strictCsk.addKeyword(QStringLiteral("Pointy boots"), {QStringLiteral("Winter")}, CreatorSearchKeywords::SOURCE_HUMAN,
+                                     QStringLiteral("belief_opposition_cut"));
+                strictCsk.addKeyword(QStringLiteral("Irregular choice boots"), {QStringLiteral("Winter")}, CreatorSearchKeywords::SOURCE_HUMAN);
+                strictCsk.addKeyword(QStringLiteral("Outfit with fur boots"), {QStringLiteral("Winter")}, CreatorSearchKeywords::SOURCE_HUMAN,
+                                     QStringLiteral("full_outfit_styling"));
+                strictCsk.addKeyword(QStringLiteral("Fashion boots and long boots"), {QStringLiteral("Winter")}, CreatorSearchKeywords::SOURCE_HUMAN);
+                strictCsk.addKeyword(QStringLiteral("Work heels for women"), {}, CreatorSearchKeywords::SOURCE_HUMAN,
+                                     QStringLiteral("office_work_styling"));
+
+                // Strict color, material, brand, shaft-height, toe-shape, occasion, and roundup gates
+                requireResearch(!CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                    QStringLiteral("Outfit with white heels"),
+                                    QStringLiteral("Black Patent Leather Pumps 10cm"), QStringLiteral("pumps"))
+                                    && CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                        QStringLiteral("Outfit with white heels"),
+                                        QStringLiteral("White Patent Pointed Stiletto Heels"), QStringLiteral("heels")),
+                                "CreatorSearchKeywords enforces strict color compatibility (white heels only)");
+                requireResearch(!CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                    QStringLiteral("Outfit with fur boots"),
+                                    QStringLiteral("Black Patent Leather Knee-High Boots"), QStringLiteral("boots")),
+                                "CreatorSearchKeywords blocks fur-boots keyword on non-fur boots");
+                requireResearch(!CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                    QStringLiteral("Irregular choice boots"),
+                                    QStringLiteral("Pradize Black Stiletto Boots"), QStringLiteral("boots")),
+                                "CreatorSearchKeywords blocks third-party brand keywords on own-brand catalog");
+                requireResearch(!CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                    QStringLiteral("Work heels for women"),
+                                    QStringLiteral("Rainbow Glitter Platform Stiletto Pumps 15cm"), QStringLiteral("pumps"),
+                                    QStringLiteral("office_work_styling"))
+                                    && CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                        QStringLiteral("Work heels for women"),
+                                        QStringLiteral("Classic Black Pointed Leather Pumps 8cm"), QStringLiteral("pumps"),
+                                        QStringLiteral("office_work_styling")),
+                                "CreatorSearchKeywords blocks flashy/glitter shoes from Work heels and allows office pumps");
+                requireResearch(!CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                    QStringLiteral("Boots styles"),
+                                    QStringLiteral("Black Heeled Boots"), QStringLiteral("boots"),
+                                    QStringLiteral("multi_product_roundup"), false)
+                                    && CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                        QStringLiteral("Boots styles"),
+                                        QStringLiteral("Black Heeled Boots"), QStringLiteral("boots"),
+                                        QStringLiteral("multi_product_roundup"), true),
+                                "CreatorSearchKeywords restricts multi-product roundup keywords to multi-slide carousels");
+                requireResearch(!CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                    QStringLiteral("Fashion boots and long boots"),
+                                    QStringLiteral("Black Suede Ankle Booties"), QStringLiteral("boots"))
+                                    && CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                        QStringLiteral("Fashion boots and long boots"),
+                                        QStringLiteral("Burgundy Patent Thigh-High Long Boots"), QStringLiteral("boots")),
+                                "CreatorSearchKeywords restricts long-boots keywords to tall/knee/thigh boots");
+                requireResearch(!CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                    QStringLiteral("Pointy boots"),
+                                    QStringLiteral("Black Chunky Round-Toe Combat Boots"), QStringLiteral("boots"))
+                                    && CreatorSearchKeywords::isProductCompatibleWithKeyword(
+                                        QStringLiteral("Pointy boots"),
+                                        QStringLiteral("Black Pointed-Toe Stiletto Ankle Boots"), QStringLiteral("boots")),
+                                "CreatorSearchKeywords restricts pointy-boots keywords to pointed/stiletto boots");
+
+                // Verify pickMatchForProduct returns strategyId + visualDirective and never forces incompatible fallback
+                const auto workMatch = strictCsk.pickMatchForProduct(
+                    QStringLiteral("Classic Black Patent Slingback Pumps 8cm"), QStringLiteral("pumps"), 0, QDate(2026, 12, 4), false);
+                requireResearch(!workMatch.keyword.isEmpty()
+                                    && !workMatch.strategyId.isEmpty()
+                                    && !workMatch.visualDirective.isEmpty(),
+                                "CreatorSearchKeywords::pickMatchForProduct returns dedicated strategyId and visualDirective");
+
+                // Non-footwear product must return empty match rather than forcing a mismatch
+                const auto handbagMatch = strictCsk.pickMatchForProduct(
+                    QStringLiteral("Quilted Black Leather Shoulder Handbag"), QStringLiteral("bags"), 0, QDate(2026, 12, 4), false);
+                requireResearch(handbagMatch.keyword.isEmpty(),
+                                "CreatorSearchKeywords::pickMatchForProduct returns empty match when no keyword fits");
+
+                // Reload strictCsk from disk and verify explicit strategy survived JSON serialization
+                CreatorSearchKeywords strictCskReloaded(strictDir);
+                requireResearch(strictCskReloaded.data(strictCskReloaded.index(1, CreatorSearchKeywords::IND_STRATEGY),
+                                                       CreatorSearchKeywords::RoleStrategyId).toString()
+                                    == QLatin1String("walking_confidence_stride"),
+                                "CreatorSearchKeywords persists strategy list in creator_search_keywords.json");
+
+                // Multi-strategy rotation test: a keyword with 2 checked strategies rotates cleanly across slots
+                const QString multiStratDir = root.filePath(QStringLiteral("multi_strat_csk_test"));
+                QDir().mkpath(multiStratDir);
+                CreatorSearchKeywords multiCsk(multiStratDir);
+                multiCsk.addKeyword(QStringLiteral("Pointy boots"),
+                                    {QStringLiteral("Winter")},
+                                    CreatorSearchKeywords::SOURCE_HUMAN,
+                                    QStringList{QStringLiteral("belief_opposition_cut"),
+                                                QStringLiteral("outfit_upgrade_steps"),
+                                                QStringLiteral("multi_product_roundup")});
+                // On a single-product video (allowMultiProductRoundup=false), multi_product_roundup is skipped
+                // while belief_opposition_cut & outfit_upgrade_steps rotate cleanly across slotSeed 0 and 1!
+                const auto m0 = multiCsk.pickMatchForProduct(
+                    QStringLiteral("Black Pointed-Toe Stiletto Ankle Boots"), QStringLiteral("boots"), 0, QDate(2026, 12, 4), false);
+                const auto m1 = multiCsk.pickMatchForProduct(
+                    QStringLiteral("Black Pointed-Toe Stiletto Ankle Boots"), QStringLiteral("boots"), 1, QDate(2026, 12, 4), false);
+                requireResearch(m0.keyword == QLatin1String("Pointy boots")
+                                    && m1.keyword == QLatin1String("Pointy boots")
+                                    && m0.strategyId == QLatin1String("belief_opposition_cut")
+                                    && m1.strategyId == QLatin1String("outfit_upgrade_steps")
+                                    && !m0.visualDirective.isEmpty() && !m1.visualDirective.isEmpty(),
+                                "CreatorSearchKeywords rotates across multiple checked compatible strategies per keyword");
+
+                // 9. Real-time external-publish detection & countdown reset in PanePublishing
+                {
+                    PanePublishing::PublishJobConfig extCfg;
+                    extCfg.spacingMode = PanePublishing::SpacingMode::FixedInterval;
+                    extCfg.fixedIntervalMinutes = 120;
+                    extCfg.postsPerDay = 6;
+                    extCfg.uploadUrlOverride = QStringLiteral("file:///tmp/offline_ext_test.html");
+                    const PanePublishing::AccountTarget accA{
+                        QStringLiteral("tiktok"), QStringLiteral("TikTok"), QStringLiteral("https://www.tiktok.com/@pradize.high.heel"), 1200};
+                    const PanePublishing::AccountTarget accB{
+                        QStringLiteral("tiktok"), QStringLiteral("TikTok"), QStringLiteral("https://www.tiktok.com/@other.account"), 500};
+                    extCfg.targets = {accA, accB};
+
+                    const QDateTime t0 = QDateTime::currentDateTime();
+                    PanePublishing::ScheduledItem s1;
+                    s1.creative.shortCode = QStringLiteral("QS-E001");
+                    s1.target = accA;
+                    s1.status = QStringLiteral("Published");
+                    s1.scheduledAt = t0;
+
+                    PanePublishing::ScheduledItem s2;
+                    s2.creative.shortCode = QStringLiteral("QS-E002");
+                    s2.target = accA;
+                    s2.status = QStringLiteral("Queued");
+                    s2.scheduledAt = t0.addSecs(120 * 60); // 120 min after t0
+
+                    PanePublishing::ScheduledItem s3;
+                    s3.creative.shortCode = QStringLiteral("QS-E003");
+                    s3.target = accA;
+                    s3.status = QStringLiteral("Queued");
+                    s3.scheduledAt = t0.addSecs(240 * 60); // 240 min after t0
+
+                    PanePublishing::ScheduledItem sOther;
+                    sOther.creative.shortCode = QStringLiteral("QS-E004");
+                    sOther.target = accB;
+                    sOther.status = QStringLiteral("Queued");
+                    sOther.scheduledAt = t0.addSecs(60 * 60);
+
+                    QList<PanePublishing::ScheduledItem> extQueue{s1, s2, s3, sOther};
+                    QString shiftSummary;
+                    // 30 minutes later, another app publishes on accA -> s2 must move to t0 + 150m (30 + 120m)
+                    // and s3 must move to t0 + 270m, while accB stays untouched!
+                    const bool shifted = PanePublishing::adjustQueueForExternalPublish(
+                        extQueue, extCfg, accA.platformId, accA.accountUrl, t0.addSecs(30 * 60), &shiftSummary);
+                    requireResearch(shifted && !shiftSummary.isEmpty()
+                                        && qAbs(extQueue[1].scheduledAt.secsTo(t0.addSecs(150 * 60))) <= 1
+                                        && qAbs(extQueue[2].scheduledAt.secsTo(t0.addSecs(270 * 60))) <= 1
+                                        && qAbs(extQueue[3].scheduledAt.secsTo(t0.addSecs(60 * 60))) <= 1,
+                                    "adjustQueueForExternalPublish shifts next queued post to +30+120 min and preserves follow-up spacing");
+
+                    // Idempotent when polling reports the same external publish again
+                    const bool shiftedAgain = PanePublishing::adjustQueueForExternalPublish(
+                        extQueue, extCfg, accA.platformId, accA.accountUrl, t0.addSecs(30 * 60));
+                    requireResearch(!shiftedAgain,
+                                    "adjustQueueForExternalPublish is idempotent for already-handled external publish timestamps");
+
+                    // End-to-end live PanePublishing timer test:
+                    // 1) Start job when an external post was published 30 min ago -> first queued post defers to +90 min
+                    // 2) While waiting, external post appears at 'now' -> real-time poll resets countdown to +120 min!
+                    const QString extPubDir = root.filePath(QStringLiteral("ext_publish_live_test"));
+                    QDir().mkpath(extPubDir);
+                    WorkingDirectoryManager::instance()->setWorkingDir(extPubDir);
+                    TableAccounts extAccounts(extPubDir);
+                    TableProjects extProjects(extPubDir);
+                    TableVideos extVideos(extPubDir);
+                    PanePublishing extPane(&extAccounts, &extProjects, &extVideos, {});
+
+                    const QDateTime liveNowUtc = QDateTime::currentDateTimeUtc();
+                    auto simulatedExtPostUtc = std::make_shared<QDateTime>(liveNowUtc.addSecs(-30 * 60));
+                    auto simulatedExtUrl = std::make_shared<QString>(
+                        QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/7900000000000000001"));
+                    extPane.setExternalPublishPollIntervalMs(60);
+                    extPane.setExternalPublishFetcherForTests(
+                        [simulatedExtPostUtc, simulatedExtUrl](PanePublishing::AccountTarget target,
+                                                               std::shared_ptr<bool>)
+                            -> QCoro::Task<QList<PanePublishing::ExternalPublishEvent>> {
+                            PanePublishing::ExternalPublishEvent ev;
+                            ev.platformId = target.platformId;
+                            ev.accountUrl = target.accountUrl;
+                            ev.postUrl = *simulatedExtUrl;
+                            ev.publishDateUtc = *simulatedExtPostUtc;
+                            co_return QList<PanePublishing::ExternalPublishEvent>{ev};
+                        });
+
+                    PanePublishing::PublishJobConfig liveCfg;
+                    liveCfg.targets = {accA};
+                    liveCfg.spacingMode = PanePublishing::SpacingMode::FixedInterval;
+                    liveCfg.fixedIntervalMinutes = 120;
+                    liveCfg.postsPerDay = 6;
+                    liveCfg.dryRun = true;
+                    liveCfg.uploadUrlOverride = QStringLiteral("file:///tmp/offline_ext_live.html");
+
+                    PanePublishing::ScheduledItem liveItem1;
+                    liveItem1.creative.shortCode = QStringLiteral("QS-L001");
+                    liveItem1.creative.format = QStringLiteral("video");
+                    liveItem1.target = accA;
+                    liveItem1.status = QStringLiteral("Queued");
+                    PanePublishing::ScheduledItem liveItem2 = liveItem1;
+                    liveItem2.creative.shortCode = QStringLiteral("QS-L002");
+
+                    requireResearch(extPane.startPlannedPublishJob(liveCfg, {liveItem1, liveItem2}, false),
+                                    "PanePublishing starts planned job with real-time external-publish watcher");
+
+                    QElapsedTimer extWait;
+                    extWait.start();
+                    while (extWait.elapsed() < 2000)
+                    {
+                        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                        if (extPane.activeQueue().size() == 2
+                            && extPane.activeQueue()[0].scheduledAt > QDateTime::currentDateTime().addSecs(60 * 60))
+                        {
+                            break;
+                        }
+                    }
+                    const QDateTime expectedAfterStart = liveNowUtc.addSecs(-30 * 60 + 120 * 60).toLocalTime();
+                    requireResearch(extPane.isJobRunning()
+                                        && extPane.activeQueue().size() == 2
+                                        && extPane.activeQueue()[0].status == QLatin1String("Queued")
+                                        && qAbs(extPane.activeQueue()[0].scheduledAt.secsTo(expectedAfterStart)) <= 5,
+                                    "PanePublishing respects recent external publish at job start (+90 min remaining instead of immediate upload)");
+
+                    // Now simulate another app publishing a brand-new video right now -> real-time poll shifts to +120 min!
+                    const QDateTime secondExtUtc = QDateTime::currentDateTimeUtc();
+                    *simulatedExtPostUtc = secondExtUtc;
+                    *simulatedExtUrl = QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/7900000000000000002");
+                    const QDateTime expectedAfterLivePoll = secondExtUtc.addSecs(120 * 60).toLocalTime();
+
+                    extWait.restart();
+                    while (extWait.elapsed() < 2000)
+                    {
+                        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                        if (extPane.activeQueue().size() == 2
+                            && qAbs(extPane.activeQueue()[0].scheduledAt.secsTo(expectedAfterLivePoll)) <= 5)
+                        {
+                            break;
+                        }
+                    }
+                    requireResearch(extPane.isJobRunning()
+                                        && extPane.activeQueue()[0].status == QLatin1String("Queued")
+                                        && qAbs(extPane.activeQueue()[0].scheduledAt.secsTo(expectedAfterLivePoll)) <= 5
+                                        && extPane.logText().contains(QStringLiteral("[EXTERNAL-PUBLISH]")),
+                                    "PanePublishing real-time watcher detects new external publish during countdown and restarts 120-min timer");
+                    extPane.stopJob();
+                    WorkingDirectoryManager::instance()->setWorkingDir(r2Work);
+                }
+            }
+        }
+        if (!prevApWd.isEmpty())
+        {
+            WorkingDirectoryManager::instance()->setWorkingDir(prevApWd);
+        }
     }
 
     // Corrupt/unsupported data must never be silently overwritten.

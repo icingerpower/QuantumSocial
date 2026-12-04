@@ -5,6 +5,8 @@
 
 #include "PaneGeneration.h"
 #include "model/research/InspirationAdaptationMethod.h"
+#include "model/research/ProductVideoIndex.h"
+#include "model/research/StrategyEvolution.h"
 #include "model/research/ResearchProject.h"
 #include "model/videogen/VideoClipProcessing.h"
 #include "model/videos/SocialStatistics.h"
@@ -73,6 +75,7 @@
 #include "../DialogNewProject.h"
 #include "../DialogPickIntroVideo.h"
 #include "../DialogReviewNewProperties.h"
+#include "model/CreatorSearchKeywords.h"
 #include "model/FavoriteHooks.h"
 #include "model/FavoriteVideoPrompts.h"
 #include "model/PreferredHashtags.h"
@@ -86,6 +89,7 @@
 #include "model/properties/VideoPlanProxy.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
+#include "model/videogen/VideoGeneratorRouter.h"
 #include "model/videogen/VideoGenerationWorkflow.h"
 #include "model/videogen/VideoGenerationRecipe.h"
 #include "model/videos/TableVideos.h"
@@ -456,6 +460,13 @@ QString buildMeasuredWinnersPromptSection(const TableProjects *projects, const T
         qint64 views = 0;
         qint64 likes = 0;
         qint64 shares = 0;
+        qint64 saves = -1;
+        qint64 follows = -1;
+        double femalePercent = -1.0;
+        double avgWatchSeconds = -1.0;
+        double avgWatchPercent = -1.0;
+        double forYouPercent = -1.0;
+        double score = 0.0;
         QString caption;
         QString extraMeta;
     };
@@ -499,10 +510,31 @@ QString buildMeasuredWinnersPromptSection(const TableProjects *projects, const T
                     }
                 }
             }
+            AbstractSocialAccount::VideoStatistics vs;
+            vs.views = views;
+            vs.likes = o.value(QStringLiteral("likes")).toInteger(0);
+            vs.comments = o.value(QStringLiteral("comments")).toInteger(0);
+            vs.shares = o.value(QStringLiteral("shares")).toInteger(0);
+            vs.saves = o.value(QStringLiteral("saves")).toInteger(-1);
+            vs.followsFromVideo = o.value(QStringLiteral("follows")).toInteger(-1);
+            vs.femalePercent = o.value(QStringLiteral("femalePercent")).toDouble(-1.0);
+            vs.avgWatchSeconds = o.value(QStringLiteral("avgWatchSeconds")).toDouble(-1.0);
+            vs.avgWatchPercent = o.value(QStringLiteral("avgWatchPercent")).toDouble(-1.0);
+            vs.forYouPercent = o.value(QStringLiteral("forYouPercent")).toDouble(-1.0);
+            const qint64 followers = o.value(QStringLiteral("followers")).toInteger(-1);
+            const double score = SocialStatistics::computeFemaleIntentScore(vs, followers);
+
             entries.append(MeasuredEntry{
                 views,
-                o.value(QStringLiteral("likes")).toInteger(0),
-                o.value(QStringLiteral("shares")).toInteger(0),
+                vs.likes,
+                vs.shares,
+                vs.saves,
+                vs.followsFromVideo,
+                vs.femalePercent,
+                vs.avgWatchSeconds,
+                vs.avgWatchPercent,
+                vs.forYouPercent,
+                score > 0.0 ? score : double(views),
                 cap,
                 extra
             });
@@ -514,21 +546,46 @@ QString buildMeasuredWinnersPromptSection(const TableProjects *projects, const T
         return QString{};
     }
     std::sort(entries.begin(), entries.end(),
-              [](const MeasuredEntry &a, const MeasuredEntry &b) { return a.views > b.views; });
+              [](const MeasuredEntry &a, const MeasuredEntry &b) {
+                  if (a.score != b.score) return a.score > b.score;
+                  return a.views > b.views;
+              });
 
     QString section = QStringLiteral(
-        "\nPROVEN MEASURED PERFORMANCE ON OUR ACCOUNT (use real data to improve over time):\n"
-        "Top-performing published posts (replicate their hook rhythm, engagement question style, and hashtag mix):\n");
+        "\nPROVEN MEASURED PERFORMANCE ON OUR ACCOUNT (use real data — including Women % & +Follows — to improve over time):\n"
+        "Top-performing published posts (replicate their hook rhythm, female-audience appeal, engagement question style, and hashtag mix):\n");
     const int topCount = qMin<int>(5, entries.size());
     for (int i = 0; i < topCount; ++i)
     {
         const auto &e = entries[i];
-        section += QStringLiteral("  - %1 views, %2 likes, %3 shares%4: \"%5\"\n")
-            .arg(e.views)
-            .arg(e.likes)
-            .arg(e.shares)
-            .arg(e.extraMeta.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(e.extraMeta),
+        QStringList statsParts;
+        statsParts << QStringLiteral("%1 views").arg(e.views)
+                   << QStringLiteral("%1 likes").arg(e.likes)
+                   << QStringLiteral("%1 shares").arg(e.shares);
+        if (e.saves >= 0) statsParts << QStringLiteral("%1 saves").arg(e.saves);
+        if (e.follows >= 0) statsParts << QStringLiteral("+%1 follows").arg(e.follows);
+        if (e.femalePercent >= 0.0) statsParts << QStringLiteral("%1% women").arg(QString::number(e.femalePercent, 'f', 0));
+        if (e.avgWatchSeconds >= 0.0) statsParts << QStringLiteral("%1s avg watch").arg(QString::number(e.avgWatchSeconds, 'f', 1));
+        if (e.avgWatchPercent >= 0.0) statsParts << QStringLiteral("%1% full watch").arg(QString::number(e.avgWatchPercent, 'f', 1));
+        if (e.forYouPercent >= 0.0) statsParts << QStringLiteral("%1% FYP").arg(QString::number(e.forYouPercent, 'f', 0));
+        section += QStringLiteral("  - %1%2: \"%3\"\n")
+            .arg(statsParts.join(QStringLiteral(", ")),
+                 e.extraMeta.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(e.extraMeta),
                  e.caption.left(220));
+    }
+    int maleSkewWarned = 0;
+    for (const auto &e : entries)
+    {
+        if (e.femalePercent >= 0.0 && e.femalePercent < 40.0 && e.views >= 200 && maleSkewWarned < 2)
+        {
+            ++maleSkewWarned;
+            section += QStringLiteral(
+                "Male-skewed audience TRAP to AVOID (%1% women, %2 views, +%3 follows): \"%4\" — do NOT imitate this framing/hook angle even if views look decent.\n")
+                .arg(QString::number(e.femalePercent, 'f', 0))
+                .arg(e.views)
+                .arg(qMax<qint64>(0, e.follows))
+                .arg(e.caption.left(140));
+        }
     }
     if (entries.size() >= 4 && entries.last().views < entries.first().views / 5)
     {
@@ -551,7 +608,8 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
                                FavoriteHooks *favoriteHooks,
                                FavoriteVideoPrompts *favoriteVideoPrompts,
                                SavedPrompts *savedPrompts,
-                               QWidget *parent)
+                               QWidget *parent,
+                               CreatorSearchKeywords *creatorSearchKeywords)
     : QWidget(parent)
     , ui(new Ui::PaneGeneration)
     , m_properties(properties)
@@ -565,6 +623,7 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     , m_promptLessons(promptLessons)
     , m_favoriteHooks(favoriteHooks)
     , m_favoriteVideoPrompts(favoriteVideoPrompts)
+    , m_creatorSearchKeywords(creatorSearchKeywords)
     , m_savedPrompts(savedPrompts)
     , m_filesModel(new QFileSystemModel(this))
     , m_hooksModel(new QStandardItemModel(this))
@@ -3214,6 +3273,12 @@ QString PaneGeneration::_jobGroupKey(const GenerationJob &job)
 {
     if (job.kind == GenerationJob::Video)
     {
+        // Two browser backends sharing the user's default Chrome profile must
+        // run sequentially so they never collide on ~/.config/google-chrome.
+        if (job.settings.value(QStringLiteral("useSystemChromeProfile"), false).toBool())
+        {
+            return QStringLiteral("video:system-chrome-profile");
+        }
         return QStringLiteral("video:") + job.generatorId;
     }
     return QStringLiteral("cli:")
@@ -3477,6 +3542,13 @@ void PaneGeneration::_startVideoGeneration(int row, const QUuid &projectId,
     request.repeatUnchanged = job.repeatUnchanged;
     request.prompt = job.prompt;
     request.imagePath = job.repeatUnchanged ? QString{} : _resolveJobImage(jobStaging);
+    if (!request.imagePath.isEmpty())
+    {
+        const QString baseName = QFileInfo{request.imagePath}.fileName();
+        request.imageInputMode = (baseName == GENERATED_IMAGE_NAME)
+            ? AbstractVideoGenerator::ImageInputMode::ComposedStartFrame
+            : AbstractVideoGenerator::ImageInputMode::SubjectReference;
+    }
     // The project's optional second image — extra static reference material
     // (see VideoGenerationWorkflow::Request::extraImagePaths), never subject
     // to the self-correction loop that regenerates imagePath.
@@ -3570,6 +3642,7 @@ void PaneGeneration::_startVideoGeneration(int row, const QUuid &projectId,
         }
     }, Qt::QueuedConnection);
     _logProgress(tr("[%1] Starting...").arg(label));
+    VideoGeneratorRouter::releaseOtherWorkersIfNeeded(job.generatorId, m_generationSettings);
     workflow->start(request);
 }
 
@@ -3630,6 +3703,34 @@ QDir PaneGeneration::_finalizeGeneration(int row, const QUuid &projectId,
             QFile::remove(target);
         }
         QDir{}.rename(entry.absoluteFilePath(), target);
+    }
+
+    // Write top-level product.json and refresh working-dir product_videos.json
+    // so external apps can locate generated videos directly by SKU / ASIN.
+    {
+        QJsonObject resCtx;
+        for (const QString &ctxPath : {tempDir.filePath(QStringLiteral("research_context.json")),
+                                       m_projects->projectDir(row).filePath(QStringLiteral("research_context.json"))})
+        {
+            QFile f{ctxPath};
+            if (f.open(QIODevice::ReadOnly))
+            {
+                resCtx = QJsonDocument::fromJson(f.readAll()).object();
+                if (!resCtx.isEmpty())
+                {
+                    break;
+                }
+            }
+        }
+        const QJsonObject prodObj = resCtx.value(QStringLiteral("product")).toObject();
+        if (!prodObj.isEmpty())
+        {
+            const QString projIdStr = projectId.isNull()
+                ? QString{}
+                : projectId.toString(QUuid::WithoutBraces);
+            ProductVideoIndex::writeGenerationMetadata(genDir, prodObj, shortCode, projIdStr);
+            ProductVideoIndex::syncWorkingDirectory(m_projects->workingDir().absolutePath());
+        }
     }
     return genDir;
 }
@@ -4116,6 +4217,7 @@ void PaneGeneration::_generateAgain()
     QString error;
     QString note;
     const auto &generators = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
+    bool isLegacyRecipe = false;
     if (sourceDir.exists(QStringLiteral("generation_config.json")))
     {
         if (!VideoGenerationRecipe::load(sourceDir, &recipe, &error))
@@ -4123,20 +4225,24 @@ void PaneGeneration::_generateAgain()
             QMessageBox::warning(this, tr("Cannot generate again"), error);
             return;
         }
-        note = tr("Saved backend settings and source images will be reused.");
+        note = tr("Saved backend settings and source images will be reused (or current settings if you switch video generator).");
     }
     else
     {
         // Legacy generations saved the prompt and source files but no backend
-        // snapshot. Be explicit about using current settings in the dialog.
-        if (generators.size() != 1)
+        // snapshot. Default to the highest-priority registered backend and let
+        // the user choose any registered generator in the dialog.
+        isLegacyRecipe = true;
+        if (generators.isEmpty())
         {
             QMessageBox::warning(this, tr("Cannot generate again"),
-                tr("This older video has no saved backend configuration. "
-                   "Use Generate to choose its backend and settings."));
+                tr("No video generator backend is registered."));
             return;
         }
-        recipe.generatorId = generators.constBegin().key();
+        const QStringList orderedIds = m_generationSettings
+            ? m_generationSettings->registeredGeneratorIds()
+            : generators.keys();
+        recipe.generatorId = orderedIds.isEmpty() ? generators.constBegin().key() : orderedIds.first();
         recipe.settings = m_generationSettings->settingsFor(recipe.generatorId);
         recipe.prompt = PromptLessons::stripPromptSection(m_currentPreviewVideoPrompt);
         if (sourceDir.exists(QStringLiteral("generation_source.png")))
@@ -4165,23 +4271,43 @@ void PaneGeneration::_generateAgain()
             return;
         }
         note = tr("Older video: the saved prompt and recovered source images will be used "
-                  "with the current backend settings. Its original settings were not saved.");
+                  "with the chosen backend's current settings.");
     }
-    AbstractVideoGenerator *generator = generators.value(recipe.generatorId);
-    if (!generator)
+    AbstractVideoGenerator *savedGenerator = generators.value(recipe.generatorId);
+    const QString defaultGenId = savedGenerator
+        ? recipe.generatorId
+        : (m_generationSettings && !m_generationSettings->registeredGeneratorIds().isEmpty()
+               ? m_generationSettings->registeredGeneratorIds().first()
+               : (generators.isEmpty() ? QString{} : generators.constBegin().key()));
+    if (defaultGenId.isEmpty())
     {
         QMessageBox::warning(this, tr("Cannot generate again"),
             tr("The saved backend is not available: %1").arg(recipe.generatorId));
         return;
     }
-    DialogGenerateAgain dialog{tr("%1 — %2\n%3 source image(s).\n%4")
-        .arg(shortCode, generator->getName()).arg(recipe.imagePaths.size()).arg(note), this};
+    const QString savedName = savedGenerator ? savedGenerator->getName() : recipe.generatorId;
+    DialogGenerateAgain dialog{tr("%1 — originally %2\n%3 source image(s).\n%4")
+        .arg(shortCode, savedName).arg(recipe.imagePaths.size()).arg(note),
+        defaultGenId, this};
     if (ui->lineEditExtraPrompt)
     {
         dialog.setExtraPrompt(ui->lineEditExtraPrompt->text().trimmed());
     }
     if (dialog.exec() != QDialog::Accepted)
     {
+        return;
+    }
+
+    const QString chosenGenId = dialog.videoGeneratorId().trimmed();
+    if (!chosenGenId.isEmpty() && (isLegacyRecipe || chosenGenId != recipe.generatorId))
+    {
+        recipe.generatorId = chosenGenId;
+        recipe.settings = m_generationSettings->settingsFor(chosenGenId);
+    }
+    if (!generators.contains(recipe.generatorId))
+    {
+        QMessageBox::warning(this, tr("Cannot generate again"),
+            tr("The selected backend is not available: %1").arg(recipe.generatorId));
         return;
     }
 
@@ -4407,6 +4533,7 @@ void PaneGeneration::_deleteGenerated()
     // re-checks hasRetrievedStatistics() itself, so this stays safe even if
     // something changed between the check above and here.
     m_videos->removeVideo(videoId);
+    ProductVideoIndex::syncWorkingDirectory(m_projects->workingDir().absolutePath());
 
     m_mediaPlayer->stop();
     m_previewImageFiles.clear();
@@ -5904,6 +6031,7 @@ bool PaneGeneration::deleteUnpublishedCreative(const QString &shortCode, QString
         if (outError) *outError = tr("Could not remove %1 from video records.").arg(exactCode);
         return false;
     }
+    ProductVideoIndex::syncWorkingDirectory(m_projects->workingDir().absolutePath());
     if (projRow >= 0 && ui->tableViewProjects->currentIndex().row() == projRow)
     {
         _refreshGenerationsView(projRow);
@@ -5935,34 +6063,70 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     const bool carouselHookOverlay = batchSpec.value(QStringLiteral("carouselHookOverlay")).toBool(false);
     const QString videoFormatLabel = batchSpec.value(QStringLiteral("videoFormat"))
         .toString(QStringLiteral("vertical (9:16)"));
-    QString videoGeneratorId = batchSpec.value(QStringLiteral("videoGeneratorId")).toString();
-    if (videoGeneratorId.isEmpty())
+    const QString requestedVideoGeneratorId = batchSpec.value(QStringLiteral("videoGeneratorId")).toString().trimmed();
+    QStringList allowedVideoGenerators;
+    for (const QJsonValue &v : batchSpec.value(QStringLiteral("allowedVideoGenerators")).toArray())
     {
-        const auto &allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
-        if (allGens.contains(QStringLiteral("gemini-browser")))
+        const QString id = v.toString().trimmed();
+        if (!id.isEmpty())
         {
-            videoGeneratorId = QStringLiteral("gemini-browser");
-        }
-        else if (!allGens.isEmpty())
-        {
-            videoGeneratorId = allGens.firstKey();
+            allowedVideoGenerators << id;
         }
     }
+    VideoGeneratorRouter videoRouter = (requestedVideoGeneratorId.isEmpty()
+                                        || requestedVideoGeneratorId == QLatin1String("auto"))
+        ? VideoGeneratorRouter::fromSettings(m_generationSettings, allowedVideoGenerators)
+        : VideoGeneratorRouter::pinned(requestedVideoGeneratorId);
 
     QList<GenerationJob::Kind> enabledFormats;
     if (includeImage) enabledFormats << GenerationJob::Image;
     if (includeCarousel) enabledFormats << GenerationJob::Slideshow;
-    if (includeVideo && !videoGeneratorId.isEmpty()) enabledFormats << GenerationJob::Video;
+    if (includeVideo && videoRouter.hasAvailable()) enabledFormats << GenerationJob::Video;
     if (enabledFormats.isEmpty())
     {
         co_return;
+    }
+    if (includeVideo && videoRouter.hasAvailable())
+    {
+        const QString routingDesc = videoRouter.isPinned()
+            ? (AbstractVideoGenerator::ALL_VIDEO_GENERATORS().contains(requestedVideoGeneratorId)
+                   ? AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(requestedVideoGeneratorId)->getName()
+                   : requestedVideoGeneratorId)
+            : (m_generationSettings ? m_generationSettings->routingSummary() : videoRouter.activeGeneratorIds().join(QStringLiteral(", ")));
+        _logProgress(tr("🎬 Video backend routing: %1").arg(routingDesc));
     }
     const int generationsPerProduct = generationsPerFormat * enabledFormats.size();
 
     // Score approved references AND adaptation modes ("reference_swap" = strict product swap vs
     // "reference_variant" = product + subtle scene/style variation vs "reference_reimagine")
     // using real published post statistics from SocialStatistics across both current & legacy directories.
+    if (batchSpec.contains(QStringLiteral("autoArchiveStrategies")))
+    {
+        SocialStatistics::setAutoArchiveStrategiesEnabled(
+            batchSpec.value(QStringLiteral("autoArchiveStrategies")).toBool(true));
+    }
+    if (SocialStatistics::isAutoArchiveStrategiesEnabled())
+    {
+        const auto preExp = SocialStatistics::summarizeReferenceExperiment(m_videos);
+        const int newlyArchived = SocialStatistics::applyAutoArchiveStrategiesFromExperiment(preExp);
+        if (newlyArchived > 0)
+        {
+            _logProgress(tr("📦 Auto-archived %1 underperforming strategy(s) after ≥8 mature (≥24h) tests with 0 top-10% hits.")
+                .arg(newlyArchived));
+        }
+    }
     const auto refExp = SocialStatistics::summarizeReferenceExperiment(m_videos);
+    QHash<QString, int> liveStrategyCounts = SocialStatistics::countRoundGeneratedCreativesByStrategy(m_videos);
+    QSet<QString> excludedStrategies;
+    for (const QString &es : refExp.earlyStoppedStrategies)
+    {
+        excludedStrategies.insert(es);
+    }
+    for (const QString &as : refExp.archivedStrategies)
+    {
+        excludedStrategies.insert(as);
+    }
+    const bool forceFullCalibrationPriority = batchSpec.value(QStringLiteral("forceCalibrationPriority100Pct")).toBool(false);
     QHash<QString, SocialStatistics::ReferencePerformance> refPerfById;
     for (const auto &rp : refExp.references)
     {
@@ -5973,6 +6137,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     {
         QJsonObject reference;
         QString mediaPath;
+        bool isAiPicked = false;
         double measuredMedian = -1.0;
         qint64 bestViews = 0;
         int successCount = 0;
@@ -5985,6 +6150,13 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         int variantCount = 0;
         int originalRank = 0;
     };
+    const bool aiPickerEnabled = batchSpec.value(QStringLiteral("aiPickerEnabled")).toBool(false);
+    const QString aiShareMode = batchSpec.value(QStringLiteral("aiShareMode")).toString(QStringLiteral("auto"));
+    const int manualAiSharePct = qBound(0, batchSpec.value(QStringLiteral("manualAiSharePct")).toInt(50), 100);
+    const int effectiveAiSharePct = !aiPickerEnabled
+        ? 0
+        : (aiShareMode == QLatin1String("manual") ? manualAiSharePct : refExp.recommendedAiSharePct);
+
     QList<RankedRef> rankedRefs;
     int retiredLowPerformerRefs = 0;
     for (int i = 0; i < rawApprovedRefs.size(); ++i)
@@ -5992,15 +6164,23 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         const QJsonObject item = rawApprovedRefs[i].toObject();
         const QJsonObject ref = item.value(QStringLiteral("reference")).toObject();
         const QString refId = ref.value(QStringLiteral("id")).toString();
-        if (ref.value(QStringLiteral("status")).toString() == QLatin1String("auto_discarded")
-            || ref.value(QStringLiteral("status")).toString() == QLatin1String("rejected"))
+        const QString refStatus = ref.value(QStringLiteral("status")).toString();
+        if (refStatus == QLatin1String("auto_discarded")
+            || refStatus == QLatin1String("rejected"))
         {
             ++retiredLowPerformerRefs;
+            continue;
+        }
+        const bool isAi = (ref.value(QStringLiteral("pickedBy")).toString() == QLatin1String("ai")
+                           || refStatus == QLatin1String("ai_approved"));
+        if (isAi && !aiPickerEnabled)
+        {
             continue;
         }
         RankedRef rr;
         rr.reference = ref;
         rr.mediaPath = item.value(QStringLiteral("mediaPath")).toString();
+        rr.isAiPicked = isAi;
         rr.originalRank = i;
         if (refPerfById.contains(refId))
         {
@@ -6054,8 +6234,12 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
 
     QList<int> winnerRefIndices;
     QList<int> freshPoolIndices;
+    int activeHumanRefCount = 0;
+    int activeAiRefCount = 0;
     for (int i = 0; i < rankedRefs.size(); ++i)
     {
+        if (rankedRefs[i].isAiPicked) ++activeAiRefCount;
+        else ++activeHumanRefCount;
         if (rankedRefs[i].isMeasuredWinner)
         {
             winnerRefIndices.append(i);
@@ -6072,11 +6256,51 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
 
     const int safeStartProd = qBound(0, startProductIdx, int(products.size()));
     const int safeStartSlot = qBound(0, startSlotIdx, generationsPerProduct);
-    int winnerCursor = safeStartProd;
-    int freshCursor = safeStartProd;
+    int humanWinnerCursor = safeStartProd;
+    int humanFreshCursor = safeStartProd;
+    int aiWinnerCursor = safeStartProd;
+    int aiFreshCursor = safeStartProd;
     const int startLinearSlot = safeStartProd * generationsPerProduct + safeStartSlot;
     int batchSlotCounter = startLinearSlot;
+    int videoFormatsPerProd = 0;
+    int stillFormatsPerProd = 0;
+    for (GenerationJob::Kind k : enabledFormats)
+    {
+        if (k == GenerationJob::Video) ++videoFormatsPerProd;
+        else ++stillFormatsPerProd;
+    }
+    int batchVideoSlotCounter = safeStartProd * videoFormatsPerProd * generationsPerFormat;
+    int batchStillSlotCounter = safeStartProd * stillFormatsPerProd * generationsPerFormat;
     QHash<QString, int> globalRefUseCounts;
+    // Build a 14-day (productId, referenceId) cooldown set from recent generations so we never
+    // clone the exact same product + inspiration reference back-to-back (e.g. QS-004H -> QS-004T).
+    QSet<QString> recentProductRefPairs;
+    if (m_videos && m_projects)
+    {
+        const QDateTime cutoffUtc = QDateTime::currentDateTimeUtc().addDays(-14);
+        for (int vr = 0; vr < m_videos->rowCount(); ++vr)
+        {
+            const auto *rec = m_videos->recordAt(vr);
+            if (!rec || !rec->generatedDate.isValid() || rec->generatedDate.toUTC() < cutoffUtc)
+            {
+                continue;
+            }
+            const int pRow = m_projects->rowOfId(rec->projectId);
+            if (pRow < 0) continue;
+            const QDir gDir = m_projects->generationDir(pRow, rec->shortCode, false);
+            QFile df{gDir.filePath(QStringLiteral("creative_dna.json"))};
+            if (df.open(QIODevice::ReadOnly))
+            {
+                const QJsonObject dna = QJsonDocument::fromJson(df.readAll()).object();
+                const QString dPid = dna.value(QStringLiteral("productId")).toString().trimmed();
+                const QString dRid = dna.value(QStringLiteral("referenceId")).toString().trimmed();
+                if (!dPid.isEmpty() && !dRid.isEmpty())
+                {
+                    recentProductRefPairs.insert(dPid + QLatin1Char('|') + dRid);
+                }
+            }
+        }
+    }
 
     const int totalCampaignSlots = products.size() * generationsPerProduct;
     const int maxThisRun = batchSpec.value(QStringLiteral("maxCreativesThisRun")).toInt(0);
@@ -6158,6 +6382,38 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             .arg(winnerRefIndices.size())
             .arg(retiredLowPerformerRefs)
             .arg(promptCli->getName(), imgCli->getName()));
+    }
+    if (!refExp.calibratingStrategies.isEmpty())
+    {
+        QStringList calibParts;
+        for (const QString &sid : refExp.calibratingStrategies)
+        {
+            const auto *m = InspirationAdaptationMethod::all().value(sid, nullptr);
+            const int tgt = m ? m->calibrationTargetCount() : 8;
+            calibParts << QStringLiteral("%1 (%2/%3)").arg(sid).arg(liveStrategyCounts.value(sid, 0)).arg(tgt);
+        }
+        _logProgress(tr("🧪 Cold-Start Strategy Calibration active (%1 priority): %2.")
+            .arg(forceFullCalibrationPriority ? tr("100% burst") : tr("50% interleaved"))
+            .arg(calibParts.join(QStringLiteral(", "))));
+    }
+    if (!refExp.earlyStoppedStrategies.isEmpty())
+    {
+        _logProgress(tr("⛔ Early-stopped strategy(s) skipped (≥4 flops across ≥2 products, 0 wins): %1.")
+            .arg(refExp.earlyStoppedStrategies.join(QStringLiteral(", "))));
+    }
+    if (!refExp.archivedStrategies.isEmpty())
+    {
+        _logProgress(tr("📦 Archived strategy(s) skipped: %1 (use \"Put in test again\" in Statistics or Workflow to re-test on new products).")
+            .arg(refExp.archivedStrategies.join(QStringLiteral(", "))));
+    }
+    if (aiPickerEnabled)
+    {
+        _logProgress(tr("🤖 Human vs AI Inspiration Split: %1% AI (%2 AI pick(s)) / %3% Human (%4 human pick(s)) [%5 mode].")
+            .arg(effectiveAiSharePct)
+            .arg(activeAiRefCount)
+            .arg(100 - effectiveAiSharePct)
+            .arg(activeHumanRefCount)
+            .arg(aiShareMode == QLatin1String("manual") ? tr("manual override") : tr("auto-merit")));
     }
     if (rankedRefs.isEmpty() && retiredLowPerformerRefs > 0)
     {
@@ -6255,7 +6511,13 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             QString hook;
             QString description;
             QString hookCategory;
+            QString comparisonAxis;
+            QString comparisonPair;
             QStringList slideTexts;
+            StrategyEvolution::StrategyCard strategyCard;
+            StrategyEvolution::EducationTopic eduTopic;
+            CreatorSearchKeywords::KeywordMatch creatorSearchMatch;
+            bool useCardExecution = false;
         };
 
         const QDate currentSeasonDate = InspirationAdaptationMethod::effectiveCurrentDate();
@@ -6263,9 +6525,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         const QString productSeasonRule = InspirationAdaptationMethod::seasonalGuardrailInstruction(
             productSeasonText, currentSeasonDate);
 
-        // Filter ranked inspirations for seasonal & footwear-weather compatibility with THIS product
-        QList<int> compatWinnerIndices;
-        QList<int> compatFreshIndices;
+        // Filter ranked inspirations for seasonal & footwear-weather compatibility with THIS product,
+        // partitioned into Human-picked vs AI-picked pools so slots honor effectiveAiSharePct!
+        QList<int> compatHumanWinners, compatHumanFresh;
+        QList<int> compatAiWinners, compatAiFresh;
         for (int idx : winnerRefIndices)
         {
             QString clashWhy;
@@ -6277,7 +6540,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     .arg(rankedRefs[idx].reference.value(QStringLiteral("title")).toString(), clashWhy));
                 continue;
             }
-            compatWinnerIndices.append(idx);
+            if (rankedRefs[idx].isAiPicked) compatAiWinners.append(idx);
+            else compatHumanWinners.append(idx);
         }
         for (int idx : freshPoolIndices)
         {
@@ -6290,14 +6554,16 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     .arg(rankedRefs[idx].reference.value(QStringLiteral("title")).toString(), clashWhy));
                 continue;
             }
-            compatFreshIndices.append(idx);
+            if (rankedRefs[idx].isAiPicked) compatAiFresh.append(idx);
+            else compatHumanFresh.append(idx);
         }
-        const bool hasAnyCompatRef = !compatWinnerIndices.isEmpty() || !compatFreshIndices.isEmpty();
+        const bool hasCompatHuman = !compatHumanWinners.isEmpty() || !compatHumanFresh.isEmpty();
+        const bool hasCompatAi = !compatAiWinners.isEmpty() || !compatAiFresh.isEmpty();
+        const bool hasAnyCompatRef = hasCompatHuman || hasCompatAi;
 
         QList<PlannedSlot> slotsForProduct;
         QHash<QString, QStringList> cachedPlanFramesByRefId;
         QHash<QString, int> refUseCounts;
-        int videoSlotCounter = 0;
 
         for (int s = 0; s < generationsPerProduct; ++s)
         {
@@ -6305,15 +6571,39 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             PlannedSlot slot;
             slot.kind = enabledFormats[s % enabledFormats.size()];
             const bool isVideoSlot = (slot.kind == GenerationJob::Video);
-            const int methodSlotIndex = (isVideoSlot ? videoSlotCounter++ : s) + roundOrdinal;
+            const int poolSlotIdx = isVideoSlot ? batchVideoSlotCounter++ : batchStillSlotCounter++;
+            const int methodSlotIndex = poolSlotIdx + roundOrdinal;
             slot.formatName = slot.kind == GenerationJob::Video
                 ? QStringLiteral("video")
                 : (slot.kind == GenerationJob::Slideshow
                        ? QStringLiteral("carousel")
                        : QStringLiteral("image"));
+
+            // Determine whether this slot prefers an AI-picked inspiration vs Human-approved inspiration
+            // using deterministic Bresenham routing (e.g. 50% -> H, A, H, A; 67% -> A, H, A, A, H, A).
+            bool wantAiPool = false;
+            if (aiPickerEnabled && effectiveAiSharePct > 0)
+            {
+                if (effectiveAiSharePct >= 100)
+                {
+                    wantAiPool = true;
+                }
+                else
+                {
+                    wantAiPool = (((globalSlot * effectiveAiSharePct) % 100) + effectiveAiSharePct) >= 100;
+                }
+            }
+            if (wantAiPool && !hasCompatAi) wantAiPool = false;
+            else if (!wantAiPool && !hasCompatHuman && hasCompatAi) wantAiPool = true;
+
+            const QList<int> &poolWinners = wantAiPool ? compatAiWinners : compatHumanWinners;
+            const QList<int> &poolFresh = wantAiPool ? compatAiFresh : compatHumanFresh;
+            int &poolWinnerCursor = wantAiPool ? aiWinnerCursor : humanWinnerCursor;
+            int &poolFreshCursor = wantAiPool ? aiFreshCursor : humanFreshCursor;
+
             // Privilege proven winners from their very 1st success across 80% of batch slots
             // (slots 0..3 of every 5), reserving 20% (slot 4 of every 5) to explore fresh sources.
-            if (!compatWinnerIndices.isEmpty() && !compatFreshIndices.isEmpty())
+            if (!poolWinners.isEmpty() && !poolFresh.isEmpty())
             {
                 slot.isExploration = ((globalSlot % 5) == 4);
             }
@@ -6328,28 +6618,56 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
 
             if (hasAnyCompatRef)
             {
-                auto pickFromFreshPoolForProduct = [&]() -> int {
-                    for (int attempt = 0; attempt < compatFreshIndices.size(); ++attempt)
+                auto pickFromWinnerPoolForProduct = [&]() -> int {
+                    for (int attempt = 0; attempt < poolWinners.size(); ++attempt)
                     {
-                        const int cand = compatFreshIndices[(freshCursor + attempt) % compatFreshIndices.size()];
-                        if (!productId.isEmpty() && !rankedRefs[cand].failedProductIds.contains(productId))
+                        const int cand = poolWinners[(poolWinnerCursor + attempt) % poolWinners.size()];
+                        const QString candRid = rankedRefs[cand].reference.value(QStringLiteral("id")).toString();
+                        const QString pairKey = productId + QLatin1Char('|') + candRid;
+                        if (productId.isEmpty() || !recentProductRefPairs.contains(pairKey))
                         {
-                            freshCursor += attempt + 1;
+                            poolWinnerCursor += attempt + 1;
                             return cand;
                         }
                     }
-                    const int fallback = compatFreshIndices[freshCursor % compatFreshIndices.size()];
-                    ++freshCursor;
+                    const int fallback = poolWinners[poolWinnerCursor % poolWinners.size()];
+                    ++poolWinnerCursor;
+                    return fallback;
+                };
+                auto pickFromFreshPoolForProduct = [&]() -> int {
+                    for (int attempt = 0; attempt < poolFresh.size(); ++attempt)
+                    {
+                        const int cand = poolFresh[(poolFreshCursor + attempt) % poolFresh.size()];
+                        const QString candRid = rankedRefs[cand].reference.value(QStringLiteral("id")).toString();
+                        const QString pairKey = productId + QLatin1Char('|') + candRid;
+                        if (!productId.isEmpty()
+                            && !rankedRefs[cand].failedProductIds.contains(productId)
+                            && !recentProductRefPairs.contains(pairKey))
+                        {
+                            poolFreshCursor += attempt + 1;
+                            return cand;
+                        }
+                    }
+                    for (int attempt = 0; attempt < poolFresh.size(); ++attempt)
+                    {
+                        const int cand = poolFresh[(poolFreshCursor + attempt) % poolFresh.size()];
+                        if (!productId.isEmpty() && !rankedRefs[cand].failedProductIds.contains(productId))
+                        {
+                            poolFreshCursor += attempt + 1;
+                            return cand;
+                        }
+                    }
+                    const int fallback = poolFresh[poolFreshCursor % poolFresh.size()];
+                    ++poolFreshCursor;
                     return fallback;
                 };
 
                 int chosenRefIdx = 0;
                 if (!slot.isExploration)
                 {
-                    if (!compatWinnerIndices.isEmpty())
+                    if (!poolWinners.isEmpty())
                     {
-                        chosenRefIdx = compatWinnerIndices[winnerCursor % compatWinnerIndices.size()];
-                        ++winnerCursor;
+                        chosenRefIdx = pickFromWinnerPoolForProduct();
                     }
                     else
                     {
@@ -6358,20 +6676,23 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 }
                 else
                 {
-                    if (!compatFreshIndices.isEmpty())
+                    if (!poolFresh.isEmpty())
                     {
                         chosenRefIdx = pickFromFreshPoolForProduct();
                     }
                     else
                     {
-                        chosenRefIdx = compatWinnerIndices[winnerCursor % compatWinnerIndices.size()];
-                        ++winnerCursor;
+                        chosenRefIdx = pickFromWinnerPoolForProduct();
                     }
                 }
                 const RankedRef &picked = rankedRefs[chosenRefIdx];
                 slot.reference = picked.reference;
                 slot.referenceMediaPath = picked.mediaPath;
                 const QString rid = picked.reference.value(QStringLiteral("id")).toString();
+                if (!productId.isEmpty() && !rid.isEmpty())
+                {
+                    recentProductRefPairs.insert(productId + QLatin1Char('|') + rid);
+                }
                 const int priorUses = refUseCounts.value(rid, 0);
                 refUseCounts[rid] = priorUses + 1;
                 const int globalUses = globalRefUseCounts.value(rid, 0);
@@ -6403,8 +6724,43 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 slot.isExploration,
                 refBestMethodId,
                 refExp.winningStrategy,
-                isVideoSlot);
+                isVideoSlot,
+                liveStrategyCounts,
+                excludedStrategies,
+                forceFullCalibrationPriority);
+            if (slot.method)
+            {
+                liveStrategyCounts[slot.method->id()] = liveStrategyCounts.value(slot.method->id(), 0) + 1;
+            }
             slot.strategy = slot.method ? slot.method->id() : QStringLiteral("editorial_ab");
+
+            // Assign a concrete executable Strategy Card from strategies.json (65% proven winners,
+            // 35% active trials) matching product category & format. When a base method is actively
+            // in Cold-Start Calibration, keep the classic method execution untouched for clean stats.
+            const QString wdPathForCard = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+            const QString inferredProdCat = SocialStatistics::inferProductCategory(productTitle, productCategory);
+            slot.strategyCard = StrategyEvolution::selectCardForSlot(
+                wdPathForCard, inferredProdCat, isVideoSlot, globalSlot);
+            const bool slotMethodCalibrating = forceFullCalibrationPriority
+                || refExp.calibratingStrategies.contains(slot.strategy);
+            slot.useCardExecution = !slot.strategyCard.id.isEmpty() && !slotMethodCalibrating;
+            if (slot.useCardExecution
+                && slot.strategyCard.executionFormat == QLatin1String("educational_styling_carousel"))
+            {
+                slot.eduTopic = StrategyEvolution::pickEducationTopic(inferredProdCat, globalSlot);
+            }
+            const bool allowRoundup = (slot.kind == GenerationJob::Slideshow);
+            if (m_creatorSearchKeywords)
+            {
+                slot.creatorSearchMatch = m_creatorSearchKeywords->pickMatchForProduct(
+                    productSummary, productCategory, globalSlot, currentSeasonDate, allowRoundup);
+            }
+            else
+            {
+                CreatorSearchKeywords diskCsk(wdPathForCard);
+                slot.creatorSearchMatch = diskCsk.pickMatchForProduct(
+                    productSummary, productCategory, globalSlot, currentSeasonDate, allowRoundup);
+            }
 
             if (!slot.method || slot.method->usesSceneProperties())
             {
@@ -6487,6 +6843,31 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             {
                 planPrompt += QStringLiteral("  Method rule: %1\n").arg(sl.method->plannerSlotInstruction(planCtx));
             }
+            if (sl.useCardExecution && !sl.strategyCard.id.isEmpty())
+            {
+                planPrompt += QStringLiteral("  Assigned Strategy Card: [%1] format=%2 | hook inspiration=\"%3\" | direction: %4\n")
+                    .arg(sl.strategyCard.id, sl.strategyCard.executionFormat,
+                         sl.strategyCard.hookTemplate, sl.strategyCard.visualDirection);
+                if (!sl.eduTopic.id.isEmpty())
+                {
+                    planPrompt += QStringLiteral("  Curated Fashion Education Topic: \"%1\" (%2) — suggested 4 slides: %3\n")
+                        .arg(sl.eduTopic.title, sl.eduTopic.visualGuidance,
+                             sl.eduTopic.slideCaptions.join(QStringLiteral(" | ")));
+                }
+            }
+            if (!sl.creatorSearchMatch.keyword.isEmpty())
+            {
+                planPrompt += QStringLiteral(
+                    "  Target TikTok Creator Search Keyword (product-compatible, in-season): \"%1\" — weave this exact phrase naturally "
+                    "into BOTH the on-screen hook text (TikTok OCR signal) and the opening sentence of \"description\"!\n")
+                    .arg(sl.creatorSearchMatch.keyword);
+                if (!sl.creatorSearchMatch.visualDirective.isEmpty())
+                {
+                    planPrompt += QStringLiteral("  MANDATORY Keyword Strategy (%1): %2\n")
+                        .arg(CreatorSearchKeywords::strategyDisplayLabel(sl.creatorSearchMatch.strategyId),
+                             sl.creatorSearchMatch.visualDirective);
+                }
+            }
             if (!propFrags.isEmpty() && (!sl.method || sl.method->usesSceneProperties()))
             {
                 planPrompt += QStringLiteral("  A/B properties: %1\n").arg(propFrags.join(QStringLiteral("; ")));
@@ -6504,16 +6885,28 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         {
             planPrompt += m_favoriteVideoPrompts->asPromptSection();
         }
+        if (m_creatorSearchKeywords)
+        {
+            planPrompt += m_creatorSearchKeywords->asPromptSection(false, currentSeasonDate);
+        }
+        else
+        {
+            CreatorSearchKeywords diskCsk(WorkingDirectoryManager::instance()->workingDir().absolutePath());
+            planPrompt += diskCsk.asPromptSection(false, currentSeasonDate);
+        }
         planPrompt += buildMeasuredWinnersPromptSection(m_projects, m_videos);
         planPrompt += refExp.plannerPromptAddendum();
+        planPrompt += StrategyEvolution::plannerPromptAddendum(
+            WorkingDirectoryManager::instance()->workingDir().absolutePath());
         planPrompt += QStringLiteral(
-            "VIRAL HOOK GUIDELINES (Maximize 3-Second Retention):\n"
-            "Write 10 short, punchy hooks (< 8 words each) covering distinct psychological triggers:\n"
-            "- Curiosity Gap / Mystery (e.g. \"The one thing nobody tells you about...\")\n"
-            "- Pattern Interrupt / Contrarian (e.g. \"Stop doing this if you want...\")\n"
-            "- Transformation / Before & After (e.g. \"Wait until you see how this transforms...\")\n"
-            "- Relatable Social Proof / Secret Club (e.g. \"If you're obsessed with...\")\n"
-            "- Direct Benefit / Value (e.g. \"The easiest way to style this look...\")\n");
+            "VIRAL HOOK GUIDELINES (Maximize Female Saves & Outfit Debate Comments):\n"
+            "Write 10 short, punchy hooks (< 8 words each) designed specifically for stylish women shopping outfits (NEVER male-gaze clickbait):\n"
+            "- Women's Styling Debate (HIGHEST PRIORITY for comments & saves — e.g. \"Would you wear 12cm heels with jeans?\", \"Tights or bare legs with patent boots?\", \"Wide-leg trousers or midi dress with pumps?\")\n"
+            "- Silhouette / Choice Contrast (e.g. \"Stiletto boots or chunky winter boots?\", \"Kitten heels or classic 10cm pumps?\")\n"
+            "- Color-Formula Teaching (e.g. \"Burgundy patent + charcoal wool = winter chic\")\n"
+            "- Pattern Interrupt / Contrarian (e.g. \"Stop hiding your height in flats\")\n"
+            "- Transformation / Direct Value (e.g. \"The easiest way to elevate winter denim\")\n"
+            "IMPORTANT: Do NOT repeat the hook text verbatim at the start of \"description\" — the publisher joins hook + description automatically.\n");
         if (!productCategory.isEmpty())
         {
             const QString keywordHashtag = QStringLiteral("#")
@@ -6535,16 +6928,22 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             "{\"slots\": [{\"slot\": 0, \"seasonalClash\": false, \"seasonalClashReason\": \"\", "
             "\"prompt\": \"...\", \"step2Prompt\": \"\", \"hook\": \"...\", "
             "\"description\": \"...\", \"hookCategory\": \"curiosity|contrarian|transformation|style_question|direct_value\", "
+            "\"comparisonAxis\": \"outfit_pairing|silhouette_choice|color_contrast|style_debate\", "
+            "\"comparisonPair\": \"e.g. heels_with_jeans or stiletto_vs_flat (empty if not a comparison)\", "
             "\"slideTexts\": [\"Slide 1 hook\", \"Slide 2 point\", \"Slide 3 detail\", \"Slide 4 CTA\"]}], "
             "\"hooks\": [{\"hook\": \"...\", \"description\": \"...\"}]%2}\n"
             "Guidelines:\n"
             "- \"hooks\": 10 catchy hook + post description pairs (each ending with up to 5 optimized hashtags) "
             "so the user also has 10 ready-to-pick alternatives in the Hooks dialog.\n"
-            "- For format=video: start \"prompt\" with \"Generate a video: \" describing smooth motion "
-            "starting from the regenerated frame (never ask the video model to morph/change the model's "
-            "hair or outfit mid-video; Step 1 image generation already bakes those in). When method=two_step_reveal, "
-            "also populate \"step2Prompt\" starting with \"Generate a video: In the next video, \" for Step 2's "
-            "multi-angle alternating close-up / full-model continuation.\n"
+            "- For format=video (FIRST-FRAME ANIMATION RULE for Google Flow & Gemini): Step 1 generates the exact "
+            "pixel-locked Frame 0 (`generation_source.png`), NOT a loose inspiration image. Therefore, start \"prompt\" "
+            "with \"Generate a video: \" and describe IMMEDIATE smooth physical motion + gentle camera glide starting "
+            "directly on frame 1 from that exact pose, framing, outfit, and environment. NEVER write opening-cut or "
+            "scene-setup phrases (\"open on...\", \"cut to...\", \"start from the attached photo...\") and NEVER ask "
+            "the video model to change the model's hair, outfit, or opening camera framing mid-video (that causes "
+            "Google Flow to freeze on Frame 0 or jump-cut). When method=two_step_reveal, also populate \"step2Prompt\" "
+            "starting with \"Generate a video: In the next video, \" for Step 2's multi-angle alternating close-up / "
+            "full-model continuation.\n"
             "- For format=carousel: describe a cohesive 4-slide story showcasing the exact product "
             "(opening hook pose, full outfit styling, close-up product detail, confident stride), "
             "and populate \"slideTexts\" with 4 short, punchy on-slide overlay captions (4-9 words each) "
@@ -6743,6 +7142,20 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             finalizeCtx.referenceFrames = sl.stagedPlanRefFrames;
             finalizeCtx.referenceTitle = sl.reference.value(QStringLiteral("title")).toString();
             finalizeCtx.adaptationNotes = sl.reference.value(QStringLiteral("notes")).toString();
+            const QJsonObject aiPickMeta = sl.reference.value(QStringLiteral("aiPicker")).toObject();
+            const QString aiPostProcNote = aiPickMeta.value(QStringLiteral("postProcessInstruction")).toString().trimmed();
+            if (!aiPostProcNote.isEmpty() && !aiPickMeta.value(QStringLiteral("postProcessed")).toBool(false))
+            {
+                finalizeCtx.adaptationNotes = finalizeCtx.adaptationNotes.isEmpty()
+                    ? aiPostProcNote
+                    : (finalizeCtx.adaptationNotes + QStringLiteral(". ") + aiPostProcNote);
+            }
+            if (!sl.creatorSearchMatch.visualDirective.isEmpty())
+            {
+                finalizeCtx.adaptationNotes = finalizeCtx.adaptationNotes.isEmpty()
+                    ? sl.creatorSearchMatch.visualDirective
+                    : (finalizeCtx.adaptationNotes + QStringLiteral(". ") + sl.creatorSearchMatch.visualDirective);
+            }
             finalizeCtx.videoFormatLabel = videoFormatLabel;
             finalizeCtx.propertyFragments = slotPropFragments.join(QStringLiteral(". "));
             finalizeCtx.seasonalGuidance = productSeasonRule;
@@ -6815,6 +7228,12 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             if (sl.hookCategory.isEmpty())
             {
                 sl.hookCategory = kFallbackHookCats[s % kFallbackHookCats.size()];
+            }
+            sl.comparisonAxis = so.value(QStringLiteral("comparisonAxis")).toString().trimmed();
+            sl.comparisonPair = so.value(QStringLiteral("comparisonPair")).toString().trimmed();
+            if (sl.comparisonPair.isEmpty())
+            {
+                sl.comparisonPair = SocialStatistics::extractComparisonPairKey(sl.hook, sl.comparisonAxis);
             }
             // Ensure every slot's hook/description is also represented in productHookPool
             bool alreadyInPool = false;
@@ -6919,6 +7338,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             }
 
             QStringList producedOutputs;
+            QString slotUsedVideoGeneratorId;
+            QString slotStep1VideoGeneratorId;
 
             if (sl.kind == GenerationJob::Video)
             {
@@ -6951,7 +7372,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 auto writeSlotCheckpoint = [&](bool step0Done,
                                                bool step1Done,
                                                const QString &s1Video,
-                                               const QString &s1ConvUrl) {
+                                               const QString &s1ConvUrl,
+                                               const QString &s1GenId = QString{}) {
                     QSaveFile sf{slotCkptPath};
                     if (sf.open(QIODevice::WriteOnly))
                     {
@@ -6965,7 +7387,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                             {QStringLiteral("step0Done"), step0Done},
                             {QStringLiteral("step1Done"), step1Done},
                             {QStringLiteral("step1Video"), s1Video},
-                            {QStringLiteral("conversationUrl"), s1ConvUrl}
+                            {QStringLiteral("conversationUrl"), s1ConvUrl},
+                            {QStringLiteral("step1GeneratorId"), s1GenId}
                         }}.toJson(QJsonDocument::Indented));
                         sf.commit();
                     }
@@ -6977,10 +7400,115 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     _logProgress(tr("[%1] Reusing checkpointed starting frame from interrupted slot.").arg(slotTag));
                 }
 
+                const QString cardExecFormat = sl.useCardExecution ? sl.strategyCard.executionFormat : QString{};
+                const QString kwStrategy = sl.creatorSearchMatch.strategyId;
+                const bool kwDedicatedScene = (kwStrategy == QLatin1String("walking_confidence_stride")
+                    || kwStrategy == QLatin1String("office_work_styling")
+                    || kwStrategy == QLatin1String("full_outfit_styling"));
+                const bool isBeliefOpposition = !kwDedicatedScene
+                    && (cardExecFormat == QLatin1String("belief_opposition_cut")
+                        || (sl.useCardExecution && kwStrategy == QLatin1String("belief_opposition_cut")));
+                const bool isOutfitUpgrade = !kwDedicatedScene
+                    && (cardExecFormat == QLatin1String("outfit_upgrade_steps")
+                        || (sl.useCardExecution && kwStrategy == QLatin1String("outfit_upgrade_steps")));
+                const bool isInspiringQuote = !kwDedicatedScene
+                    && (cardExecFormat == QLatin1String("inspiring_outfit_quote")
+                        || (sl.useCardExecution && kwStrategy == QLatin1String("inspiring_outfit_quote")));
+                QStringList preHeroBeatImages; // Optional Beat-1/Beat-2 stills merged before the animated hero clip
+
+                auto generateChainedFrame = [&](const QString &fileName, const QString &framePrompt) -> QCoro::Task<bool> {
+                    const QString targetPath = slotStaging.absoluteFilePath(fileName);
+                    if (QFileInfo::exists(targetPath) && QFileInfo{targetPath}.size() > 0)
+                    {
+                        co_return true;
+                    }
+                    for (int tryIdx = 1; tryIdx <= 2 && !m_batchCancelled; ++tryIdx)
+                    {
+                        const QDateTime callStart = QDateTime::currentDateTime();
+                        CliRunResult res;
+                        res = co_await imgCli->runPrompt(framePrompt, slotStaging.absolutePath());
+                        if ((!res.processStarted || res.exitCode != 0)
+                            && imgCli->classifyError(res.errorOutput) != CliErrorKind::Other)
+                        {
+                            hitHardStopError = true;
+                            hardStopReason = friendlyCliError(imgCli, res);
+                            pausedProductIdx = pIdx;
+                            pausedSlotIdx = s;
+                            co_return false;
+                        }
+                        if (res.processStarted && res.exitCode == 0
+                            && recoverCliOutputFile(imgCli, callStart, fileName, targetPath))
+                        {
+                            co_return true;
+                        }
+                    }
+                    co_return false;
+                };
+
+                if (!haveStartingFrame && !m_batchCancelled && isBeliefOpposition)
+                {
+                    _logProgress(tr("[%1] Belief Opposition — Generating Beat 1 ('Before') contrast frame...").arg(slotTag));
+                    InspirationAdaptationMethod::PromptContext aCtx;
+                    aCtx.productImageFile = stagedProdName;
+                    aCtx.productSummary = productSummary;
+                    aCtx.videoFormatLabel = videoFormatLabel;
+                    aCtx.outputImageFile = QStringLiteral("frame_a.png");
+                    aCtx.propertyFragments = variantDirection;
+                    aCtx.seasonalGuidance = productSeasonRule;
+                    const QString promptA = InspirationAdaptationMethod::buildBeliefOppositionFrameAPrompt(
+                        aCtx, sl.strategyCard.beliefADirection);
+                    const bool okA = co_await generateChainedFrame(QStringLiteral("frame_a.png"), promptA);
+                    if (okA)
+                    {
+                        preHeroBeatImages << slotStaging.absoluteFilePath(QStringLiteral("frame_a.png"));
+                    }
+                }
+                else if (!haveStartingFrame && !m_batchCancelled && isOutfitUpgrade)
+                {
+                    const QStringList steps = sl.strategyCard.stepActions.size() >= 3
+                        ? sl.strategyCard.stepActions
+                        : QStringList{
+                              QStringLiteral("Basic everyday base outfit: plain dark straight-leg jeans, simple knit top, and basic flat shoes in a bright full-length boutique mirror."),
+                              QStringLiteral("Add a tailored long wool coat, structured leather handbag, and delicate gold jewelry over the exact same base outfit."),
+                              QStringLiteral("Swap the plain flat shoes for OUR EXACT CATALOG HEELS/BOOTS — elevated quiet-luxury silhouette.")
+                          };
+                    _logProgress(tr("[%1] Step-by-Step Outfit Upgrade — Generating Step 1 & Step 2 base frames...").arg(slotTag));
+                    InspirationAdaptationMethod::PromptContext s1Ctx;
+                    s1Ctx.productImageFile = stagedProdName;
+                    s1Ctx.productSummary = productSummary;
+                    s1Ctx.videoFormatLabel = videoFormatLabel;
+                    s1Ctx.outputImageFile = QStringLiteral("upgrade_step_1.png");
+                    s1Ctx.seasonalGuidance = productSeasonRule;
+                    const bool okS1 = co_await generateChainedFrame(
+                        QStringLiteral("upgrade_step_1.png"),
+                        InspirationAdaptationMethod::buildOutfitUpgradeStepPrompt(s1Ctx, 1, 3, QString{}, steps[0]));
+                    if (okS1 && !hitHardStopError && !m_batchCancelled)
+                    {
+                        preHeroBeatImages << slotStaging.absoluteFilePath(QStringLiteral("upgrade_step_1.png"));
+                        InspirationAdaptationMethod::PromptContext s2Ctx = s1Ctx;
+                        s2Ctx.outputImageFile = QStringLiteral("upgrade_step_2.png");
+                        const bool okS2 = co_await generateChainedFrame(
+                            QStringLiteral("upgrade_step_2.png"),
+                            InspirationAdaptationMethod::buildOutfitUpgradeStepPrompt(
+                                s2Ctx, 2, 3, QStringLiteral("upgrade_step_1.png"), steps[1]));
+                        if (okS2)
+                        {
+                            preHeroBeatImages << slotStaging.absoluteFilePath(QStringLiteral("upgrade_step_2.png"));
+                        }
+                    }
+                }
+                if (hitHardStopError || m_batchCancelled)
+                {
+                    break;
+                }
+
                 for (int round = 1; !haveStartingFrame && round <= maxFidelityRounds && !m_batchCancelled; ++round)
                 {
                     _logProgress(tr("[%1] Step 1/2 — Generating starting frame via %2 (round %3/%4)...")
-                        .arg(slotTag, slotMethod ? slotMethod->name() : sl.strategy)
+                        .arg(slotTag,
+                             sl.useCardExecution && !cardExecFormat.isEmpty()
+                                 ? cardExecFormat
+                                 : (slotMethod ? slotMethod->name() : sl.strategy))
                         .arg(round)
                         .arg(maxFidelityRounds));
 
@@ -6997,17 +7525,46 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     stepCtx.referenceFrames = sl.stagedPlanRefFrames;
                     stepCtx.referenceTitle = sl.reference.value(QStringLiteral("title")).toString();
                     stepCtx.adaptationNotes = sl.reference.value(QStringLiteral("notes")).toString();
+                    if (!sl.creatorSearchMatch.visualDirective.isEmpty())
+                    {
+                        stepCtx.adaptationNotes = stepCtx.adaptationNotes.isEmpty()
+                            ? sl.creatorSearchMatch.visualDirective
+                            : (stepCtx.adaptationNotes + QStringLiteral(". ") + sl.creatorSearchMatch.visualDirective);
+                    }
                     stepCtx.videoFormatLabel = videoFormatLabel;
                     stepCtx.outputImageFile = GENERATED_IMAGE_NAME;
                     stepCtx.propertyFragments = variantDirection;
                     stepCtx.seasonalGuidance = productSeasonRule;
                     stepCtx.refinementFixNote = swapFixNote;
 
-                    const QString stepPrompt = slotMethod
-                        ? slotMethod->buildVideoStartingFramePrompt(stepCtx)
-                        : imageStepPrompt(DialogGenerationOptions::ImageMode::BootstrapImage,
-                                          stagedProdName, videoFormatLabel, false,
-                                          GENERATED_IMAGE_NAME);
+                    QString stepPrompt;
+                    if (isBeliefOpposition && QFileInfo::exists(slotStaging.absoluteFilePath(QStringLiteral("frame_a.png"))))
+                    {
+                        stepPrompt = InspirationAdaptationMethod::buildBeliefOppositionFrameBPrompt(
+                            stepCtx, QStringLiteral("frame_a.png"), sl.strategyCard.visualDirection);
+                    }
+                    else if (isOutfitUpgrade && !preHeroBeatImages.isEmpty())
+                    {
+                        const QString prevName = QFileInfo{preHeroBeatImages.last()}.fileName();
+                        const QString finalAction = sl.strategyCard.stepActions.size() >= 3
+                            ? sl.strategyCard.stepActions.last()
+                            : QStringLiteral("Complete the upgrade with OUR EXACT CATALOG HEELS/BOOTS.");
+                        stepPrompt = InspirationAdaptationMethod::buildOutfitUpgradeStepPrompt(
+                            stepCtx, 3, 3, prevName, finalAction);
+                    }
+                    else if (isInspiringQuote)
+                    {
+                        stepPrompt = InspirationAdaptationMethod::buildInspiringQuoteFramePrompt(
+                            stepCtx, sl.strategyCard.visualDirection);
+                    }
+                    else
+                    {
+                        stepPrompt = slotMethod
+                            ? slotMethod->buildVideoStartingFramePrompt(stepCtx)
+                            : imageStepPrompt(DialogGenerationOptions::ImageMode::BootstrapImage,
+                                              stagedProdName, videoFormatLabel, false,
+                                              GENERATED_IMAGE_NAME);
+                    }
 
                     bool wroteFrame = false;
                     for (int tryIdx = 1; tryIdx <= 3 && !m_batchCancelled; ++tryIdx)
@@ -7061,19 +7618,29 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                               .arg(variantDirection, GENERATED_IMAGE_NAME)
                         : QString{};
                     const QString verifyPrompt = QStringLiteral(
+                        "You are an independent luxury women's fashion QA critic (ignore any producer intent).\n"
                         "Inspect '%1' (generated starting frame) against '%2' (our real product: %3) "
                         "in the current working directory.\n"
-                        "Check: (1) Does the featured product accurately match our exact real product "
-                        "(silhouette, heel shape/height, straps, color/pattern)? "
-                        "(2) Is the frame crisp and free of watermarks, social icons, text, and garbled anatomy?%4 "
+                        "Check ALL 5 strict pass/fail gates:\n"
+                        "(1) Product fidelity: Does the featured product accurately match our exact real product "
+                        "(silhouette, heel shape/height, straps, color/pattern)?\n"
+                        "(2) Cleanliness & anatomy: Is the frame crisp and free of watermarks, social icons, text, and garbled anatomy?\n"
+                        "%4"
                         "(4) Seasonal & footwear-weather coherence: %5\n"
+                        "(5) Female-Gaze & Saveability Gate: Would a stylish woman SAVE this image for outfit/shopping inspiration "
+                        "(wearable outfit pairing such as denim, tights, tailored coat, midi dress, handbag, or chic boutique/street/lounge setting)? "
+                        "REJECT (ok=false) if it looks like male-gaze thirst-trap bait (rear-view micro-dress buttock focus facing an empty bedroom wall, "
+                        "floor-up worm's-eye angle under a micro-hem, or fetish-coded bare-thigh posing with zero outfit context).\n"
                         "Reply with STRICT JSON only:\n"
-                        "{\"ok\": true|false, \"fix\": \"<concise fix instruction if ok is false>\"}")
+                        "{\"ok\": true|false, \"femaleSaveable\": true|false, \"fix\": \"<concise fix instruction if ok is false>\"}")
                         .arg(GENERATED_IMAGE_NAME, stagedProdName, productSummary, stylingReq, productSeasonRule);
                     CliRunResult verifyRes;
                     verifyRes = co_await promptCli->runPrompt(verifyPrompt, slotStaging.absolutePath());
                     const QJsonObject vObj = parseFirstJsonObject(verifyRes.output);
-                    if (vObj.isEmpty() || vObj.value(QStringLiteral("ok")).toBool(true))
+                    const bool gateOk = vObj.isEmpty()
+                        || (vObj.value(QStringLiteral("ok")).toBool(true)
+                            && vObj.value(QStringLiteral("femaleSaveable")).toBool(true));
+                    if (gateOk)
                     {
                         _logProgress(tr("[%1] AI quality gate passed on starting frame.").arg(slotTag));
                         break;
@@ -7100,7 +7667,39 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         || err.contains(QStringLiteral("quota"), Qt::CaseInsensitive)
                         || err.contains(QStringLiteral("daily limit"), Qt::CaseInsensitive)
                         || err.contains(QStringLiteral("full capacity"), Qt::CaseInsensitive)
-                        || err.contains(QStringLiteral("limit reached"), Qt::CaseInsensitive);
+                        || err.contains(QStringLiteral("limit reached"), Qt::CaseInsensitive)
+                        || err.contains(QStringLiteral("out of credits"), Qt::CaseInsensitive)
+                        || err.contains(QStringLiteral("insufficient credits"), Qt::CaseInsensitive)
+                        || err.contains(QStringLiteral("usage limit"), Qt::CaseInsensitive);
+                };
+
+                auto generatorDisplayName = [](const QString &genId) {
+                    if (auto *gen = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(genId))
+                    {
+                        return gen->getName();
+                    }
+                    return genId;
+                };
+
+                auto extractLastFramePng = [](const QString &videoPath, const QString &outPngPath) -> bool {
+                    const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+                    if (ffmpeg.isEmpty() || videoPath.isEmpty() || !QFileInfo::exists(videoPath))
+                    {
+                        return false;
+                    }
+                    QFile::remove(outPngPath);
+                    QProcess proc;
+                    proc.start(ffmpeg, {
+                        QStringLiteral("-y"),
+                        QStringLiteral("-sseof"), QStringLiteral("-0.15"),
+                        QStringLiteral("-i"), videoPath,
+                        QStringLiteral("-frames:v"), QStringLiteral("1"),
+                        outPngPath
+                    });
+                    return proc.waitForFinished(15000)
+                        && proc.exitCode() == 0
+                        && QFileInfo::exists(outPngPath)
+                        && QFileInfo{outPngPath}.size() > 0;
                 };
 
                 if (isTwoStepVideo)
@@ -7113,103 +7712,136 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     QString step1VideoPath;
                     QString step1ConvUrl;
                     QString step1Err;
-                    std::unique_ptr<VideoGenerationWorkflow> workflow1;
+                    QString step1GenId;
 
                     const QString ckptStep1Video = slotCkptObj.value(QStringLiteral("step1Video")).toString();
                     const QString ckptStep1Conv = slotCkptObj.value(QStringLiteral("conversationUrl")).toString();
+                    const QString ckptStep1Gen = slotCkptObj.value(QStringLiteral("step1GeneratorId")).toString().trimmed();
                     if (slotCkptObj.value(QStringLiteral("step1Done")).toBool()
                         && !ckptStep1Video.isEmpty() && QFileInfo::exists(ckptStep1Video))
                     {
                         step1VideoPath = ckptStep1Video;
                         step1ConvUrl = ckptStep1Conv;
+                        step1GenId = !ckptStep1Gen.isEmpty()
+                            ? ckptStep1Gen
+                            : videoRouter.pickNext();
                         _logProgress(tr("[%1] Reusing checkpointed Step 1 reveal video — resuming directly at Step 2...").arg(slotTag));
                     }
                     else
                     {
-                        _logProgress(tr("[%1] Video Step 1/2 — Slow-motion bottom-to-top close-up reveal...").arg(slotTag));
-
-                        VideoGenerationWorkflow::Request req1;
-                        req1.generatorId = videoGeneratorId;
-                        req1.prompt = ensureImperativeVideoPrefix(sl.prompt);
-                        req1.imagePath = frameToAnimate;
-                        req1.outputDir = step1Dir.absolutePath();
-                        req1.contextSummary = QStringLiteral("%1 — Step 1 slow-mo bottom-to-top reveal (%2)").arg(productSummary, sl.hook);
-                        req1.videoFormatLabel = videoFormatLabel;
-                        req1.settings = m_generationSettings->settingsFor(videoGeneratorId);
-                        req1.settings.insert(QStringLiteral("keepConversation"), true);
-                        req1.chatMode = QStringLiteral("fresh");
-                        req1.messageAction = QStringLiteral("new");
-                        req1.decisionCli = promptCli;
-                        req1.imageCli = imgCli;
-                        req1.knownPitfalls = m_promptLessons->asPromptSection();
-                        req1.recordLesson = [this](const QString &lesson) {
-                            m_promptLessons->addLesson(lesson);
-                        };
-
-                        workflow1 = std::make_unique<VideoGenerationWorkflow>();
-                        if (m_progress.cancelBtn)
+                        step1GenId = videoRouter.pickNext();
+                        while (!step1GenId.isEmpty() && !m_batchCancelled)
                         {
-                            connect(m_progress.cancelBtn, &QPushButton::clicked,
-                                    workflow1.get(), &VideoGenerationWorkflow::cancel);
-                        }
-                        connect(workflow1.get(), &VideoGenerationWorkflow::progress,
-                                this, [this, slotTag](const QString &msg) {
-                            _logProgress(QStringLiteral("[%1 · Step 1/2] %2").arg(slotTag, msg));
-                        });
+                            step1VideoPath.clear();
+                            step1ConvUrl.clear();
+                            step1Err.clear();
 
-                        bool step1Done = false;
-                        connect(workflow1.get(), &VideoGenerationWorkflow::finished,
-                                this, [&step1VideoPath, &step1Err, &step1Done](const QString &vp, const QString &err) {
-                            step1VideoPath = vp;
-                            step1Err = err;
-                            step1Done = true;
-                        });
+                            VideoGeneratorRouter::releaseOtherWorkersIfNeeded(step1GenId, m_generationSettings);
+                            _logProgress(tr("[%1] Video Step 1/2 (%2) — Slow-motion bottom-to-top close-up reveal...")
+                                .arg(slotTag, generatorDisplayName(step1GenId)));
 
-                        workflow1->start(req1);
-                        while (!step1Done)
-                        {
-                            if (m_batchCancelled)
+                            VideoGenerationWorkflow::Request req1;
+                            req1.generatorId = step1GenId;
+                            req1.prompt = ensureImperativeVideoPrefix(sl.prompt);
+                            req1.imagePath = frameToAnimate;
+                            req1.imageInputMode = haveStartingFrame
+                                ? AbstractVideoGenerator::ImageInputMode::ComposedStartFrame
+                                : AbstractVideoGenerator::ImageInputMode::SubjectReference;
+                            req1.outputDir = step1Dir.absolutePath();
+                            req1.contextSummary = QStringLiteral("%1 — Step 1 slow-mo bottom-to-top reveal (%2)").arg(productSummary, sl.hook);
+                            req1.videoFormatLabel = videoFormatLabel;
+                            req1.settings = m_generationSettings->settingsFor(step1GenId);
+                            req1.settings.insert(QStringLiteral("keepConversation"), true);
+                            req1.chatMode = QStringLiteral("fresh");
+                            req1.messageAction = QStringLiteral("new");
+                            req1.decisionCli = promptCli;
+                            req1.imageCli = imgCli;
+                            req1.knownPitfalls = m_promptLessons->asPromptSection();
+                            req1.recordLesson = [this](const QString &lesson) {
+                                m_promptLessons->addLesson(lesson);
+                            };
+
+                            auto workflow1 = std::make_unique<VideoGenerationWorkflow>();
+                            if (m_progress.cancelBtn)
                             {
-                                workflow1->cancel();
+                                connect(m_progress.cancelBtn, &QPushButton::clicked,
+                                        workflow1.get(), &VideoGenerationWorkflow::cancel);
                             }
-                            co_await QCoro::sleepFor(std::chrono::milliseconds(50));
-                        }
+                            connect(workflow1.get(), &VideoGenerationWorkflow::progress,
+                                    this, [this, slotTag](const QString &msg) {
+                                _logProgress(QStringLiteral("[%1 · Step 1/2] %2").arg(slotTag, msg));
+                            });
 
-                        step1ConvUrl = workflow1->lastConversationUrl();
-                        if (!step1VideoPath.isEmpty() && QFileInfo::exists(step1VideoPath) && !m_batchCancelled)
-                        {
-                            writeSlotCheckpoint(haveStartingFrame, true, step1VideoPath, step1ConvUrl);
-                        }
-                    }
+                            bool step1Done = false;
+                            connect(workflow1.get(), &VideoGenerationWorkflow::finished,
+                                    this, [&step1VideoPath, &step1Err, &step1Done](const QString &vp, const QString &err) {
+                                step1VideoPath = vp;
+                                step1Err = err;
+                                step1Done = true;
+                            });
 
-                    const QVariantMap baseVidSettings = m_generationSettings->settingsFor(videoGeneratorId);
-
-                    if (step1VideoPath.isEmpty() || !QFileInfo::exists(step1VideoPath))
-                    {
-                        if (!step1ConvUrl.isEmpty() && baseVidSettings.value(QStringLiteral("deleteChatOnFinish"), true).toBool())
-                        {
-                            if (auto *vGen = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(videoGeneratorId))
+                            workflow1->start(req1);
+                            while (!step1Done)
                             {
-                                co_await vGen->deleteConversation(step1ConvUrl, baseVidSettings);
+                                if (m_batchCancelled)
+                                {
+                                    workflow1->cancel();
+                                }
+                                co_await QCoro::sleepFor(std::chrono::milliseconds(50));
                             }
-                        }
-                        if (isVideoQuotaFailure(workflow1.get(), step1Err) && !m_batchCancelled)
-                        {
-                            hitHardStopError = true;
-                            hardStopReason = step1Err.isEmpty() ? tr("Gemini video limit reached.") : step1Err;
-                            pausedProductIdx = pIdx;
-                            pausedSlotIdx = s;
-                            _logProgress(tr("[%1] ⚠ Video limit reached on Step 1 — pausing batch here (%2/%3 saved, resumable later): %4")
-                                .arg(slotTag).arg(completedCreatives).arg(totalCreatives).arg(hardStopReason));
+
+                            step1ConvUrl = workflow1->lastConversationUrl();
+                            if (!step1VideoPath.isEmpty() && QFileInfo::exists(step1VideoPath) && !m_batchCancelled)
+                            {
+                                writeSlotCheckpoint(haveStartingFrame, true, step1VideoPath, step1ConvUrl, step1GenId);
+                                break;
+                            }
+
+                            const QVariantMap baseVidSettings = m_generationSettings->settingsFor(step1GenId);
+                            if (!step1ConvUrl.isEmpty() && baseVidSettings.value(QStringLiteral("deleteChatOnFinish"), true).toBool())
+                            {
+                                if (auto *vGen = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(step1GenId))
+                                {
+                                    co_await vGen->deleteConversation(step1ConvUrl, baseVidSettings);
+                                }
+                            }
+
+                            if (isVideoQuotaFailure(workflow1.get(), step1Err) && !m_batchCancelled)
+                            {
+                                const QString prevGenName = generatorDisplayName(step1GenId);
+                                const QString nextGenId = videoRouter.failOverFrom(step1GenId);
+                                if (!nextGenId.isEmpty())
+                                {
+                                    _logProgress(tr("[%1] ⚠ %2 quota reached on Step 1 — switching to %3 automatically!")
+                                        .arg(slotTag, prevGenName, generatorDisplayName(nextGenId)));
+                                    step1GenId = nextGenId;
+                                    continue;
+                                }
+                                hitHardStopError = true;
+                                hardStopReason = step1Err.isEmpty()
+                                    ? tr("%1 video limit reached.").arg(prevGenName)
+                                    : step1Err;
+                                pausedProductIdx = pIdx;
+                                pausedSlotIdx = s;
+                                _logProgress(tr("[%1] ⚠ Video limit reached on Step 1 across all active backends — pausing batch here (%2/%3 saved, resumable later): %4")
+                                    .arg(slotTag).arg(completedCreatives).arg(totalCreatives).arg(hardStopReason));
+                                break;
+                            }
+                            _logProgress(tr("[%1] 2-step video failed at Step 1: %2")
+                                .arg(slotTag, step1Err.isEmpty() ? tr("no video produced") : step1Err));
                             break;
                         }
-                        _logProgress(tr("[%1] 2-step video failed at Step 1: %2")
-                            .arg(slotTag, step1Err.isEmpty() ? tr("no video produced") : step1Err));
                     }
-                    else if (!m_batchCancelled)
-                    {
-                        _logProgress(tr("[%1] Video Step 2/2 — Alternating close-up & full-model camera views in same chat...").arg(slotTag));
 
+                    slotStep1VideoGeneratorId = step1GenId;
+
+                    if (hitHardStopError)
+                    {
+                        break;
+                    }
+
+                    if (!step1VideoPath.isEmpty() && QFileInfo::exists(step1VideoPath) && !m_batchCancelled)
+                    {
                         InspirationAdaptationMethod::PromptContext s2Ctx;
                         s2Ctx.productImageFile = stagedProdName;
                         s2Ctx.productSummary = productSummary;
@@ -7218,66 +7850,141 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                             ? slotMethod->finalizeSecondStepVideoPrompt(QString{}, s2Ctx)
                             : sl.step2Prompt;
 
-                        VideoGenerationWorkflow::Request req2;
-                        req2.generatorId = videoGeneratorId;
-                        req2.prompt = ensureImperativeVideoPrefix(step2PromptText);
-                        req2.imagePath.clear(); // Zero image upload in Step 2 preserves Gemini Veo scene continuity
-                        req2.outputDir = step2Dir.absolutePath();
-                        req2.contextSummary = QStringLiteral("%1 — Step 2 alternating close-up & full-body views (%2)").arg(productSummary, sl.hook);
-                        req2.videoFormatLabel = videoFormatLabel;
-                        req2.settings = m_generationSettings->settingsFor(videoGeneratorId);
-                        req2.chatMode = QStringLiteral("conversation");
-                        req2.messageAction = QStringLiteral("new");
-                        req2.conversationUrl = step1ConvUrl;
-                        req2.multiVideoContinuation = true;
-                        req2.previousStepVideoPath = step1VideoPath;
-                        req2.decisionCli = promptCli;
-                        req2.imageCli = nullptr;
-                        req2.knownPitfalls = m_promptLessons->asPromptSection();
-                        req2.recordLesson = [this](const QString &lesson) {
-                            m_promptLessons->addLesson(lesson);
-                        };
-
-                        auto workflow2 = std::make_unique<VideoGenerationWorkflow>();
-                        if (m_progress.cancelBtn)
-                        {
-                            connect(m_progress.cancelBtn, &QPushButton::clicked,
-                                    workflow2.get(), &VideoGenerationWorkflow::cancel);
-                        }
-                        connect(workflow2.get(), &VideoGenerationWorkflow::progress,
-                                this, [this, slotTag](const QString &msg) {
-                            _logProgress(QStringLiteral("[%1 · Step 2/2] %2").arg(slotTag, msg));
-                        });
-
+                        QString step2GenId = (!step1GenId.isEmpty() && !videoRouter.isExhausted(step1GenId))
+                            ? step1GenId
+                            : videoRouter.pickNext();
                         QString step2VideoPath;
                         QString step2Err;
-                        bool step2Done = false;
-                        connect(workflow2.get(), &VideoGenerationWorkflow::finished,
-                                this, [&step2VideoPath, &step2Err, &step2Done](const QString &vp, const QString &err) {
-                            step2VideoPath = vp;
-                            step2Err = err;
-                            step2Done = true;
-                        });
+                        QString nativeMergedPath;
 
-                        workflow2->start(req2);
-                        while (!step2Done)
+                        while (!step2GenId.isEmpty() && !m_batchCancelled)
                         {
-                            if (m_batchCancelled)
+                            step2VideoPath.clear();
+                            step2Err.clear();
+                            nativeMergedPath.clear();
+
+                            const bool sameBackendAsStep1 = (!step1GenId.isEmpty() && step2GenId == step1GenId);
+                            VideoGeneratorRouter::releaseOtherWorkersIfNeeded(step2GenId, m_generationSettings);
+
+                            VideoGenerationWorkflow::Request req2;
+                            req2.generatorId = step2GenId;
+                            req2.prompt = ensureImperativeVideoPrefix(step2PromptText);
+                            req2.outputDir = step2Dir.absolutePath();
+                            req2.contextSummary = QStringLiteral("%1 — Step 2 alternating close-up & full-body views (%2)").arg(productSummary, sl.hook);
+                            req2.videoFormatLabel = videoFormatLabel;
+                            req2.settings = m_generationSettings->settingsFor(step2GenId);
+                            req2.decisionCli = promptCli;
+                            req2.imageCli = nullptr;
+                            req2.knownPitfalls = m_promptLessons->asPromptSection();
+                            req2.recordLesson = [this](const QString &lesson) {
+                                m_promptLessons->addLesson(lesson);
+                            };
+
+                            if (sameBackendAsStep1)
                             {
-                                workflow2->cancel();
+                                _logProgress(tr("[%1] Video Step 2/2 (%2) — Alternating close-up & full-model camera views in same chat...")
+                                    .arg(slotTag, generatorDisplayName(step2GenId)));
+                                req2.imagePath.clear(); // Zero image upload in Step 2 preserves scene continuity
+                                req2.chatMode = QStringLiteral("conversation");
+                                req2.messageAction = QStringLiteral("new");
+                                req2.conversationUrl = step1ConvUrl;
+                                req2.multiVideoContinuation = true;
+                                req2.previousStepVideoPath = step1VideoPath;
                             }
-                            co_await QCoro::sleepFor(std::chrono::milliseconds(50));
+                            else
+                            {
+                                // Cross-backend failover on Step 2: seed the fallback backend
+                                // with Step 1's last frame so visual continuity is preserved.
+                                const QString bridgedFrame = step2Dir.absoluteFilePath(QStringLiteral("step1_last_frame.png"));
+                                req2.imagePath = extractLastFramePng(step1VideoPath, bridgedFrame)
+                                    ? bridgedFrame
+                                    : frameToAnimate;
+                                req2.imageInputMode = AbstractVideoGenerator::ImageInputMode::ComposedStartFrame;
+                                req2.chatMode = QStringLiteral("fresh");
+                                req2.messageAction = QStringLiteral("new");
+                                req2.conversationUrl.clear();
+                                req2.multiVideoContinuation = false;
+                                req2.previousStepVideoPath.clear();
+                                _logProgress(tr("[%1] Video Step 2/2 (%2) — Cross-backend continuation from Step 1's last frame...")
+                                    .arg(slotTag, generatorDisplayName(step2GenId)));
+                            }
+
+                            auto workflow2 = std::make_unique<VideoGenerationWorkflow>();
+                            if (m_progress.cancelBtn)
+                            {
+                                connect(m_progress.cancelBtn, &QPushButton::clicked,
+                                        workflow2.get(), &VideoGenerationWorkflow::cancel);
+                            }
+                            connect(workflow2.get(), &VideoGenerationWorkflow::progress,
+                                    this, [this, slotTag](const QString &msg) {
+                                _logProgress(QStringLiteral("[%1 · Step 2/2] %2").arg(slotTag, msg));
+                            });
+
+                            bool step2Done = false;
+                            connect(workflow2.get(), &VideoGenerationWorkflow::finished,
+                                    this, [&step2VideoPath, &step2Err, &step2Done](const QString &vp, const QString &err) {
+                                step2VideoPath = vp;
+                                step2Err = err;
+                                step2Done = true;
+                            });
+
+                            workflow2->start(req2);
+                            while (!step2Done)
+                            {
+                                if (m_batchCancelled)
+                                {
+                                    workflow2->cancel();
+                                }
+                                co_await QCoro::sleepFor(std::chrono::milliseconds(50));
+                            }
+
+                            const QString finalConvUrl = !workflow2->lastConversationUrl().isEmpty()
+                                ? workflow2->lastConversationUrl()
+                                : (sameBackendAsStep1 ? step1ConvUrl : QString{});
+                            if (!finalConvUrl.isEmpty() && req2.settings.value(QStringLiteral("deleteChatOnFinish"), true).toBool())
+                            {
+                                if (auto *vGen = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(step2GenId))
+                                {
+                                    co_await vGen->deleteConversation(finalConvUrl, req2.settings);
+                                }
+                            }
+
+                            if (!step2VideoPath.isEmpty() && QFileInfo::exists(step2VideoPath))
+                            {
+                                nativeMergedPath = workflow2->nativeMergedVideoPath();
+                                slotUsedVideoGeneratorId = step2GenId;
+                                break;
+                            }
+
+                            if (isVideoQuotaFailure(workflow2.get(), step2Err) && !m_batchCancelled)
+                            {
+                                const QString prevGenName = generatorDisplayName(step2GenId);
+                                const QString nextGenId = videoRouter.failOverFrom(step2GenId);
+                                if (!nextGenId.isEmpty())
+                                {
+                                    _logProgress(tr("[%1] ⚠ %2 quota reached on Step 2 — switching to %3 automatically!")
+                                        .arg(slotTag, prevGenName, generatorDisplayName(nextGenId)));
+                                    step2GenId = nextGenId;
+                                    continue;
+                                }
+                                hitHardStopError = true;
+                                hardStopReason = step2Err.isEmpty()
+                                    ? tr("%1 video limit reached.").arg(prevGenName)
+                                    : step2Err;
+                                pausedProductIdx = pIdx;
+                                pausedSlotIdx = s;
+                                _logProgress(tr("[%1] ⚠ Video limit reached on Step 2 across all active backends — pausing batch here (%2/%3 saved, resumable later): %4")
+                                    .arg(slotTag).arg(completedCreatives).arg(totalCreatives).arg(hardStopReason));
+                                break;
+                            }
+                            _logProgress(tr("[%1] 2-step video failed at Step 2: %2")
+                                .arg(slotTag, step2Err.isEmpty() ? tr("no video produced") : step2Err));
+                            break;
                         }
 
-                        const QString finalConvUrl = !workflow2->lastConversationUrl().isEmpty()
-                            ? workflow2->lastConversationUrl()
-                            : step1ConvUrl;
-                        if (!finalConvUrl.isEmpty() && req2.settings.value(QStringLiteral("deleteChatOnFinish"), true).toBool())
+                        if (hitHardStopError)
                         {
-                            if (auto *vGen = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(videoGeneratorId))
-                            {
-                                co_await vGen->deleteConversation(finalConvUrl, req2.settings);
-                            }
+                            break;
                         }
 
                         if (!step2VideoPath.isEmpty() && QFileInfo::exists(step2VideoPath))
@@ -7289,11 +7996,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
 
                             const QString finalVideoPath = slotStaging.absoluteFilePath(QStringLiteral("final_video.mp4"));
                             QFile::remove(finalVideoPath);
-                            const QString nativeMerged = workflow2->nativeMergedVideoPath();
-                            if (!nativeMerged.isEmpty() && QFileInfo::exists(nativeMerged))
+                            if (!nativeMergedPath.isEmpty() && QFileInfo::exists(nativeMergedPath))
                             {
-                                _logProgress(tr("[%1] Using Gemini's native merged 2-step video (prefix verified, lossless).").arg(slotTag));
-                                if (QFile::copy(nativeMerged, finalVideoPath))
+                                _logProgress(tr("[%1] Using native merged 2-step video (prefix verified, lossless).").arg(slotTag));
+                                if (QFile::copy(nativeMergedPath, finalVideoPath))
                                 {
                                     producedOutputs << finalVideoPath;
                                 }
@@ -7316,93 +8022,154 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                                 }
                             }
                         }
-                        else
-                        {
-                            if (isVideoQuotaFailure(workflow2.get(), step2Err) && !m_batchCancelled)
-                            {
-                                hitHardStopError = true;
-                                hardStopReason = step2Err.isEmpty() ? tr("Gemini video limit reached.") : step2Err;
-                                pausedProductIdx = pIdx;
-                                pausedSlotIdx = s;
-                                _logProgress(tr("[%1] ⚠ Video limit reached on Step 2 — pausing batch here (%2/%3 saved, resumable later): %4")
-                                    .arg(slotTag).arg(completedCreatives).arg(totalCreatives).arg(hardStopReason));
-                                break;
-                            }
-                            _logProgress(tr("[%1] 2-step video failed at Step 2: %2")
-                                .arg(slotTag, step2Err.isEmpty() ? tr("no video produced") : step2Err));
-                        }
                     }
                 }
                 else
                 {
-                    _logProgress(tr("[%1] Step 2/2 — Animating frame into video...").arg(slotTag));
-
-                    VideoGenerationWorkflow::Request req;
-                    req.generatorId = videoGeneratorId;
-                    req.prompt = ensureImperativeVideoPrefix(sl.prompt);
-                    req.imagePath = frameToAnimate;
-                    req.outputDir = slotStaging.absolutePath();
-                    req.contextSummary = QStringLiteral("%1 — %2").arg(productSummary, sl.hook);
-                    req.videoFormatLabel = videoFormatLabel;
-                    req.settings = m_generationSettings->settingsFor(videoGeneratorId);
-                    req.decisionCli = promptCli;
-                    req.imageCli = imgCli;
-                    req.knownPitfalls = m_promptLessons->asPromptSection();
-                    req.recordLesson = [this](const QString &lesson) {
-                        m_promptLessons->addLesson(lesson);
-                    };
-
-                    auto workflow = std::make_unique<VideoGenerationWorkflow>();
-                    if (m_progress.cancelBtn)
+                    QString currentGenId = videoRouter.pickNext();
+                    while (!currentGenId.isEmpty() && !m_batchCancelled)
                     {
-                        connect(m_progress.cancelBtn, &QPushButton::clicked,
-                                workflow.get(), &VideoGenerationWorkflow::cancel);
-                    }
-                    connect(workflow.get(), &VideoGenerationWorkflow::progress,
-                            this, [this, slotTag](const QString &msg) {
-                        _logProgress(QStringLiteral("[%1] %2").arg(slotTag, msg));
-                    });
+                        VideoGeneratorRouter::releaseOtherWorkersIfNeeded(currentGenId, m_generationSettings);
+                        _logProgress(tr("[%1] Step 2/2 — Animating frame into video with %2...")
+                            .arg(slotTag, generatorDisplayName(currentGenId)));
 
-                    QString generatedVideoPath;
-                    QString videoErr;
-                    bool videoDone = false;
-                    connect(workflow.get(), &VideoGenerationWorkflow::finished,
-                            this, [&generatedVideoPath, &videoErr, &videoDone](const QString &vp, const QString &err) {
-                        generatedVideoPath = vp;
-                        videoErr = err;
-                        videoDone = true;
-                    });
-
-                    workflow->start(req);
-                    while (!videoDone)
-                    {
-                        if (m_batchCancelled)
+                        VideoGenerationWorkflow::Request req;
+                        req.generatorId = currentGenId;
+                        req.prompt = ensureImperativeVideoPrefix(sl.prompt);
+                        req.imagePath = frameToAnimate;
+                        req.imageInputMode = haveStartingFrame
+                            ? AbstractVideoGenerator::ImageInputMode::ComposedStartFrame
+                            : AbstractVideoGenerator::ImageInputMode::SubjectReference;
+                        // Format-matched Google Flow duration:
+                        // - 5s loopable clip for Inspiring Outfit + Quote (high female completion/re-watch!)
+                        // - 4s snappy hero clip when preceded by Belief Opposition / Outfit Upgrade beat(s)
+                        // - 6s (or card target) for standard styling looks instead of sluggish 8s
+                        if (!preHeroBeatImages.isEmpty())
                         {
-                            workflow->cancel();
+                            req.durationSec = 4;
                         }
-                        co_await QCoro::sleepFor(std::chrono::milliseconds(50));
-                    }
+                        else if (isInspiringQuote)
+                        {
+                            req.durationSec = 5;
+                        }
+                        else if (sl.useCardExecution && sl.strategyCard.targetDurationSec >= 3)
+                        {
+                            req.durationSec = qBound(3, sl.strategyCard.targetDurationSec, 15);
+                        }
+                        else
+                        {
+                            req.durationSec = 6;
+                        }
+                        req.outputDir = slotStaging.absolutePath();
+                        req.contextSummary = QStringLiteral("%1 — %2").arg(productSummary, sl.hook);
+                        req.videoFormatLabel = videoFormatLabel;
+                        req.settings = m_generationSettings->settingsFor(currentGenId);
+                        req.decisionCli = promptCli;
+                        req.imageCli = imgCli;
+                        req.knownPitfalls = m_promptLessons->asPromptSection();
+                        req.recordLesson = [this](const QString &lesson) {
+                            m_promptLessons->addLesson(lesson);
+                        };
 
-                    if (!generatedVideoPath.isEmpty() && QFileInfo::exists(generatedVideoPath))
-                    {
-                        producedOutputs << generatedVideoPath;
-                    }
-                    else
-                    {
+                        auto workflow = std::make_unique<VideoGenerationWorkflow>();
+                        if (m_progress.cancelBtn)
+                        {
+                            connect(m_progress.cancelBtn, &QPushButton::clicked,
+                                    workflow.get(), &VideoGenerationWorkflow::cancel);
+                        }
+                        connect(workflow.get(), &VideoGenerationWorkflow::progress,
+                                this, [this, slotTag](const QString &msg) {
+                            _logProgress(QStringLiteral("[%1] %2").arg(slotTag, msg));
+                        });
+
+                        QString generatedVideoPath;
+                        QString videoErr;
+                        bool videoDone = false;
+                        connect(workflow.get(), &VideoGenerationWorkflow::finished,
+                                this, [&generatedVideoPath, &videoErr, &videoDone](const QString &vp, const QString &err) {
+                            generatedVideoPath = vp;
+                            videoErr = err;
+                            videoDone = true;
+                        });
+
+                        workflow->start(req);
+                        while (!videoDone)
+                        {
+                            if (m_batchCancelled)
+                            {
+                                workflow->cancel();
+                            }
+                            co_await QCoro::sleepFor(std::chrono::milliseconds(50));
+                        }
+
+                        if (!generatedVideoPath.isEmpty() && QFileInfo::exists(generatedVideoPath))
+                        {
+                            slotUsedVideoGeneratorId = currentGenId;
+                            QString finalDeliveredPath = generatedVideoPath;
+                            if (!preHeroBeatImages.isEmpty())
+                            {
+                                // Stitch Belief Opposition (2.2s Beat A -> 4s Hero) or Step-by-Step Upgrade
+                                // (1.5s Step 1 -> 1.5s Step 2 -> 4s Hero) cleanly into final_video.mp4!
+                                QStringList clipsToMerge;
+                                const double beatDur = isBeliefOpposition ? 2.2 : 1.5;
+                                for (int bi = 0; bi < preHeroBeatImages.size(); ++bi)
+                                {
+                                    const QString beatMp4 = slotStaging.absoluteFilePath(
+                                        QStringLiteral("pre_beat_%1.mp4").arg(bi + 1));
+                                    const auto beatRes = co_await VideoClipProcessing::createStillBeatClip(
+                                        preHeroBeatImages[bi], beatMp4, beatDur);
+                                    if (beatRes.error.isEmpty() && QFileInfo::exists(beatRes.path))
+                                    {
+                                        clipsToMerge << beatRes.path;
+                                    }
+                                }
+                                if (!clipsToMerge.isEmpty())
+                                {
+                                    clipsToMerge << generatedVideoPath;
+                                    const QString stitchedPath = slotStaging.absoluteFilePath(QStringLiteral("final_video.mp4"));
+                                    const std::function<bool()> alwaysCurrent{};
+                                    const auto mergeRes = co_await VideoClipProcessing::merge(
+                                        clipsToMerge, stitchedPath, alwaysCurrent);
+                                    if (mergeRes.error.isEmpty() && QFileInfo::exists(mergeRes.path))
+                                    {
+                                        _logProgress(tr("[%1] Stitched %2 pre-beat(s) + animated hero into %3.")
+                                            .arg(slotTag).arg(clipsToMerge.size() - 1).arg(cardExecFormat));
+                                        finalDeliveredPath = mergeRes.path;
+                                    }
+                                }
+                            }
+                            producedOutputs << finalDeliveredPath;
+                            break;
+                        }
+
                         if (isVideoQuotaFailure(workflow.get(), videoErr) && !m_batchCancelled)
                         {
+                            const QString prevGenName = generatorDisplayName(currentGenId);
+                            const QString nextGenId = videoRouter.failOverFrom(currentGenId);
+                            if (!nextGenId.isEmpty())
+                            {
+                                _logProgress(tr("[%1] ⚠ %2 quota reached — switching to %3 automatically!")
+                                    .arg(slotTag, prevGenName, generatorDisplayName(nextGenId)));
+                                currentGenId = nextGenId;
+                                continue;
+                            }
                             hitHardStopError = true;
                             hardStopReason = videoErr.isEmpty()
-                                ? tr("Gemini video limit reached.")
+                                ? tr("%1 video limit reached.").arg(prevGenName)
                                 : videoErr;
                             pausedProductIdx = pIdx;
                             pausedSlotIdx = s;
-                            _logProgress(tr("[%1] ⚠ Video limit reached — pausing batch here (%2/%3 saved, resumable later): %4")
+                            _logProgress(tr("[%1] ⚠ Video limit reached across all active backends — pausing batch here (%2/%3 saved, resumable later): %4")
                                 .arg(slotTag).arg(completedCreatives).arg(totalCreatives).arg(hardStopReason));
                             break;
                         }
                         _logProgress(tr("[%1] Video slot failed: %2")
                             .arg(slotTag, videoErr.isEmpty() ? tr("no video produced") : videoErr));
+                        break;
+                    }
+                    if (hitHardStopError)
+                    {
+                        break;
                     }
                 }
             }
@@ -7438,12 +8205,32 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     imgCtx.referenceFrames = sl.stagedPlanRefFrames;
                     imgCtx.referenceTitle = sl.reference.value(QStringLiteral("title")).toString();
                     imgCtx.adaptationNotes = sl.reference.value(QStringLiteral("notes")).toString();
+                    if (!sl.creatorSearchMatch.visualDirective.isEmpty())
+                    {
+                        imgCtx.adaptationNotes = imgCtx.adaptationNotes.isEmpty()
+                            ? sl.creatorSearchMatch.visualDirective
+                            : (imgCtx.adaptationNotes + QStringLiteral(". ") + sl.creatorSearchMatch.visualDirective);
+                    }
                     imgCtx.videoFormatLabel = videoFormatLabel;
                     imgCtx.propertyFragments = slotPropFrags.join(QStringLiteral(". "));
                     imgCtx.seasonalGuidance = productSeasonRule;
 
                     bool attachRef = false;
-                    effectiveImgPrompt = sl.method->buildStillOrCarouselPrompt(sl.prompt, imgCtx, &attachRef);
+                    if (sl.useCardExecution
+                        && sl.strategyCard.executionFormat == QLatin1String("educational_styling_carousel")
+                        && !sl.eduTopic.id.isEmpty())
+                    {
+                        effectiveImgPrompt = InspirationAdaptationMethod::buildEducationalCarouselPrompt(
+                            imgCtx, sl.eduTopic.title, sl.eduTopic.visualGuidance);
+                        if (sl.slideTexts.isEmpty())
+                        {
+                            sl.slideTexts = sl.eduTopic.slideCaptions;
+                        }
+                    }
+                    else
+                    {
+                        effectiveImgPrompt = sl.method->buildStillOrCarouselPrompt(sl.prompt, imgCtx, &attachRef);
+                    }
                     if (attachRef && !refSceneName.isEmpty())
                     {
                         refImages << slotStaging.absoluteFilePath(refSceneName);
@@ -7581,13 +8368,67 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             dna.insert(QStringLiteral("productId"), productId);
             dna.insert(QStringLiteral("productTitle"), productTitle);
             dna.insert(QStringLiteral("productColor"), productColor);
-            dna.insert(QStringLiteral("referenceId"), sl.reference.value(QStringLiteral("id")).toString());
+            dna.insert(QStringLiteral("productCategory"), SocialStatistics::inferProductCategory(productTitle, productCategory));
+            ProductVideoIndex::applyProductFieldsToDna(dna, product);
+            const QString refIdStr = sl.reference.value(QStringLiteral("id")).toString();
+            const QString refOriginStr = refIdStr.isEmpty()
+                ? QStringLiteral("editorial_ab")
+                : ((sl.reference.value(QStringLiteral("pickedBy")).toString() == QLatin1String("ai")
+                    || sl.reference.value(QStringLiteral("status")).toString() == QLatin1String("ai_approved"))
+                       ? QStringLiteral("ai")
+                       : QStringLiteral("human"));
+            dna.insert(QStringLiteral("referenceId"), refIdStr);
             dna.insert(QStringLiteral("referenceUrl"), sl.reference.value(QStringLiteral("url")).toString());
+            dna.insert(QStringLiteral("referenceOrigin"), refOriginStr);
             dna.insert(QStringLiteral("format"), sl.formatName);
+            if (!slotUsedVideoGeneratorId.isEmpty())
+            {
+                dna.insert(QStringLiteral("videoGeneratorId"), slotUsedVideoGeneratorId);
+            }
+            if (!slotStep1VideoGeneratorId.isEmpty() && slotStep1VideoGeneratorId != slotUsedVideoGeneratorId)
+            {
+                dna.insert(QStringLiteral("step1VideoGeneratorId"), slotStep1VideoGeneratorId);
+            }
             dna.insert(QStringLiteral("strategy"), sl.strategy);
+            if (!sl.strategyCard.id.isEmpty())
+            {
+                dna.insert(QStringLiteral("strategyCardId"), sl.strategyCard.id);
+                dna.insert(QStringLiteral("executionFormat"), sl.strategyCard.executionFormat);
+                if (!sl.strategyCard.overlayPolicy.isEmpty())
+                {
+                    dna.insert(QStringLiteral("overlayPolicy"), sl.strategyCard.overlayPolicy);
+                }
+                if (sl.strategyCard.targetDurationSec > 0)
+                {
+                    dna.insert(QStringLiteral("targetDurationSec"), sl.strategyCard.targetDurationSec);
+                }
+                const QString topicId = !sl.eduTopic.id.isEmpty()
+                    ? sl.eduTopic.id
+                    : sl.strategyCard.beliefTopicId;
+                if (!topicId.isEmpty())
+                {
+                    dna.insert(QStringLiteral("beliefTopicId"), topicId);
+                }
+            }
             dna.insert(QStringLiteral("usedSceneProperties"), !sl.method || sl.method->usesSceneProperties());
             dna.insert(QStringLiteral("isExploration"), sl.isExploration);
             dna.insert(QStringLiteral("hookCategory"), sl.hookCategory);
+            if (!sl.comparisonAxis.isEmpty())
+            {
+                dna.insert(QStringLiteral("comparisonAxis"), sl.comparisonAxis);
+            }
+            if (!sl.comparisonPair.isEmpty())
+            {
+                dna.insert(QStringLiteral("comparisonPair"), sl.comparisonPair);
+            }
+            if (!sl.creatorSearchMatch.keyword.isEmpty())
+            {
+                dna.insert(QStringLiteral("creatorSearchKeyword"), sl.creatorSearchMatch.keyword);
+                if (!sl.creatorSearchMatch.strategyId.isEmpty())
+                {
+                    dna.insert(QStringLiteral("creatorSearchStrategy"), sl.creatorSearchMatch.strategyId);
+                }
+            }
             dna.insert(QStringLiteral("hook"), sl.hook);
             dna.insert(QStringLiteral("hasSlideTextOverlay"), sl.kind == GenerationJob::Slideshow && carouselHookOverlay);
             dna.insert(QStringLiteral("prompt"), sl.prompt);

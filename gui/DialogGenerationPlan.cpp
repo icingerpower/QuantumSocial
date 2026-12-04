@@ -2,6 +2,8 @@
 #include "GenerationPlanSection.h"
 #include "ui_DialogGenerationPlan.h"
 
+#include <algorithm>
+
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
@@ -81,19 +83,37 @@ DialogGenerationPlan::DialogGenerationPlan(const QList<QList<PlanProperty>> &pro
     m_slideshowSection.group->setGenerationCount(settings.value("generation/count/slideshow", 1).toInt());
 
     // One checkable group per registered video backend — a newly added
-    // AbstractVideoGenerator subclass appears here on its own.
+    // AbstractVideoGenerator subclass appears here on its own (ordered by
+    // defaultPriority so primary backends appear first).
     const QStringList savedVideos = settings.value(SETTING_VIDEOS).toStringList();
     const auto &generators = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
+    QStringList orderedIds = generators.keys();
+    std::sort(orderedIds.begin(), orderedIds.end(), [&generators](const QString &a, const QString &b) {
+        const auto *ga = generators.value(a);
+        const auto *gb = generators.value(b);
+        const int pa = ga ? ga->defaultPriority() : 100;
+        const int pb = gb ? gb->defaultPriority() : 100;
+        if (pa != pb)
+        {
+            return pa < pb;
+        }
+        return a < b;
+    });
     bool anyVideoChecked = false;
-    for (auto it = generators.cbegin(); it != generators.cend(); ++it)
+    for (const QString &genId : orderedIds)
     {
-        const bool isChecked = savedVideos.contains(it.key());
+        AbstractVideoGenerator *gen = generators.value(genId);
+        if (!gen)
+        {
+            continue;
+        }
+        const bool isChecked = savedVideos.contains(genId);
         anyVideoChecked |= isChecked;
-        m_videoSections << qMakePair(it.key(),
-            _makeSection(tr("Video — %1").arg(it.value()->getName()),
+        m_videoSections << qMakePair(genId,
+            _makeSection(tr("Video — %1").arg(gen->getName()),
                          propertiesPerStrategy, isChecked, initialStrategyPrompts));
         m_videoSections.last().second.group->setGenerationCount(
-            settings.value("generation/count/video/" + it.key(), 1).toInt());
+            settings.value("generation/count/video/" + genId, 1).toInt());
     }
     if (preferVideoOnly && !anyVideoChecked && !m_videoSections.isEmpty())
     {

@@ -47,6 +47,7 @@ class PreferredHashtags;
 class PromptLessons;
 class FavoriteHooks;
 class FavoriteVideoPrompts;
+class CreatorSearchKeywords;
 class SavedPrompts;
 class VideoGenerationWorkflow;
 class VideoPlanProxy;
@@ -81,7 +82,8 @@ public:
                             FavoriteHooks *favoriteHooks,
                             FavoriteVideoPrompts *favoriteVideoPrompts,
                             SavedPrompts *savedPrompts,
-                            QWidget *parent = nullptr);
+                            QWidget *parent = nullptr,
+                            CreatorSearchKeywords *creatorSearchKeywords = nullptr);
     ~PaneGeneration();
 
     // Fills the prompt-suggestion CLI combo (top of the Generation page).
@@ -220,6 +222,7 @@ private:
     PromptLessons *m_promptLessons;
     FavoriteHooks *m_favoriteHooks;
     FavoriteVideoPrompts *m_favoriteVideoPrompts;
+    CreatorSearchKeywords *m_creatorSearchKeywords;
     SavedPrompts *m_savedPrompts;
     // The hook text currently shown in m_labelGenerationHook — kept so the
     // "Favorite this hook" button knows what to save without re-reading the

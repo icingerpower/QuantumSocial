@@ -13,6 +13,28 @@ QString VideoGeneratorGemini::getName() const
     return QStringLiteral("Gemini (browser)");
 }
 
+int VideoGeneratorGemini::defaultPriority() const
+{
+    return 10;
+}
+
+int VideoGeneratorGemini::defaultUsageWeight() const
+{
+    return 100;
+}
+
+AbstractVideoGenerator::Capabilities VideoGeneratorGemini::capabilities() const
+{
+    Capabilities caps;
+    caps.supportsSubjectReferenceImages = true;
+    caps.supportsStartEndFrames = false;
+    caps.supportsNativeContinuation = true;
+    caps.supportsTimelineExtensions = false;
+    caps.minDurationSec = 8;
+    caps.maxDurationSec = 8;
+    return caps;
+}
+
 QList<AbstractVideoGenerator::SettingSpec> VideoGeneratorGemini::availableSettings() const
 {
     return {

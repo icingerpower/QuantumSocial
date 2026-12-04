@@ -63,12 +63,20 @@ public:
         qint64 views = -1;
         qint64 likes = -1;
         qint64 comments = -1;
-        qint64 shares = -1;             // shares/reposts; saves on Pinterest
-        // Usually only available from the Analytics source:
+        qint64 shares = -1;             // shares/reposts; legacy snapshots may combine shares+saves
+        qint64 saves = -1;              // bookmarks/favorites (collectCount on TikTok; saves on Pinterest)
+        // Usually only available from the Analytics source (logged-in creator studio):
         qint64 impressions = -1;        // times shown in feeds
-        qint64 watchTimeSeconds = -1;
-        double avgWatchPercent = -1.0;  // retention, 0-100
-        qint64 followsFromVideo = -1;   // new followers attributed to the post
+        qint64 watchTimeSeconds = -1;   // total play time in seconds
+        double avgWatchSeconds = -1.0;  // average watch time per view in seconds
+        double avgWatchPercent = -1.0;  // watched full video / retention, 0-100
+        qint64 followsFromVideo = -1;   // new followers / subscribers attributed to the post
+        qint64 uniqueViewers = -1;      // unique viewers / reached audience
+        double femalePercent = -1.0;    // female viewer proportion, 0-100
+        double malePercent = -1.0;      // male viewer proportion, 0-100
+        double newViewerPercent = -1.0; // new viewers proportion, 0-100
+        double forYouPercent = -1.0;    // algorithmic feed (For You) traffic proportion, 0-100
+        double searchPercent = -1.0;    // TikTok Search traffic proportion, 0-100
         QString errorMessage;
     };
 
@@ -92,6 +100,29 @@ public:
         qint64 likes = -1;
         QList<AccountPostStatistics> posts;
         bool notSupported = false;
+        QString errorMessage;
+    };
+
+    // Request for Step 2 of double-step statistics retrieval: batch creator
+    // analytics enrichment for published posts belonging to an account using
+    // the platform's logged-in studio/dashboard session.
+    struct AccountAnalyticsRequest
+    {
+        QString profileUrl;
+        QStringList postUrls;              // Concrete post URLs to enrich
+        bool allowInteractiveLogin = true; // Pause in visible Chrome if login/CAPTCHA is needed
+        bool headless = false;             // Force headless-only (e.g. offline tests / unattended runs)
+        QString analyticsUrlOverride;      // Optional override URL (e.g. offline test fixture)
+    };
+
+    // Result of Step 2 logged-in creator analytics enrichment.
+    struct AccountAnalyticsResult
+    {
+        QList<AccountPostStatistics> posts;
+        bool notSupported = false;
+        bool loginRequired = false;
+        bool cancelled = false;
+        QString logFilePath;
         QString errorMessage;
     };
 
@@ -194,6 +225,19 @@ public:
     virtual QCoro::Task<AccountVideosResult> fetchAccountVideoStatistics(
         const QString &profileUrl,
         const QStringList &knownShortCodes = {}) const;
+
+    // Whether this platform supports Step 2 logged-in creator analytics batch
+    // enrichment (demographics, new followers, retention, traffic sources) for
+    // an account's published posts, pausing for human login if needed.
+    virtual bool supportsAccountAnalyticsStatistics() const;
+
+    // Step 2 of double-step statistics retrieval: enriches published posts for
+    // an account via the platform's logged-in creator dashboard, streaming live
+    // diagnostic lines via onLog and aborting cleanly if cancelFlag becomes true.
+    virtual QCoro::Task<AccountAnalyticsResult> fetchAccountAnalyticsStatistics(
+        const AccountAnalyticsRequest &request,
+        const std::function<void(const QString &)> &onLog = {},
+        std::shared_ptr<bool> cancelFlag = {}) const;
 
     // Whether this platform supports the "Scroll & save" (spy) browser method
     // for discovering candidate reference posts and downloading their media.
@@ -298,6 +342,16 @@ protected:
     QCoro::Task<AccountVideosResult> runAccountVideosScript(
         const QString &scriptFileName, const QString &profileUrl,
         const QStringList &knownShortCodes = {}) const;
+
+    // Shared infrastructure for Step 2 logged-in account analytics batch
+    // scripts: writes request JSON to a temp file, streams stderr lines via
+    // onLog, respects cancelFlag, pauses unboundedly when interactive login
+    // may be required (same UX as runPublishScript), and parses stdout JSON.
+    QCoro::Task<AccountAnalyticsResult> runAccountAnalyticsScript(
+        const QString &scriptFileName,
+        const AccountAnalyticsRequest &request,
+        std::function<void(const QString &)> onLog = {},
+        std::shared_ptr<bool> cancelFlag = {}) const;
 
     // Same infrastructure for the "Scroll & save" (spy) browser method:
     // launches `<script> <queryOrUrl> <downloadDir> <maxPosts> <auto|manual>`

@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
 
 const int PreferredHashtags::IND_TAG;
@@ -598,9 +599,12 @@ void PreferredHashtags::_saveInFile() const
         obj[QStringLiteral("source")] = item.source;
         array.append(obj);
     }
-    QFile file{m_filePath};
-    if (file.open(QFile::WriteOnly))
+    const QByteArray bytes = QJsonDocument(array).toJson();
+    QSaveFile file{m_filePath};
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size())
     {
-        file.write(QJsonDocument(array).toJson());
+        file.cancelWriting();
+        return;
     }
+    file.commit();
 }

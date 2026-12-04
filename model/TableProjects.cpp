@@ -1,6 +1,7 @@
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QTextStream>
 
 #include "TableProjects.h"
@@ -693,8 +694,8 @@ void TableProjects::_loadFromFile()
 
 void TableProjects::_saveInFile()
 {
-    QFile file{m_filePath};
-    if (!file.open(QFile::WriteOnly))
+    QSaveFile file{m_filePath};
+    if (!file.open(QIODevice::WriteOnly))
     {
         return;
     }
@@ -715,7 +716,13 @@ void TableProjects::_saveInFile()
         }
         stream << "\n" + elements.join(QStringLiteral(","));
     }
-    file.close();
+    stream.flush();
+    if (stream.status() != QTextStream::Ok)
+    {
+        file.cancelWriting();
+        return;
+    }
+    file.commit();
 }
 
 void TableProjects::setVideosModel(TableVideos *videos)

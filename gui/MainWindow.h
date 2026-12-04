@@ -19,6 +19,7 @@ class PreferredHashtags;
 class PromptLessons;
 class FavoriteHooks;
 class FavoriteVideoPrompts;
+class CreatorSearchKeywords;
 class SavedPrompts;
 
 class MainWindow : public QMainWindow
@@ -45,6 +46,7 @@ private:
     PromptLessons *m_promptLessons;
     FavoriteHooks *m_favoriteHooks;
     FavoriteVideoPrompts *m_favoriteVideoPrompts;
+    CreatorSearchKeywords *m_creatorSearchKeywords;
     SavedPrompts *m_savedPrompts;
     AvailableCliTable *m_availableCliTable;
     QList<AbstractCli *> m_availableClis;

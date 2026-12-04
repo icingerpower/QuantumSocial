@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
 #include <QTextStream>
 
 const int FavoriteVideoPrompts::IND_PROMPT;
@@ -290,8 +291,8 @@ void FavoriteVideoPrompts::_loadFromFile()
 
 void FavoriteVideoPrompts::_saveInFile() const
 {
-    QFile file{m_filePath};
-    if (!file.open(QFile::WriteOnly))
+    QSaveFile file{m_filePath};
+    if (!file.open(QIODevice::WriteOnly))
     {
         return;
     }
@@ -306,4 +307,11 @@ void FavoriteVideoPrompts::_saveInFile() const
     {
         stream << "- [" << item.source << "] " << item.prompt << "\n";
     }
+    stream.flush();
+    if (stream.status() != QTextStream::Ok)
+    {
+        file.cancelWriting();
+        return;
+    }
+    file.commit();
 }

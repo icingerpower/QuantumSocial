@@ -127,6 +127,16 @@ const int TableVideoStatistics::IND_COMMENTS{
     IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::Comments)};
 const int TableVideoStatistics::IND_SHARES{
     IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::Shares)};
+const int TableVideoStatistics::IND_FOLLOWS{
+    IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::Follows)};
+const int TableVideoStatistics::IND_FEMALE_PCT{
+    IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::FemalePct)};
+const int TableVideoStatistics::IND_AVG_WATCH{
+    IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::AvgWatch)};
+const int TableVideoStatistics::IND_FULL_WATCH{
+    IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::FullWatch)};
+const int TableVideoStatistics::IND_FOR_YOU_PCT{
+    IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::ForYouPct)};
 const int TableVideoStatistics::IND_NORM_VIEWS{
     IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::NormViews)};
 const int TableVideoStatistics::IND_ENGAGEMENT{
@@ -162,9 +172,13 @@ void TableVideoStatistics::setProjectsModel(TableProjects *projects)
         disconnect(m_projects, nullptr, this, nullptr);
     }
     m_projects = projects;
+    m_previewCache.clear();
     if (m_projects)
     {
-        const auto refresh = [this]() { _rebuild(); };
+        const auto refresh = [this]() {
+            m_previewCache.clear();
+            _rebuild();
+        };
         connect(m_projects, &QAbstractItemModel::dataChanged, this, refresh);
         connect(m_projects, &QAbstractItemModel::rowsInserted, this, refresh);
         connect(m_projects, &QAbstractItemModel::rowsRemoved, this, refresh);
@@ -251,6 +265,17 @@ QVariant TableVideoStatistics::data(const QModelIndex &index, int role) const
             return !pixmap.isNull()
                 ? QVariant{pixmap.size() + QSize(12, 8)}
                 : QVariant{QSize(90, PREVIEW_HEIGHT + 8)};
+        }
+        return QVariant{};
+    }
+
+    if (role == Qt::ToolTipRole)
+    {
+        if (index.column() >= IND_FIRST_STAT
+            && index.column() < IND_FIRST_STAT + SocialStatistics::columnCount())
+        {
+            const QString tip = SocialStatistics::tooltipValue(entry.stats, index.column() - IND_FIRST_STAT);
+            return tip.isEmpty() ? QVariant{} : QVariant{tip};
         }
         return QVariant{};
     }
@@ -375,8 +400,8 @@ void TableVideoStatistics::_rebuild()
 {
     beginResetModel();
     m_rows.clear();
-    m_previewCache.clear();
 
+    QSet<QUuid> activeIds;
     if (m_videos)
     {
         for (int row = 0; row < m_videos->rowCount(); ++row)
@@ -386,7 +411,21 @@ void TableVideoStatistics::_rebuild()
             {
                 continue;
             }
+            activeIds.insert(record->id);
             m_rows << RowEntry{record->id, TableVideos::aggregateForRecord(*record)};
+        }
+    }
+    // Keep already-decoded preview thumbnails cached across snapshot updates so
+    // bulk statistics refreshes do not re-read/re-scale PNGs from disk on every row.
+    for (auto it = m_previewCache.begin(); it != m_previewCache.end(); )
+    {
+        if (!activeIds.contains(it.key()))
+        {
+            it = m_previewCache.erase(it);
+        }
+        else
+        {
+            ++it;
         }
     }
     _sortRows();

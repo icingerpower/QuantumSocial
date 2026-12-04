@@ -506,8 +506,10 @@ public:
     {
         Q_UNUSED(ctx);
         return QStringLiteral(
-            "PURE EDITORIAL A/B: Build a fresh fashion-editorial scene showcasing our product and "
-            "matching the listed A/B properties.");
+            "PURE EDITORIAL A/B (FIRST-FRAME LOCKED): Step 1 bakes the complete fashion-editorial scene "
+            "and ALL listed A/B properties into exact Frame 0. For format=video, write a concise motion-first "
+            "prompt that begins natural movement IMMEDIATELY on frame 1 from that exact framing/pose — never "
+            "describe a different opening camera shot or ask for an opening cut.");
     }
 
     QString buildVideoStartingFramePrompt(const PromptContext &ctx) const override
@@ -806,12 +808,31 @@ const InspirationAdaptationMethod *InspirationAdaptationMethod::selectForSlot(
     bool isExploration,
     const QString &referenceBestMethodId,
     const QString &globalWinningMethodId,
-    bool isVideoFormat)
+    bool isVideoFormat,
+    const QHash<QString, int> &strategyGeneratedCounts,
+    const QSet<QString> &earlyStoppedStrategyIds,
+    bool forceFullCalibrationPriority)
 {
-    const QList<const InspirationAdaptationMethod *> candidates = orderedMethods(hasReferenceMedia, isVideoFormat);
-    if (candidates.isEmpty())
+    const QList<const InspirationAdaptationMethod *> allCandidates =
+        orderedMethods(hasReferenceMedia, isVideoFormat);
+    if (allCandidates.isEmpty())
     {
         return registry().value(QStringLiteral("editorial_ab"), nullptr);
+    }
+
+    // Filter out strategies early-stopped after >=4 published flops across >=2 products with 0 wins
+    // (unless every candidate was early-stopped, in which case keep all as fallback).
+    QList<const InspirationAdaptationMethod *> candidates;
+    for (const auto *m : allCandidates)
+    {
+        if (!earlyStoppedStrategyIds.contains(m->id()))
+        {
+            candidates.append(m);
+        }
+    }
+    if (candidates.isEmpty())
+    {
+        candidates = allCandidates;
     }
     if (candidates.size() == 1)
     {
@@ -827,8 +848,73 @@ const InspirationAdaptationMethod *InspirationAdaptationMethod::selectForSlot(
         preferred = nullptr;
     }
 
+    // Identify strategies still in their one-time Cold-Start Calibration (< calibrationTargetCount(), default 8)
+    QList<const InspirationAdaptationMethod *> calibrating;
+    bool hasEstablishedCandidate = false;
+    if (!strategyGeneratedCounts.isEmpty() || !earlyStoppedStrategyIds.isEmpty())
+    {
+        for (const auto *m : candidates)
+        {
+            const int target = m->calibrationTargetCount();
+            const int existing = strategyGeneratedCounts.value(m->id(), 0);
+            if (target > 0 && existing < target)
+            {
+                calibrating.append(m);
+            }
+            else
+            {
+                hasEstablishedCandidate = true;
+            }
+        }
+    }
+
+    // When at least one established strategy already exists (or a winner is known) AND 1+ strategies
+    // still need initial calibration samples, give calibrating strategies 50% interleaved priority
+    // (every odd slot: [Established, Calibrating, Established, Calibrating, ...]) — or 100% if forced!
+    if (!calibrating.isEmpty() && (hasEstablishedCandidate || preferred != nullptr))
+    {
+        const bool isCalibrationSlot = forceFullCalibrationPriority || ((slotIndex % 2) == 1);
+        if (isCalibrationSlot)
+        {
+            std::stable_sort(calibrating.begin(), calibrating.end(),
+                             [&](const InspirationAdaptationMethod *a, const InspirationAdaptationMethod *b) {
+                                 const int ca = strategyGeneratedCounts.value(a->id(), 0);
+                                 const int cb = strategyGeneratedCounts.value(b->id(), 0);
+                                 return ca < cb;
+                             });
+            const int lowestCount = strategyGeneratedCounts.value(calibrating.first()->id(), 0);
+            QList<const InspirationAdaptationMethod *> tiedLowest;
+            for (const auto *m : calibrating)
+            {
+                if (strategyGeneratedCounts.value(m->id(), 0) == lowestCount)
+                {
+                    tiedLowest.append(m);
+                }
+            }
+            return tiedLowest[(qMax(0, slotIndex) / 2) % tiedLowest.size()];
+        }
+
+        // Paired control slot (other 50%): run proven winner or established strategy side-by-side
+        if (preferred && !calibrating.contains(preferred))
+        {
+            return preferred;
+        }
+        QList<const InspirationAdaptationMethod *> established;
+        for (const auto *m : candidates)
+        {
+            if (!calibrating.contains(m))
+            {
+                established.append(m);
+            }
+        }
+        if (!established.isEmpty())
+        {
+            return established[(qMax(0, slotIndex) / 2 + priorUsesOfReference) % established.size()];
+        }
+    }
+
     // Exploration slots or every 3rd slot when a winner exists: rotate across all registered methods
-    // so new or under-sampled Recorder methods always keep getting measured.
+    // so under-sampled Recorder methods keep getting measured over time.
     if (isExploration || !preferred || ((slotIndex + priorUsesOfReference) % 3 == 2))
     {
         if (preferred)
@@ -1063,4 +1149,219 @@ bool InspirationAdaptationMethod::hasReferenceSeasonalClash(const QJsonObject &r
         prodParts.join(QLatin1Char(' ')),
         date,
         outReason);
+}
+
+QString InspirationAdaptationMethod::buildBeliefOppositionFrameAPrompt(
+    const PromptContext &ctx,
+    const QString &beliefADirection)
+{
+    const QString marker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n");
+    QString prompt = marker + QStringLiteral(
+        "Generate a clean, natural %1 women's fashion-editorial starting frame for Beat 1 ('BEFORE / BELIEF A') "
+        "of a visual style-opposition video.\n"
+        "- Subject & framing: stylish woman photographed full-length or three-quarter-to-floor (wearable everyday "
+        "quiet-luxury outfit: tailored trousers or dark straight jeans, knit sweater/wool coat, leather handbag, "
+        "chic daylight boutique mirror, hallway, or city sidewalk). NEVER male-gaze or leg-only fetish framing.\n"
+        "- Beat 1 ('Belief A') footwear to show here: %2\n"
+        "- Keep the pose natural, relaxed, and ready for a matching 'After' shot from the exact same camera angle.\n"
+        "- Full %1 canvas, zero watermarks, zero text overlays, zero social icons.\n")
+        .arg(ctx.videoFormatLabel,
+             beliefADirection.trimmed().isEmpty()
+                 ? QStringLiteral("plain low flat shoes / basic kitten heels or casual flat sneakers")
+                 : beliefADirection.trimmed());
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!ctx.propertyFragments.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Styling & lighting cues: %1\n").arg(ctx.propertyFragments.trimmed());
+    }
+    prompt += QStringLiteral(
+        "Save the result in the current working directory as exactly '%1'.\n"
+        "Reply with just the output file name.")
+        .arg(ctx.outputImageFile);
+    return prompt;
+}
+
+QString InspirationAdaptationMethod::buildBeliefOppositionFrameBPrompt(
+    const PromptContext &ctx,
+    const QString &frameAFile,
+    const QString &beliefBDirection)
+{
+    const QString marker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n");
+    QString prompt = marker + QStringLiteral(
+        "You are given TWO image files in the current working directory:\n"
+        "1. '%1' — Beat 1 ('BEFORE / BELIEF A') showing our model in her outfit and setting.\n"
+        "2. '%2' — OUR EXACT REAL PRODUCT%3.\n\n"
+        "Generate Beat 2 ('AFTER / BELIEF B' — exact Frame 0 for the hero reveal) in %4 format by keeping the "
+        "EXACT SAME woman, exact same outfit, exact same room/street background, lighting, and camera angle from '%1', "
+        "while upgrading ONLY her footwear and confident posture:\n"
+        "- Footwear swap (NON-NEGOTIABLE): completely replace the Beat 1 footwear from '%1' with OUR EXACT REAL PRODUCT "
+        "from '%2' (exact silhouette, heel height/shape, color, material, straps, hardware — zero blending with Beat 1 shoes).\n"
+        "- Visual upgrade direction: %5\n"
+        "- Clean full %4 canvas, zero watermarks, zero text overlays, zero social UI.\n")
+        .arg(frameAFile,
+             ctx.productImageFile,
+             ctx.productSummary.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(ctx.productSummary),
+             ctx.videoFormatLabel,
+             beliefBDirection.trimmed().isEmpty()
+                 ? QStringLiteral("Noticeably taller, sharper silhouette and confident editorial stance wearing our exact heels.")
+                 : beliefBDirection.trimmed());
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!ctx.refinementFixNote.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Specific refinement adjustment: %1\n").arg(ctx.refinementFixNote.trimmed());
+    }
+    prompt += QStringLiteral(
+        "Save the result in the current working directory as exactly '%1'.\n"
+        "Do not modify the input files. Reply with just the output file name.")
+        .arg(ctx.outputImageFile);
+    return prompt;
+}
+
+QString InspirationAdaptationMethod::buildOutfitUpgradeStepPrompt(
+    const PromptContext &ctx,
+    int stepNumber,
+    int totalSteps,
+    const QString &previousFrameFile,
+    const QString &stepAction)
+{
+    const QString marker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n");
+    const bool isFirst = (stepNumber <= 1 || previousFrameFile.trimmed().isEmpty());
+    const bool isFinal = (stepNumber >= totalSteps);
+
+    QString prompt = marker;
+    if (isFirst)
+    {
+        prompt += QStringLiteral(
+            "Generate Step 1/%1 of a Kerina Wang-style step-by-step women's outfit upgrade in %2 format.\n"
+            "- Setting & framing: bright, clean full-length mirror or boutique dressing room in natural daylight, "
+            "showing a stylish woman head-to-toe with clear floor space around her shoes.\n"
+            "- Step 1 look (the basic 'Before' base): %3\n"
+            "- Keep the styling clean, relatable, and female-saveable (never fetish or overly revealing).\n"
+            "- Clean full %2 canvas, zero text overlays, zero watermarks, zero social UI.\n")
+            .arg(totalSteps)
+            .arg(ctx.videoFormatLabel, stepAction);
+    }
+    else if (!isFinal)
+    {
+        prompt += QStringLiteral(
+            "You are given '%1' (Step %2/%3 of our step-by-step outfit upgrade) in the current working directory.\n"
+            "Generate Step %4/%3 in %5 format by keeping the EXACT SAME woman, face/hair, pose, mirror/room background, "
+            "lighting, and camera angle from '%1', while adding ONLY this single styling upgrade:\n"
+            "- Step %4 upgrade: %6\n"
+            "- Do NOT change the room, lighting, or camera distance so the step-by-step progression cuts seamlessly.\n"
+            "- Clean full %5 canvas, zero text overlays, zero watermarks.\n")
+            .arg(previousFrameFile)
+            .arg(stepNumber - 1)
+            .arg(totalSteps)
+            .arg(stepNumber)
+            .arg(ctx.videoFormatLabel, stepAction);
+    }
+    else
+    {
+        prompt += QStringLiteral(
+            "You are given TWO image files in the current working directory:\n"
+            "1. '%1' — Step %2/%3 of our step-by-step outfit upgrade (with the upgraded base outfit already styled).\n"
+            "2. '%4' — OUR EXACT REAL PRODUCT%5.\n\n"
+            "Generate the FINAL HERO Step %3/%3 in %6 format by keeping the EXACT SAME woman, upgraded outfit, "
+            "background, lighting, and camera angle from '%1', while completing the transformation with OUR EXACT PRODUCT:\n"
+            "- Final footwear upgrade (NON-NEGOTIABLE): replace the plain footwear in '%1' with OUR EXACT REAL PRODUCT "
+            "from '%4' (exact silhouette, heel height/shape, color, material, straps, hardware).\n"
+            "- Final step direction: %7\n"
+            "- Clean full %6 canvas, zero text overlays, zero watermarks, zero social UI.\n")
+            .arg(previousFrameFile)
+            .arg(stepNumber - 1)
+            .arg(totalSteps)
+            .arg(ctx.productImageFile,
+                 ctx.productSummary.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(ctx.productSummary),
+                 ctx.videoFormatLabel,
+                 stepAction);
+    }
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!ctx.refinementFixNote.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Specific refinement adjustment: %1\n").arg(ctx.refinementFixNote.trimmed());
+    }
+    prompt += QStringLiteral(
+        "Save the result in the current working directory as exactly '%1'.\n"
+        "Do not modify input files. Reply with just the output file name.")
+        .arg(ctx.outputImageFile);
+    return prompt;
+}
+
+QString InspirationAdaptationMethod::buildInspiringQuoteFramePrompt(
+    const PromptContext &ctx,
+    const QString &visualDirection)
+{
+    const QString marker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n");
+    QString prompt = marker + QStringLiteral(
+        "You are given '%1' — OUR EXACT REAL PRODUCT%2 — in the current working directory.\n"
+        "Generate an aspirational, Pinterest/TikTok-saveable %3 quiet-luxury fashion-editorial starting frame "
+        "(Mia Croft / layrs & layrs aesthetic) designed as pixel-locked Frame 0 for a short 5-second video with "
+        "a clean editorial quote overlay:\n"
+        "- Full-outfit female-gaze framing (NON-NEGOTIABLE): show a cohesive, wearable head-to-toe or three-quarter-to-floor "
+        "luxury outfit (tailored wool coat or trench, structured leather handbag, dark jeans / sheer tights / midi skirt, "
+        "clean architectural city street, café terrace, or minimalist boutique hallway). NEVER leg-only fetish crops or "
+        "rear-view bedroom posing.\n"
+        "- Visual mood & composition: %4\n"
+        "- Product accuracy (NON-NEGOTIABLE): feature OUR EXACT REAL PRODUCT from '%1' prominently on the model's feet "
+        "(exact silhouette, heel shape/height, color, material, straps, hardware).\n"
+        "- Leave subtle clean breathing room in the upper-middle third for a short serif quote overlay added later.\n"
+        "- Full %3 canvas, zero embedded text, zero watermarks, zero social UI.\n")
+        .arg(ctx.productImageFile,
+             ctx.productSummary.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(ctx.productSummary),
+             ctx.videoFormatLabel,
+             visualDirection.trimmed().isEmpty()
+                 ? QStringLiteral("Warm editorial daylight, composed confident stride, effortless quiet-luxury styling.")
+                 : visualDirection.trimmed());
+    if (!ctx.propertyFragments.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- A/B styling cues: %1\n").arg(ctx.propertyFragments.trimmed());
+    }
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!ctx.refinementFixNote.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Specific refinement adjustment: %1\n").arg(ctx.refinementFixNote.trimmed());
+    }
+    prompt += QStringLiteral(
+        "Save the result in the current working directory as exactly '%1'.\n"
+        "Do not modify the input file. Reply with just the output file name.")
+        .arg(ctx.outputImageFile);
+    return prompt;
+}
+
+QString InspirationAdaptationMethod::buildEducationalCarouselPrompt(
+    const PromptContext &ctx,
+    const QString &topicTitle,
+    const QString &topicVisualGuidance)
+{
+    QString out = QStringLiteral(
+        "Create a cohesive, Pinterest-saveable 4-slide women's fashion-education carousel teaching \"%1\" "
+        "while featuring OUR EXACT REAL PRODUCT (%2) cleanly in the styling examples.\n"
+        "- Visual lesson structure: %3\n"
+        "- Slide 1: Eye-catching full-outfit editorial hook frame illustrating the styling rule.\n"
+        "- Slide 2: Clear outfit proportion / color-harmony breakdown in wearable women's wardrobe pieces.\n"
+        "- Slide 3: Real-life styling detail pairing outerwear, handbag, and footwear cleanly.\n"
+        "- Slide 4: Hero final full-outfit look wearing OUR EXACT REAL PRODUCT prominently.\n"
+        "- Keep all 4 slides clean, bright, female-saveable quiet-luxury photography (zero watermarks, zero baked-in "
+        "gibberish text — slide captions are overlaid cleanly afterward).")
+        .arg(topicTitle,
+             ctx.productSummary.isEmpty() ? QStringLiteral("our catalog footwear") : ctx.productSummary,
+             topicVisualGuidance);
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        out += QStringLiteral(" ") + ensureTrailingPeriod(ctx.seasonalGuidance);
+    }
+    return out.trimmed();
 }

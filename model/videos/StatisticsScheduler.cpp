@@ -12,9 +12,12 @@ constexpr int PERIOD_MS = 60 * 60 * 1'000;
 bool hasAnyStat(const AbstractSocialAccount::VideoStatistics &stats)
 {
     return stats.views >= 0 || stats.likes >= 0 || stats.comments >= 0
-        || stats.shares >= 0 || stats.impressions >= 0
-        || stats.watchTimeSeconds >= 0 || stats.avgWatchPercent >= 0.0
-        || stats.followsFromVideo >= 0;
+        || stats.shares >= 0 || stats.saves >= 0 || stats.impressions >= 0
+        || stats.watchTimeSeconds >= 0 || stats.avgWatchSeconds >= 0.0
+        || stats.avgWatchPercent >= 0.0 || stats.followsFromVideo >= 0
+        || stats.uniqueViewers >= 0 || stats.femalePercent >= 0.0
+        || stats.malePercent >= 0.0 || stats.newViewerPercent >= 0.0
+        || stats.forYouPercent >= 0.0;
 }
 
 } // namespace

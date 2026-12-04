@@ -102,6 +102,18 @@ def _to_int(value):
     return None
 
 
+def _snowflake_create_time(video_id):
+    """TikTok 64-bit video IDs encode the UNIX creation timestamp (seconds) in bits 32..63."""
+    try:
+        vid = int(str(video_id).strip())
+        ts = vid >> 32
+        if 1_500_000_000 <= ts <= int(time.time()) + 300:
+            return ts
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 def _http_get(url, timeout=15):
     req = urllib.request.Request(
         url,
@@ -253,25 +265,23 @@ def _fetch_video_detail(handle, video_id, fallback_item=None):
                 comments = _to_int(stats.get("commentCount"))
                 shares_only = _to_int(stats.get("shareCount"))
                 collects = _to_int(stats.get("collectCount"))
-                if shares_only is not None or collects is not None:
-                    shares = (shares_only or 0) + (collects or 0)
-                else:
-                    shares = None
                 short_code = _extract_short_code(caption)
                 _log(
                     f"video {video_id}: code={short_code} views={views} "
-                    f"likes={likes} comments={comments} shares={shares}"
+                    f"likes={likes} comments={comments} shares={shares_only} saves={collects}"
                 )
+                create_ts = _to_int(item.get("createTime")) or _snowflake_create_time(video_id)
                 return {
                     "url": url,
                     "short_code": short_code,
                     "caption": caption,
-                    "publish_date": _to_int(item.get("createTime")),
+                    "publish_date": create_ts,
                     "source": "public",
                     "views": views,
                     "likes": likes,
                     "comments": comments,
-                    "shares": shares,
+                    "shares": shares_only,
+                    "saves": collects,
                 }
     except Exception as exc:
         _log(f"video detail {video_id} failed: {exc}")
@@ -280,12 +290,13 @@ def _fetch_video_detail(handle, video_id, fallback_item=None):
         "url": url,
         "short_code": _extract_short_code(fallback_desc),
         "caption": fallback_desc,
-        "publish_date": None,
+        "publish_date": _snowflake_create_time(video_id),
         "source": "public",
         "views": fallback_views,
         "likes": None,
         "comments": None,
         "shares": None,
+        "saves": None,
     }
 
 
@@ -315,33 +326,41 @@ def main():
     except Exception as exc:
         _log(f"creator embed failed for @{handle}: {exc}")
 
-    # Check known short codes via /embed/tag/qsXXXX to find any videos beyond
-    # the 10-video creator embed list.
-    known_codes = _discover_known_short_codes()
-    already_found_codes = {
-        _extract_short_code(item.get("desc") or "")
-        for item in items_by_id.values()
-    }
-    missing_tags = []
-    for sc in known_codes:
-        if sc not in already_found_codes and sc.startswith("QS-"):
-            missing_tags.append((sc, "qs" + sc[3:].lower()))
+    recent_only = (len(sys.argv) >= 3 and sys.argv[2].strip() == "__RECENT_ONLY__")
+    if recent_only:
+        # Fast real-time poll mode: only keep the top 5 newest videos by numeric ID
+        # and skip historical /embed/tag/qsXXXX scans completely.
+        newest_ids = sorted(items_by_id.keys(), key=lambda x: int(x), reverse=True)[:5]
+        items_by_id = {vid: items_by_id[vid] for vid in newest_ids}
+        _log(f"recent-only mode: inspecting {len(items_by_id)} newest video(s) for @{handle}")
+    else:
+        # Check known short codes via /embed/tag/qsXXXX to find any videos beyond
+        # the 10-video creator embed list.
+        known_codes = _discover_known_short_codes()
+        already_found_codes = {
+            _extract_short_code(item.get("desc") or "")
+            for item in items_by_id.values()
+        }
+        missing_tags = []
+        for sc in known_codes:
+            if sc not in already_found_codes and sc.startswith("QS-"):
+                missing_tags.append((sc, "qs" + sc[3:].lower()))
 
-    if missing_tags:
-        _log(f"checking {len(missing_tags)} tag embed endpoint(s) for @{handle}")
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            futures = {
-                pool.submit(_fetch_tag_embed, tag_name, handle): (sc, tag_name)
-                for sc, tag_name in missing_tags
-            }
-            for fut in as_completed(futures):
-                sc, _ = futures[fut]
-                for item in fut.result():
-                    vid = str(item.get("id") or "").strip()
-                    if vid.isdigit() and vid not in items_by_id:
-                        if not item.get("desc"):
-                            item["desc"] = f"#{sc}"
-                        items_by_id[vid] = item
+        if missing_tags:
+            _log(f"checking {len(missing_tags)} tag embed endpoint(s) for @{handle}")
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = {
+                    pool.submit(_fetch_tag_embed, tag_name, handle): (sc, tag_name)
+                    for sc, tag_name in missing_tags
+                }
+                for fut in as_completed(futures):
+                    sc, _ = futures[fut]
+                    for item in fut.result():
+                        vid = str(item.get("id") or "").strip()
+                        if vid.isdigit() and vid not in items_by_id:
+                            if not item.get("desc"):
+                                item["desc"] = f"#{sc}"
+                            items_by_id[vid] = item
 
     # Fetch full per-video stats for every discovered video in parallel.
     posts = []
@@ -357,8 +376,16 @@ def main():
                 if post:
                     posts.append(post)
 
-    # Sort posts newest-first by video ID.
-    posts.sort(key=lambda p: p.get("url", ""), reverse=True)
+    # Sort posts newest-first by publish_date / numeric video ID.
+    posts.sort(
+        key=lambda p: (
+            int(p.get("publish_date") or 0),
+            int(re.search(r"/video/(\d+)", p.get("url", "")).group(1))
+            if re.search(r"/video/(\d+)", p.get("url", ""))
+            else 0,
+        ),
+        reverse=True,
+    )
 
     # Compute total views across discovered videos if available.
     view_values = [p["views"] for p in posts if isinstance(p.get("views"), int) and p["views"] >= 0]

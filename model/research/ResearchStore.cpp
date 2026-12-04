@@ -279,6 +279,7 @@ bool ResearchStore::removeReferences(const QStringList &ids)
         const QString id = r.value("id").toString();
         const QString acc = r.value("accountId").toString();
         const QString path = mediaPath(r);
+        const QString origPath = originalMediaPath(r);
         if (targetIds.contains(id))
         {
             ++removedCount;
@@ -289,6 +290,10 @@ bool ResearchStore::removeReferences(const QStringList &ids)
             if (!path.isEmpty())
             {
                 removedMediaPaths.insert(path);
+            }
+            if (!origPath.isEmpty())
+            {
+                removedMediaPaths.insert(origPath);
             }
         }
         else
@@ -301,6 +306,10 @@ bool ResearchStore::removeReferences(const QStringList &ids)
             if (!path.isEmpty())
             {
                 retainedMediaPaths.insert(path);
+            }
+            if (!origPath.isEmpty())
+            {
+                retainedMediaPaths.insert(origPath);
             }
         }
     }
@@ -363,6 +372,10 @@ bool ResearchStore::review(const QStringList &ids, const QString &status, const 
         history.append(QJsonObject{{"status", status}, {"reason", reason.trimmed()}, {"at", now()}, {"actor", "human"}});
         r.insert("history", history);
         r.insert("status", status);
+        if (status == QLatin1String("approved") && r.value("pickedBy").toString().isEmpty())
+        {
+            r.insert("pickedBy", QStringLiteral("human"));
+        }
         r.insert("reviewReason", reason.trimmed());
         r.insert("reviewedAt", now());
         refs[i] = r;
@@ -401,6 +414,166 @@ bool ResearchStore::review(const QStringList &ids, const QString &status, const 
     }
     next.insert("references", refs);
     next.insert("rejectedUrls", rejectedMap);
+    return save(next);
+}
+
+bool ResearchStore::aiApproveReference(const QString &id, const QJsonObject &aiPickerMeta, const QString &reason)
+{
+    if (m_readOnly || id.isEmpty())
+    {
+        return false;
+    }
+    auto next = m_data;
+    auto refs = references();
+    for (int i = 0; i < refs.size(); ++i)
+    {
+        auto r = refs[i].toObject();
+        if (r.value("id").toString() != id)
+        {
+            continue;
+        }
+        const QString curStatus = r.value("status").toString();
+        if (curStatus == QLatin1String("approved")
+            || curStatus == QLatin1String("rejected")
+            || curStatus == QLatin1String("auto_discarded"))
+        {
+            return false;
+        }
+        const QString ts = now();
+        auto history = r.value("history").toArray();
+        history.append(QJsonObject{
+            {"status", QStringLiteral("ai_approved")},
+            {"reason", reason.trimmed()},
+            {"at", ts},
+            {"actor", QStringLiteral("ai_picker")}
+        });
+        r.insert("history", history);
+        r.insert("status", QStringLiteral("ai_approved"));
+        r.insert("pickedBy", QStringLiteral("ai"));
+        r.insert("aiPicker", aiPickerMeta);
+        r.insert("reviewReason", reason.trimmed());
+        r.insert("reviewedAt", ts);
+        r.insert("updatedAt", ts);
+        refs[i] = r;
+        next.insert("references", refs);
+        return save(next);
+    }
+    m_error = tr("Reference no longer exists.");
+    return false;
+}
+
+bool ResearchStore::attachPostProcessedMedia(const QString &id, const QString &localMedia, const QString &instruction)
+{
+    if (m_readOnly || reference(id).isEmpty())
+    {
+        m_error = tr("Reference no longer exists.");
+        return false;
+    }
+    const QString suffix = QFileInfo(localMedia).suffix().toLower();
+    if (!QStringList{"jpg", "jpeg", "png", "webp"}.contains(suffix))
+    {
+        m_error = tr("Post-processed media must be an image.");
+        return false;
+    }
+    const QString relative = QStringLiteral("media/") + uuid() + QLatin1Char('.') + suffix;
+    if (!m_dir.mkpath(QStringLiteral("media")) || !QFile::copy(localMedia, m_dir.filePath(relative)))
+    {
+        m_error = tr("Could not copy post-processed media into the workspace.");
+        return false;
+    }
+    auto refs = references();
+    for (int i = 0; i < refs.size(); ++i)
+    {
+        auto r = refs[i].toObject();
+        if (r.value("id").toString() != id)
+        {
+            continue;
+        }
+        const QString curMedia = r.value("media").toString();
+        const QString curSuffix = QFileInfo(curMedia).suffix().toLower();
+        const bool curIsVideo = QStringList{"mp4", "mov", "webm"}.contains(curSuffix);
+        if (r.value("originalMedia").toString().isEmpty() && !curMedia.isEmpty())
+        {
+            r.insert("originalMedia", curMedia);
+        }
+        if (curIsVideo)
+        {
+            // Keep the video as primary media so motion frames remain extractable,
+            // while storing the post-processed keyframe & instruction for starting-frame generation!
+            r.insert("postProcessedFrameMedia", relative);
+        }
+        else
+        {
+            r.insert("media", relative);
+        }
+        auto aiMeta = r.value("aiPicker").toObject();
+        aiMeta.insert("postProcessed", true);
+        if (!instruction.trimmed().isEmpty())
+        {
+            aiMeta.insert("postProcessInstruction", instruction.trimmed());
+        }
+        r.insert("aiPicker", aiMeta);
+        const QString ts = now();
+        auto history = r.value("history").toArray();
+        history.append(QJsonObject{
+            {"status", r.value("status").toString()},
+            {"reason", tr("AI post-processed source image: %1").arg(instruction.trimmed())},
+            {"at", ts},
+            {"actor", QStringLiteral("ai_picker")}
+        });
+        r.insert("history", history);
+        r.insert("updatedAt", ts);
+        refs[i] = r;
+        break;
+    }
+    auto next = m_data;
+    next.insert("references", refs);
+    if (save(next))
+    {
+        return true;
+    }
+    QFile::remove(m_dir.filePath(relative));
+    return false;
+}
+
+bool ResearchStore::recordAiSkippedUrls(const QString &accountId, const QStringList &urls)
+{
+    if (m_readOnly || QUuid(accountId).isNull() || urls.isEmpty())
+    {
+        return false;
+    }
+    auto next = m_data;
+    auto skippedMap = next.value("aiSkippedUrls").toObject();
+    QStringList existing;
+    for (const auto &v : skippedMap.value(accountId).toArray())
+    {
+        const QString u = canonicalUrl(v.toString());
+        if (!u.isEmpty() && !existing.contains(u))
+        {
+            existing << u;
+        }
+    }
+    bool addedAny = false;
+    for (const QString &raw : urls)
+    {
+        const QString norm = canonicalUrl(raw);
+        if (!norm.isEmpty() && !existing.contains(norm))
+        {
+            existing << norm;
+            addedAny = true;
+        }
+    }
+    if (!addedAny)
+    {
+        return true;
+    }
+    // Cap history to most recent 2,000 skipped URLs per account so research.json stays lean
+    while (existing.size() > 2000)
+    {
+        existing.removeFirst();
+    }
+    skippedMap.insert(accountId, QJsonArray::fromStringList(existing));
+    next.insert("aiSkippedUrls", skippedMap);
     return save(next);
 }
 
@@ -533,6 +706,14 @@ QStringList ResearchStore::excludedSpyUrls(const QString &accountId) const
             seen.insert(u);
         }
     }
+    for (const auto &v : m_data.value("aiSkippedUrls").toObject().value(accountId).toArray())
+    {
+        const QString u = canonicalUrl(v.toString());
+        if (!u.isEmpty())
+        {
+            seen.insert(u);
+        }
+    }
     for (const auto &v : references())
     {
         const auto r = v.toObject();
@@ -555,6 +736,14 @@ QJsonObject ResearchStore::spyContextPayload(const QString &accountId, const QSt
     if (!accountId.isEmpty())
     {
         for (const auto &v : m_data.value("rejectedUrls").toObject().value(accountId).toArray())
+        {
+            const QString u = canonicalUrl(v.toString());
+            if (!u.isEmpty())
+            {
+                rejectedSet.insert(u);
+            }
+        }
+        for (const auto &v : m_data.value("aiSkippedUrls").toObject().value(accountId).toArray())
         {
             const QString u = canonicalUrl(v.toString());
             if (!u.isEmpty())
@@ -1121,6 +1310,13 @@ QJsonObject ResearchStore::lastSpySession(const QString &accountId) const
 QString ResearchStore::mediaPath(const QJsonObject &r) const
 {
     const QString relative = r.value("media").toString();
+    if (relative.isEmpty() || QDir::isAbsolutePath(relative) || QDir::cleanPath(relative).startsWith("..")) return {};
+    return m_dir.filePath(relative);
+}
+
+QString ResearchStore::originalMediaPath(const QJsonObject &r) const
+{
+    const QString relative = r.value("originalMedia").toString();
     if (relative.isEmpty() || QDir::isAbsolutePath(relative) || QDir::cleanPath(relative).startsWith("..")) return {};
     return m_dir.filePath(relative);
 }

@@ -26,6 +26,9 @@ public:
     bool attachMedia(const QString &id, const QString &localMedia, bool resetStatus = true);
     bool removeReferences(const QStringList &ids);
     bool review(const QStringList &ids, const QString &status, const QString &reason);
+    bool aiApproveReference(const QString &id, const QJsonObject &aiPickerMeta, const QString &reason);
+    bool attachPostProcessedMedia(const QString &id, const QString &localMedia, const QString &instruction);
+    bool recordAiSkippedUrls(const QString &accountId, const QStringList &urls);
     int autoDiscardReferences(const QHash<QString, QString> &reasonsByRefId);
     bool reloadIfChangedOnDisk();
     bool isRejectedUrl(const QString &accountId, const QString &url) const;
@@ -45,6 +48,7 @@ public:
     bool recordSpySession(const QString &accountId, const QJsonObject &session);
     QJsonObject lastSpySession(const QString &accountId) const;
     QString mediaPath(const QJsonObject &reference) const;
+    QString originalMediaPath(const QJsonObject &reference) const;
     QString lastError() const { return m_error; }
     QDir directory() const { return m_dir; }
     static QString canonicalUrl(const QString &url);

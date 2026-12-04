@@ -9,6 +9,10 @@ SET(GUI_FILES
     ${CMAKE_CURRENT_LIST_DIR}/MainWindow.ui
     ${CMAKE_CURRENT_LIST_DIR}/ComboBoxColumnDelegate.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ComboBoxColumnDelegate.h
+    ${CMAKE_CURRENT_LIST_DIR}/SeasonsColumnDelegate.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/SeasonsColumnDelegate.h
+    ${CMAKE_CURRENT_LIST_DIR}/StrategiesColumnDelegate.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/StrategiesColumnDelegate.h
     ${CMAKE_CURRENT_LIST_DIR}/DialogGenerationOptions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/DialogGenerationOptions.h
     ${CMAKE_CURRENT_LIST_DIR}/DialogGenerationOptions.ui

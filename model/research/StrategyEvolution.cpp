@@ -1,0 +1,922 @@
+#include "StrategyEvolution.h"
+
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSaveFile>
+#include <QSet>
+
+#include <algorithm>
+
+namespace {
+
+StrategyEvolution::StrategyCard makeSeedCard(
+    const QString &id,
+    const QString &name,
+    const QString &archetype,
+    const QString &executionFormat,
+    const QString &preferredMediaKind,
+    int targetDurationSec,
+    const QString &targetCategory,
+    const QString &comparisonAxis,
+    const QString &beliefTopicId,
+    const QString &beliefADirection,
+    const QStringList &stepActions,
+    const QString &visualDirection,
+    const QString &hookTemplate,
+    const QString &overlayPolicy,
+    const QString &status,
+    const QDateTime &nowUtc)
+{
+    StrategyEvolution::StrategyCard c;
+    c.id = id;
+    c.name = name;
+    c.archetype = archetype;
+    c.executionFormat = executionFormat;
+    c.preferredMediaKind = preferredMediaKind;
+    c.targetDurationSec = targetDurationSec;
+    c.targetCategory = targetCategory;
+    c.comparisonAxis = comparisonAxis;
+    c.beliefTopicId = beliefTopicId;
+    c.beliefADirection = beliefADirection;
+    c.stepActions = stepActions;
+    c.visualDirection = visualDirection;
+    c.hookTemplate = hookTemplate;
+    c.overlayPolicy = overlayPolicy;
+    c.status = status;
+    c.origin = QStringLiteral("seed");
+    c.createdAtUtc = nowUtc;
+    c.updatedAtUtc = nowUtc;
+    return c;
+}
+
+QList<StrategyEvolution::StrategyCard> defaultSeedCards(const QDateTime &nowUtc)
+{
+    return {
+        // Proven Winner #1 (backed by real @pradize.high.heel Step-2 analytics: 58% women, +28 to +53 follows)
+        makeSeedCard(
+            QStringLiteral("winter_storefront_heels"),
+            QStringLiteral("Winter Street Editorial Heel Styling"),
+            QStringLiteral("reference_variant"),
+            QStringLiteral("reference_variant"),
+            QStringLiteral("video"),
+            6,
+            QStringLiteral("boots"),
+            QStringLiteral("outfit_pairing"),
+            QStringLiteral("winter_heels_statement"),
+            QString{},
+            {},
+            QStringLiteral("Sheer black tights + tailored wool winter coat + leather handbag outside a warmly lit luxury boutique street; confident editorial stride showcasing the exact footwear."),
+            QStringLiteral("High heels in winter?"),
+            QStringLiteral("classic_black_pill"),
+            QStringLiteral("proven_winner"),
+            nowUtc),
+        // Proven Winner #2 (backed by 59%-78% women on "Do you wear kitten heels?" & "Kitten heels could never do this")
+        makeSeedCard(
+            QStringLiteral("kitten_heels_opposition"),
+            QStringLiteral("Belief Opposition: Kitten Heels vs. 10cm+ Stilettos"),
+            QStringLiteral("belief_opposition_cut"),
+            QStringLiteral("belief_opposition_cut"),
+            QStringLiteral("video"),
+            6,
+            QStringLiteral("all"),
+            QStringLiteral("silhouette_choice"),
+            QStringLiteral("kitten_vs_stiletto"),
+            QStringLiteral("plain low 3cm kitten heels or flat loafers with the same tailored trousers/coat"),
+            {},
+            QStringLiteral("2-beat A->B contrast in the exact same outfit & daylight setting: Beat 1 (2.5s) shows low kitten heels looking understated; Beat 2 (4s) hard-cuts to our exact tall catalog heels transforming posture and silhouette."),
+            QStringLiteral("Kitten heels could never do this"),
+            QStringLiteral("classic_black_pill"),
+            QStringLiteral("proven_winner"),
+            nowUtc),
+        // Active Trial #1: Mia Croft / layrs & layrs 5s Inspiring Outfit + Editorial Quote (65% women verified!)
+        makeSeedCard(
+            QStringLiteral("inspiring_outfit_quote_mia"),
+            QStringLiteral("5s Inspiring Quiet-Luxury Outfit + Quote"),
+            QStringLiteral("inspiring_outfit_quote"),
+            QStringLiteral("inspiring_outfit_quote"),
+            QStringLiteral("video"),
+            5,
+            QStringLiteral("pumps"),
+            QStringLiteral("style_debate"),
+            QStringLiteral("sharper_silhouette_quote"),
+            QString{},
+            {},
+            QStringLiteral("Full-length quiet-luxury winter outfit (wool coat, structured leather bag, tailored trousers or midi dress, our exact heels) in warm architectural daylight; smooth 5-second loopable stride leaving clean upper-middle space for an editorial serif quote."),
+            QStringLiteral("The sharper the silhouette, the more elegant it looks."),
+            QStringLiteral("elegance_serif"),
+            QStringLiteral("active_trial"),
+            nowUtc),
+        // Active Trial #2: Kerina Wang Step-by-Step Outfit Upgrade (chained 3-beat video / 4-slide carousel)
+        makeSeedCard(
+            QStringLiteral("outfit_upgrade_kerina"),
+            QStringLiteral("Step-by-Step Outfit Upgrade (Kerina Wang Style)"),
+            QStringLiteral("outfit_upgrade_steps"),
+            QStringLiteral("outfit_upgrade_steps"),
+            QStringLiteral("video"),
+            7,
+            QStringLiteral("all"),
+            QStringLiteral("outfit_pairing"),
+            QStringLiteral("step_by_step_base_to_chic"),
+            QString{},
+            {
+                QStringLiteral("Basic everyday base outfit: plain dark straight-leg jeans, simple knit top, and basic flat shoes standing naturally in a bright full-length boutique mirror."),
+                QStringLiteral("Add a tailored long charcoal or camel wool coat and structured leather handbag with delicate gold earrings over the exact same jeans and top."),
+                QStringLiteral("Swap the plain flat shoes for OUR EXACT CATALOG HEELS/BOOTS — instant elevated quiet-luxury silhouette and confident posture.")
+            },
+            QStringLiteral("3-step progressive outfit transformation chained from the exact same woman and mirror setting: basic base -> tailored outerwear + handbag -> final animated hero step in our exact catalog footwear."),
+            QStringLiteral("3 steps to upgrade a basic jeans outfit"),
+            QStringLiteral("classic_black_pill"),
+            QStringLiteral("active_trial"),
+            nowUtc),
+        // Active Trial #3: Educational Outfit AS VIDEO (3-beat 7s video teaching the 3-color winter rule!)
+        // Keeps 100% video priority while testing Pillar 3 (Educational Styling) head-to-head against
+        // Pillars 1, 2, and 4. (If Carousel format is enabled, selectCardForSlot auto-provides a 4-slide
+        // educational_styling_carousel card from the curated 8-topic Fashion Education Bank.)
+        makeSeedCard(
+            QStringLiteral("edu_3color_formula_video"),
+            QStringLiteral("Educational Video: 3-Color Winter Outfit Rule"),
+            QStringLiteral("outfit_upgrade_steps"),
+            QStringLiteral("outfit_upgrade_steps"),
+            QStringLiteral("video"),
+            7,
+            QStringLiteral("all"),
+            QStringLiteral("education_rule"),
+            QStringLiteral("edu_3color_winter_rule"),
+            QString{},
+            {
+                QStringLiteral("Rule Step 1 (Neutral Anchor): Monochrome matte black knit + tailored charcoal trousers in a clean daylight boutique hallway with plain flat shoes."),
+                QStringLiteral("Rule Step 2 (Layer + Structured Tone): Add a tailored espresso or charcoal wool coat and matching structured leather handbag to lock in the 2-neutral base."),
+                QStringLiteral("Rule Step 3 (The Hero 3rd Accent): Complete the 3-color formula by slipping into OUR EXACT CATALOG HEELS/BOOTS — instant luxury texture contrast and elongated silhouette.")
+            },
+            QStringLiteral("3-beat educational outfit video teaching women the 3-color winter rule (2 matte neutrals + 1 hero texture/heel) chained seamlessly on the exact same woman and setting."),
+            QStringLiteral("The 3-color winter outfit rule women save"),
+            QStringLiteral("elegance_serif"),
+            QStringLiteral("active_trial"),
+            nowUtc)
+    };
+}
+
+} // namespace
+
+QJsonObject StrategyEvolution::StrategyCard::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("name"), name},
+        {QStringLiteral("archetype"), archetype},
+        {QStringLiteral("executionFormat"), executionFormat},
+        {QStringLiteral("preferredMediaKind"), preferredMediaKind},
+        {QStringLiteral("targetDurationSec"), targetDurationSec},
+        {QStringLiteral("targetCategory"), targetCategory},
+        {QStringLiteral("comparisonAxis"), comparisonAxis},
+        {QStringLiteral("beliefTopicId"), beliefTopicId},
+        {QStringLiteral("beliefADirection"), beliefADirection},
+        {QStringLiteral("stepActions"), QJsonArray::fromStringList(stepActions)},
+        {QStringLiteral("visualDirection"), visualDirection},
+        {QStringLiteral("hookTemplate"), hookTemplate},
+        {QStringLiteral("overlayPolicy"), overlayPolicy},
+        {QStringLiteral("status"), status},
+        {QStringLiteral("origin"), origin},
+        {QStringLiteral("parentCardId"), parentCardId},
+        {QStringLiteral("measuredPosts"), measuredPosts},
+        {QStringLiteral("winCount"), winCount},
+        {QStringLiteral("medianScore"), medianScore},
+        {QStringLiteral("avgSaveRatePct"), avgSaveRatePct},
+        {QStringLiteral("totalFollows"), totalFollows},
+        {QStringLiteral("avgFemalePercent"), avgFemalePercent},
+        {QStringLiteral("avgFullWatchPercent"), avgFullWatchPercent},
+        {QStringLiteral("createdAt"), createdAtUtc.isValid() ? createdAtUtc.toUTC().toString(Qt::ISODate) : QString{}},
+        {QStringLiteral("updatedAt"), updatedAtUtc.isValid() ? updatedAtUtc.toUTC().toString(Qt::ISODate) : QString{}},
+        {QStringLiteral("statusReason"), statusReason}
+    };
+}
+
+StrategyEvolution::StrategyCard StrategyEvolution::StrategyCard::fromJson(const QJsonObject &obj)
+{
+    StrategyCard c;
+    c.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    c.name = obj.value(QStringLiteral("name")).toString().trimmed();
+    c.archetype = obj.value(QStringLiteral("archetype")).toString(QStringLiteral("reference_variant")).trimmed();
+    c.executionFormat = obj.value(QStringLiteral("executionFormat")).toString(c.archetype).trimmed();
+    c.preferredMediaKind = obj.value(QStringLiteral("preferredMediaKind")).toString(
+        c.executionFormat == QLatin1String("educational_styling_carousel")
+            ? QStringLiteral("carousel")
+            : QStringLiteral("video")).trimmed();
+    c.targetDurationSec = obj.value(QStringLiteral("targetDurationSec")).toInt(
+        c.executionFormat == QLatin1String("inspiring_outfit_quote") ? 5 : 6);
+    c.targetCategory = obj.value(QStringLiteral("targetCategory")).toString(QStringLiteral("all")).trimmed();
+    c.comparisonAxis = obj.value(QStringLiteral("comparisonAxis")).toString(QStringLiteral("style_debate")).trimmed();
+    c.beliefTopicId = obj.value(QStringLiteral("beliefTopicId")).toString().trimmed();
+    c.beliefADirection = obj.value(QStringLiteral("beliefADirection")).toString().trimmed();
+    for (const QJsonValue &sv : obj.value(QStringLiteral("stepActions")).toArray())
+    {
+        const QString s = sv.toString().trimmed();
+        if (!s.isEmpty()) c.stepActions << s;
+    }
+    c.visualDirection = obj.value(QStringLiteral("visualDirection")).toString().trimmed();
+    c.hookTemplate = obj.value(QStringLiteral("hookTemplate")).toString().trimmed();
+    c.overlayPolicy = obj.value(QStringLiteral("overlayPolicy")).toString(QStringLiteral("auto")).trimmed();
+    c.status = obj.value(QStringLiteral("status")).toString(QStringLiteral("active_trial")).trimmed();
+    c.origin = obj.value(QStringLiteral("origin")).toString(QStringLiteral("seed")).trimmed();
+    c.parentCardId = obj.value(QStringLiteral("parentCardId")).toString().trimmed();
+    c.measuredPosts = obj.value(QStringLiteral("measuredPosts")).toInt(0);
+    c.winCount = obj.value(QStringLiteral("winCount")).toInt(0);
+    c.medianScore = obj.value(QStringLiteral("medianScore")).toDouble(0.0);
+    c.avgSaveRatePct = obj.value(QStringLiteral("avgSaveRatePct")).toDouble(0.0);
+    c.totalFollows = obj.value(QStringLiteral("totalFollows")).toInteger(0);
+    c.avgFemalePercent = obj.value(QStringLiteral("avgFemalePercent")).toDouble(-1.0);
+    c.avgFullWatchPercent = obj.value(QStringLiteral("avgFullWatchPercent")).toDouble(-1.0);
+    c.createdAtUtc = QDateTime::fromString(obj.value(QStringLiteral("createdAt")).toString(), Qt::ISODate).toUTC();
+    c.updatedAtUtc = QDateTime::fromString(obj.value(QStringLiteral("updatedAt")).toString(), Qt::ISODate).toUTC();
+    c.statusReason = obj.value(QStringLiteral("statusReason")).toString().trimmed();
+    return c;
+}
+
+QJsonObject StrategyEvolution::EvolutionState::toJson() const
+{
+    QJsonArray arr;
+    for (const auto &c : cards)
+    {
+        arr.append(c.toJson());
+    }
+    return QJsonObject{
+        {QStringLiteral("schemaVersion"), schemaVersion},
+        {QStringLiteral("maxConcurrentTrials"), maxConcurrentTrials},
+        {QStringLiteral("nextReplacementMode"), nextReplacementMode},
+        {QStringLiteral("updatedAt"), updatedAtUtc.isValid() ? updatedAtUtc.toUTC().toString(Qt::ISODate) : QString{}},
+        {QStringLiteral("cards"), arr}
+    };
+}
+
+StrategyEvolution::EvolutionState StrategyEvolution::EvolutionState::fromJson(const QJsonObject &obj)
+{
+    EvolutionState st;
+    st.schemaVersion = obj.value(QStringLiteral("schemaVersion")).toInt(1);
+    st.maxConcurrentTrials = qBound(1, obj.value(QStringLiteral("maxConcurrentTrials")).toInt(3), 8);
+    const QString mode = obj.value(QStringLiteral("nextReplacementMode")).toString().trimmed();
+    st.nextReplacementMode = (mode == QLatin1String("explore_new"))
+        ? QStringLiteral("explore_new")
+        : QStringLiteral("improve_winner");
+    st.updatedAtUtc = QDateTime::fromString(obj.value(QStringLiteral("updatedAt")).toString(), Qt::ISODate).toUTC();
+    for (const QJsonValue &v : obj.value(QStringLiteral("cards")).toArray())
+    {
+        StrategyCard c = StrategyCard::fromJson(v.toObject());
+        if (!c.id.isEmpty())
+        {
+            st.cards.append(c);
+        }
+    }
+    return st;
+}
+
+QString StrategyEvolution::filePathForWorkspace(const QString &workingDir)
+{
+    return QDir{workingDir}.filePath(QStringLiteral("strategies.json"));
+}
+
+StrategyEvolution::EvolutionState StrategyEvolution::loadOrSeed(const QString &workingDir)
+{
+    const QString path = filePathForWorkspace(workingDir);
+    QFile f{path};
+    if (f.open(QIODevice::ReadOnly))
+    {
+        const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+        EvolutionState st = EvolutionState::fromJson(root);
+        if (!st.cards.isEmpty())
+        {
+            // Clean auto-migration: if an unmeasured v1 seed file exists, upgrade to v2
+            // (calibrated from real TikTok Studio female-audience data + executable Round 2 formats).
+            bool anyMeasured = false;
+            for (const auto &c : st.cards)
+            {
+                if (c.measuredPosts > 0 || c.origin != QLatin1String("seed"))
+                {
+                    anyMeasured = true;
+                    break;
+                }
+            }
+            if (st.schemaVersion < 2 && !anyMeasured)
+            {
+                EvolutionState migrated;
+                const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+                migrated.schemaVersion = 2;
+                migrated.updatedAtUtc = nowUtc;
+                migrated.cards = defaultSeedCards(nowUtc);
+                return migrated;
+            }
+            return st;
+        }
+    }
+    EvolutionState seeded;
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+    seeded.schemaVersion = 2;
+    seeded.updatedAtUtc = nowUtc;
+    seeded.cards = defaultSeedCards(nowUtc);
+    return seeded;
+}
+
+bool StrategyEvolution::save(const QString &workingDir, const EvolutionState &state)
+{
+    if (workingDir.trimmed().isEmpty())
+    {
+        return false;
+    }
+    EvolutionState copy = state;
+    copy.updatedAtUtc = QDateTime::currentDateTimeUtc();
+    QSaveFile sf{filePathForWorkspace(workingDir)};
+    if (!sf.open(QIODevice::WriteOnly))
+    {
+        return false;
+    }
+    sf.write(QJsonDocument{copy.toJson()}.toJson(QJsonDocument::Indented));
+    return sf.commit();
+}
+
+QList<StrategyEvolution::EducationTopic> StrategyEvolution::educationTopicBank(const QString &productCategory)
+{
+    static const QList<EducationTopic> kAllTopics = {
+        {
+            QStringLiteral("edu_3color_winter_rule"),
+            QStringLiteral("The 3-Color Winter Outfit Formula"),
+            QStringLiteral("all"),
+            QStringLiteral("The 3-color winter outfit rule women save"),
+            QStringLiteral("Show how anchoring an outfit to 2 neutrals (charcoal/espresso coat + black tights/trousers) plus 1 statement texture/heel creates effortless quiet luxury."),
+            {
+                QStringLiteral("The 3-color winter outfit rule"),
+                QStringLiteral("2 timeless neutrals + 1 hero texture"),
+                QStringLiteral("Match bag hardware to your heel tone"),
+                QStringLiteral("Save this formula for winter styling")
+            }
+        },
+        {
+            QStringLiteral("edu_coat_boot_proportion"),
+            QStringLiteral("Coat Hem vs. Boot Shaft Proportion Rule"),
+            QStringLiteral("boots"),
+            QStringLiteral("Why coat hem vs. boot height changes everything"),
+            QStringLiteral("Contrast awkward mid-calf gaps against clean continuous lines where a midi wool coat glides over tall heeled boots with sheer tights."),
+            {
+                QStringLiteral("The coat + boot proportion rule"),
+                QStringLiteral("Avoid cutting the leg at mid-calf"),
+                QStringLiteral("Let the coat hem skim the boot shaft"),
+                QStringLiteral("Instant elongated winter silhouette")
+            }
+        },
+        {
+            QStringLiteral("edu_pointed_toe_elongation"),
+            QStringLiteral("How Pointed Toes Elongate Wide-Leg Trousers"),
+            QStringLiteral("pumps"),
+            QStringLiteral("Why pointed pumps transform wide-leg trousers"),
+            QStringLiteral("Show tailored full-length trousers with a crisp pointed toe peeking out cleanly vs bulky rounded shoes that shorten the leg line."),
+            {
+                QStringLiteral("Wide-leg trousers need this toe shape"),
+                QStringLiteral("Pointed toes extend your vertical line"),
+                QStringLiteral("Keep the trouser hem 1cm off the floor"),
+                QStringLiteral("Save for your next office-to-dinner look")
+            }
+        },
+        {
+            QStringLiteral("edu_tights_texture_contrast"),
+            QStringLiteral("Texture Contrast: Matte Wool + Glossy Patent"),
+            QStringLiteral("all"),
+            QStringLiteral("How to make all-black outfits look expensive"),
+            QStringLiteral("Demonstrate mixing matte wool coat + sheer black tights + glossy patent or croc-textured heels so an all-black look reads luxury instead of flat."),
+            {
+                QStringLiteral("How to make all-black look expensive"),
+                QStringLiteral("Never wear 1 flat texture head-to-toe"),
+                QStringLiteral("Pair matte wool + sheer tights + patent"),
+                QStringLiteral("Texture contrast does all the work")
+            }
+        },
+        {
+            QStringLiteral("edu_statement_print_neutral_anchor"),
+            QStringLiteral("How to Style Leopard / Cheetah Heels Without Overdoing It"),
+            QStringLiteral("pumps"),
+            QStringLiteral("How to wear cheetah heels the chic way"),
+            QStringLiteral("Treat animal print as a neutral: pair cheetah stilettos with all-black knitwear, trench coat, and minimal gold jewelry."),
+            {
+                QStringLiteral("Treat cheetah heels like a neutral"),
+                QStringLiteral("Keep coat + knitwear clean & solid"),
+                QStringLiteral("Echo warm tones with gold jewelry"),
+                QStringLiteral("Save this effortless winter pairing")
+            }
+        },
+        {
+            QStringLiteral("edu_one_heel_three_outfits"),
+            QStringLiteral("1 Pair of Heels, 3 Capsule Outfits"),
+            QStringLiteral("all"),
+            QStringLiteral("One winter heel, three effortless outfits"),
+            QStringLiteral("Show the exact same catalog footwear styled 3 wearable ways: dark jeans + knit, tailored office trousers + coat, and evening midi dress."),
+            {
+                QStringLiteral("1 hero pair, 3 wearable outfits"),
+                QStringLiteral("Look 1: Straight jeans + cashmere knit"),
+                QStringLiteral("Look 2: Tailored trousers + wool coat"),
+                QStringLiteral("Look 3: Evening midi dress + clutch")
+            }
+        },
+        {
+            QStringLiteral("edu_heel_height_silhouette"),
+            QStringLiteral("Kitten Heels vs. 10cm+ Stilettos: Silhouette Guide"),
+            QStringLiteral("pumps"),
+            QStringLiteral("Kitten heels vs. 10cm: which flatters more?"),
+            QStringLiteral("Compare how heel pitch changes posture, ankle line, and dress drape so women can pick the right height for each silhouette."),
+            {
+                QStringLiteral("Kitten heels vs. 10cm stilettos"),
+                QStringLiteral("Low pitch = relaxed cropped trousers"),
+                QStringLiteral("High pitch = dramatic midi & coat drape"),
+                QStringLiteral("Which silhouette do you reach for?")
+            }
+        },
+        {
+            QStringLiteral("edu_outsole_detail_luxury"),
+            QStringLiteral("Small Details That Make Heels Look Designer"),
+            QStringLiteral("all"),
+            QStringLiteral("3 details that make heels look luxury"),
+            QStringLiteral("Highlight sleek silhouette, clean heel pitch, crisp outsole contrast, and polished material finish paired with structured outerwear."),
+            {
+                QStringLiteral("3 details that make heels look luxury"),
+                QStringLiteral("1. Clean arch & razor-sharp silhouette"),
+                QStringLiteral("2. Structured material (patent or croc)"),
+                QStringLiteral("3. Balanced with tailored outerwear")
+            }
+        }
+    };
+
+    if (productCategory.trimmed().isEmpty() || productCategory == QLatin1String("all"))
+    {
+        return kAllTopics;
+    }
+    QList<EducationTopic> filtered;
+    for (const auto &t : kAllTopics)
+    {
+        if (t.targetCategory == productCategory || t.targetCategory == QLatin1String("all"))
+        {
+            filtered.append(t);
+        }
+    }
+    return filtered.isEmpty() ? kAllTopics : filtered;
+}
+
+StrategyEvolution::EducationTopic StrategyEvolution::pickEducationTopic(
+    const QString &productCategory, int slotSeed)
+{
+    const auto topics = educationTopicBank(productCategory);
+    if (topics.isEmpty())
+    {
+        return {};
+    }
+    const int idx = qAbs(slotSeed) % topics.size();
+    return topics.at(idx);
+}
+
+StrategyEvolution::StrategyCard StrategyEvolution::selectCardForSlot(
+    const QString &workingDir,
+    const QString &productCategory,
+    bool isVideoSlot,
+    int slotIndex)
+{
+    const EvolutionState st = loadOrSeed(workingDir);
+    const QString catNorm = productCategory.trimmed().toLower();
+    const QString wantKind = isVideoSlot ? QStringLiteral("video") : QStringLiteral("carousel");
+
+    QList<StrategyCard> winners;
+    QList<StrategyCard> trials;
+    for (const auto &c : st.cards)
+    {
+        if (c.status == QLatin1String("discarded"))
+        {
+            continue;
+        }
+        const bool catMatch = c.targetCategory.isEmpty()
+            || c.targetCategory == QLatin1String("all")
+            || catNorm.isEmpty()
+            || c.targetCategory == catNorm;
+        const bool kindMatch = c.preferredMediaKind.isEmpty() || c.preferredMediaKind == wantKind;
+        if (!catMatch || !kindMatch)
+        {
+            continue;
+        }
+        if (c.status == QLatin1String("proven_winner"))
+        {
+            winners.append(c);
+        }
+        else if (c.status == QLatin1String("active_trial"))
+        {
+            trials.append(c);
+        }
+    }
+
+    // Fallback: relax category filter if no card matched the exact category
+    if (winners.isEmpty() && trials.isEmpty())
+    {
+        for (const auto &c : st.cards)
+        {
+            if (c.status == QLatin1String("discarded")) continue;
+            if (!c.preferredMediaKind.isEmpty() && c.preferredMediaKind != wantKind) continue;
+            if (c.status == QLatin1String("proven_winner")) winners.append(c);
+            else if (c.status == QLatin1String("active_trial")) trials.append(c);
+        }
+    }
+
+    if (winners.isEmpty() && trials.isEmpty())
+    {
+        // When all active strategy cards are video-first and a Carousel slot is requested,
+        // synthesize a curated Fashion Education 4-slide Carousel card from the topic bank.
+        if (!isVideoSlot)
+        {
+            const EducationTopic topic = pickEducationTopic(catNorm, slotIndex);
+            return makeSeedCard(
+                QStringLiteral("educational_carousel_") + topic.id,
+                QStringLiteral("Educational Carousel: ") + topic.title,
+                QStringLiteral("educational_styling_carousel"),
+                QStringLiteral("educational_styling_carousel"),
+                QStringLiteral("carousel"),
+                0,
+                topic.targetCategory,
+                QStringLiteral("education_rule"),
+                topic.id,
+                QString{},
+                {},
+                topic.visualGuidance,
+                topic.hookTemplate,
+                QStringLiteral("elegance_serif"),
+                QStringLiteral("active_trial"),
+                QDateTime::currentDateTimeUtc());
+        }
+        return {};
+    }
+    // ~65% proven winners (slots 0, 1, 3, 4...), ~35% active trials (slots 2, 5, 8...)
+    const bool pickTrial = (!trials.isEmpty()) && (winners.isEmpty() || ((qAbs(slotIndex) % 3) == 2));
+    if (pickTrial)
+    {
+        return trials.at(qAbs(slotIndex) % trials.size());
+    }
+    return winners.at(qAbs(slotIndex) % winners.size());
+}
+
+StrategyEvolution::EvolutionResult StrategyEvolution::evaluateAndEvolve(
+    const QString &workingDir,
+    const SocialStatistics::ReferenceExperimentSummary &summary,
+    bool forceSpawnWhenSlotOpen)
+{
+    EvolutionResult res;
+    EvolutionState state = loadOrSeed(workingDir);
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+
+    QHash<QString, SocialStatistics::StrategyCardPerformance> cardById;
+    for (const auto &scp : summary.strategyCardBreakdown)
+    {
+        cardById.insert(scp.cardId, scp);
+    }
+    QHash<QString, SocialStatistics::CategoryPerformance> catByKey;
+    for (const auto &cp : summary.categoryBreakdown)
+    {
+        catByKey.insert(cp.category, cp);
+    }
+    QHash<QString, SocialStatistics::AdaptationStrategyStats> stratById;
+    for (const auto &st : summary.strategyBreakdown)
+    {
+        stratById.insert(st.strategyId, st);
+    }
+
+    // Update each card's observed performance from direct per-card stats first (exact attribution
+    // for every card including newly spawned trials), falling back to aggregate category/archetype
+    // stats ONLY for legacy seed cards with 0 direct strategyCardId posts.
+    for (auto &card : state.cards)
+    {
+        if (card.status == QLatin1String("discarded"))
+        {
+            continue;
+        }
+        const bool archetypeArchived = summary.archivedStrategies.contains(card.archetype);
+        const bool archetypeEarlyStopped = summary.earlyStoppedStrategies.contains(card.archetype);
+        if (archetypeArchived || (archetypeEarlyStopped && card.status == QLatin1String("active_trial")))
+        {
+            card.status = QStringLiteral("discarded");
+            card.updatedAtUtc = nowUtc;
+            card.statusReason = QStringLiteral("Underlying archetype '%1' was archived/early-stopped.").arg(card.archetype);
+            ++res.discardedTrials;
+            continue;
+        }
+
+        if (cardById.contains(card.id))
+        {
+            const auto &scp = cardById[card.id];
+            card.measuredPosts = scp.postCount;
+            card.winCount = scp.winCount;
+            card.medianScore = scp.medianScore;
+            card.avgSaveRatePct = scp.avgSaveRatePct;
+            card.totalFollows = scp.totalFollows;
+            card.avgFemalePercent = scp.avgFemalePercent;
+            card.avgFullWatchPercent = scp.avgFullWatchPercent;
+        }
+        else if (card.origin == QLatin1String("seed"))
+        {
+            if (catByKey.contains(card.targetCategory))
+            {
+                const auto &cp = catByKey[card.targetCategory];
+                card.measuredPosts = qMax(card.measuredPosts, cp.postCount);
+                card.winCount = qMax(card.winCount, cp.winCount);
+                card.medianScore = cp.medianScore;
+                card.avgSaveRatePct = cp.avgSaveRatePct;
+                card.totalFollows = cp.totalFollows;
+                card.avgFemalePercent = cp.avgFemalePercent;
+            }
+            else if (stratById.contains(card.archetype))
+            {
+                const auto &st = stratById[card.archetype];
+                card.measuredPosts = qMax(card.measuredPosts, st.count);
+                card.winCount = qMax(card.winCount, st.winCount);
+                card.medianScore = st.medianScore;
+                card.totalFollows = st.totalFollows;
+                card.avgFemalePercent = st.avgFemalePercent;
+            }
+        }
+
+        // Fast-kill & promotion thresholds (>=4 measured posts so losing beliefs never linger!)
+        if (card.status == QLatin1String("active_trial") && card.measuredPosts >= 4 && summary.benchmarkScore > 0.0)
+        {
+            const bool maleSkewed = (card.avgFemalePercent >= 0.0 && card.avgFemalePercent < 45.0);
+            const bool femaleValidated = (card.avgFemalePercent < 0.0 || card.avgFemalePercent >= 50.0);
+            if (!maleSkewed && femaleValidated && card.medianScore >= summary.benchmarkScore * 1.15 && card.winCount >= 2)
+            {
+                card.status = QStringLiteral("proven_winner");
+                card.updatedAtUtc = nowUtc;
+                card.statusReason = QStringLiteral("Promoted after %1 posts: Save-First median %2 >= 1.15x benchmark %3 (%4 wins%5).")
+                    .arg(card.measuredPosts)
+                    .arg(QString::number(card.medianScore, 'f', 3),
+                         QString::number(summary.benchmarkScore, 'f', 3))
+                    .arg(card.winCount)
+                    .arg(card.avgFemalePercent >= 0.0
+                             ? QStringLiteral(", %1% women, +%2 follows")
+                                   .arg(QString::number(card.avgFemalePercent, 'f', 0))
+                                   .arg(card.totalFollows)
+                             : QString{});
+                ++res.promotedWinners;
+            }
+            else if (maleSkewed
+                     || (card.medianScore < summary.benchmarkScore * 0.70 && card.winCount == 0))
+            {
+                card.status = QStringLiteral("discarded");
+                card.updatedAtUtc = nowUtc;
+                card.statusReason = maleSkewed
+                    ? QStringLiteral("Fast-killed after %1 posts: male-skewed audience (%2% women < 45% threshold, +%3 follows).")
+                          .arg(card.measuredPosts)
+                          .arg(QString::number(card.avgFemalePercent, 'f', 0))
+                          .arg(card.totalFollows)
+                    : QStringLiteral("Fast-killed after %1 posts: Save-First median %2 < 0.70x benchmark (0 wins).")
+                          .arg(card.measuredPosts)
+                          .arg(QString::number(card.medianScore, 'f', 3));
+                ++res.discardedTrials;
+            }
+        }
+    }
+
+    int activeTrials = 0;
+    StrategyCard bestWinner;
+    bool hasBestWinner = false;
+    QSet<QString> existingIds;
+    for (const auto &c : state.cards)
+    {
+        existingIds.insert(c.id);
+        if (c.status == QLatin1String("active_trial"))
+        {
+            ++activeTrials;
+        }
+        else if (c.status == QLatin1String("proven_winner"))
+        {
+            if (!hasBestWinner || c.medianScore > bestWinner.medianScore)
+            {
+                bestWinner = c;
+                hasBestWinner = true;
+            }
+        }
+    }
+
+    // Curated EXPLORE_NEW replacement catalog covering all 4 women-first creative pillars
+    // (Belief Opposition, Step-by-Step Upgrade, 5s Inspiring Quote, Curated Fashion Education).
+    struct ExploreTemplate
+    {
+        QString id;
+        QString name;
+        QString executionFormat;
+        QString mediaKind;
+        int durationSec;
+        QString targetCategory;
+        QString axis;
+        QString beliefTopicId;
+        QString beliefADirection;
+        QStringList stepActions;
+        QString visualDirection;
+        QString hookTemplate;
+        QString overlayPolicy;
+    };
+    static const QList<ExploreTemplate> kExploreCatalog = {
+        {
+            QStringLiteral("heels_vs_sneakers_belief"),
+            QStringLiteral("Belief Opposition: Sneakers vs. 10cm Heels"),
+            QStringLiteral("belief_opposition_cut"),
+            QStringLiteral("video"),
+            6,
+            QStringLiteral("pumps"),
+            QStringLiteral("silhouette_choice"),
+            QStringLiteral("sneakers_vs_heels"),
+            QStringLiteral("plain white casual sneakers worn with tailored wide-leg wool trousers and trench coat"),
+            {},
+            QStringLiteral("2-beat A->B contrast: Beat 1 (2.5s) shows tailored trousers looking casual in white sneakers; Beat 2 (4s) hard-cuts to our exact pointed catalog pumps transforming the outfit into quiet luxury."),
+            QStringLiteral("Sneakers or 10cm heels with tailored trousers?"),
+            QStringLiteral("classic_black_pill")
+        },
+        {
+            QStringLiteral("outsole_detail_opposition"),
+            QStringLiteral("Belief Opposition: Black Outsole vs. Red Outsole"),
+            QStringLiteral("belief_opposition_cut"),
+            QStringLiteral("video"),
+            6,
+            QStringLiteral("pumps"),
+            QStringLiteral("color_contrast"),
+            QStringLiteral("black_vs_red_outsole"),
+            QStringLiteral("classic black-sole matte pumps worn with dark tailored trousers in crisp boutique daylight"),
+            {},
+            QStringLiteral("2-beat A->B contrast: Beat 1 (2.2s) shows understated classic black-sole pumps; Beat 2 (4s) hard-cuts to our exact statement catalog heels walking cleanly across a luxury lobby."),
+            QStringLiteral("Black outsole or red outsole?"),
+            QStringLiteral("classic_black_pill")
+        },
+        {
+            QStringLiteral("pointed_vs_square_belief"),
+            QStringLiteral("Belief Opposition: Square Toe vs. Pointed Boots"),
+            QStringLiteral("belief_opposition_cut"),
+            QStringLiteral("video"),
+            6,
+            QStringLiteral("boots"),
+            QStringLiteral("silhouette_choice"),
+            QStringLiteral("square_vs_pointed"),
+            QStringLiteral("chunky flat square-toe ankle boots worn with sheer tights and wool coat"),
+            {},
+            QStringLiteral("2-beat A->B contrast: Beat 1 (2.5s) shows bulky square-toe flat boots; Beat 2 (4s) hard-cuts to our sleek catalog heeled boots elongating the winter silhouette."),
+            QStringLiteral("Square toe or pointed ankle boots?"),
+            QStringLiteral("classic_black_pill")
+        },
+        {
+            QStringLiteral("office_to_dinner_upgrade"),
+            QStringLiteral("Step-by-Step: Office Trousers to Dinner Chic"),
+            QStringLiteral("outfit_upgrade_steps"),
+            QStringLiteral("video"),
+            7,
+            QStringLiteral("pumps"),
+            QStringLiteral("outfit_pairing"),
+            QStringLiteral("office_to_dinner_3step"),
+            QString{},
+            {
+                QStringLiteral("Daytime office base: tailored black wide-leg trousers, simple crisp knit, and flat loafers in a bright modern lobby."),
+                QStringLiteral("Swap work tote for a sleek structured evening clutch, drape a tailored wool coat over shoulders, and add gold earrings."),
+                QStringLiteral("Swap flat loafers for OUR EXACT CATALOG STILETTO PUMPS — effortless evening transformation.")
+            },
+            QStringLiteral("3-step Kerina Wang office-to-dinner transformation chained from the exact same woman and room."),
+            QStringLiteral("3 steps: office trousers to dinner chic"),
+            QStringLiteral("classic_black_pill")
+        },
+        {
+            QStringLiteral("coat_boot_proportion_edu"),
+            QStringLiteral("Educational Carousel: Coat Hem vs. Boot Shaft Rule"),
+            QStringLiteral("educational_styling_carousel"),
+            QStringLiteral("carousel"),
+            0,
+            QStringLiteral("boots"),
+            QStringLiteral("education_rule"),
+            QStringLiteral("edu_coat_boot_proportion"),
+            QString{},
+            {},
+            QStringLiteral("4-slide saveable winter proportion lesson showing why coat hem length vs. boot shaft height makes or breaks an outfit."),
+            QStringLiteral("Why coat hem vs. boot height changes everything"),
+            QStringLiteral("elegance_serif")
+        },
+        {
+            QStringLiteral("cheetah_winter_quote_5s"),
+            QStringLiteral("5s Inspiring Quote: Normalizing Statement Heels in Winter"),
+            QStringLiteral("inspiring_outfit_quote"),
+            QStringLiteral("video"),
+            5,
+            QStringLiteral("all"),
+            QStringLiteral("style_debate"),
+            QStringLiteral("normalizing_statement_winter"),
+            QString{},
+            {},
+            QStringLiteral("Full-outfit winter editorial stride (black tailored coat + structured bag + our exact heels) on a clean city sidewalk; 5s loopable Flow clip with clean serif quote."),
+            QStringLiteral("Normalizing statement stilettos in winter"),
+            QStringLiteral("elegance_serif")
+        }
+    };
+
+    if (forceSpawnWhenSlotOpen)
+    {
+        while (activeTrials < state.maxConcurrentTrials)
+        {
+            StrategyCard nextCard;
+            const bool wantImprove = (state.nextReplacementMode == QLatin1String("improve_winner")) && hasBestWinner;
+            if (wantImprove)
+            {
+                int suffix = 2;
+                QString candId = bestWinner.id + QStringLiteral("_v2");
+                while (existingIds.contains(candId))
+                {
+                    ++suffix;
+                    candId = QStringLiteral("%1_v%2").arg(bestWinner.id).arg(suffix);
+                }
+                nextCard = bestWinner;
+                nextCard.id = candId;
+                nextCard.name = QStringLiteral("%1 (Mutated #%2)").arg(bestWinner.name).arg(suffix);
+                nextCard.status = QStringLiteral("active_trial");
+                nextCard.origin = QStringLiteral("improve_winner");
+                nextCard.parentCardId = bestWinner.id;
+                nextCard.measuredPosts = 0;
+                nextCard.winCount = 0;
+                nextCard.medianScore = 0.0;
+                nextCard.avgSaveRatePct = 0.0;
+                nextCard.totalFollows = 0;
+                nextCard.avgFemalePercent = -1.0;
+                nextCard.avgFullWatchPercent = -1.0;
+                // Mutate one controlled variable: flip overlay policy or duration
+                nextCard.overlayPolicy = (bestWinner.overlayPolicy == QLatin1String("elegance_serif"))
+                    ? QStringLiteral("classic_black_pill")
+                    : QStringLiteral("elegance_serif");
+                nextCard.createdAtUtc = nowUtc;
+                nextCard.updatedAtUtc = nowUtc;
+                nextCard.statusReason = QStringLiteral("1:1 IMPROVE_WINNER mutation of '%1' (flipped overlayPolicy to '%2').")
+                    .arg(bestWinner.id, nextCard.overlayPolicy);
+                state.nextReplacementMode = QStringLiteral("explore_new");
+            }
+            else
+            {
+                bool foundExplore = false;
+                for (const auto &entry : kExploreCatalog)
+                {
+                    if (!existingIds.contains(entry.id))
+                    {
+                        nextCard = makeSeedCard(
+                            entry.id, entry.name, entry.executionFormat, entry.executionFormat,
+                            entry.mediaKind, entry.durationSec, entry.targetCategory, entry.axis,
+                            entry.beliefTopicId, entry.beliefADirection, entry.stepActions,
+                            entry.visualDirection, entry.hookTemplate, entry.overlayPolicy,
+                            QStringLiteral("active_trial"), nowUtc);
+                        nextCard.origin = QStringLiteral("explore_new");
+                        nextCard.statusReason = QStringLiteral("1:1 EXPLORE_NEW female-first strategy trial.");
+                        foundExplore = true;
+                        break;
+                    }
+                }
+                if (!foundExplore)
+                {
+                    break;
+                }
+                state.nextReplacementMode = QStringLiteral("improve_winner");
+            }
+
+            existingIds.insert(nextCard.id);
+            state.cards.append(nextCard);
+            res.spawnedCardIds.append(nextCard.id);
+            ++res.spawnedCards;
+            ++activeTrials;
+        }
+    }
+
+    save(workingDir, state);
+    res.nextReplacementMode = state.nextReplacementMode;
+    res.state = state;
+    res.summaryLine = QStringLiteral("Strategy Evolution: %1 promoted, %2 discarded, %3 spawned (next mode=%4, active cards=%5).")
+        .arg(res.promotedWinners)
+        .arg(res.discardedTrials)
+        .arg(res.spawnedCards)
+        .arg(res.nextReplacementMode)
+        .arg(state.cards.size());
+    return res;
+}
+
+QString StrategyEvolution::plannerPromptAddendum(const QString &workingDir)
+{
+    const EvolutionState st = loadOrSeed(workingDir);
+    if (st.cards.isEmpty())
+    {
+        return QString{};
+    }
+    QString out = QStringLiteral("\nACTIVE EVOLVING STRATEGY CARDS (65% Proven Winners / 35% Active Trials — Fast-Kill >=4 posts):\n");
+    for (const auto &c : st.cards)
+    {
+        if (c.status == QLatin1String("discarded")) continue;
+        QString metrics;
+        if (c.avgFemalePercent >= 0.0)
+        {
+            metrics += QStringLiteral(", women=%1%").arg(QString::number(c.avgFemalePercent, 'f', 0));
+        }
+        if (c.totalFollows > 0)
+        {
+            metrics += QStringLiteral(", +%1 follows").arg(c.totalFollows);
+        }
+        out += QStringLiteral("  - [%1] %2 (format=%3, media=%4, dur=%5s, cat=%6, overlay=%7%8): %9 | hook example: \"%10\"\n")
+            .arg(c.status.toUpper(), c.name, c.executionFormat, c.preferredMediaKind)
+            .arg(c.targetDurationSec)
+            .arg(c.targetCategory, c.overlayPolicy, metrics, c.visualDirection, c.hookTemplate);
+    }
+    return out;
+}

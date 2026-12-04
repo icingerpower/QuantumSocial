@@ -2,9 +2,11 @@
 #define INSPIRATIONADAPTATIONMETHOD_H
 
 #include <QDate>
+#include <QHash>
 #include <QJsonObject>
 #include <QList>
 #include <QMap>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 
@@ -48,6 +50,12 @@ public:
     virtual bool appendsPropertiesToVideoPrompt() const { return false; }
     virtual bool isTwoStepVideoStrategy() const { return false; }
 
+    // One-time cold-start sample target when a strategy is newly introduced: while fewer than
+    // calibrationTargetCount() creatives exist on disk for this strategy (and it has not been
+    // early-stopped by >=4 published flops across >=2 products with 0 wins), Auto-Batch gives it
+    // 50% interleaved priority against established strategies until this sample count is reached.
+    virtual int calibrationTargetCount() const { return 8; }
+
     virtual QString plannerSlotInstruction(const PromptContext &ctx) const = 0;
     virtual QString buildVideoStartingFramePrompt(const PromptContext &ctx) const = 0;
     virtual QString finalizeVideoAnimationPrompt(const QString &plannedPrompt,
@@ -73,7 +81,31 @@ public:
         bool isExploration,
         const QString &referenceBestMethodId,
         const QString &globalWinningMethodId,
-        bool isVideoFormat = true);
+        bool isVideoFormat = true,
+        const QHash<QString, int> &strategyGeneratedCounts = {},
+        const QSet<QString> &earlyStoppedStrategyIds = {},
+        bool forceFullCalibrationPriority = false);
+
+    // Round 2 female-first executable format prompt builders (used by Strategy Card execution):
+    // 1. Belief Opposition A -> B (Frame A = plain/alternative belief footwear, Frame B = our exact catalog product)
+    static QString buildBeliefOppositionFrameAPrompt(const PromptContext &ctx,
+                                                     const QString &beliefADirection);
+    static QString buildBeliefOppositionFrameBPrompt(const PromptContext &ctx,
+                                                     const QString &frameAFile,
+                                                     const QString &beliefBDirection);
+    // 2. Kerina Wang-style Step-by-Step Outfit Upgrade (chains Step N from Step N-1 for locked identity/room)
+    static QString buildOutfitUpgradeStepPrompt(const PromptContext &ctx,
+                                                int stepNumber,
+                                                int totalSteps,
+                                                const QString &previousFrameFile,
+                                                const QString &stepAction);
+    // 3. Mia Croft / layrs & layrs Inspiring Outfit + Quote (full-outfit quiet-luxury Frame 0 for 5s Flow loop)
+    static QString buildInspiringQuoteFramePrompt(const PromptContext &ctx,
+                                                  const QString &visualDirection);
+    // 4. Curated Fashion Education 4-Slide Carousel prompt
+    static QString buildEducationalCarouselPrompt(const PromptContext &ctx,
+                                                  const QString &topicTitle,
+                                                  const QString &topicVisualGuidance);
 
     // Seasonal & product-weather coherence helpers
     static QDate effectiveCurrentDate();

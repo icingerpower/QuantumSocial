@@ -2,6 +2,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSaveFile>
 
 #include "TreeProperties.h"
 
@@ -83,6 +84,11 @@ const int TreeProperties::IND_VIEWS{IND_FIRST_STAT + static_cast<int>(SocialStat
 const int TreeProperties::IND_LIKES{IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::Likes)};
 const int TreeProperties::IND_COMMENTS{IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::Comments)};
 const int TreeProperties::IND_SHARES{IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::Shares)};
+const int TreeProperties::IND_FOLLOWS{IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::Follows)};
+const int TreeProperties::IND_FEMALE_PCT{IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::FemalePct)};
+const int TreeProperties::IND_AVG_WATCH{IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::AvgWatch)};
+const int TreeProperties::IND_FULL_WATCH{IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::FullWatch)};
+const int TreeProperties::IND_FOR_YOU_PCT{IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::ForYouPct)};
 const int TreeProperties::IND_NORM_VIEWS{IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::NormViews)};
 const int TreeProperties::IND_ENGAGEMENT{IND_FIRST_STAT + static_cast<int>(SocialStatistics::StatColumn::Engagement)};
 const int TreeProperties::IND_LAST_USED{IND_FIRST_STAT + SocialStatistics::columnCount()};
@@ -175,6 +181,20 @@ QVariant TreeProperties::data(const QModelIndex &index, int role) const
     if (role == RoleIsValue)
     {
         return isValue;
+    }
+    if (role == Qt::ToolTipRole)
+    {
+        if (isValue && index.column() >= IND_FIRST_STAT
+            && index.column() < IND_FIRST_STAT + SocialStatistics::columnCount())
+        {
+            const TableVideos::AggregateStats *aggregate = _aggregateForNode(node);
+            if (aggregate)
+            {
+                const QString tip = SocialStatistics::tooltipValue(*aggregate, index.column() - IND_FIRST_STAT);
+                return tip.isEmpty() ? QVariant{} : QVariant{tip};
+            }
+        }
+        return QVariant{};
     }
     if (role != Qt::DisplayRole && role != Qt::EditRole)
     {
@@ -497,12 +517,13 @@ void TreeProperties::_saveInFile()
     {
         nodes << nodeToJson(node);
     }
-    QFile file{m_filePath};
-    if (!file.open(QFile::WriteOnly))
+    const QByteArray bytes = QJsonDocument{QJsonObject{{QStringLiteral("nodes"), nodes}}}
+        .toJson(QJsonDocument::Indented);
+    QSaveFile file{m_filePath};
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size())
     {
+        file.cancelWriting();
         return;
     }
-    file.write(QJsonDocument{QJsonObject{{QStringLiteral("nodes"), nodes}}}
-        .toJson(QJsonDocument::Indented));
-    file.close();
+    file.commit();
 }

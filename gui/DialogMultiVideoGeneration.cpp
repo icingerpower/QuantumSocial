@@ -1,5 +1,7 @@
 #include "DialogMultiVideoGeneration.h"
 
+#include <algorithm>
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -95,9 +97,24 @@ DialogMultiVideoGeneration::DialogMultiVideoGeneration(
 
     m_comboGenerator = new QComboBox(groupGlobal);
     const auto &generators = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
-    for (auto it = generators.cbegin(); it != generators.cend(); ++it)
+    QStringList orderedGenIds = generators.keys();
+    std::sort(orderedGenIds.begin(), orderedGenIds.end(), [&generators](const QString &a, const QString &b) {
+        const auto *ga = generators.value(a);
+        const auto *gb = generators.value(b);
+        const int pa = ga ? ga->defaultPriority() : 100;
+        const int pb = gb ? gb->defaultPriority() : 100;
+        if (pa != pb)
+        {
+            return pa < pb;
+        }
+        return a < b;
+    });
+    for (const QString &genId : orderedGenIds)
     {
-        m_comboGenerator->addItem(it.value()->getName(), it.key());
+        if (auto *gen = generators.value(genId))
+        {
+            m_comboGenerator->addItem(gen->getName(), genId);
+        }
     }
 
     m_comboImageCli = new QComboBox(groupGlobal);

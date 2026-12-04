@@ -4,6 +4,7 @@
 #include "gui/MainWindow.h"
 
 #include "model/PreferredHashtags.h"
+#include "model/research/AutopilotCommand.h"
 #include "model/research/ResearchCommand.h"
 
 #include <QApplication>
@@ -128,6 +129,11 @@ int main(int argc, char *argv[])
     {
         QCoreApplication app(argc, argv);
         return ResearchCommand::run(app.arguments());
+    }
+    if (argc > 1 && QString::fromLocal8Bit(argv[1]) == QLatin1String("autopilot"))
+    {
+        QCoreApplication app(argc, argv);
+        return AutopilotCommand::run(app.arguments());
     }
     QApplication a(argc, argv);
     WorkingDirectoryManager::instance()->installDarkOrangePalette();

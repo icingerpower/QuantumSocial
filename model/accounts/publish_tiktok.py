@@ -703,14 +703,31 @@ def _apply_video_editor_sound_and_text(
                     pass
 
             try:
+                blocked_sound_markers = (
+                    "bucket fury",
+                    "montagem da chupeta",
+                    "phonk",
+                    "sigma",
+                    "brazilian funk",
+                )
                 items = surface.locator('[class*="MusicPanelMusicItem__wrap"]')
                 item_count = items.count()
-                for idx in range(min(item_count, 5)):
+                candidate_indices = []
+                fallback_indices = []
+                for idx in range(min(item_count, 10)):
                     item = items.nth(idx)
                     if not item.is_visible():
                         continue
                     raw_txt = (item.inner_text() or "").strip()
                     title_line = raw_txt.splitlines()[0].strip() if raw_txt else f"Suggested Sound #{idx + 1}"
+                    low_title = title_line.lower()
+                    if any(marker in low_title for marker in blocked_sound_markers):
+                        logger.emit_log("SOUND", f"Skipping blocked male-skewed/low-save sound #{idx + 1}: '{title_line}'")
+                        fallback_indices.append((idx, title_line))
+                    else:
+                        candidate_indices.append((idx, title_line))
+                for idx, title_line in (candidate_indices + fallback_indices):
+                    item = items.nth(idx)
                     item.hover(timeout=2500)
                     page.wait_for_timeout(350 if not headless else 50)
                     plus_btn = item.locator('button[class*="type-primary"], button').last

@@ -10,12 +10,14 @@
 #include <QList>
 #include <QPixmap>
 #include <QSet>
+#include <QHash>
 #include <QSize>
 #include <QString>
 #include <QStringList>
 #include <QUuid>
 #include <QWidget>
 
+#include <functional>
 #include <memory>
 
 class AbstractCli;
@@ -86,6 +88,7 @@ public:
         QString strategy;
         QString referenceUrl;
         QString dnaAccountId;
+        QString overlayPolicy; // Optional StrategyCard override: "clean" | "elegance_serif" | "classic_black_pill" | "auto"
         int outcomeQualityScore = -1;
     };
 
@@ -102,6 +105,18 @@ public:
         QString aiReason;
         QString status; // "Queued", "Uploading", "Published", "Dry-run OK", "Failed", "Stopped"
     };
+
+    struct ExternalPublishEvent
+    {
+        QString platformId;
+        QString accountUrl;
+        QString postUrl;
+        QString shortCode;
+        QDateTime publishDateUtc;
+    };
+
+    using ExternalPublishFetcher = std::function<QCoro::Task<QList<ExternalPublishEvent>>(
+        AccountTarget target, std::shared_ptr<bool> cancelToken)>;
 
     explicit PanePublishing(TableAccounts *accounts,
                             TableProjects *projects,
@@ -150,6 +165,15 @@ public:
         QString *outExperimentSummary = nullptr);
     static int baseIntervalMinutesForConfig(const PublishJobConfig &config);
     static void applySpacingSchedule(QList<ScheduledItem> &queue, const PublishJobConfig &config);
+    static bool adjustQueueForExternalPublish(QList<ScheduledItem> &queue,
+                                              const PublishJobConfig &config,
+                                              const QString &platformId,
+                                              const QString &accountUrl,
+                                              const QDateTime &externalPublishTime,
+                                              QString *outSummary = nullptr);
+
+    void setExternalPublishPollIntervalMs(int intervalMs);
+    void setExternalPublishFetcherForTests(ExternalPublishFetcher fetcher);
 
     static const QStringList &curatedVideoTextStyleIds();
     static QString normalizeVideoTextStyleId(const QString &raw);
@@ -194,7 +218,16 @@ private:
                                        int baseIntervalMins,
                                        const QString &experimentSummaryLine);
     QCoro::Task<int> _syncLivePublicationsForTargets(const PublishJobConfig &config,
-                                                     std::shared_ptr<bool> cancelToken);
+                                                     std::shared_ptr<bool> cancelToken,
+                                                     QList<ExternalPublishEvent> *outLivePosts = nullptr);
+    QCoro::Task<QList<ExternalPublishEvent>> _fetchRecentLivePostsForTarget(
+        AccountTarget target,
+        std::shared_ptr<bool> cancelToken);
+    bool _applyExternalPostsToQueue(const AccountTarget &target,
+                                    const QList<ExternalPublishEvent> &posts,
+                                    const QString &contextTag);
+    void _triggerExternalPublishPoll();
+    QCoro::Task<void> _pollExternalPublicationsCoroutine();
     QCoro::Task<void> _runJobCoroutine(PublishJobConfig config, QList<EligibleCreative> candidates);
     QCoro::Task<void> _runPlannedJobCoroutine(PublishJobConfig config, QList<ScheduledItem> confirmedQueue);
     void _appendLog(const QString &line);
@@ -234,11 +267,20 @@ private:
     bool m_continuousArmed = false;
     bool m_needsPreUploadLiveSync = false;
     bool m_uploadingNow = false;
+    bool m_manualPublishOverride = false;
+    bool m_externalCheckInProgress = false;
+    int m_externalPublishPollIntervalMs = 300'000; // 5 minutes real-time external-publish check
+    QSet<QString> m_ownPublishedUrls;
+    QSet<QString> m_ownPublishedShortCodes;
+    QHash<QString, QDateTime> m_ownLastPublishUtc;
+    ExternalPublishFetcher m_externalPublishFetcherForTests;
     std::shared_ptr<bool> m_cancelFlag;
     QTimer *m_waitTimer = nullptr;
     QTimer *m_countdownUiTimer = nullptr;
+    QTimer *m_externalPublishCheckTimer = nullptr;
     std::unique_ptr<QCoro::Task<void>> m_planningTask;
     std::unique_ptr<QCoro::Task<void>> m_uploadTask;
+    std::unique_ptr<QCoro::Task<void>> m_externalCheckTask;
 };
 
 #endif // PANEPUBLISHING_H

@@ -83,6 +83,7 @@ public:
 
     QUuid projectId(int row) const;
     int rowOfId(const QUuid &projectId) const;
+    QDir workingDir() const { return m_workingDir; }
     // The project's own folder (<workingDir>/projects/<id>).
     QDir projectDir(int row) const;
     // The project's generations folder (<workingDir>/projects/generations/<003-slug>/).

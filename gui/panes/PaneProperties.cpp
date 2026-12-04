@@ -16,6 +16,8 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QMessageBox>
+#include <QPointer>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSet>
@@ -79,16 +81,42 @@ PaneProperties::PaneProperties(TreeProperties *properties, TreeProperties *archi
     auto *buttonArchive = new QPushButton{tr("Archive"), activeGroup};
     m_buttonRetrieveStatistics = new QPushButton{tr("Retrieve statistics"), activeGroup};
     m_buttonRetrieveStatistics->setObjectName(QStringLiteral("buttonRetrieveStatistics"));
+    m_buttonStopRetrieve = new QPushButton{tr("Stop"), activeGroup};
+    m_buttonStopRetrieve->setObjectName(QStringLiteral("buttonStopRetrieveProperties"));
+    m_buttonStopRetrieve->setVisible(false);
+    m_labelRetrieveStatus = new QLabel{activeGroup};
+    m_labelRetrieveStatus->setVisible(false);
+    m_labelRetrieveStatus->setStyleSheet(QStringLiteral("color: #2563eb; font-weight: 600;"));
+    m_progressRetrieve = new QProgressBar{activeGroup};
+    m_progressRetrieve->setVisible(false);
+    m_progressRetrieve->setMaximumWidth(200);
     connect(buttonAddProperty, &QPushButton::clicked, this, &PaneProperties::_addProperty);
     connect(buttonAddValue, &QPushButton::clicked, this, &PaneProperties::_addValue);
     connect(buttonArchive, &QPushButton::clicked, this, &PaneProperties::_archiveSelected);
     connect(m_buttonRetrieveStatistics, &QPushButton::clicked, this, [this]() {
+        if (m_retrieving)
+        {
+            return;
+        }
         m_retrieveStatisticsTask = _retrieveStatistics();
+    });
+    connect(m_buttonStopRetrieve, &QPushButton::clicked, this, [this]() {
+        if (m_retrieveCancelFlag)
+        {
+            *m_retrieveCancelFlag = true;
+        }
+        if (m_labelRetrieveStatus)
+        {
+            m_labelRetrieveStatus->setText(tr("Stopping…"));
+        }
     });
     activeButtonRow->addWidget(buttonAddProperty);
     activeButtonRow->addWidget(buttonAddValue);
     activeButtonRow->addWidget(buttonArchive);
     activeButtonRow->addWidget(m_buttonRetrieveStatistics);
+    activeButtonRow->addWidget(m_buttonStopRetrieve);
+    activeButtonRow->addWidget(m_labelRetrieveStatus, 1);
+    activeButtonRow->addWidget(m_progressRetrieve);
     activeButtonRow->addStretch(1);
     activeLayout->addLayout(activeButtonRow);
     m_treeActive = new QTreeView{activeGroup};
@@ -143,8 +171,65 @@ void PaneProperties::_setupTree(QTreeView *tree, TreeProperties *model)
 
 QCoro::Task<void> PaneProperties::_retrieveStatistics()
 {
+    if (m_retrieving)
+    {
+        co_return;
+    }
+    m_retrieving = true;
+    m_retrieveCancelFlag = std::make_shared<bool>(false);
+    const QPointer<PaneProperties> self(this);
+    m_buttonRetrieveStatistics->setEnabled(false);
+    m_buttonStopRetrieve->setVisible(true);
+    m_labelRetrieveStatus->setVisible(true);
+    m_labelRetrieveStatus->setText(tr("Step 1/2: Fetching public statistics…"));
+    m_progressRetrieve->setVisible(true);
+    m_progressRetrieve->setRange(0, 0);
+
+    const auto onProgress = [self](int current, int total, const QString &stage) {
+        if (!self)
+        {
+            return;
+        }
+        if (self->m_labelRetrieveStatus && !stage.isEmpty())
+        {
+            self->m_labelRetrieveStatus->setText(stage);
+        }
+        if (self->m_progressRetrieve)
+        {
+            if (total > 0)
+            {
+                self->m_progressRetrieve->setRange(0, total);
+                self->m_progressRetrieve->setValue(qBound(0, current, total));
+            }
+            else
+            {
+                self->m_progressRetrieve->setRange(0, 0);
+            }
+        }
+    };
+
     co_await SocialStatistics::retrieveFromAccounts(
-        m_accounts, m_videos, this, nullptr, nullptr, m_researchStore);
+        m_accounts,
+        m_videos,
+        this,
+        nullptr,
+        nullptr,
+        m_researchStore,
+        true,
+        true,
+        {},
+        m_retrieveCancelFlag,
+        QString{},
+        onProgress);
+
+    if (!self)
+    {
+        co_return;
+    }
+    m_retrieving = false;
+    m_buttonRetrieveStatistics->setEnabled(true);
+    m_buttonStopRetrieve->setVisible(false);
+    m_progressRetrieve->setVisible(false);
 }
 
 void PaneProperties::_addProperty()

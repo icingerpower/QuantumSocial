@@ -99,6 +99,56 @@ QMap<QString, AbstractVideoGenerator *> &AbstractVideoGenerator::getGenerators()
     return map;
 }
 
+QString AbstractVideoGenerator::imageInputModeToString(ImageInputMode mode)
+{
+    switch (mode)
+    {
+    case ImageInputMode::ComposedStartFrame:
+        return QStringLiteral("frames");
+    case ImageInputMode::SubjectReference:
+        return QStringLiteral("ingredients");
+    case ImageInputMode::StartAndEndFrames:
+        return QStringLiteral("start_end_frames");
+    case ImageInputMode::Auto:
+        break;
+    }
+    return QStringLiteral("auto");
+}
+
+AbstractVideoGenerator::ImageInputMode AbstractVideoGenerator::imageInputModeFromString(
+    const QString &value)
+{
+    const QString low = value.trimmed().toLower();
+    if (low == QLatin1String("frames") || low == QLatin1String("composed_start_frame"))
+    {
+        return ImageInputMode::ComposedStartFrame;
+    }
+    if (low == QLatin1String("ingredients") || low == QLatin1String("subject_reference"))
+    {
+        return ImageInputMode::SubjectReference;
+    }
+    if (low == QLatin1String("start_end_frames") || low == QLatin1String("start_end"))
+    {
+        return ImageInputMode::StartAndEndFrames;
+    }
+    return ImageInputMode::Auto;
+}
+
+int AbstractVideoGenerator::defaultPriority() const
+{
+    return 100;
+}
+
+int AbstractVideoGenerator::defaultUsageWeight() const
+{
+    return 100;
+}
+
+AbstractVideoGenerator::Capabilities AbstractVideoGenerator::capabilities() const
+{
+    return {};
+}
+
 QList<AbstractVideoGenerator::SettingSpec> AbstractVideoGenerator::availableSettings() const
 {
     return {};
@@ -386,6 +436,19 @@ QCoro::Task<AbstractVideoGenerator::Result> AbstractVideoGenerator::runGenerator
     if (settings.contains(QStringLiteral("conversationUrl")))
     {
         request.insert(QStringLiteral("conversationUrl"), settings.value(QStringLiteral("conversationUrl")).toString());
+    }
+    if (settings.contains(QStringLiteral("imageInputMode")))
+    {
+        request.insert(QStringLiteral("imageInputMode"), settings.value(QStringLiteral("imageInputMode")).toString());
+    }
+    if (settings.contains(QStringLiteral("durationSec")))
+    {
+        request.insert(QStringLiteral("durationSec"), settings.value(QStringLiteral("durationSec")).toInt());
+    }
+    if (settings.contains(QStringLiteral("timelineSegments")))
+    {
+        request.insert(QStringLiteral("timelineSegments"),
+                       QJsonArray::fromVariantList(settings.value(QStringLiteral("timelineSegments")).toList()));
     }
     m_worker->write(QJsonDocument{request}.toJson(QJsonDocument::Compact) + "\n");
 

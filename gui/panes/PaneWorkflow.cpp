@@ -14,6 +14,8 @@
 #include "model/TableAccounts.h"
 #include "model/TableProjects.h"
 #include "model/accounts/AbstractSocialAccount.h"
+#include "model/research/AiInspirationScout.h"
+#include "model/research/InspirationAdaptationMethod.h"
 #include "model/research/ResearchStore.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
@@ -26,6 +28,7 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -54,6 +57,7 @@
 #include <QSaveFile>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -116,6 +120,7 @@ PaneWorkflow::PaneWorkflow(TableAccounts *accounts,
     , m_hashtags(hashtags)
     , m_clis(availableClis)
     , m_statsSyncCancelToken(std::make_shared<bool>(false))
+    , m_aiScoutCancelToken(std::make_shared<bool>(false))
     , m_aiPlanCancelFlag(std::make_shared<bool>(false))
 {
     setObjectName(QStringLiteral("paneWorkflow"));
@@ -482,6 +487,10 @@ PaneWorkflow::~PaneWorkflow()
     {
         *m_statsSyncCancelToken = true;
     }
+    if (m_aiScoutCancelToken)
+    {
+        *m_aiScoutCancelToken = true;
+    }
     if (m_aiPlanCancelFlag)
     {
         *m_aiPlanCancelFlag = true;
@@ -712,16 +721,46 @@ QWidget *PaneWorkflow::_buildStep1Page()
     m_chkFormatVideo->setChecked(uiSettings.value(QStringLiteral("autoBatch/includeVideo"), true).toBool());
     m_comboVideoGen = new QComboBox(rightBox);
     m_comboVideoGen->setObjectName(QStringLiteral("comboWorkflowVideoGenerator"));
+    auto autoLabel = [this]() {
+        const auto *genSettings = m_paneGeneration ? m_paneGeneration->generationSettings() : nullptr;
+        return genSettings
+            ? tr("Auto — %1").arg(genSettings->routingSummary())
+            : tr("Auto (Settings routing & failover)");
+    };
+    m_comboVideoGen->addItem(autoLabel(), QStringLiteral("auto"));
     const auto &allVidGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
-    for (auto it = allVidGens.constBegin(); it != allVidGens.constEnd(); ++it)
+    const QStringList orderedVidGenIds = (m_paneGeneration && m_paneGeneration->generationSettings())
+        ? m_paneGeneration->generationSettings()->registeredGeneratorIds()
+        : allVidGens.keys();
+    for (const QString &genId : orderedVidGenIds)
     {
-        if (it.value())
+        if (auto *gen = allVidGens.value(genId))
         {
-            m_comboVideoGen->addItem(it.value()->getName(), it.key());
+            m_comboVideoGen->addItem(gen->getName(), genId);
         }
     }
-    const QString savedGenId = uiSettings.value(QStringLiteral("autoBatch/videoGeneratorId"),
-                                                QStringLiteral("gemini-browser")).toString();
+    if (m_paneGeneration && m_paneGeneration->generationSettings())
+    {
+        connect(m_paneGeneration->generationSettings(), &TableGenerationSettings::routingChanged,
+                this, [this, autoLabel]() {
+            if (!m_comboVideoGen)
+            {
+                return;
+            }
+            const int autoIdx = m_comboVideoGen->findData(QStringLiteral("auto"));
+            if (autoIdx >= 0)
+            {
+                m_comboVideoGen->setItemText(autoIdx, autoLabel());
+            }
+        });
+    }
+    QString savedGenId = uiSettings.value(QStringLiteral("autoBatch/videoGeneratorId"),
+                                          QStringLiteral("auto")).toString();
+    if (!uiSettings.value(QStringLiteral("autoBatch/videoGeneratorRoutingInitialized"), false).toBool()
+        && (savedGenId.isEmpty() || savedGenId == QLatin1String("gemini-browser")))
+    {
+        savedGenId = QStringLiteral("auto");
+    }
     const int genIdx = m_comboVideoGen->findData(savedGenId);
     if (genIdx >= 0) m_comboVideoGen->setCurrentIndex(genIdx);
     m_comboVideoGen->setEnabled(m_chkFormatVideo->isChecked() && m_comboVideoGen->count() > 0);
@@ -754,6 +793,81 @@ QWidget *PaneWorkflow::_buildStep1Page()
         tr("Automatically scans your account for newly published posts or stale (>30 min) stats before Step 1 generation so yesterday's winners are immediately privileged."));
     m_chkAutoSyncStats->setChecked(uiSettings.value(QStringLiteral("autoBatch/autoSyncStats"), true).toBool());
     form->addRow(QString{}, m_chkAutoSyncStats);
+
+    auto *stratArchiveRow = new QHBoxLayout;
+    stratArchiveRow->setContentsMargins(0, 0, 0, 0);
+    stratArchiveRow->setSpacing(6);
+    m_chkAutoArchiveStrategies = new QCheckBox(
+        tr("Auto-archive strategies below average after 8 tests (≥24h, no top-10% hit)"), rightBox);
+    m_chkAutoArchiveStrategies->setObjectName(QStringLiteral("checkWorkflowAutoArchiveStrategies"));
+    m_chkAutoArchiveStrategies->setToolTip(
+        tr("Checked by default: once a strategy accumulates ≥8 mature (≥24h) test posts whose average is below "
+           "your account's ≥24h average AND none of those posts reached the top 10% after 24 hours, "
+           "the strategy is archived automatically.\n"
+           "Click \"Strategies & Archive…\" (or open the Statistics tab) anytime to inspect archived strategies and click \"Put in test again\"."));
+    m_chkAutoArchiveStrategies->setChecked(SocialStatistics::isAutoArchiveStrategiesEnabled());
+    m_btnManageStrategies = new QPushButton(tr("🧪 Strategies && Archive…"), rightBox);
+    m_btnManageStrategies->setObjectName(QStringLiteral("buttonWorkflowManageStrategies"));
+    m_btnManageStrategies->setToolTip(
+        tr("Inspect active, calibrating, and archived strategies with ≥24h statistics and \"Put in test again\" on new products."));
+    stratArchiveRow->addWidget(m_chkAutoArchiveStrategies, 1);
+    stratArchiveRow->addWidget(m_btnManageStrategies);
+    form->addRow(QString{}, stratArchiveRow);
+
+    auto *aiPickerBox = new QVBoxLayout;
+    aiPickerBox->setContentsMargins(0, 2, 0, 2);
+    aiPickerBox->setSpacing(4);
+
+    auto *aiRow1 = new QHBoxLayout;
+    aiRow1->setContentsMargins(0, 0, 0, 0);
+    aiRow1->setSpacing(6);
+    m_chkAiPicker = new QCheckBox(tr("🤖 AI picks inspirations"), rightBox);
+    m_chkAiPicker->setObjectName(QStringLiteral("checkWorkflowAiPicker"));
+    m_chkAiPicker->setToolTip(
+        tr("Autonomously scouts Pinterest & TikTok (keywords + registered accounts), visually evaluates product match, "
+           "female appeal & product spotlight, optionally post-processes face/text/background, and competes 50/50 against "
+           "your human picks — earning up to 80% share if AI beats you on published views!"));
+    m_comboAiShareMode = new QComboBox(rightBox);
+    m_comboAiShareMode->setObjectName(QStringLiteral("comboWorkflowAiShareMode"));
+    m_comboAiShareMode->addItem(tr("Auto (50/50 → 20–80% by stats)"), QStringLiteral("auto"));
+    m_comboAiShareMode->addItem(tr("Manual override:"), QStringLiteral("manual"));
+
+    m_sliderAiShare = new QSlider(Qt::Horizontal, rightBox);
+    m_sliderAiShare->setObjectName(QStringLiteral("sliderWorkflowAiShare"));
+    m_sliderAiShare->setRange(0, 100);
+    m_sliderAiShare->setValue(50);
+    m_sliderAiShare->setMinimumWidth(75);
+    m_sliderAiShare->setToolTip(tr("Share of generated creatives using AI-picked inspirations (0% = Human only, 50% = Half/Half, 100% = AI only)."));
+
+    m_spinAiSharePct = new QSpinBox(rightBox);
+    m_spinAiSharePct->setObjectName(QStringLiteral("spinWorkflowAiSharePct"));
+    m_spinAiSharePct->setRange(0, 100);
+    m_spinAiSharePct->setSuffix(tr("% AI"));
+    m_spinAiSharePct->setValue(50);
+
+    aiRow1->addWidget(m_chkAiPicker);
+    aiRow1->addWidget(m_comboAiShareMode);
+    aiRow1->addWidget(m_sliderAiShare, 1);
+    aiRow1->addWidget(m_spinAiSharePct);
+    aiPickerBox->addLayout(aiRow1);
+
+    auto *aiRow2 = new QHBoxLayout;
+    aiRow2->setContentsMargins(0, 0, 0, 0);
+    aiRow2->setSpacing(6);
+    m_btnAiScoutSettings = new QPushButton(tr("⚙ Accounts && Scout Rules…"), rightBox);
+    m_btnAiScoutSettings->setObjectName(QStringLiteral("buttonWorkflowAiScoutSettings"));
+    m_btnAiScoutSettings->setToolTip(
+        tr("Choose platforms (Pinterest / TikTok), register social accounts for the AI to browse, and configure autonomous image post-processing."));
+    m_btnAiScoutNow = new QPushButton(tr("🔍 Scout AI Picks Now"), rightBox);
+    m_btnAiScoutNow->setObjectName(QStringLiteral("buttonWorkflowAiScoutNow"));
+    m_btnAiScoutNow->setToolTip(
+        tr("Run an immediate AI scouting & visual evaluation pass on Pinterest / TikTok right now."));
+    aiRow2->addWidget(m_btnAiScoutSettings);
+    aiRow2->addWidget(m_btnAiScoutNow);
+    aiRow2->addStretch();
+    aiPickerBox->addLayout(aiRow2);
+
+    form->addRow(tr("AI Picker:"), aiPickerBox);
 
     rightLayout->addLayout(form);
 
@@ -988,6 +1102,51 @@ QWidget *PaneWorkflow::_buildStep1Page()
             s.setValue(QStringLiteral("autoBatch/autoSyncStats"), checked);
         }
     });
+    connect(m_chkAutoArchiveStrategies, &QCheckBox::toggled, this, [this](bool checked) {
+        if (m_updatingUi) return;
+        SocialStatistics::setAutoArchiveStrategiesEnabled(checked);
+        if (checked && m_videos)
+        {
+            const auto exp = SocialStatistics::summarizeReferenceExperiment(m_videos);
+            SocialStatistics::applyAutoArchiveStrategiesFromExperiment(exp);
+        }
+        refreshStep1Products();
+    });
+    connect(m_btnManageStrategies, &QPushButton::clicked, this, &PaneWorkflow::openStrategyArchiveDialog);
+    connect(m_chkAiPicker, &QCheckBox::toggled, this, [this](bool) {
+        if (m_updatingUi) return;
+        _persistAiPickerControlsToProfile();
+        _syncAiPickerControlsFromProfile();
+        refreshStep1Products();
+        _updateHeaderAndStepBadges();
+    });
+    connect(m_comboAiShareMode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        if (m_updatingUi) return;
+        _persistAiPickerControlsToProfile();
+        _syncAiPickerControlsFromProfile();
+        refreshStep1Products();
+        _updateHeaderAndStepBadges();
+    });
+    connect(m_sliderAiShare, &QSlider::valueChanged, this, [this](int val) {
+        if (m_updatingUi) return;
+        {
+            const QSignalBlocker b(m_spinAiSharePct);
+            m_spinAiSharePct->setValue(val);
+        }
+        _persistAiPickerControlsToProfile();
+        refreshStep1Products();
+    });
+    connect(m_spinAiSharePct, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int val) {
+        if (m_updatingUi) return;
+        {
+            const QSignalBlocker b(m_sliderAiShare);
+            m_sliderAiShare->setValue(val);
+        }
+        _persistAiPickerControlsToProfile();
+        refreshStep1Products();
+    });
+    connect(m_btnAiScoutSettings, &QPushButton::clicked, this, &PaneWorkflow::openAiScoutSettingsDialog);
+    connect(m_btnAiScoutNow, &QPushButton::clicked, this, &PaneWorkflow::scoutAiInspirationsNow);
 
     connect(m_btnCancelGen, &QPushButton::clicked, this, &PaneWorkflow::stopGenerationWorkflow);
     connect(m_btnPauseAndPublish, &QPushButton::clicked, this, [this]() {
@@ -1582,9 +1741,35 @@ void PaneWorkflow::refreshStep1Products()
         m_checkedProductIds.insert(jsonText(eligible.first(), "id"));
     }
 
+    _syncAiPickerControlsFromProfile();
+    if (m_chkAutoArchiveStrategies)
+    {
+        const QSignalBlocker blocker(m_chkAutoArchiveStrategies);
+        m_chkAutoArchiveStrategies->setChecked(SocialStatistics::isAutoArchiveStrategiesEnabled());
+    }
+    if (m_btnManageStrategies)
+    {
+        int archCnt = 0;
+        const auto states = SocialStatistics::loadStrategyExperimentStates();
+        for (auto it = states.cbegin(); it != states.cend(); ++it)
+        {
+            if (it.value().archived)
+            {
+                ++archCnt;
+            }
+        }
+        m_btnManageStrategies->setText(
+            archCnt > 0
+                ? tr("📦 Archived Strategies (%1)…").arg(archCnt)
+                : tr("🧪 Strategies && Archive…"));
+    }
+    const auto aiCfg = AiInspirationScout::Config::fromProfile(profile);
+
     int approvedRefCount = 0;
+    int aiApprovedRefCount = 0;
     int autoDiscardedRefCount = 0;
     QSet<QString> approvedRefIds;
+    QSet<QString> aiApprovedRefIds;
     for (const QJsonValue &v : m_store->references())
     {
         const QJsonObject r = v.toObject();
@@ -1598,6 +1783,11 @@ void PaneWorkflow::refreshStep1Products()
             ++approvedRefCount;
             approvedRefIds.insert(jsonText(r, "id"));
         }
+        else if (st == QLatin1String("ai_approved"))
+        {
+            ++aiApprovedRefCount;
+            aiApprovedRefIds.insert(jsonText(r, "id"));
+        }
         else if (st == QLatin1String("auto_discarded"))
         {
             ++autoDiscardedRefCount;
@@ -1606,12 +1796,13 @@ void PaneWorkflow::refreshStep1Products()
 
     int winnerApprovedCount = 0;
     int retiredApprovedCount = 0;
-    if (approvedRefCount > 0 && m_videos)
+    SocialStatistics::ReferenceExperimentSummary refExp;
+    if ((approvedRefCount > 0 || aiApprovedRefCount > 0 || aiCfg.enabled) && m_videos)
     {
-        const auto refExp = SocialStatistics::summarizeReferenceExperiment(m_videos);
+        refExp = SocialStatistics::summarizeReferenceExperiment(m_videos);
         for (const auto &rp : refExp.references)
         {
-            if (!approvedRefIds.contains(rp.referenceId))
+            if (!approvedRefIds.contains(rp.referenceId) && !aiApprovedRefIds.contains(rp.referenceId))
             {
                 continue;
             }
@@ -1642,6 +1833,19 @@ void PaneWorkflow::refreshStep1Products()
     {
         m_inspirationsInfoLabel->setText(
             tr("0 products match this account's brand/category rules — click \"Open Research…\" → \"Account rules…\" to allow your products."));
+    }
+    else if (aiCfg.enabled)
+    {
+        const int effAiPct = AiInspirationScout::effectiveAiSharePct(aiCfg, m_videos);
+        const QString splitTag = (aiCfg.splitMode == QLatin1String("manual"))
+            ? tr("Manual split: %1% AI / %2% Human").arg(effAiPct).arg(100 - effAiPct)
+            : refExp.originLeagueSummary();
+        m_inspirationsInfoLabel->setText(
+            tr("🧑 %1 human pick(s) · 🤖 %2 AI pick(s) active (★ %3 proven winner(s)) — %4")
+                .arg(approvedRefCount)
+                .arg(aiApprovedRefCount)
+                .arg(winnerApprovedCount)
+                .arg(splitTag));
     }
     else if (approvedRefCount > 0 || totalAutoDiscardedOrPendingRetire > 0)
     {
@@ -1802,11 +2006,17 @@ void PaneWorkflow::_updateStep1SummaryAndButtons()
         && m_comboImageCli->currentData().value<AbstractCli *>() != nullptr;
     const int perFormat = m_spinGenPerProduct ? m_spinGenPerProduct->value() : 1;
     const int totalToGen = checkedCount * perFormat * formatCount;
-    const bool batchRunning = (m_paneGeneration && m_paneGeneration->isAutoBatchRunning()) || m_syncingStats;
+    const bool batchRunning = (m_paneGeneration && m_paneGeneration->isAutoBatchRunning())
+        || m_syncingStats
+        || m_scoutingAi;
 
     if (m_btnSyncStats)
     {
         m_btnSyncStats->setEnabled(!batchRunning && m_accounts && m_accounts->rowCount() > 0);
+    }
+    if (m_btnAiScoutNow)
+    {
+        m_btnAiScoutNow->setEnabled(!batchRunning && hasPromptCli && !_selectedAccountId().isEmpty());
     }
 
     const bool repeatEnabled = m_chkRepeatGeneration && m_chkRepeatGeneration->isChecked();
@@ -1906,6 +2116,7 @@ void PaneWorkflow::_saveStep1Settings() const
     }
     settings.setValue(QStringLiteral("autoBatch/videoFormat"), m_comboAspectFormat->currentText());
     settings.setValue(QStringLiteral("autoBatch/videoGeneratorId"), m_comboVideoGen->currentData().toString());
+    settings.setValue(QStringLiteral("autoBatch/videoGeneratorRoutingInitialized"), true);
 }
 
 bool PaneWorkflow::needsStatsSyncBeforeGeneration() const
@@ -1989,7 +2200,7 @@ void PaneWorkflow::syncAccountStatisticsNow()
     m_statsSyncTask = std::make_unique<QCoro::Task<void>>(_syncStatsCoroutine(false));
 }
 
-QCoro::Task<void> PaneWorkflow::_syncStatsCoroutine(bool startGenerationAfter)
+QCoro::Task<void> PaneWorkflow::_syncStatsCoroutine(bool startGenerationAfter, bool allowInteractiveLogin)
 {
     if (!m_accounts || !m_videos || m_syncingStats)
     {
@@ -2009,14 +2220,65 @@ QCoro::Task<void> PaneWorkflow::_syncStatsCoroutine(bool startGenerationAfter)
     m_genProgressBar->setRange(0, 0);
     m_btnCancelGen->setEnabled(true);
     m_btnCancelGen->setVisible(true);
-    m_genStatusLabel->setText(tr("Syncing latest account statistics to detect winning && low-performing sources…"));
+    m_genStatusLabel->setText(tr("Step 1/2: Syncing public statistics · Step 2/2: Logged-in Creator Analytics…"));
     m_genLogConsole->appendPlainText(
         QTime::currentTime().toString(QStringLiteral("HH:mm:ss  "))
-        + tr("↻ Syncing latest published post statistics from your social account(s)…"));
+        + tr("↻ Syncing latest published post statistics (Step 1: Public -> Step 2: Creator Analytics)…"));
     _updateStep1SummaryAndButtons();
 
+    const auto onStatsLog = [self](const QString &line) {
+        if (!self)
+        {
+            return;
+        }
+        const QString trimmed = line.trimmed();
+        if (trimmed.isEmpty())
+        {
+            return;
+        }
+        if (self->m_genLogConsole)
+        {
+            self->m_genLogConsole->appendPlainText(
+                QTime::currentTime().toString(QStringLiteral("HH:mm:ss  ")) + trimmed);
+        }
+    };
+
+    const auto onStatsProgress = [self](int current, int total, const QString &stage) {
+        if (!self)
+        {
+            return;
+        }
+        if (self->m_genStatusLabel && !stage.isEmpty())
+        {
+            self->m_genStatusLabel->setText(stage);
+        }
+        if (self->m_genProgressBar)
+        {
+            if (total > 0)
+            {
+                self->m_genProgressBar->setRange(0, total);
+                self->m_genProgressBar->setValue(qBound(0, current, total));
+            }
+            else
+            {
+                self->m_genProgressBar->setRange(0, 0);
+            }
+        }
+    };
+
     co_await SocialStatistics::retrieveFromAccounts(
-        m_accounts, m_videos, nullptr, m_hashtags, m_favoriteHooks, m_store);
+        m_accounts,
+        m_videos,
+        nullptr,
+        m_hashtags,
+        m_favoriteHooks,
+        m_store,
+        true,
+        allowInteractiveLogin,
+        onStatsLog,
+        cancelToken,
+        QString{},
+        onStatsProgress);
 
     if (!self || (cancelToken && *cancelToken))
     {
@@ -2058,8 +2320,570 @@ QCoro::Task<void> PaneWorkflow::_syncStatsCoroutine(bool startGenerationAfter)
 
     if (startGenerationAfter && !m_statsSyncCancelled)
     {
+        if (_needsAiScoutBeforeBatch())
+        {
+            m_aiScoutTask = std::make_unique<QCoro::Task<void>>(_runAiScoutCoroutine(true));
+            co_return;
+        }
         _launchStep1AutoBatchNow();
     }
+}
+
+void PaneWorkflow::_syncAiPickerControlsFromProfile()
+{
+    if (!m_store || !m_chkAiPicker || !m_comboAiShareMode || !m_sliderAiShare || !m_spinAiSharePct)
+    {
+        return;
+    }
+    const QJsonObject profile = m_store->profile(_selectedAccountId());
+    const auto cfg = AiInspirationScout::Config::fromProfile(profile);
+    const bool isManual = (cfg.splitMode == QLatin1String("manual"));
+    const int dispPct = isManual
+        ? cfg.manualAiSharePct
+        : (m_videos ? SocialStatistics::summarizeReferenceExperiment(m_videos).recommendedAiSharePct : 50);
+
+    const QSignalBlocker b1(m_chkAiPicker);
+    const QSignalBlocker b2(m_comboAiShareMode);
+    const QSignalBlocker b3(m_sliderAiShare);
+    const QSignalBlocker b4(m_spinAiSharePct);
+
+    m_chkAiPicker->setChecked(cfg.enabled);
+    const int modeIdx = m_comboAiShareMode->findData(cfg.splitMode);
+    if (modeIdx >= 0) m_comboAiShareMode->setCurrentIndex(modeIdx);
+    m_sliderAiShare->setValue(dispPct);
+    m_spinAiSharePct->setValue(dispPct);
+
+    m_comboAiShareMode->setEnabled(cfg.enabled);
+    m_sliderAiShare->setEnabled(cfg.enabled && isManual);
+    m_spinAiSharePct->setEnabled(cfg.enabled && isManual);
+}
+
+void PaneWorkflow::_persistAiPickerControlsToProfile()
+{
+    const QString accId = _selectedAccountId();
+    if (!m_store || accId.isEmpty() || !m_chkAiPicker)
+    {
+        return;
+    }
+    QJsonObject profile = m_store->profile(accId);
+    auto cfg = AiInspirationScout::Config::fromProfile(profile);
+    cfg.enabled = m_chkAiPicker->isChecked();
+    cfg.splitMode = m_comboAiShareMode
+        ? m_comboAiShareMode->currentData().toString()
+        : QStringLiteral("auto");
+    if (cfg.splitMode == QLatin1String("manual") && m_spinAiSharePct)
+    {
+        cfg.manualAiSharePct = qBound(0, m_spinAiSharePct->value(), 100);
+    }
+    cfg.writeToProfile(profile);
+    m_store->setProfile(accId, profile);
+}
+
+bool PaneWorkflow::_needsAiScoutBeforeBatch() const
+{
+    const QString accId = _selectedAccountId();
+    if (!m_store || accId.isEmpty())
+    {
+        return false;
+    }
+    const auto cfg = AiInspirationScout::Config::fromProfile(m_store->profile(accId));
+    if (!cfg.enabled)
+    {
+        return false;
+    }
+    if (AiInspirationScout::effectiveAiSharePct(cfg, m_videos) <= 0)
+    {
+        return false;
+    }
+    const int activeAi = AiInspirationScout::activeAiReferenceCount(m_store, accId);
+    return activeAi < cfg.minActiveAiPool;
+}
+
+void PaneWorkflow::scoutAiInspirationsNow()
+{
+    if (m_scoutingAi || m_syncingStats || (m_paneGeneration && m_paneGeneration->isAutoBatchRunning()))
+    {
+        return;
+    }
+    m_aiScoutTask = std::make_unique<QCoro::Task<void>>(_runAiScoutCoroutine(false));
+}
+
+QCoro::Task<void> PaneWorkflow::_runAiScoutCoroutine(bool startGenerationAfter)
+{
+    const QString accId = _selectedAccountId();
+    AbstractCli *promptCli = m_comboPromptCli ? m_comboPromptCli->currentData().value<AbstractCli *>() : nullptr;
+    AbstractCli *imageCli = m_comboImageCli ? m_comboImageCli->currentData().value<AbstractCli *>() : nullptr;
+    if (!m_store || accId.isEmpty() || !promptCli || m_scoutingAi)
+    {
+        if (startGenerationAfter)
+        {
+            _launchStep1AutoBatchNow();
+        }
+        co_return;
+    }
+
+    m_scoutingAi = true;
+    m_aiScoutCancelToken = std::make_shared<bool>(false);
+    const auto cancelToken = m_aiScoutCancelToken;
+    const QPointer<PaneWorkflow> self(this);
+
+    if (m_btnAiScoutNow)
+    {
+        m_btnAiScoutNow->setText(tr("🔍 Scouting…"));
+    }
+    m_genProgressBox->setVisible(true);
+    m_genProgressBar->setRange(0, 0);
+    m_btnCancelGen->setEnabled(true);
+    m_btnCancelGen->setVisible(true);
+    m_genStatusLabel->setText(tr("🤖 AI Scout browsing social feeds & visually evaluating inspirations…"));
+    _updateStep1SummaryAndButtons();
+    _updateHeaderAndStepBadges();
+
+    auto cfg = AiInspirationScout::Config::fromProfile(m_store->profile(accId));
+    cfg.spyUrlOverride = m_scoutSpyUrlOverride;
+    const QStringList checkedIds = _checkedStep1ProductIds();
+
+    std::function<void(const QString &)> logCb = [self](const QString &line) {
+        if (!self) return;
+        self->m_genStatusLabel->setText(line);
+        self->m_genLogConsole->appendPlainText(
+            QTime::currentTime().toString(QStringLiteral("HH:mm:ss  ")) + line);
+    };
+
+    const auto scoutRes = co_await AiInspirationScout::runScoutPass(
+        m_store, accId, checkedIds, cfg, promptCli, imageCli, m_videos, std::move(logCb), cancelToken);
+
+    if (!self || (cancelToken && *cancelToken))
+    {
+        co_return;
+    }
+
+    m_scoutingAi = false;
+    if (m_btnAiScoutNow)
+    {
+        m_btnAiScoutNow->setText(tr("🔍 Scout AI Picks Now"));
+    }
+    m_genProgressBar->setRange(0, 1);
+    m_genProgressBar->setValue(1);
+    m_btnCancelGen->setVisible(false);
+    m_genStatusLabel->setText(scoutRes.pickedCount > 0
+        ? tr("✓ AI Scout picked %1 new inspiration(s) (%2 post-processed).").arg(scoutRes.pickedCount).arg(scoutRes.postProcessedCount)
+        : (scoutRes.errorMessage.isEmpty() ? tr("AI Scout finished (0 new picks).") : scoutRes.errorMessage));
+
+    refreshStep1Products();
+    _updateHeaderAndStepBadges();
+
+    if (startGenerationAfter)
+    {
+        _launchStep1AutoBatchNow();
+    }
+}
+
+void PaneWorkflow::openStrategyArchiveDialog()
+{
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("dialogStrategyArchive"));
+    dlg.setWindowTitle(tr("Adaptation Strategies — Testing & Archive"));
+    dlg.resize(980, 520);
+
+    auto *rootLayout = new QVBoxLayout(&dlg);
+    auto *chkAuto = new QCheckBox(
+        tr("Auto-archive strategies below average after 8 tests (≥24h, no top-10% hit)"), &dlg);
+    chkAuto->setObjectName(QStringLiteral("checkDialogAutoArchiveStrategies"));
+    chkAuto->setChecked(SocialStatistics::isAutoArchiveStrategiesEnabled());
+    rootLayout->addWidget(chkAuto);
+
+    auto *lblSummary = new QLabel(&dlg);
+    lblSummary->setWordWrap(true);
+    rootLayout->addWidget(lblSummary);
+
+    auto *tablesRow = new QHBoxLayout;
+    tablesRow->setSpacing(10);
+
+    auto *activeCol = new QVBoxLayout;
+    auto *activeHdr = new QHBoxLayout;
+    activeHdr->addWidget(new QLabel(tr("<b>Active && Testing Strategies</b>"), &dlg));
+    activeHdr->addStretch();
+    auto *btnArchSel = new QPushButton(tr("Archive Selected"), &dlg);
+    btnArchSel->setObjectName(QStringLiteral("buttonDialogArchiveStrategy"));
+    btnArchSel->setEnabled(false);
+    activeHdr->addWidget(btnArchSel);
+    activeCol->addLayout(activeHdr);
+
+    auto *tblActive = new QTableWidget(0, 6, &dlg);
+    tblActive->setObjectName(QStringLiteral("tableDialogActiveStrategies"));
+    tblActive->setHorizontalHeaderLabels({
+        tr("Strategy"), tr("Status"), tr("Generated"), tr("≥24h Tests"), tr("Avg Views"), tr("Top-10% Hits")
+    });
+    tblActive->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tblActive->setSelectionMode(QAbstractItemView::SingleSelection);
+    tblActive->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tblActive->verticalHeader()->setVisible(false);
+    tblActive->horizontalHeader()->setStretchLastSection(true);
+    activeCol->addWidget(tblActive, 1);
+    tablesRow->addLayout(activeCol, 1);
+
+    auto *archCol = new QVBoxLayout;
+    auto *archHdr = new QHBoxLayout;
+    archHdr->addWidget(new QLabel(tr("<b>Archived Strategies</b>"), &dlg));
+    archHdr->addStretch();
+    auto *btnPutBack = new QPushButton(tr("Put in test again"), &dlg);
+    btnPutBack->setObjectName(QStringLiteral("buttonDialogPutStrategyInTestAgain"));
+    btnPutBack->setEnabled(false);
+    archHdr->addWidget(btnPutBack);
+    archCol->addLayout(archHdr);
+
+    auto *tblArchived = new QTableWidget(0, 6, &dlg);
+    tblArchived->setObjectName(QStringLiteral("tableDialogArchivedStrategies"));
+    tblArchived->setHorizontalHeaderLabels({
+        tr("Strategy"), tr("Round"), tr("≥24h Tests"), tr("Avg Views"), tr("Top-10% Hits"), tr("Reason")
+    });
+    tblArchived->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tblArchived->setSelectionMode(QAbstractItemView::SingleSelection);
+    tblArchived->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tblArchived->verticalHeader()->setVisible(false);
+    tblArchived->horizontalHeader()->setStretchLastSection(true);
+    archCol->addWidget(tblArchived, 1);
+    tablesRow->addLayout(archCol, 1);
+
+    rootLayout->addLayout(tablesRow, 1);
+
+    auto *btns = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::accept);
+    rootLayout->addWidget(btns);
+
+    const auto populate = [&]() {
+        const auto summary = SocialStatistics::summarizeReferenceExperiment(m_videos);
+        const QHash<QString, int> diskCounts = SocialStatistics::countGeneratedCreativesByStrategy(m_videos);
+        const QHash<QString, SocialStatistics::StrategyExperimentState> states =
+            SocialStatistics::loadStrategyExperimentStates();
+        const auto &allMethods = InspirationAdaptationMethod::all();
+
+        QHash<QString, SocialStatistics::AdaptationStrategyStats> statsById;
+        for (const auto &st : summary.strategyBreakdown)
+        {
+            statsById.insert(st.strategyId, st);
+        }
+        for (auto it = allMethods.cbegin(); it != allMethods.cend(); ++it)
+        {
+            const auto *m = it.value();
+            if (!m || statsById.contains(m->id())) continue;
+            const auto stState = states.value(m->id());
+            SocialStatistics::AdaptationStrategyStats st;
+            st.strategyId = m->id();
+            st.calibrationTarget = m->calibrationTargetCount();
+            st.generatedCount = diskCounts.value(m->id(), 0);
+            st.testRound = qMax(1, stState.testRound);
+            st.roundGeneratedCount = qMax(0, st.generatedCount - qMax(0, stState.baselineGeneratedCount));
+            st.isArchived = stState.archived;
+            st.archiveReason = stState.archiveReason;
+            st.archivedAtUtc = stState.archivedAtUtc;
+            statsById.insert(st.strategyId, st);
+        }
+
+        QList<SocialStatistics::AdaptationStrategyStats> activeList, archivedList;
+        for (auto it = statsById.cbegin(); it != statsById.cend(); ++it)
+        {
+            if (it.value().isArchived) archivedList.append(it.value());
+            else activeList.append(it.value());
+        }
+
+        tblActive->setRowCount(activeList.size());
+        for (int r = 0; r < activeList.size(); ++r)
+        {
+            const auto &st = activeList[r];
+            const auto *m = allMethods.value(st.strategyId, nullptr);
+            const QString label = m ? QStringLiteral("%1 (%2)").arg(m->name(), st.strategyId) : st.strategyId;
+            QString statusText = summary.winningStrategy == st.strategyId
+                ? tr("★ Leader (R#%1)").arg(st.testRound)
+                : (st.roundGeneratedCount < st.calibrationTarget && st.calibrationTarget > 0
+                       ? tr("🧪 Testing %1/%2 (R#%3)").arg(st.roundGeneratedCount).arg(st.calibrationTarget).arg(st.testRound)
+                       : tr("Active (R#%1)").arg(st.testRound));
+            auto *ni = new QTableWidgetItem(label);
+            ni->setData(Qt::UserRole, st.strategyId);
+            tblActive->setItem(r, 0, ni);
+            tblActive->setItem(r, 1, new QTableWidgetItem(statusText));
+            tblActive->setItem(r, 2, new QTableWidgetItem(QString::number(st.roundGeneratedCount)));
+            tblActive->setItem(r, 3, new QTableWidgetItem(QStringLiteral("%1/%2").arg(st.mature24hCount).arg(st.calibrationTarget)));
+            const double avgV = st.mature24hCount > 0 ? st.matureAvgViews : st.avgViews;
+            tblActive->setItem(r, 4, new QTableWidgetItem(st.count > 0 ? QString::number(qRound64(avgV)) : QStringLiteral("—")));
+            tblActive->setItem(r, 5, new QTableWidgetItem(QString::number(st.matureTop10HitCount)));
+        }
+        tblActive->resizeColumnsToContents();
+
+        tblArchived->setRowCount(archivedList.size());
+        for (int r = 0; r < archivedList.size(); ++r)
+        {
+            const auto &st = archivedList[r];
+            const auto *m = allMethods.value(st.strategyId, nullptr);
+            const QString label = m ? QStringLiteral("%1 (%2)").arg(m->name(), st.strategyId) : st.strategyId;
+            auto *ni = new QTableWidgetItem(label);
+            ni->setData(Qt::UserRole, st.strategyId);
+            const double avgV = st.mature24hCount > 0 ? st.matureAvgViews : st.avgViews;
+            tblArchived->setItem(r, 0, ni);
+            tblArchived->setItem(r, 1, new QTableWidgetItem(tr("Round #%1").arg(st.testRound)));
+            tblArchived->setItem(r, 2, new QTableWidgetItem(QString::number(st.mature24hCount)));
+            tblArchived->setItem(r, 3, new QTableWidgetItem(QString::number(qRound64(avgV))));
+            tblArchived->setItem(r, 4, new QTableWidgetItem(QString::number(st.matureTop10HitCount)));
+            tblArchived->setItem(r, 5, new QTableWidgetItem(st.archiveReason));
+        }
+        tblArchived->resizeColumnsToContents();
+        if (!archivedList.isEmpty() && tblArchived->currentRow() < 0)
+        {
+            tblArchived->selectRow(0);
+        }
+        btnArchSel->setEnabled(tblActive->currentRow() >= 0);
+        btnPutBack->setEnabled(tblArchived->currentRow() >= 0 || !archivedList.isEmpty());
+        lblSummary->setText(
+            tr("Account ≥24h baseline: %1 post(s), avg %2 views · Top-10% cutoff (≥24h): %3 views · %4 active, %5 archived.")
+                .arg(summary.totalMature24hPosts)
+                .arg(qRound64(summary.accountMature24hMeanViews))
+                .arg(summary.accountTop10PctViewsThreshold)
+                .arg(activeList.size())
+                .arg(archivedList.size()));
+    };
+
+    connect(tblActive, &QTableWidget::itemSelectionChanged, &dlg, [&]() {
+        btnArchSel->setEnabled(tblActive->currentRow() >= 0);
+    });
+    connect(tblArchived, &QTableWidget::itemSelectionChanged, &dlg, [&]() {
+        btnPutBack->setEnabled(tblArchived->currentRow() >= 0 || tblArchived->rowCount() == 1);
+    });
+    connect(chkAuto, &QCheckBox::toggled, &dlg, [&](bool checked) {
+        SocialStatistics::setAutoArchiveStrategiesEnabled(checked);
+        if (checked && m_videos)
+        {
+            const auto exp = SocialStatistics::summarizeReferenceExperiment(m_videos);
+            SocialStatistics::applyAutoArchiveStrategiesFromExperiment(exp);
+        }
+        populate();
+        refreshStep1Products();
+    });
+    connect(btnArchSel, &QPushButton::clicked, &dlg, [&]() {
+        const int r = tblActive->currentRow();
+        if (r < 0 || !tblActive->item(r, 0)) return;
+        SocialStatistics::setStrategyArchivedManual(
+            tblActive->item(r, 0)->data(Qt::UserRole).toString(),
+            true,
+            tr("Manually archived from Workflow."));
+        populate();
+        refreshStep1Products();
+    });
+    connect(btnPutBack, &QPushButton::clicked, &dlg, [&]() {
+        int r = tblArchived->currentRow();
+        if (r < 0 && tblArchived->rowCount() > 0) r = 0;
+        if (r < 0 || !tblArchived->item(r, 0)) return;
+        SocialStatistics::putStrategyInTestAgain(
+            tblArchived->item(r, 0)->data(Qt::UserRole).toString(),
+            m_videos);
+        populate();
+        refreshStep1Products();
+    });
+
+    populate();
+    dlg.exec();
+    refreshStep1Products();
+}
+
+void PaneWorkflow::openAiScoutSettingsDialog()
+{
+    const QString accId = _selectedAccountId();
+    if (!m_store || accId.isEmpty())
+    {
+        QMessageBox::information(this, tr("Choose account"), tr("Select a social account at top-left first."));
+        return;
+    }
+
+    QJsonObject profile = m_store->profile(accId);
+    auto cfg = AiInspirationScout::Config::fromProfile(profile);
+
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("dialogAiScoutSettings"));
+    dlg.setWindowTitle(tr("AI Inspiration Scout & Registered Accounts"));
+    dlg.resize(760, 560);
+
+    auto *rootLayout = new QVBoxLayout(&dlg);
+    auto *intro = new QLabel(
+        tr("Configure how the AI scouts Pinterest & TikTok, which registered accounts/boards it browses alongside "
+           "product keywords, and autonomous source image post-processing (face unification, text removal, background cleanup)."),
+        &dlg);
+    intro->setWordWrap(true);
+    rootLayout->addWidget(intro);
+
+    auto *form = new QFormLayout;
+    auto *platRow = new QHBoxLayout;
+    auto *chkPin = new QCheckBox(tr("Pinterest"), &dlg);
+    chkPin->setObjectName(QStringLiteral("checkAiScoutPinterest"));
+    chkPin->setChecked(cfg.browsePinterest);
+    auto *chkTt = new QCheckBox(tr("TikTok"), &dlg);
+    chkTt->setObjectName(QStringLiteral("checkAiScoutTikTok"));
+    chkTt->setChecked(cfg.browseTikTok);
+    platRow->addWidget(chkPin);
+    platRow->addWidget(chkTt);
+    platRow->addStretch();
+    form->addRow(tr("Social platforms:"), platRow);
+
+    auto *srcRow = new QHBoxLayout;
+    auto *chkKw = new QCheckBox(tr("Search product keywords"), &dlg);
+    chkKw->setObjectName(QStringLiteral("checkAiScoutKeywords"));
+    chkKw->setChecked(cfg.browseKeywords);
+    auto *chkAccs = new QCheckBox(tr("Browse registered accounts below"), &dlg);
+    chkAccs->setObjectName(QStringLiteral("checkAiScoutAccounts"));
+    chkAccs->setChecked(cfg.browseRegisteredAccounts);
+    srcRow->addWidget(chkKw);
+    srcRow->addWidget(chkAccs);
+    srcRow->addStretch();
+    form->addRow(tr("Discovery modes:"), srcRow);
+
+    auto *chkPostProc = new QCheckBox(
+        tr("Let AI decide & post-process picked images when needed (unify model face, remove text, refine background…)"),
+        &dlg);
+    chkPostProc->setObjectName(QStringLiteral("checkAiScoutPostProcess"));
+    chkPostProc->setChecked(cfg.allowAiPostProcess);
+    form->addRow(tr("Source post-process:"), chkPostProc);
+
+    auto *poolRow = new QHBoxLayout;
+    auto *spinMinPool = new QSpinBox(&dlg);
+    spinMinPool->setObjectName(QStringLiteral("spinAiScoutMinPool"));
+    spinMinPool->setRange(1, 100);
+    spinMinPool->setValue(cfg.minActiveAiPool);
+    auto *spinMaxPicks = new QSpinBox(&dlg);
+    spinMaxPicks->setObjectName(QStringLiteral("spinAiScoutMaxPicks"));
+    spinMaxPicks->setRange(1, 20);
+    spinMaxPicks->setValue(cfg.maxPicksPerRun);
+    poolRow->addWidget(new QLabel(tr("Auto-scout when active AI pool <"), &dlg));
+    poolRow->addWidget(spinMinPool);
+    poolRow->addSpacing(12);
+    poolRow->addWidget(new QLabel(tr("Max picks / run:"), &dlg));
+    poolRow->addWidget(spinMaxPicks);
+    poolRow->addStretch();
+    form->addRow(tr("Pool & batch limits:"), poolRow);
+
+    auto *editGuidance = new QLineEdit(cfg.customStyleGuidance, &dlg);
+    editGuidance->setObjectName(QStringLiteral("editAiScoutGuidance"));
+    editGuidance->setPlaceholderText(tr("Optional aesthetic hint (e.g. Parisian street style, poised editorial model, warm daylight)…"));
+    form->addRow(tr("Style guidance:"), editGuidance);
+    rootLayout->addLayout(form);
+
+    // Registered Accounts / Boards table
+    auto *accBox = new QGroupBox(tr("Registered Accounts / Profiles for AI to Browse (Pinterest & TikTok)"), &dlg);
+    auto *accLayout = new QVBoxLayout(accBox);
+
+    auto *accTable = new QTableWidget(0, 4, accBox);
+    accTable->setObjectName(QStringLiteral("tableAiScoutAccounts"));
+    accTable->setHorizontalHeaderLabels({tr("Platform"), tr("Handle"), tr("URL"), tr("Activity")});
+    accTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    accTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    accTable->verticalHeader()->setVisible(false);
+    accTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    accTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    accTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    accTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    accLayout->addWidget(accTable, 1);
+
+    auto *addRow = new QHBoxLayout;
+    auto *comboAddPlat = new QComboBox(accBox);
+    comboAddPlat->setObjectName(QStringLiteral("comboAiScoutAddPlatform"));
+    comboAddPlat->addItem(tr("Pinterest"), QStringLiteral("pinterest"));
+    comboAddPlat->addItem(tr("TikTok"), QStringLiteral("tiktok"));
+    auto *editAddHandle = new QLineEdit(accBox);
+    editAddHandle->setObjectName(QStringLiteral("editAiScoutAddHandle"));
+    editAddHandle->setPlaceholderText(tr("@handle or full profile / board URL…"));
+    auto *editAddNote = new QLineEdit(accBox);
+    editAddNote->setObjectName(QStringLiteral("editAiScoutAddNote"));
+    editAddNote->setPlaceholderText(tr("Optional note…"));
+    auto *btnAddAcc = new QPushButton(tr("+ Add Account"), accBox);
+    btnAddAcc->setObjectName(QStringLiteral("buttonAiScoutAddAccount"));
+    auto *btnRemoveAcc = new QPushButton(tr("Remove Selected"), accBox);
+    btnRemoveAcc->setObjectName(QStringLiteral("buttonAiScoutRemoveAccount"));
+    addRow->addWidget(comboAddPlat);
+    addRow->addWidget(editAddHandle, 2);
+    addRow->addWidget(editAddNote, 1);
+    addRow->addWidget(btnAddAcc);
+    addRow->addWidget(btnRemoveAcc);
+    accLayout->addLayout(addRow);
+    rootLayout->addWidget(accBox, 1);
+
+    const auto reloadAccountsTable = [&]() {
+        accTable->setRowCount(0);
+        for (const QString &plat : {QStringLiteral("pinterest"), QStringLiteral("tiktok")})
+        {
+            for (const QJsonValue &v : m_store->influencers(accId, plat))
+            {
+                const QJsonObject inf = v.toObject();
+                const int r = accTable->rowCount();
+                accTable->insertRow(r);
+                auto *platItem = new QTableWidgetItem(plat == QLatin1String("pinterest") ? tr("Pinterest") : tr("TikTok"));
+                platItem->setData(Qt::UserRole, inf.value(QStringLiteral("id")).toString());
+                accTable->setItem(r, 0, platItem);
+                accTable->setItem(r, 1, new QTableWidgetItem(inf.value(QStringLiteral("handle")).toString()));
+                accTable->setItem(r, 2, new QTableWidgetItem(inf.value(QStringLiteral("url")).toString()));
+                accTable->setItem(r, 3, new QTableWidgetItem(PaneResearch::formatInfluencerOptionLabel(inf).section(QStringLiteral(" — "), 1)));
+            }
+        }
+    };
+    reloadAccountsTable();
+
+    connect(btnAddAcc, &QPushButton::clicked, &dlg, [&]() {
+        const QString handleOrUrl = editAddHandle->text().trimmed();
+        if (handleOrUrl.isEmpty()) return;
+        const QString plat = comboAddPlat->currentData().toString();
+        const QString addedId = m_store->addInfluencer(accId, plat, handleOrUrl, editAddNote->text().trimmed());
+        if (addedId.isEmpty())
+        {
+            QMessageBox::warning(&dlg, tr("Invalid account"), m_store->lastError());
+            return;
+        }
+        editAddHandle->clear();
+        editAddNote->clear();
+        reloadAccountsTable();
+    });
+    connect(btnRemoveAcc, &QPushButton::clicked, &dlg, [&]() {
+        const auto rows = accTable->selectionModel()->selectedRows();
+        for (const QModelIndex &idx : rows)
+        {
+            if (auto *it = accTable->item(idx.row(), 0))
+            {
+                m_store->removeInfluencer(it->data(Qt::UserRole).toString());
+            }
+        }
+        reloadAccountsTable();
+    });
+
+    auto *btns = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dlg);
+    connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    rootLayout->addWidget(btns);
+
+    if (dlg.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+
+    QJsonObject updatedProfile = m_store->profile(accId);
+    auto updatedCfg = AiInspirationScout::Config::fromProfile(updatedProfile);
+    updatedCfg.browsePinterest = chkPin->isChecked();
+    updatedCfg.browseTikTok = chkTt->isChecked();
+    if (!updatedCfg.browsePinterest && !updatedCfg.browseTikTok)
+    {
+        updatedCfg.browsePinterest = true;
+    }
+    updatedCfg.browseKeywords = chkKw->isChecked();
+    updatedCfg.browseRegisteredAccounts = chkAccs->isChecked();
+    if (!updatedCfg.browseKeywords && !updatedCfg.browseRegisteredAccounts)
+    {
+        updatedCfg.browseKeywords = true;
+    }
+    updatedCfg.allowAiPostProcess = chkPostProc->isChecked();
+    updatedCfg.minActiveAiPool = spinMinPool->value();
+    updatedCfg.maxPicksPerRun = spinMaxPicks->value();
+    updatedCfg.customStyleGuidance = editGuidance->text().trimmed();
+    updatedCfg.writeToProfile(updatedProfile);
+    m_store->setProfile(accId, updatedProfile);
+
+    _syncAiPickerControlsFromProfile();
+    refreshStep1Products();
+    _updateHeaderAndStepBadges();
 }
 
 void PaneWorkflow::startStep1Generation()
@@ -2068,7 +2892,7 @@ void PaneWorkflow::startStep1Generation()
     {
         return;
     }
-    if (m_syncingStats || m_paneGeneration->isAutoBatchRunning())
+    if (m_syncingStats || m_scoutingAi || m_paneGeneration->isAutoBatchRunning())
     {
         return;
     }
@@ -2103,6 +2927,11 @@ void PaneWorkflow::startStep1Generation()
     if (m_chkAutoSyncStats && m_chkAutoSyncStats->isChecked() && needsStatsSyncBeforeGeneration())
     {
         m_statsSyncTask = std::make_unique<QCoro::Task<void>>(_syncStatsCoroutine(true));
+        return;
+    }
+    if (_needsAiScoutBeforeBatch())
+    {
+        m_aiScoutTask = std::make_unique<QCoro::Task<void>>(_runAiScoutCoroutine(true));
         return;
     }
 
@@ -2156,6 +2985,10 @@ QJsonObject PaneWorkflow::_buildUnrolledDaemonSpec(const QStringList &chosenIds)
     {
         spec.insert(QStringLiteral("imageCli"), iCli->getName());
     }
+    spec.insert(QStringLiteral("autoArchiveStrategies"),
+                m_chkAutoArchiveStrategies
+                    ? m_chkAutoArchiveStrategies->isChecked()
+                    : SocialStatistics::isAutoArchiveStrategiesEnabled());
     spec.insert(QStringLiteral("suppressModalProgressDialog"), true);
     return spec;
 }
@@ -2198,6 +3031,10 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
         {
             spec.insert(QStringLiteral("imageCli"), iCli->getName());
         }
+        spec.insert(QStringLiteral("autoArchiveStrategies"),
+                    m_chkAutoArchiveStrategies
+                        ? m_chkAutoArchiveStrategies->isChecked()
+                        : SocialStatistics::isAutoArchiveStrategiesEnabled());
         spec.insert(QStringLiteral("suppressModalProgressDialog"), true);
     }
     if (spec.isEmpty())
@@ -2209,14 +3046,20 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
     {
         if (m_store)
         {
-            // Rebuild approvedReferences from live ResearchStore so any newly auto-discarded
-            // inspirations are never carried forward from an older daemon snapshot!
+            // Rebuild approvedReferences (including ai_approved when AI Picker is enabled) from live ResearchStore
+            // so newly scouted AI picks are included and auto-discarded inspirations are excluded!
             const QString curAccount = _selectedAccountId();
+            const auto aiCfg = AiInspirationScout::Config::fromProfile(m_store->profile(curAccount));
             QList<QJsonObject> freshApproved;
             for (const QJsonValue &v : m_store->references())
             {
                 const QJsonObject r = v.toObject();
-                if (jsonText(r, "accountId") == curAccount && jsonText(r, "status") == QLatin1String("approved"))
+                if (jsonText(r, "accountId") != curAccount)
+                {
+                    continue;
+                }
+                const QString st = jsonText(r, "status");
+                if (st == QLatin1String("approved") || (aiCfg.enabled && st == QLatin1String("ai_approved")))
                 {
                     freshApproved.append(QJsonObject{
                         {QStringLiteral("reference"), r},
@@ -2230,6 +3073,9 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
                 approvedArr.append(obj);
             }
             spec.insert(QStringLiteral("approvedReferences"), approvedArr);
+            spec.insert(QStringLiteral("aiPickerEnabled"), aiCfg.enabled);
+            spec.insert(QStringLiteral("aiShareMode"), aiCfg.splitMode);
+            spec.insert(QStringLiteral("manualAiSharePct"), aiCfg.manualAiSharePct);
         }
 
         int fmtCount = 0;
@@ -2390,7 +3236,7 @@ bool PaneWorkflow::runPeriodicOrStartupStatsCheckIfDue(qint64 maxAgeSeconds)
     m_genLogConsole->appendPlainText(
         QTime::currentTime().toString(QStringLiteral("HH:mm:ss  "))
         + tr("↻ Automatic 12h statistics check due — retrieving latest account statistics && updating source quality…"));
-    m_statsSyncTask = std::make_unique<QCoro::Task<void>>(_syncStatsCoroutine(false));
+    m_statsSyncTask = std::make_unique<QCoro::Task<void>>(_syncStatsCoroutine(false, false));
     return true;
 }
 
@@ -2400,7 +3246,7 @@ void PaneWorkflow::_onGenerationDaemonTimerTick()
     {
         return;
     }
-    if (m_paneGeneration->isAutoBatchRunning() || m_syncingStats)
+    if (m_paneGeneration->isAutoBatchRunning() || m_syncingStats || m_scoutingAi)
     {
         _armGenerationDaemonTimer();
         return;
@@ -2451,6 +3297,11 @@ void PaneWorkflow::_onGenerationDaemonTimerTick()
     if (statsDue12h || (m_chkAutoSyncStats && m_chkAutoSyncStats->isChecked() && needsStatsSyncBeforeGeneration()))
     {
         m_statsSyncTask = std::make_unique<QCoro::Task<void>>(_syncStatsCoroutine(true));
+        return;
+    }
+    if (_needsAiScoutBeforeBatch())
+    {
+        m_aiScoutTask = std::make_unique<QCoro::Task<void>>(_runAiScoutCoroutine(true));
         return;
     }
     _launchStep1AutoBatchNow();
@@ -2582,6 +3433,20 @@ void PaneWorkflow::stopGenerationWorkflow()
         if (m_btnSyncStats)
         {
             m_btnSyncStats->setText(tr("↻ Sync Stats"));
+        }
+        m_btnCancelGen->setVisible(false);
+        m_genStatusLabel->setText(tr("Generation workflow stopped."));
+    }
+    if (m_scoutingAi)
+    {
+        if (m_aiScoutCancelToken)
+        {
+            *m_aiScoutCancelToken = true;
+        }
+        m_scoutingAi = false;
+        if (m_btnAiScoutNow)
+        {
+            m_btnAiScoutNow->setText(tr("🔍 Scout AI Picks Now"));
         }
         m_btnCancelGen->setVisible(false);
         m_genStatusLabel->setText(tr("Generation workflow stopped."));
@@ -3300,6 +4165,7 @@ void PaneWorkflow::_updateHeaderAndStepBadges()
     }
     const bool genActiveOrPaused = m_genDaemonActive
         || m_syncingStats
+        || m_scoutingAi
         || (m_paneGeneration && (m_paneGeneration->isAutoBatchRunning() || m_paneGeneration->hasPausedAutoBatch()));
     const bool pubRunning = m_panePublishing && m_panePublishing->isJobRunning();
     const bool pubArmed = m_panePublishing && m_panePublishing->isPublicationArmed();

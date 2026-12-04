@@ -16,6 +16,11 @@ public:
     QCoro::Task<AccountVideosResult> fetchAccountVideoStatistics(
         const QString &profileUrl,
         const QStringList &knownShortCodes = {}) const override;
+    bool supportsAccountAnalyticsStatistics() const override;
+    QCoro::Task<AccountAnalyticsResult> fetchAccountAnalyticsStatistics(
+        const AccountAnalyticsRequest &request,
+        const std::function<void(const QString &)> &onLog = {},
+        std::shared_ptr<bool> cancelFlag = {}) const override;
     bool supportsSpyScrollAndSave() const override;
     QString defaultSpySearchUrl(const QString &query) const override;
     QString defaultSpyHomeUrl() const override;

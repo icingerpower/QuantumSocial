@@ -35,6 +35,12 @@ qint64 jsonStat(const QJsonObject &obj, const QString &key)
     return value.isDouble() ? static_cast<qint64>(value.toDouble()) : -1;
 }
 
+double jsonDoubleStat(const QJsonObject &obj, const QString &key)
+{
+    const QJsonValue value = obj.value(key);
+    return value.isDouble() ? value.toDouble() : -1.0;
+}
+
 AbstractSocialAccount::VideoStatistics parseVideoStatsObject(const QJsonObject &object)
 {
     AbstractSocialAccount::VideoStatistics stats;
@@ -42,14 +48,18 @@ AbstractSocialAccount::VideoStatistics parseVideoStatsObject(const QJsonObject &
     stats.likes = jsonStat(object, QStringLiteral("likes"));
     stats.comments = jsonStat(object, QStringLiteral("comments"));
     stats.shares = jsonStat(object, QStringLiteral("shares"));
+    stats.saves = jsonStat(object, QStringLiteral("saves"));
     stats.impressions = jsonStat(object, QStringLiteral("impressions"));
     stats.watchTimeSeconds = jsonStat(object, QStringLiteral("watch_time_seconds"));
+    stats.avgWatchSeconds = jsonDoubleStat(object, QStringLiteral("avg_watch_seconds"));
+    stats.avgWatchPercent = jsonDoubleStat(object, QStringLiteral("avg_watch_percent"));
     stats.followsFromVideo = jsonStat(object, QStringLiteral("follows"));
-    const QJsonValue watchPercent = object.value(QStringLiteral("avg_watch_percent"));
-    if (watchPercent.isDouble())
-    {
-        stats.avgWatchPercent = watchPercent.toDouble();
-    }
+    stats.uniqueViewers = jsonStat(object, QStringLiteral("unique_viewers"));
+    stats.femalePercent = jsonDoubleStat(object, QStringLiteral("female_percent"));
+    stats.malePercent = jsonDoubleStat(object, QStringLiteral("male_percent"));
+    stats.newViewerPercent = jsonDoubleStat(object, QStringLiteral("new_viewer_percent"));
+    stats.forYouPercent = jsonDoubleStat(object, QStringLiteral("for_you_percent"));
+    stats.searchPercent = jsonDoubleStat(object, QStringLiteral("search_percent"));
     stats.errorMessage = object.value(QStringLiteral("error")).toString();
     return stats;
 }
@@ -132,6 +142,27 @@ AbstractSocialAccount::fetchAccountVideoStatistics(
     AccountVideosResult result;
     result.notSupported = true;
     result.errorMessage = QObject::tr("Retrieving published video statistics for %1 is not supported yet.")
+        .arg(getName());
+    co_return result;
+}
+
+bool AbstractSocialAccount::supportsAccountAnalyticsStatistics() const
+{
+    return false;
+}
+
+QCoro::Task<AbstractSocialAccount::AccountAnalyticsResult>
+AbstractSocialAccount::fetchAccountAnalyticsStatistics(
+    const AccountAnalyticsRequest &request,
+    const std::function<void(const QString &)> &onLog,
+    std::shared_ptr<bool> cancelFlag) const
+{
+    Q_UNUSED(request);
+    Q_UNUSED(onLog);
+    Q_UNUSED(cancelFlag);
+    AccountAnalyticsResult result;
+    result.notSupported = true;
+    result.errorMessage = QObject::tr("Logged-in creator analytics for %1 is not supported yet.")
         .arg(getName());
     co_return result;
 }
@@ -425,6 +456,162 @@ AbstractSocialAccount::runAccountVideosScript(
         }
         post.publishDate = parsePublishDate(postObj.value(QStringLiteral("publish_date")));
         post.source = statSourceFromKey(postObj.value(QStringLiteral("source")).toString());
+        post.stats = parseVideoStatsObject(postObj);
+        result.posts << post;
+    }
+
+    co_return result;
+}
+
+QCoro::Task<AbstractSocialAccount::AccountAnalyticsResult>
+AbstractSocialAccount::runAccountAnalyticsScript(
+    const QString &scriptFileName,
+    const AccountAnalyticsRequest &request,
+    std::function<void(const QString &)> onLog,
+    std::shared_ptr<bool> cancelFlag) const
+{
+    AccountAnalyticsResult result;
+    const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
+    if (python.isEmpty())
+    {
+        result.errorMessage = QObject::tr("python3 was not found on PATH.");
+        co_return result;
+    }
+
+    const QString scriptPath = QDir(QString::fromUtf8(SOCIAL_STATS_SCRIPT_DIR))
+        .filePath(scriptFileName);
+    if (!QFileInfo::exists(scriptPath))
+    {
+        result.errorMessage = QObject::tr("Account analytics script not found at %1.").arg(scriptPath);
+        co_return result;
+    }
+
+    QTemporaryFile reqFile;
+    if (!reqFile.open())
+    {
+        result.errorMessage = QObject::tr("Could not create temporary analytics request file.");
+        co_return result;
+    }
+    const bool envHeadless = qEnvironmentVariableIntValue("QS_ANALYTICS_HEADLESS") == 1;
+    const bool effectiveHeadless = request.headless || envHeadless;
+    const QJsonObject reqObj{
+        {QStringLiteral("profileUrl"), request.profileUrl},
+        {QStringLiteral("postUrls"), QJsonArray::fromStringList(request.postUrls)},
+        {QStringLiteral("allowInteractiveLogin"), request.allowInteractiveLogin && !effectiveHeadless},
+        {QStringLiteral("headless"), effectiveHeadless},
+        {QStringLiteral("analyticsUrlOverride"), request.analyticsUrlOverride}
+    };
+    reqFile.write(QJsonDocument(reqObj).toJson(QJsonDocument::Compact));
+    reqFile.flush();
+
+    QProcess process;
+    process.start(python, {scriptPath, reqFile.fileName()});
+
+    QByteArray stderrBuffer;
+    const auto flushStderrLines = [&]() {
+        stderrBuffer += process.readAllStandardError();
+        while (true)
+        {
+            const qsizetype nl = stderrBuffer.indexOf('\n');
+            if (nl < 0)
+            {
+                break;
+            }
+            const QString line = QString::fromUtf8(stderrBuffer.left(nl)).trimmed();
+            stderrBuffer.remove(0, nl + 1);
+            if (!line.isEmpty() && onLog)
+            {
+                onLog(line);
+            }
+        }
+    };
+
+    QElapsedTimer timer;
+    timer.start();
+    while (process.state() == QProcess::Starting && timer.elapsed() < 30'000)
+    {
+        co_await QCoro::sleepFor(std::chrono::milliseconds(100));
+    }
+    if (process.state() == QProcess::Starting || process.error() == QProcess::FailedToStart)
+    {
+        process.kill();
+        process.waitForFinished(3'000);
+        result.errorMessage = QObject::tr("Could not start analytics worker (%1).")
+            .arg(process.errorString());
+        co_return result;
+    }
+
+    // Unbounded wait when interactive login pause is allowed (same system as
+    // runPublishScript), or 10 minutes when non-interactive/headless.
+    const qint64 timeoutMs = (request.allowInteractiveLogin && !effectiveHeadless) ? 0 : 600'000;
+    timer.restart();
+    while (process.state() != QProcess::NotRunning
+           && !QCoreApplication::closingDown()
+           && !(cancelFlag && *cancelFlag)
+           && (timeoutMs <= 0 || timer.elapsed() < timeoutMs))
+    {
+        flushStderrLines();
+        co_await QCoro::sleepFor(std::chrono::milliseconds(100));
+    }
+    flushStderrLines();
+
+    if (process.state() != QProcess::NotRunning)
+    {
+        process.terminate();
+        if (!process.waitForFinished(2'500))
+        {
+            process.kill();
+            process.waitForFinished(2'000);
+        }
+        result.cancelled = (cancelFlag && *cancelFlag);
+        result.errorMessage = result.cancelled
+            ? QObject::tr("Creator analytics retrieval stopped by user.")
+            : (QCoreApplication::closingDown()
+                   ? QObject::tr("Application is closing.")
+                   : QObject::tr("Creator analytics worker timed out."));
+        co_return result;
+    }
+
+    if (!stderrBuffer.trimmed().isEmpty() && onLog)
+    {
+        onLog(QString::fromUtf8(stderrBuffer).trimmed());
+    }
+
+    const QByteArray stdoutBytes = process.readAllStandardOutput().trimmed();
+    const qsizetype lastNl = stdoutBytes.lastIndexOf('\n');
+    const QByteArray jsonLine = lastNl >= 0 ? stdoutBytes.mid(lastNl + 1).trimmed() : stdoutBytes;
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonLine, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject())
+    {
+        result.errorMessage = QObject::tr("Unexpected output from analytics worker: %1")
+            .arg(QString::fromUtf8(stdoutBytes).left(240));
+        co_return result;
+    }
+
+    const QJsonObject obj = doc.object();
+    result.loginRequired = obj.value(QStringLiteral("login_required")).toBool(false);
+    result.cancelled = obj.value(QStringLiteral("cancelled")).toBool(false);
+    result.logFilePath = obj.value(QStringLiteral("log_file")).toString().trimmed();
+    result.errorMessage = obj.value(QStringLiteral("error")).toString().trimmed();
+
+    for (const QJsonValue &postValue : obj.value(QStringLiteral("posts")).toArray())
+    {
+        if (!postValue.isObject())
+        {
+            continue;
+        }
+        const QJsonObject postObj = postValue.toObject();
+        AccountPostStatistics post;
+        post.postUrl = postObj.value(QStringLiteral("url")).toString().trimmed();
+        post.caption = postObj.value(QStringLiteral("caption")).toString();
+        post.shortCode = postObj.value(QStringLiteral("short_code")).toString().trimmed();
+        if (post.shortCode.isEmpty() && !post.caption.isEmpty())
+        {
+            post.shortCode = extractShortCode(post.caption);
+        }
+        post.publishDate = parsePublishDate(postObj.value(QStringLiteral("publish_date")));
+        post.source = StatSource::Analytics;
         post.stats = parseVideoStatsObject(postObj);
         result.posts << post;
     }

@@ -6,6 +6,7 @@
 #include "panes/PanePublishing.h"
 #include "panes/PaneResearch.h"
 #include "panes/PaneWorkflow.h"
+#include "model/research/ProductVideoIndex.h"
 #include "model/research/ResearchStore.h"
 #include "panes/PaneProperties.h"
 #include "panes/PaneSettings.h"
@@ -19,6 +20,7 @@
 
 #include "../../common/workingdirectory/WorkingDirectoryManager.h"
 
+#include "model/CreatorSearchKeywords.h"
 #include "model/FavoriteHooks.h"
 #include "model/FavoriteVideoPrompts.h"
 #include "model/PreferredHashtags.h"
@@ -38,6 +40,7 @@ MainWindow::MainWindow(QWidget *parent)
     ui->setupUi(this);
 
     const QDir workingDir{WorkingDirectoryManager::instance()->workingDir().absolutePath()};
+    ProductVideoIndex::syncWorkingDirectory(workingDir.absolutePath());
     m_accounts = new TableAccounts(workingDir.absolutePath(), this);
     m_videos = new TableVideos(workingDir.absolutePath(), this);
     m_properties = new TreeProperties(workingDir.absoluteFilePath(
@@ -68,6 +71,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_promptLessons = new PromptLessons(workingDir.absolutePath());
     m_favoriteHooks = new FavoriteHooks(workingDir.absolutePath(), this);
     m_favoriteVideoPrompts = new FavoriteVideoPrompts(workingDir.absolutePath(), this);
+    m_creatorSearchKeywords = new CreatorSearchKeywords(workingDir.absolutePath(), this);
     m_savedPrompts = new SavedPrompts(workingDir.absolutePath());
 
     // Synchronous PATH-based CLI availability check (same approach as
@@ -100,12 +104,14 @@ MainWindow::MainWindow(QWidget *parent)
     ui->tabWidget->addTab(research, tr("Research"));
     ui->tabWidget->addTab(new PaneInspiration(m_hashtags, m_favoriteHooks,
                                               m_favoriteVideoPrompts,
-                                              m_availableCliTable, this),
+                                              m_availableCliTable, this,
+                                              m_creatorSearchKeywords),
                           tr("Inspiration"));
     auto *paneGeneration = new PaneGeneration(m_properties, m_archive, m_videos,
                                               m_generationSettings, m_hashtags,
                                               m_promptLessons, m_favoriteHooks,
-                                              m_favoriteVideoPrompts, m_savedPrompts, this);
+                                              m_favoriteVideoPrompts, m_savedPrompts, this,
+                                              m_creatorSearchKeywords);
     paneGeneration->setAvailableClis(m_availableClis);
     ui->tabWidget->addTab(paneGeneration, tr("Generation"));
     auto *panePublishing = new PanePublishing(m_accounts, paneGeneration->projectsModel(),

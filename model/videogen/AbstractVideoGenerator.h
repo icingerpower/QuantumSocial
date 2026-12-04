@@ -47,6 +47,37 @@ public:
         bool quotaExceeded = false;
     };
 
+    // Describes how input images should be interpreted by a video backend.
+    enum class ImageInputMode
+    {
+        Auto,               // Backend decides from its own settings / image count
+        ComposedStartFrame, // Image is an already-composed scene for Frame 0
+        SubjectReference,   // Image(s) are subject/product ingredients (avoid locking Frame 0 to a cutout)
+        StartAndEndFrames   // Image 0 = Frame 0 (Start), Image 1 = final frame (End)
+    };
+
+    static QString imageInputModeToString(ImageInputMode mode);
+    static ImageInputMode imageInputModeFromString(const QString &value);
+
+    // Additional timed segment appended after the initial clip on backends
+    // that support native timeline extensions (e.g. Flow's Extend/Prolonger).
+    struct TimelineSegment
+    {
+        QString prompt;
+        QStringList imagePaths; // Optional new product/angle image(s) for this segment
+        int durationSec = 0;    // 0 = backend default
+    };
+
+    struct Capabilities
+    {
+        bool supportsSubjectReferenceImages = true;
+        bool supportsStartEndFrames = false;
+        bool supportsNativeContinuation = false;
+        bool supportsTimelineExtensions = false;
+        int minDurationSec = 0;
+        int maxDurationSec = 0;
+    };
+
     // One tunable setting of a backend. Each backend declares its own list;
     // TableGenerationSettings turns them into an editable table persisted in
     // the working directory and hands the current values back to generate().
@@ -69,6 +100,19 @@ public:
 
     // Human-readable name (e.g. "Gemini (browser)").
     virtual QString getName() const = 0;
+
+    // Lower value = preferred earlier when breaking ties or in sequential
+    // quota-failover routing (e.g. Gemini = 10, Google Flow = 20).
+    virtual int defaultPriority() const;
+
+    // Default relative weight for multi-generator distribution (0 disables the
+    // backend in automatic routing; positive values are ponderated across all
+    // active backends).
+    virtual int defaultUsageWeight() const;
+
+    // Declares backend capabilities (subject references, start/end keyframes,
+    // native continuation, multi-segment timeline extensions, duration range).
+    virtual Capabilities capabilities() const;
 
     // The settings this backend understands; they differ per backend, so the
     // settings pane builds itself from this. Default: none.
