@@ -5939,10 +5939,12 @@ void checkResearch(const QDir &callerWorkingDir)
                     PanePublishing::ScheduledItem liveItem1;
                     liveItem1.creative.shortCode = QStringLiteral("QS-L001");
                     liveItem1.creative.format = QStringLiteral("video");
+                    liveItem1.creative.mediaPaths = {extPubDir + QStringLiteral("/dummy1.mp4")};
                     liveItem1.target = accA;
                     liveItem1.status = QStringLiteral("Queued");
                     PanePublishing::ScheduledItem liveItem2 = liveItem1;
                     liveItem2.creative.shortCode = QStringLiteral("QS-L002");
+                    liveItem2.creative.mediaPaths = {extPubDir + QStringLiteral("/dummy2.mp4")};
 
                     requireResearch(extPane.startPlannedPublishJob(liveCfg, {liveItem1, liveItem2}, false),
                                     "PanePublishing starts planned job with real-time external-publish watcher");
@@ -5986,6 +5988,21 @@ void checkResearch(const QDir &callerWorkingDir)
                                         && qAbs(extPane.activeQueue()[0].scheduledAt.secsTo(expectedAfterLivePoll)) <= 5
                                         && extPane.logText().contains(QStringLiteral("[EXTERNAL-PUBLISH]")),
                                     "PanePublishing real-time watcher detects new external publish during countdown and restarts 120-min timer");
+                    extPane.stopJob();
+
+                    // Verify 1-click Retry Failed & Resume re-queues Stopped/Failed items cleanly
+                    auto *btnResume = extPane.findChild<QPushButton *>(QStringLiteral("buttonResumeFailedPublish"));
+                    requireResearch(!extPane.isJobRunning()
+                                        && extPane.retryableItemCount() == 2
+                                        && extPane.hasRetryableItems()
+                                        && btnResume != nullptr && btnResume->isEnabled(),
+                                    "PanePublishing exposes enabled Retry Failed & Resume button when queue has Stopped/Failed items");
+                    const int resumedCount = extPane.resumeFailedOrStoppedQueue();
+                    requireResearch(resumedCount == 2
+                                        && extPane.isJobRunning()
+                                        && extPane.queuedItemCount() == 2
+                                        && extPane.logText().contains(QStringLiteral("[RESUME]")),
+                                    "PanePublishing::resumeFailedOrStoppedQueue re-queues all Stopped/Failed items and resumes job");
                     extPane.stopJob();
                     WorkingDirectoryManager::instance()->setWorkingDir(r2Work);
                 }

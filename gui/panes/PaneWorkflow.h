@@ -251,6 +251,7 @@ private:
     QCheckBox *m_chkSuggestedSound = nullptr;
     QCheckBox *m_chkDryRun = nullptr;
     QPushButton *m_btnStartPublish = nullptr;
+    QPushButton *m_btnResumePublish = nullptr;
     QPushButton *m_btnPublishNextNow = nullptr;
     QPushButton *m_btnStopPublish = nullptr;
     QLabel *m_publishStatusLabel = nullptr;

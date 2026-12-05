@@ -130,6 +130,8 @@ public:
     bool isJobRunning() const { return m_jobActive; }
     bool isPublicationArmed() const { return m_continuousArmed; }
     int queuedItemCount() const;
+    int retryableItemCount() const;
+    bool hasRetryableItems() const { return retryableItemCount() > 0 && !m_uploadingNow; }
     QSet<QString> queuedOrActiveShortCodes() const;
     bool canPublishNextNow() const;
     const QList<ScheduledItem> &activeQueue() const { return m_queue; }
@@ -205,6 +207,7 @@ public slots:
     void openAutoPublishDialog();
     void stopJob();
     void publishNextNow();
+    int resumeFailedOrStoppedQueue();
     void reconnectBrowserSession(const QString &accountUrl = QString{});
     void openDebugLogsFolder();
 
@@ -253,6 +256,7 @@ private:
     QLabel *m_statusLabel = nullptr;
     QPushButton *m_btnNewJob = nullptr;
     QPushButton *m_btnPublishNextNow = nullptr;
+    QPushButton *m_btnResumeFailed = nullptr;
     QPushButton *m_btnStopJob = nullptr;
     QPushButton *m_btnReconnect = nullptr;
     QPushButton *m_btnOpenDebugDir = nullptr;

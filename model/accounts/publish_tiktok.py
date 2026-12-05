@@ -1369,396 +1369,475 @@ def main() -> int:
         return _finish(log_file=logger.log_file, fatal=True, error=err)
 
     temp_dir_to_clean: Optional[str] = None
+    max_attempts = 1 if upload_url_override else 2
+    last_transient_error: Optional[str] = None
+    last_transient_snap: Optional[str] = None
+
     try:
         with sync_playwright() as pw:
-            context, temp_dir_to_clean = _launch_browser(
-                pw, expected_handle, use_system_profile, headless, logger
-            )
-            try:
-                context.add_init_script(
-                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            for attempt in range(1, max_attempts + 1):
+                if attempt > 1:
+                    logger.emit_log(
+                        "RETRY",
+                        f"Retrying TikTok Studio upload with a clean Chrome session "
+                        f"(attempt {attempt}/{max_attempts}) after transient error: {last_transient_error}",
+                    )
+                    time.sleep(3.0 if not headless else 0.2)
+
+                context, temp_dir_to_clean = _launch_browser(
+                    pw, expected_handle, use_system_profile, headless, logger
                 )
-                page = context.pages[0] if context.pages else context.new_page()
-                logger.emit_log("NAVIGATION", f"Opening {target_url} ...")
-                page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-                page.wait_for_timeout(2500 if not headless else 300)
+                page = None
+                submit_clicked = False
+                should_retry = False
+                try:
+                    context.add_init_script(
+                        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                    )
+                    page = context.pages[0] if context.pages else context.new_page()
+                    logger.emit_log("NAVIGATION", f"Opening {target_url} ...")
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+                    page.wait_for_timeout(2500 if not headless else 300)
 
-                page, gate_err = _wait_for_human_gate_if_needed(
-                    context, page, target_url, headless, logger
-                )
-                if gate_err or page is None:
-                    logger.emit_log("ERROR", gate_err or "Browser closed.")
-                    return _finish(log_file=logger.log_file, fatal=True, error=gate_err or "Browser closed.")
-
-                _update_banner(page, f"QuantumSocial Auto-Publish: uploading {short_code}...")
-
-                # Wait up to 25s for TikTok Studio's file input to mount
-                surface = page
-                found_input = False
-                deadline_mount = time.monotonic() + (25.0 if not headless else 6.0)
-                while time.monotonic() < deadline_mount:
                     page, gate_err = _wait_for_human_gate_if_needed(
                         context, page, target_url, headless, logger
                     )
                     if gate_err or page is None:
+                        logger.emit_log("ERROR", gate_err or "Browser closed.")
                         return _finish(log_file=logger.log_file, fatal=True, error=gate_err or "Browser closed.")
-                    surface = _find_upload_surface(page)
-                    if surface.locator('input[type="file"]').count() > 0:
-                        found_input = True
-                        break
-                    page.wait_for_timeout(600 if not headless else 150)
 
-                if not found_input:
-                    snap = logger.dump_page(page, "no_file_input")
-                    err = (
-                        f"TikTok Studio upload input[type=file] did not appear at {page.url}. "
-                        f"Check screenshot {snap} and log {logger.log_file}."
-                    )
-                    logger.emit_log("ERROR", err)
-                    return _finish(log_file=logger.log_file, screenshot=snap, fatal=True, error=err)
+                    _update_banner(page, f"QuantumSocial Auto-Publish: uploading {short_code}...")
 
-                # Verify logged-in TikTok handle if visible on page
-                visible_handles = _detect_logged_in_handles(page)
-                if visible_handles:
-                    logger.emit_log("ACCOUNT", f"Detected TikTok profile link(s) on page: {visible_handles}")
-                    if expected_handle and expected_handle not in visible_handles:
-                        snap = logger.dump_page(page, "account_mismatch")
-                        err = (
-                            f"Account mismatch safety stop: Chrome is logged into @{visible_handles[0]}, "
-                            f"but job expects @{expected_handle}. Click 'Reconnect…' in the Publishing tab "
-                            f"to switch/log into @{expected_handle} in Chrome and retry."
+                    # Wait up to 25s for TikTok Studio's file input to mount
+                    surface = page
+                    found_input = False
+                    deadline_mount = time.monotonic() + (25.0 if not headless else 6.0)
+                    while time.monotonic() < deadline_mount:
+                        page, gate_err = _wait_for_human_gate_if_needed(
+                            context, page, target_url, headless, logger
                         )
-                        logger.emit_log("ACCOUNT-MISMATCH", err)
+                        if gate_err or page is None:
+                            return _finish(log_file=logger.log_file, fatal=True, error=gate_err or "Browser closed.")
+                        surface = _find_upload_surface(page)
+                        try:
+                            if surface.locator('input[type="file"]').count() > 0:
+                                found_input = True
+                                break
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(600 if not headless else 150)
+
+                    if not found_input:
+                        snap = logger.dump_page(page, f"no_file_input_try{attempt}")
+                        err = (
+                            f"TikTok Studio upload input[type=file] did not appear at {page.url}. "
+                            f"Check screenshot {snap} and log {logger.log_file}."
+                        )
+                        logger.emit_log("ERROR", err)
+                        if attempt < max_attempts:
+                            last_transient_error = err
+                            last_transient_snap = snap
+                            should_retry = True
+                            continue
                         return _finish(log_file=logger.log_file, screenshot=snap, fatal=True, error=err)
 
-                # Inspect file inputs and pick the best matching one for Video vs Photo
-                file_inputs = surface.locator('input[type="file"]')
-                input_count = file_inputs.count()
-                chosen_idx = 0
-                accept_summary: list[str] = []
-                for idx in range(input_count):
-                    acc = (file_inputs.nth(idx).get_attribute("accept") or "").lower()
-                    mult = file_inputs.nth(idx).get_attribute("multiple")
-                    accept_summary.append(f"#{idx}(accept='{acc}', multiple={mult is not None})")
-                    if is_image_post and ("image" in acc or ".png" in acc or ".jpg" in acc or acc == ""):
-                        chosen_idx = idx
-                    elif is_video_post and ("video" in acc or ".mp4" in acc or acc == ""):
-                        chosen_idx = idx
-                logger.emit_log("UPLOAD", f"Found {input_count} file input(s): {', '.join(accept_summary)} -> using #{chosen_idx}")
+                    # Verify logged-in TikTok handle if visible on page
+                    visible_handles = _detect_logged_in_handles(page)
+                    if visible_handles:
+                        logger.emit_log("ACCOUNT", f"Detected TikTok profile link(s) on page: {visible_handles}")
+                        if expected_handle and expected_handle not in visible_handles:
+                            snap = logger.dump_page(page, "account_mismatch")
+                            err = (
+                                f"Account mismatch safety stop: Chrome is logged into @{visible_handles[0]}, "
+                                f"but job expects @{expected_handle}. Click 'Reconnect…' in the Publishing tab "
+                                f"to switch/log into @{expected_handle} in Chrome and retry."
+                            )
+                            logger.emit_log("ACCOUNT-MISMATCH", err)
+                            return _finish(log_file=logger.log_file, screenshot=snap, fatal=True, error=err)
 
-                chosen_accept = (file_inputs.nth(chosen_idx).get_attribute("accept") or "").lower()
-                if is_image_post and "video" in chosen_accept and "image" not in chosen_accept and ".jpg" not in chosen_accept and ".png" not in chosen_accept:
-                    # Check if there is a Photo / Carousel mode button on the upload card first
-                    photo_tab = surface.locator(
-                        'button:has-text("Photo"), [role="tab"]:has-text("Photo"), button:has-text("Photos")'
-                    )
-                    if photo_tab.count() > 0 and photo_tab.first.is_visible():
-                        logger.emit_log("UPLOAD", "Clicking 'Photo' tab to switch uploader to Photo Mode...")
-                        photo_tab.first.click()
-                        page.wait_for_timeout(1200 if not headless else 150)
-                        file_inputs = surface.locator('input[type="file"]')
-
-                if is_image_post:
-                    # Prefer the file input with 'multiple' enabled so all carousel slides attach together
-                    for idx in range(file_inputs.count()):
+                    # Inspect file inputs and pick the best matching one for Video vs Photo
+                    file_inputs = surface.locator('input[type="file"]')
+                    input_count = file_inputs.count()
+                    chosen_idx = 0
+                    accept_summary: list[str] = []
+                    for idx in range(input_count):
                         acc = (file_inputs.nth(idx).get_attribute("accept") or "").lower()
                         mult = file_inputs.nth(idx).get_attribute("multiple")
-                        if mult is not None and ("image" in acc or ".png" in acc or ".jpg" in acc or acc == ""):
+                        accept_summary.append(f"#{idx}(accept='{acc}', multiple={mult is not None})")
+                        if is_image_post and ("image" in acc or ".png" in acc or ".jpg" in acc or acc == ""):
                             chosen_idx = idx
+                        elif is_video_post and ("video" in acc or ".mp4" in acc or acc == ""):
+                            chosen_idx = idx
+                    logger.emit_log("UPLOAD", f"Found {input_count} file input(s): {', '.join(accept_summary)} -> using #{chosen_idx}")
+
+                    chosen_accept = (file_inputs.nth(chosen_idx).get_attribute("accept") or "").lower()
+                    if is_image_post and "video" in chosen_accept and "image" not in chosen_accept and ".jpg" not in chosen_accept and ".png" not in chosen_accept:
+                        # Check if there is a Photo / Carousel mode button on the upload card first
+                        photo_tab = surface.locator(
+                            'button:has-text("Photo"), [role="tab"]:has-text("Photo"), button:has-text("Photos")'
+                        )
+                        try:
+                            if photo_tab.count() > 0 and photo_tab.first.is_visible(timeout=2000):
+                                logger.emit_log("UPLOAD", "Clicking 'Photo' tab to switch uploader to Photo Mode...")
+                                photo_tab.first.click()
+                                page.wait_for_timeout(1200 if not headless else 150)
+                                file_inputs = surface.locator('input[type="file"]')
+                        except Exception:
+                            pass
+
+                    if is_image_post:
+                        # Prefer the file input with 'multiple' enabled so all carousel slides attach together
+                        for idx in range(file_inputs.count()):
+                            acc = (file_inputs.nth(idx).get_attribute("accept") or "").lower()
+                            mult = file_inputs.nth(idx).get_attribute("multiple")
+                            if mult is not None and ("image" in acc or ".png" in acc or ".jpg" in acc or acc == ""):
+                                chosen_idx = idx
+                                break
+
+                    logger.emit_log("UPLOAD", f"Attaching {len(media_paths)} file(s) to TikTok Studio uploader...")
+                    file_inputs.nth(chosen_idx).set_input_files(media_paths if len(media_paths) > 1 else media_paths[0])
+
+                    # Wait for caption editor + uploaded media processing
+                    logger.emit_log("PROCESSING", "Waiting for TikTok Studio to process uploaded media and enable caption editor...")
+                    editor_selector = (
+                        '[data-e2e*="caption"] [contenteditable="true"], '
+                        '.public-DraftEditor-content[contenteditable="true"], '
+                        'div[contenteditable="true"], '
+                        'textarea[name="caption"], textarea[data-e2e*="caption"]'
+                    )
+                    editor_ready = False
+                    proc_deadline = time.monotonic() + (90.0 if not headless else 10.0)
+                    while time.monotonic() < proc_deadline:
+                        page, gate_err = _wait_for_human_gate_if_needed(
+                            context, page, target_url, headless, logger
+                        )
+                        if gate_err or page is None:
+                            return _finish(log_file=logger.log_file, fatal=True, error=gate_err or "Browser closed.")
+                        try:
+                            surface = _find_upload_surface(page)
+                            ed = surface.locator(editor_selector)
+                            if ed.count() > 0 and ed.first.is_visible(timeout=2000):
+                                editor_ready = True
+                                break
+                        except Exception as poll_exc:
+                            logger.emit_log(
+                                "PROCESSING",
+                                f"Transient DOM/visibility check warning while waiting for caption editor: {poll_exc}",
+                            )
+                        try:
+                            page.wait_for_timeout(1000 if not headless else 150)
+                        except Exception:
                             break
 
-                logger.emit_log("UPLOAD", f"Attaching {len(media_paths)} file(s) to TikTok Studio uploader...")
-                file_inputs.nth(chosen_idx).set_input_files(media_paths if len(media_paths) > 1 else media_paths[0])
-
-                # Wait for caption editor + uploaded media processing
-                logger.emit_log("PROCESSING", "Waiting for TikTok Studio to process uploaded media and enable caption editor...")
-                editor_selector = (
-                    '[data-e2e*="caption"] [contenteditable="true"], '
-                    '.public-DraftEditor-content[contenteditable="true"], '
-                    'div[contenteditable="true"], '
-                    'textarea[name="caption"], textarea[data-e2e*="caption"]'
-                )
-                editor_ready = False
-                proc_deadline = time.monotonic() + (120.0 if not headless else 10.0)
-                while time.monotonic() < proc_deadline:
-                    page, gate_err = _wait_for_human_gate_if_needed(
-                        context, page, target_url, headless, logger
-                    )
-                    if gate_err or page is None:
-                        return _finish(log_file=logger.log_file, fatal=True, error=gate_err or "Browser closed.")
-                    surface = _find_upload_surface(page)
-                    ed = surface.locator(editor_selector)
-                    if ed.count() > 0 and ed.first.is_visible():
-                        editor_ready = True
-                        break
-                    page.wait_for_timeout(1000 if not headless else 150)
-
-                if not editor_ready:
-                    snap = logger.dump_page(page, "no_caption_editor")
-                    err = (
-                        f"Caption editor did not appear after attaching media (TikTok Studio may have rejected the file format). "
-                        f"See screenshot {snap}."
-                    )
-                    logger.emit_log("ERROR", err)
-                    return _finish(log_file=logger.log_file, screenshot=snap, fatal=False, error=err)
-
-                # Attach 1st suggested TikTok sound AND/OR native TikTok 'Aa Texte' video overlay BEFORE filling caption
-                applied_sound_title = ""
-                applied_video_text = False
-                applied_video_text_style = ""
-                if is_video_post and (use_suggested_sound or bool(video_overlay_text)):
-                    _dismiss_studio_popups(surface, page, logger)
-                    applied_sound_title, applied_video_text, applied_video_text_style = _apply_video_editor_sound_and_text(
-                        surface,
-                        page,
-                        mute_original_audio,
-                        use_suggested_sound,
-                        video_overlay_text,
-                        video_text_style,
-                        headless,
-                        logger,
-                    )
-                    surface = _find_upload_surface(page)
-                elif is_image_post and use_suggested_sound:
-                    _dismiss_studio_popups(surface, page, logger)
-                    applied_sound_title = _apply_suggested_photo_sound(
-                        surface, page, headless, logger
-                    )
-                    surface = _find_upload_surface(page)
-
-                # On TikTok Photo Slideshow mode, also populate the 90-char Catchy Title input if present
-                if is_image_post:
-                    try:
-                        title_inp = surface.locator(
-                            'input[class*="titleInput"], input[placeholder*="titre" i], input[placeholder*="title" i]'
+                    if not editor_ready:
+                        snap = logger.dump_page(page, f"no_caption_editor_try{attempt}")
+                        err = (
+                            f"Caption editor did not appear after attaching media (TikTok Studio may have stalled or rejected the file). "
+                            f"See screenshot {snap}."
                         )
-                        if title_inp.count() > 0 and title_inp.first.is_visible():
-                            hook_headline = caption.split(" — ")[0].strip()
-                            hook_headline = re.sub(r"(?:#\s*)[A-Za-z0-9_]+", "", hook_headline).strip()
-                            hook_headline = re.sub(r"\bqs[-_]?[0-9a-z]+\b", "", hook_headline, flags=re.IGNORECASE).strip()[:85]
-                            if hook_headline:
-                                title_inp.first.fill(hook_headline)
-                                logger.emit_log("CAPTION", f"Filled Photo Slideshow catchy title: '{hook_headline}'")
-                    except Exception:
-                        pass
+                        logger.emit_log("ERROR", err)
+                        if attempt < max_attempts:
+                            last_transient_error = err
+                            last_transient_snap = snap
+                            should_retry = True
+                            continue
+                        return _finish(log_file=logger.log_file, screenshot=snap, fatal=False, error=err)
 
-                # Fill caption + hashtags + qsXXXX tracking code
-                _dismiss_studio_popups(surface, page, logger)
-                editor = surface.locator(editor_selector).first
-                logger.emit_log("CAPTION", f"Filling caption ({len(caption)} chars): {caption[:140]}")
+                    # Attach 1st suggested TikTok sound AND/OR native TikTok 'Aa Texte' video overlay BEFORE filling caption
+                    applied_sound_title = ""
+                    applied_video_text = False
+                    applied_video_text_style = ""
+                    if is_video_post and (use_suggested_sound or bool(video_overlay_text)):
+                        _dismiss_studio_popups(surface, page, logger)
+                        applied_sound_title, applied_video_text, applied_video_text_style = _apply_video_editor_sound_and_text(
+                            surface,
+                            page,
+                            mute_original_audio,
+                            use_suggested_sound,
+                            video_overlay_text,
+                            video_text_style,
+                            headless,
+                            logger,
+                        )
+                        surface = _find_upload_surface(page)
+                    elif is_image_post and use_suggested_sound:
+                        _dismiss_studio_popups(surface, page, logger)
+                        applied_sound_title = _apply_suggested_photo_sound(
+                            surface, page, headless, logger
+                        )
+                        surface = _find_upload_surface(page)
 
-                try:
-                    editor.click(timeout=5000)
-                except Exception:
-                    logger.emit_log("UI", "Overlay intercepted caption click — clearing overlays and retrying...")
+                    # On TikTok Photo Slideshow mode, also populate the 90-char Catchy Title input if present
+                    if is_image_post:
+                        try:
+                            title_inp = surface.locator(
+                                'input[class*="titleInput"], input[placeholder*="titre" i], input[placeholder*="title" i]'
+                            )
+                            if title_inp.count() > 0 and title_inp.first.is_visible(timeout=2000):
+                                hook_headline = caption.split(" — ")[0].strip()
+                                hook_headline = re.sub(r"(?:#\s*)[A-Za-z0-9_]+", "", hook_headline).strip()
+                                hook_headline = re.sub(r"\bqs[-_]?[0-9a-z]+\b", "", hook_headline, flags=re.IGNORECASE).strip()[:85]
+                                if hook_headline:
+                                    title_inp.first.fill(hook_headline)
+                                    logger.emit_log("CAPTION", f"Filled Photo Slideshow catchy title: '{hook_headline}'")
+                        except Exception:
+                            pass
+
+                    # Fill caption + hashtags + qsXXXX tracking code
                     _dismiss_studio_popups(surface, page, logger)
-                    try:
-                        editor.click(timeout=4000)
-                    except Exception:
-                        editor.click(force=True, timeout=3000)
-                        editor.evaluate("el => el.focus()")
-                page.wait_for_timeout(250 if not headless else 50)
-                page.keyboard.press("Control+A")
-                page.keyboard.press("Backspace")
-                page.wait_for_timeout(150 if not headless else 30)
+                    editor = surface.locator(editor_selector).first
+                    logger.emit_log("CAPTION", f"Filling caption ({len(caption)} chars): {caption[:140]}")
 
-                tag_name = (editor.evaluate("el => el.tagName") or "").upper()
-                if tag_name == "TEXTAREA" or tag_name == "INPUT":
-                    editor.fill(caption)
-                else:
-                    # Insert text cleanly; collapse internal newlines to spaces if DraftJS splits blocks awkwardly
-                    normalized_caption = re.sub(r"\s*\n+\s*", " — ", caption).strip()
-                    page.keyboard.insert_text(normalized_caption)
+                    try:
+                        editor.click(timeout=5000)
+                    except Exception:
+                        logger.emit_log("UI", "Overlay intercepted caption click — clearing overlays and retrying...")
+                        _dismiss_studio_popups(surface, page, logger)
+                        try:
+                            editor.click(timeout=4000)
+                        except Exception:
+                            editor.click(force=True, timeout=3000)
+                            editor.evaluate("el => el.focus()")
+                    page.wait_for_timeout(250 if not headless else 50)
+                    page.keyboard.press("Control+A")
+                    page.keyboard.press("Backspace")
+                    page.wait_for_timeout(150 if not headless else 30)
+
+                    tag_name = (editor.evaluate("el => el.tagName") or "").upper()
+                    if tag_name == "TEXTAREA" or tag_name == "INPUT":
+                        editor.fill(caption)
+                    else:
+                        # Insert text cleanly; collapse internal newlines to spaces if DraftJS splits blocks awkwardly
+                        normalized_caption = re.sub(r"\s*\n+\s*", " — ", caption).strip()
+                        page.keyboard.insert_text(normalized_caption)
+                        page.wait_for_timeout(400 if not headless else 50)
+                        # Dismiss any hashtag autocomplete popover so it cannot intercept the Post button
+                        page.keyboard.press("Escape")
+
                     page.wait_for_timeout(400 if not headless else 50)
-                    # Dismiss any hashtag autocomplete popover so it cannot intercept the Post button
-                    page.keyboard.press("Escape")
-
-                page.wait_for_timeout(400 if not headless else 50)
-                actual_caption = (editor.evaluate("el => (el.innerText || el.value || '')") or "").strip()
-                logger.emit_log(
-                    "CAPTION",
-                    f"Caption editor verified ({len(actual_caption)} chars, hashtags={'#' in actual_caption}): "
-                    f"{actual_caption[:160]}",
-                )
-
-                # Wait for the Post / Publier button to become enabled (video upload 100% finished)
-                post_btn_js = r"""
-                () => {
-                    const e2eBtn = document.querySelector('[data-e2e="post_video_button"]');
-                    if (e2eBtn) {
-                        const dis = e2eBtn.disabled || e2eBtn.getAttribute('aria-disabled') === 'true';
-                        return { found: true, enabled: !dis, label: (e2eBtn.innerText || 'Post').trim() };
-                    }
-                    const labels = /^(post|publier|publish)$/i;
-                    for (const b of document.querySelectorAll('button, [role="button"]')) {
-                        const txt = (b.innerText || '').trim();
-                        if (labels.test(txt)) {
-                            const dis = b.disabled || b.getAttribute('aria-disabled') === 'true';
-                            return { found: true, enabled: !dis, label: txt };
-                        }
-                    }
-                    return { found: false, enabled: false, label: '' };
-                }
-                """
-                post_ready = False
-                btn_label = "Post"
-                upload_deadline = time.monotonic() + (180.0 if not headless else 10.0)
-                last_wait_log = 0.0
-                while time.monotonic() < upload_deadline:
-                    page, gate_err = _wait_for_human_gate_if_needed(
-                        context, page, target_url, headless, logger
-                    )
-                    if gate_err or page is None:
-                        return _finish(log_file=logger.log_file, fatal=True, error=gate_err or "Browser closed.")
-                    surface = _find_upload_surface(page)
-                    st = surface.evaluate(post_btn_js)
-                    if st.get("found") and st.get("enabled"):
-                        post_ready = True
-                        btn_label = st.get("label") or "Post"
-                        break
-                    now_m = time.monotonic()
-                    if now_m - last_wait_log >= 8.0:
-                        last_wait_log = now_m
-                        logger.emit_log(
-                            "PROCESSING",
-                            f"Waiting for media upload/checks to finish (button found={st.get('found')}, enabled={st.get('enabled')})...",
-                        )
-                    page.wait_for_timeout(1000 if not headless else 150)
-
-                if not post_ready:
-                    snap = logger.dump_page(page, "post_button_disabled")
-                    err = f"Post/Publier button never became enabled before timeout. Check {snap}."
-                    logger.emit_log("ERROR", err)
-                    return _finish(log_file=logger.log_file, screenshot=snap, fatal=False, error=err)
-
-                ready_snap = logger.dump_page(page, "ready_to_post")
-                if dry_run:
+                    actual_caption = (editor.evaluate("el => (el.innerText || el.value || '')") or "").strip()
                     logger.emit_log(
-                        "DRY-RUN",
-                        f"Dry-run succeeded! Media uploaded, caption filled, and '{btn_label}' button is enabled. "
-                        f"Stopped before clicking '{btn_label}'. Screenshot: {ready_snap}",
+                        "CAPTION",
+                        f"Caption editor verified ({len(actual_caption)} chars, hashtags={'#' in actual_caption}): "
+                        f"{actual_caption[:160]}",
                     )
+
+                    # Wait for the Post / Publier button to become enabled (video upload 100% finished)
+                    post_btn_js = r"""
+                    () => {
+                        const e2eBtn = document.querySelector('[data-e2e="post_video_button"]');
+                        if (e2eBtn) {
+                            const dis = e2eBtn.disabled || e2eBtn.getAttribute('aria-disabled') === 'true';
+                            return { found: true, enabled: !dis, label: (e2eBtn.innerText || 'Post').trim() };
+                        }
+                        const labels = /^(post|publier|publish)$/i;
+                        for (const b of document.querySelectorAll('button, [role="button"]')) {
+                            const txt = (b.innerText || '').trim();
+                            if (labels.test(txt)) {
+                                const dis = b.disabled || b.getAttribute('aria-disabled') === 'true';
+                                return { found: true, enabled: !dis, label: txt };
+                            }
+                        }
+                        return { found: false, enabled: false, label: '' };
+                    }
+                    """
+                    post_ready = False
+                    btn_label = "Post"
+                    upload_deadline = time.monotonic() + (180.0 if not headless else 10.0)
+                    last_wait_log = 0.0
+                    while time.monotonic() < upload_deadline:
+                        page, gate_err = _wait_for_human_gate_if_needed(
+                            context, page, target_url, headless, logger
+                        )
+                        if gate_err or page is None:
+                            return _finish(log_file=logger.log_file, fatal=True, error=gate_err or "Browser closed.")
+                        try:
+                            surface = _find_upload_surface(page)
+                            st = surface.evaluate(post_btn_js)
+                        except Exception:
+                            st = {"found": False, "enabled": False, "label": ""}
+                        if st.get("found") and st.get("enabled"):
+                            post_ready = True
+                            btn_label = st.get("label") or "Post"
+                            break
+                        now_m = time.monotonic()
+                        if now_m - last_wait_log >= 8.0:
+                            last_wait_log = now_m
+                            logger.emit_log(
+                                "PROCESSING",
+                                f"Waiting for media upload/checks to finish (button found={st.get('found')}, enabled={st.get('enabled')})...",
+                            )
+                        page.wait_for_timeout(1000 if not headless else 150)
+
+                    if not post_ready:
+                        snap = logger.dump_page(page, f"post_button_disabled_try{attempt}")
+                        err = f"Post/Publier button never became enabled before timeout. Check {snap}."
+                        logger.emit_log("ERROR", err)
+                        if attempt < max_attempts:
+                            last_transient_error = err
+                            last_transient_snap = snap
+                            should_retry = True
+                            continue
+                        return _finish(log_file=logger.log_file, screenshot=snap, fatal=False, error=err)
+
+                    ready_snap = logger.dump_page(page, "ready_to_post")
+                    if dry_run:
+                        logger.emit_log(
+                            "DRY-RUN",
+                            f"Dry-run succeeded! Media uploaded, caption filled, and '{btn_label}' button is enabled. "
+                            f"Stopped before clicking '{btn_label}'. Screenshot: {ready_snap}",
+                        )
+                        return _finish(
+                            published=False,
+                            dry_run=True,
+                            sound_title=applied_sound_title,
+                            video_text_applied=applied_video_text,
+                            video_text_style=applied_video_text_style,
+                            log_file=logger.log_file,
+                            screenshot=ready_snap,
+                            error=None,
+                        )
+
+                    _dismiss_studio_popups(surface, page, logger)
+                    logger.emit_log("SUBMIT", f"Clicking '{btn_label}' button...")
+                    submit_clicked = True
+                    e2e_loc = surface.locator('[data-e2e="post_video_button"]')
+                    if e2e_loc.count() > 0 and e2e_loc.first.is_visible(timeout=2000):
+                        e2e_loc.first.scroll_into_view_if_needed()
+                        try:
+                            e2e_loc.first.click(timeout=6000)
+                        except Exception:
+                            _dismiss_studio_popups(surface, page, logger)
+                            e2e_loc.first.click(force=True, timeout=4000)
+                    else:
+                        btn_loc = surface.locator('button, [role="button"]').filter(
+                            has_text=re.compile(r"^\s*(Post|Publier|Publish)\s*$", re.IGNORECASE)
+                        )
+                        btn_loc.first.scroll_into_view_if_needed()
+                        try:
+                            btn_loc.first.click(timeout=6000)
+                        except Exception:
+                            _dismiss_studio_popups(surface, page, logger)
+                            btn_loc.first.click(force=True, timeout=4000)
+
+                    # Wait for confirmation (redirect to /tiktokstudio/content or confirmation dialog/toast)
+                    confirmed = False
+                    confirm_deadline = time.monotonic() + (60.0 if not headless else 8.0)
+                    confirm_re = re.compile(
+                        r"manage your posts|gérer tes publications|gérer vos publications|"
+                        r"video is being uploaded|photo is being uploaded|vidéo a été publiée|"
+                        r"published|publiée|upload another|téléverser une autre|view profile|voir le profil",
+                        re.IGNORECASE,
+                    )
+                    post_anyway_re = re.compile(
+                        r"^\s*(Publier maintenant|Continuer à publier|Publier quand même|"
+                        r"Post now|Continue to post|Post anyway)\s*$",
+                        re.IGNORECASE,
+                    )
+                    while time.monotonic() < confirm_deadline:
+                        page, gate_err = _wait_for_human_gate_if_needed(
+                            context, page, target_url, headless, logger
+                        )
+                        if gate_err or page is None:
+                            return _finish(log_file=logger.log_file, fatal=True, error=gate_err or "Browser closed.")
+                        cur_url = (page.url or "").lower()
+                        if "/tiktokstudio/content" in cur_url or "published=1" in cur_url:
+                            confirmed = True
+                            break
+                        # Handle "Content check still in progress -> Post now / Continuer à publier" modal
+                        try:
+                            modal_btns = surface.locator('.TUXModal button, [role="dialog"] button, [data-floating-ui-portal] button')
+                            for mb_i in range(modal_btns.count()):
+                                mb = modal_btns.nth(mb_i)
+                                if mb.is_visible(timeout=1000):
+                                    mb_txt = (mb.inner_text() or "").strip()
+                                    if post_anyway_re.match(mb_txt):
+                                        logger.emit_log("SUBMIT", f"Confirming post modal button: '{mb_txt}'")
+                                        mb.click(timeout=2000)
+                                        page.wait_for_timeout(600)
+                                        break
+                        except Exception:
+                            pass
+                        try:
+                            btxt = (surface.locator("body").inner_text() or "")[:5000]
+                            if confirm_re.search(btxt):
+                                confirmed = True
+                                break
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(1000 if not headless else 150)
+
+                    done_snap = logger.dump_page(page, "after_submit")
+                    if not confirmed:
+                        err = (
+                            f"Clicked '{btn_label}', but TikTok Studio did not show publish confirmation within 60s "
+                            f"(current URL: {page.url}). Inspect screenshot {done_snap} before retrying."
+                        )
+                        logger.emit_log("ERROR", err)
+                        return _finish(
+                            published=False,
+                            log_file=logger.log_file,
+                            screenshot=done_snap,
+                            fatal=True,
+                            error=err,
+                        )
+
+                    fallback_post_url = account_url or f"https://www.tiktok.com/@{expected_handle}"
+                    logger.emit_log(
+                        "SUCCESS",
+                        f"Published {short_code} to TikTok (@{expected_handle or 'account'})! "
+                        f"Screenshot: {done_snap}",
+                    )
+                    placeholder_url = f"{fallback_post_url}#{short_code}" if fallback_post_url else ""
                     return _finish(
-                        published=False,
-                        dry_run=True,
+                        published=True,
+                        dry_run=False,
+                        post_url=placeholder_url,
                         sound_title=applied_sound_title,
                         video_text_applied=applied_video_text,
                         video_text_style=applied_video_text_style,
                         log_file=logger.log_file,
-                        screenshot=ready_snap,
+                        screenshot=done_snap,
+                        fatal=False,
                         error=None,
                     )
-
-                _dismiss_studio_popups(surface, page, logger)
-                logger.emit_log("SUBMIT", f"Clicking '{btn_label}' button...")
-                e2e_loc = surface.locator('[data-e2e="post_video_button"]')
-                if e2e_loc.count() > 0 and e2e_loc.first.is_visible():
-                    e2e_loc.first.scroll_into_view_if_needed()
-                    try:
-                        e2e_loc.first.click(timeout=6000)
-                    except Exception:
-                        _dismiss_studio_popups(surface, page, logger)
-                        e2e_loc.first.click(force=True, timeout=4000)
-                else:
-                    btn_loc = surface.locator('button, [role="button"]').filter(
-                        has_text=re.compile(r"^\s*(Post|Publier|Publish)\s*$", re.IGNORECASE)
+                except Exception as attempt_exc:
+                    snap = None
+                    if page is not None:
+                        try:
+                            snap = logger.dump_page(page, f"exception_try{attempt}")
+                        except Exception:
+                            snap = None
+                    err_str = str(attempt_exc)
+                    logger.emit_log(
+                        "ERROR" if not submit_clicked else "FATAL",
+                        f"Attempt {attempt}/{max_attempts} exception (afterSubmit={submit_clicked}): {err_str}"
+                        + (f" — screenshot: {snap}" if snap else ""),
                     )
-                    btn_loc.first.scroll_into_view_if_needed()
-                    try:
-                        btn_loc.first.click(timeout=6000)
-                    except Exception:
-                        _dismiss_studio_popups(surface, page, logger)
-                        btn_loc.first.click(force=True, timeout=4000)
-
-                # Wait for confirmation (redirect to /tiktokstudio/content or confirmation dialog/toast)
-                confirmed = False
-                confirm_deadline = time.monotonic() + (60.0 if not headless else 8.0)
-                confirm_re = re.compile(
-                    r"manage your posts|gérer tes publications|gérer vos publications|"
-                    r"video is being uploaded|photo is being uploaded|vidéo a été publiée|"
-                    r"published|publiée|upload another|téléverser une autre|view profile|voir le profil",
-                    re.IGNORECASE,
-                )
-                post_anyway_re = re.compile(
-                    r"^\s*(Publier maintenant|Continuer à publier|Publier quand même|"
-                    r"Post now|Continue to post|Post anyway)\s*$",
-                    re.IGNORECASE,
-                )
-                while time.monotonic() < confirm_deadline:
-                    page, gate_err = _wait_for_human_gate_if_needed(
-                        context, page, target_url, headless, logger
-                    )
-                    if gate_err or page is None:
-                        return _finish(log_file=logger.log_file, fatal=True, error=gate_err or "Browser closed.")
-                    cur_url = (page.url or "").lower()
-                    if "/tiktokstudio/content" in cur_url or "published=1" in cur_url:
-                        confirmed = True
-                        break
-                    # Handle "Content check still in progress -> Post now / Continuer à publier" modal
-                    try:
-                        modal_btns = surface.locator('.TUXModal button, [role="dialog"] button, [data-floating-ui-portal] button')
-                        for mb_i in range(modal_btns.count()):
-                            mb = modal_btns.nth(mb_i)
-                            if mb.is_visible():
-                                mb_txt = (mb.inner_text() or "").strip()
-                                if post_anyway_re.match(mb_txt):
-                                    logger.emit_log("SUBMIT", f"Confirming post modal button: '{mb_txt}'")
-                                    mb.click(timeout=2000)
-                                    page.wait_for_timeout(600)
-                                    break
-                    except Exception:
-                        pass
-                    try:
-                        btxt = (surface.locator("body").inner_text() or "")[:5000]
-                        if confirm_re.search(btxt):
-                            confirmed = True
-                            break
-                    except Exception:
-                        pass
-                    page.wait_for_timeout(1000 if not headless else 150)
-
-                done_snap = logger.dump_page(page, "after_submit")
-                if not confirmed:
-                    err = (
-                        f"Clicked '{btn_label}', but TikTok Studio did not show publish confirmation within 60s "
-                        f"(current URL: {page.url}). Inspect screenshot {done_snap} before retrying."
-                    )
-                    logger.emit_log("ERROR", err)
+                    if not submit_clicked and attempt < max_attempts:
+                        last_transient_error = err_str
+                        last_transient_snap = snap
+                        should_retry = True
+                        continue
+                    # Pre-submit transient timeouts/UI stalls should mark only this item Failed so
+                    # the rest of the scheduled queue keeps running; post-submit exceptions stay fatal.
                     return _finish(
-                        published=False,
                         log_file=logger.log_file,
-                        screenshot=done_snap,
-                        fatal=True,
-                        error=err,
+                        screenshot=snap or last_transient_snap,
+                        fatal=submit_clicked,
+                        error=err_str,
                     )
-
-                fallback_post_url = account_url or f"https://www.tiktok.com/@{expected_handle}"
-                logger.emit_log(
-                    "SUCCESS",
-                    f"Published {short_code} to TikTok (@{expected_handle or 'account'})! "
-                    f"Screenshot: {done_snap}",
-                )
-                placeholder_url = f"{fallback_post_url}#{short_code}" if fallback_post_url else ""
-                return _finish(
-                    published=True,
-                    dry_run=False,
-                    post_url=placeholder_url,
-                    sound_title=applied_sound_title,
-                    video_text_applied=applied_video_text,
-                    video_text_style=applied_video_text_style,
-                    log_file=logger.log_file,
-                    screenshot=done_snap,
-                    fatal=False,
-                    error=None,
-                )
-            finally:
-                try:
-                    context.close()
-                except Exception:
-                    pass
+                finally:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                    if should_retry and temp_dir_to_clean and os.path.isdir(temp_dir_to_clean):
+                        shutil.rmtree(temp_dir_to_clean, ignore_errors=True)
+                        temp_dir_to_clean = None
     except Exception as exc:
         logger.emit_log("FATAL", f"Unhandled exception: {exc}")
-        return _finish(log_file=logger.log_file, fatal=True, error=str(exc))
+        return _finish(log_file=logger.log_file, screenshot=last_transient_snap, fatal=True, error=str(exc))
     finally:
         if muted_temp_video and os.path.isfile(muted_temp_video):
             try:

@@ -1469,6 +1469,17 @@ QWidget *PaneWorkflow::_buildStep3Page()
         "QPushButton:disabled { background: #374151; color: #9ca3af; }"));
     leftLayout->addWidget(m_btnStartPublish);
 
+    m_btnResumePublish = new QPushButton(tr("🔄 Retry Failed && Resume"), leftBox);
+    m_btnResumePublish->setObjectName(QStringLiteral("buttonWorkflowResumePublish"));
+    m_btnResumePublish->setMinimumHeight(34);
+    m_btnResumePublish->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #d97706; color: white; font-weight: 700; padding: 6px 12px; border-radius: 6px; }"
+        "QPushButton:disabled { background: #374151; color: #9ca3af; }"));
+    m_btnResumePublish->setToolTip(
+        tr("Re-queue all Failed and Stopped items from the current queue with fresh spacing and resume immediately."));
+    m_btnResumePublish->setVisible(false);
+    leftLayout->addWidget(m_btnResumePublish);
+
     auto *jobCtlRow = new QHBoxLayout;
     m_btnPublishNextNow = new QPushButton(tr("Publish Next Now"), leftBox);
     m_btnPublishNextNow->setObjectName(QStringLiteral("buttonWorkflowPublishNextNow"));
@@ -1596,6 +1607,17 @@ QWidget *PaneWorkflow::_buildStep3Page()
         m_panePublishing->reconnectBrowserSession(targetUrl);
     });
     connect(m_btnStartPublish, &QPushButton::clicked, this, &PaneWorkflow::startStep3PublishJob);
+    connect(m_btnResumePublish, &QPushButton::clicked, this, [this]() {
+        if (!m_panePublishing) return;
+        const int resumed = m_panePublishing->resumeFailedOrStoppedQueue();
+        if (resumed > 0)
+        {
+            m_showingCompletedPublishQueue = false;
+            _refreshStep3QueueTable();
+            _updateStep3Buttons();
+            _updateHeaderAndStepBadges();
+        }
+    });
     connect(m_btnPublishNextNow, &QPushButton::clicked, this, [this]() {
         if (m_panePublishing) m_panePublishing->publishNextNow();
     });
@@ -3962,6 +3984,14 @@ void PaneWorkflow::_updateStep3Buttons()
                 ? tr("🚀 Start Auto-Publish Job (%1 post(s))").arg(selectedPosts)
                 : tr("Select creatives in Step 2 first"));
         }
+    }
+    if (m_btnResumePublish)
+    {
+        const int retryCount = m_panePublishing ? m_panePublishing->retryableItemCount() : 0;
+        const bool canResume = m_panePublishing && m_panePublishing->hasRetryableItems();
+        m_btnResumePublish->setVisible(retryCount > 0);
+        m_btnResumePublish->setEnabled(canResume);
+        m_btnResumePublish->setText(tr("🔄 Retry Failed && Resume (%1 post(s))").arg(retryCount));
     }
     if (m_btnStopPublish)
     {

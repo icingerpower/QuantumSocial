@@ -757,6 +757,12 @@ PanePublishing::PanePublishing(TableAccounts *accounts,
     m_btnPublishNextNow->setToolTip(tr("Skip the scheduled wait timer and publish the next queued creative immediately."));
     m_btnPublishNextNow->setEnabled(false);
 
+    m_btnResumeFailed = new QPushButton(tr("🔄 Retry Failed && Resume"));
+    m_btnResumeFailed->setObjectName(QStringLiteral("buttonResumeFailedPublish"));
+    m_btnResumeFailed->setToolTip(tr("Re-queue all Failed and Stopped posts with fresh spacing and resume auto-publishing."));
+    m_btnResumeFailed->setStyleSheet(QStringLiteral("color: #f59e0b; font-weight: 600;"));
+    m_btnResumeFailed->setEnabled(false);
+
     m_btnStopJob = new QPushButton(tr("Stop Job"));
     m_btnStopJob->setObjectName(QStringLiteral("buttonStopPublishJob"));
     m_btnStopJob->setStyleSheet(QStringLiteral("color: #e89774; font-weight: 600;"));
@@ -775,6 +781,7 @@ PanePublishing::PanePublishing(TableAccounts *accounts,
 
     topBar->addWidget(m_btnNewJob);
     topBar->addWidget(m_btnPublishNextNow);
+    topBar->addWidget(m_btnResumeFailed);
     topBar->addWidget(m_btnStopJob);
     topBar->addStretch();
     topBar->addWidget(m_btnReconnect);
@@ -871,6 +878,7 @@ PanePublishing::PanePublishing(TableAccounts *accounts,
 
     connect(m_btnNewJob, &QPushButton::clicked, this, &PanePublishing::openAutoPublishDialog);
     connect(m_btnPublishNextNow, &QPushButton::clicked, this, &PanePublishing::publishNextNow);
+    connect(m_btnResumeFailed, &QPushButton::clicked, this, &PanePublishing::resumeFailedOrStoppedQueue);
     connect(m_btnStopJob, &QPushButton::clicked, this, &PanePublishing::stopJob);
     connect(m_btnReconnect, &QPushButton::clicked, this, [this]() { reconnectBrowserSession(); });
     connect(m_btnOpenDebugDir, &QPushButton::clicked, this, &PanePublishing::openDebugLogsFolder);
@@ -1045,6 +1053,33 @@ int PanePublishing::queuedItemCount() const
     for (const auto &it : m_queue)
     {
         if (it.status == QLatin1String("Queued") || it.status == QLatin1String("Uploading"))
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+int PanePublishing::retryableItemCount() const
+{
+    int count = 0;
+    for (const auto &it : m_queue)
+    {
+        if (it.status != QLatin1String("Failed") && it.status != QLatin1String("Stopped"))
+        {
+            continue;
+        }
+        if (m_videos)
+        {
+            if (const auto *rec = m_videos->recordFromShortCode(it.creative.shortCode))
+            {
+                if (rec->published)
+                {
+                    continue;
+                }
+            }
+        }
+        if (!it.creative.mediaPaths.isEmpty())
         {
             ++count;
         }
@@ -3053,6 +3088,14 @@ void PanePublishing::_updateActionButtons()
     if (m_btnNewJob) m_btnNewJob->setEnabled(!m_jobActive);
     if (m_btnStopJob) m_btnStopJob->setEnabled(m_jobActive || m_continuousArmed);
     if (m_btnPublishNextNow) m_btnPublishNextNow->setEnabled(m_jobActive && !m_uploadingNow && hasQueued);
+    if (m_btnResumeFailed)
+    {
+        const int retryCount = retryableItemCount();
+        m_btnResumeFailed->setEnabled(!m_uploadingNow && retryCount > 0);
+        m_btnResumeFailed->setText(retryCount > 0
+            ? tr("🔄 Retry Failed && Resume (%1)").arg(retryCount)
+            : tr("🔄 Retry Failed && Resume"));
+    }
     if (m_statusLabel) emit statusTextChanged(m_statusLabel->text());
     emit jobStateChanged(m_jobActive);
 }
@@ -3153,6 +3196,99 @@ void PanePublishing::publishNextNow()
     _savePersistedQueue();
     _refreshQueueTable();
     m_waitTimer->start(0);
+}
+
+int PanePublishing::resumeFailedOrStoppedQueue()
+{
+    if (m_uploadingNow || m_queue.isEmpty())
+    {
+        return 0;
+    }
+
+    QList<ScheduledItem> keptItems;
+    QList<ScheduledItem> retryItems;
+    for (ScheduledItem it : m_queue)
+    {
+        if (it.status == QLatin1String("Failed") || it.status == QLatin1String("Stopped"))
+        {
+            if (m_videos)
+            {
+                if (const auto *rec = m_videos->recordFromShortCode(it.creative.shortCode))
+                {
+                    if (rec->published)
+                    {
+                        it.status = QStringLiteral("Published");
+                        it.aiReason = tr("Verified already published");
+                        keptItems.append(it);
+                        continue;
+                    }
+                }
+            }
+            if (it.creative.mediaPaths.isEmpty())
+            {
+                keptItems.append(it);
+                continue;
+            }
+            it.status = QStringLiteral("Queued");
+            it.aiReason = tr("Resumed after previous failure/stop");
+            retryItems.append(it);
+        }
+        else
+        {
+            keptItems.append(it);
+        }
+    }
+
+    if (retryItems.isEmpty())
+    {
+        _savePersistedQueue();
+        _refreshQueueTable();
+        _updateActionButtons();
+        return 0;
+    }
+
+    if (m_activeConfig.targets.isEmpty())
+    {
+        for (const auto &it : retryItems)
+        {
+            if (!it.target.accountUrl.isEmpty())
+            {
+                m_activeConfig.targets.append(it.target);
+                break;
+            }
+        }
+    }
+
+    m_queue = keptItems;
+    _scheduleAppendedItems(m_queue, retryItems, m_activeConfig);
+
+    m_jobActive = true;
+    m_continuousArmed = true;
+    m_needsPreUploadLiveSync = m_activeConfig.uploadUrlOverride.isEmpty();
+    m_manualPublishOverride = false;
+    m_externalCheckInProgress = false;
+    m_cancelFlag = std::make_shared<bool>(false);
+
+    _appendLog(tr("[RESUME] Re-queued %1 failed/stopped creative(s) and resumed Auto-Publish queue.")
+        .arg(retryItems.size()));
+    for (int i = 0; i < m_queue.size(); ++i)
+    {
+        if (m_queue[i].status == QLatin1String("Queued"))
+        {
+            _appendLog(tr("  ↻ #%1 %2 (%3) → %4 at %5 (+%6m)")
+                .arg(i + 1)
+                .arg(m_queue[i].creative.shortCode, m_queue[i].creative.format,
+                     m_queue[i].target.accountUrl,
+                     m_queue[i].scheduledAt.toString(QStringLiteral("yyyy-MM-dd HH:mm")))
+                .arg(m_queue[i].delayMinutesFromPrevious));
+        }
+    }
+
+    _savePersistedQueue();
+    _refreshQueueTable();
+    _updateActionButtons();
+    _scheduleNextTimer();
+    return retryItems.size();
 }
 
 void PanePublishing::stopJob()
@@ -4069,7 +4205,19 @@ bool PanePublishing::restorePersistedQueue()
     const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
     const bool savedActive = root.value(QStringLiteral("jobActive")).toBool(false);
     const bool savedArmed = root.value(QStringLiteral("armed")).toBool(false);
-    if (!savedActive && !savedArmed)
+    const QJsonArray savedItemsArr = root.value(QStringLiteral("items")).toArray();
+
+    bool hasSavedRetryable = false;
+    for (const QJsonValue &iv : savedItemsArr)
+    {
+        const QString st = iv.toObject().value(QStringLiteral("status")).toString();
+        if (st == QLatin1String("Failed") || st == QLatin1String("Stopped"))
+        {
+            hasSavedRetryable = true;
+            break;
+        }
+    }
+    if (!savedActive && !savedArmed && !hasSavedRetryable)
     {
         return false;
     }
@@ -4080,7 +4228,6 @@ bool PanePublishing::restorePersistedQueue()
         return false;
     }
 
-    const QJsonArray savedItemsArr = root.value(QStringLiteral("items")).toArray();
     if (!savedItemsArr.isEmpty() && m_videos->rowCount() == 0)
     {
         _appendLog(tr("[CRASH-RECOVERY] Warning: publish_queue.json has %1 saved item(s) "
@@ -4220,13 +4367,21 @@ bool PanePublishing::restorePersistedQueue()
 
     m_needsPreUploadLiveSync = (hadInterruptedUpload || !pendingItems.isEmpty())
         && m_activeConfig.uploadUrlOverride.isEmpty();
-    m_jobActive = !pendingItems.isEmpty();
+    m_jobActive = (savedActive || savedArmed) && !pendingItems.isEmpty();
 
-    _appendLog(tr("[CRASH-RECOVERY] Restored publish queue from disk (%1 pending, %2 completed, armed=%3).")
+    const int restoredRetryCount = retryableItemCount();
+    _appendLog(tr("[CRASH-RECOVERY] Restored publish queue from disk (%1 pending, %2 failed/stopped, %3 completed, armed=%4).")
         .arg(pendingItems.size())
-        .arg(historyItems.size())
+        .arg(restoredRetryCount)
+        .arg(historyItems.size() - restoredRetryCount)
         .arg(m_continuousArmed ? QStringLiteral("true") : QStringLiteral("false")));
-    if (m_continuousArmed && pendingItems.isEmpty() && m_statusLabel)
+    if (!m_jobActive && restoredRetryCount > 0 && m_statusLabel)
+    {
+        m_statusLabel->setText(
+            tr("Stopped queue loaded (%1 failed/stopped post(s)) — click \"🔄 Retry Failed & Resume\" to continue.")
+                .arg(restoredRetryCount));
+    }
+    else if (m_continuousArmed && pendingItems.isEmpty() && m_statusLabel)
     {
         m_statusLabel->setText(
             tr("Continuous Publication armed (0 queued — add creatives from Step 2 anytime, or click \"Stop Publication\" to disarm)."));
