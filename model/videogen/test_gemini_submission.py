@@ -164,6 +164,72 @@ class GeminiSubmissionTests(unittest.TestCase):
             self.assertTrue(worker._attach_image(self.page, self.image_file(directory), timeout_s=2))
         self.assertEqual(worker._attachment_count(self.page), 1)
 
+    def test_upload_skips_hidden_legacy_uploader_and_clicks_visible_overlay_item(self):
+        self.page.set_content("""
+            <div class="mat-mdc-action-list simplified-input-menu" style="visibility: hidden">
+                <button role="menuitem" data-test-id="local-images-files-uploader-button">
+                    <span class="menu-text gem-menu-item-label">Importer des fichiers</span>
+                </button>
+            </div>
+            <button id="plus_btn" aria-label="Importation et outils">+</button>
+            <div id="overlay" class="cdk-overlay-pane" hidden>
+                <div class="gem-menu" role="menu">
+                    <gem-menu-item id="upload_item" role="menuitem">
+                        <span>Importer des fichiers</span>
+                    </gem-menu-item>
+                </div>
+            </div>
+            <input id="file_in" type="file" hidden>
+            <file-preview></file-preview>
+            <script>
+                plus_btn.onclick = () => { overlay.hidden = false; };
+                upload_item.onclick = () => {
+                    overlay.hidden = true;
+                    file_in.click();
+                };
+                file_in.onchange = event => {
+                    const url = URL.createObjectURL(event.target.files[0]);
+                    const img = new Image();
+                    img.src = url;
+                    document.querySelector('file-preview').append(img);
+                };
+            </script>
+        """)
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertTrue(worker._attach_image(self.page, self.image_file(directory), timeout_s=2))
+        self.assertEqual(worker._attachment_count(self.page), 1)
+
+    def test_select_video_tool_skips_hidden_duplicate_and_detects_disabled_gem_menu_item(self):
+        self.page.set_content("""
+            <div style="display: none">
+                <button role="menuitem"><span>Créer une vidéo</span></button>
+            </div>
+            <button id="plus_btn" aria-label="Importation et outils">+</button>
+            <div id="overlay" class="cdk-overlay-pane" hidden>
+                <div class="gem-menu" role="menu">
+                    <gem-menu-item id="video_item" role="menuitem" aria-disabled="false">
+                        <span>Créer une vidéo</span>
+                    </gem-menu-item>
+                </div>
+            </div>
+            <script>
+                window.videoClicked = false;
+                plus_btn.onclick = () => { overlay.hidden = false; };
+                video_item.onclick = () => {
+                    window.videoClicked = true;
+                    overlay.hidden = true;
+                };
+            </script>
+        """)
+        self.assertEqual(worker._select_video_tool(self.page), "ok")
+        self.assertTrue(self.page.evaluate("window.videoClicked"))
+
+        self.page.evaluate("""() => {
+            overlay.hidden = false;
+            video_item.setAttribute('aria-disabled', 'true');
+        }""")
+        self.assertTrue(worker._is_video_tool_disabled(self.page))
+
     def test_file_chooser_without_preview_is_not_success(self):
         self.upload_fixture(preview=False)
         with tempfile.TemporaryDirectory() as directory:

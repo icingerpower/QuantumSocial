@@ -1007,15 +1007,51 @@ def _delete_current_chat(page, target_url=None):
     return False
 
 
+MENU_OVERLAY_SELECTOR = ".cdk-overlay-pane, [role='menu'], .gem-menu, mat-menu"
+
+
+def _visible_matches(locator):
+    """Returns currently visible elements matching locator.
+
+    Gemini's UI can keep hidden legacy menu/button duplicates in the DOM ahead
+    of the active overlay item (observed live with 'Importer des fichiers'),
+    so calling `.first.click()` directly can time out on an invisible node.
+    """
+    matches = []
+    try:
+        count = locator.count()
+    except Exception:
+        return matches
+    for idx in range(count):
+        candidate = locator.nth(idx)
+        try:
+            if candidate.is_visible():
+                matches.append(candidate)
+        except Exception:
+            continue
+    return matches
+
+
+def _visible_menu_text_candidates(page, text):
+    """Returns visible elements matching text, preferring open overlay menus."""
+    overlay_matches = _visible_matches(
+        page.locator(MENU_OVERLAY_SELECTOR).get_by_text(text, exact=False)
+    )
+    if overlay_matches:
+        return overlay_matches
+    return _visible_matches(page.get_by_text(text, exact=False))
+
+
 def _open_plus_menu(page):
     """Opens the prompt bar's "+" menu; True when a candidate was clicked."""
     for name in PLUS_MENU_NAMES:
-        try:
-            page.get_by_role("button", name=name, exact=False).first.click(timeout=800)
-            page.wait_for_timeout(800)
-            return True
-        except Exception:
-            continue
+        for candidate in _visible_matches(page.get_by_role("button", name=name, exact=False)):
+            try:
+                candidate.click(timeout=800)
+                page.wait_for_timeout(800)
+                return True
+            except Exception:
+                continue
     return False
 
 
@@ -1096,11 +1132,10 @@ def _switch_to_video_capable_model(page):
 def _is_video_tool_disabled(page):
     """Returns True if a video tool entry is visible in the '+' menu but disabled/greyed out."""
     for text in CREATE_VIDEO_TEXTS:
-        try:
-            loc = page.get_by_text(text, exact=False).first
-            if loc.is_visible():
+        for loc in _visible_menu_text_candidates(page, text):
+            try:
                 is_dis = loc.evaluate("""el => {
-                    const btn = el.closest('button, [role=menuitem], [role=menuitemcheckbox], mat-list-item, div.gem-menu-item') || el;
+                    const btn = el.closest('button, [role=menuitem], [role=menuitemcheckbox], mat-list-item, div.gem-menu-item, gem-menu-item') || el;
                     return btn.hasAttribute('disabled') ||
                            btn.getAttribute('aria-disabled') === 'true' ||
                            btn.classList.contains('disabled') ||
@@ -1108,8 +1143,8 @@ def _is_video_tool_disabled(page):
                 }""")
                 if is_dis:
                     return True
-        except Exception:
-            continue
+            except Exception:
+                continue
     return False
 
 
@@ -1125,40 +1160,54 @@ def _select_video_tool(page):
                     (indicates Gemini daily video quota or capacity limit reached)
         "not_found": could not find the tool button
     """
-    for attempt in range(2):
+    for attempt in range(3):
         for text in CREATE_VIDEO_TEXTS:
-            try:
-                page.get_by_text(text, exact=False).first.click(timeout=700)
-                page.wait_for_timeout(800)
-                _handle_tool_switch_dialog(page)
-                _log(f"tool: clicked '{text}' (attempt {attempt + 1})")
-                return "ok"
-            except Exception:
-                continue
-        if attempt == 0 and not _open_plus_menu(page):
+            for candidate in _visible_menu_text_candidates(page, text):
+                try:
+                    candidate.click(timeout=700)
+                    page.wait_for_timeout(800)
+                    _handle_tool_switch_dialog(page)
+                    _log(f"tool: clicked '{text}' (attempt {attempt + 1})")
+                    return "ok"
+                except Exception:
+                    continue
+        if attempt == 0:
+            if not _open_plus_menu(page):
+                break
+        elif attempt == 1 and not _visible_matches(
+            page.locator(".cdk-overlay-pane [role='menuitem'], .gem-menu [role='menuitem']")
+        ):
+            # Right after page load, the '+' button can render before its click
+            # handler finishes hydrating; retry opening once if no menu opened.
+            page.wait_for_timeout(500)
+            if not _open_plus_menu(page):
+                break
+        else:
             break
     # Legacy direct chips (older / English UI). Last: generic names could
     # also match the sidebar's video library.
     for name in VIDEO_TOOL_NAMES:
-        try:
-            page.get_by_role("button", name=name, exact=False).first.click(timeout=800)
-            page.wait_for_timeout(800)
-            _handle_tool_switch_dialog(page)
-            _log(f"tool: clicked legacy button '{name}'")
-            return "ok"
-        except Exception:
-            continue
-    if _switch_to_video_capable_model(page):
-        _open_plus_menu(page)
-        for text in CREATE_VIDEO_TEXTS:
+        for candidate in _visible_matches(page.get_by_role("button", name=name, exact=False)):
             try:
-                page.get_by_text(text, exact=False).first.click(timeout=1200)
+                candidate.click(timeout=800)
                 page.wait_for_timeout(800)
                 _handle_tool_switch_dialog(page)
-                _log(f"tool: clicked '{text}' after switching model")
+                _log(f"tool: clicked legacy button '{name}'")
                 return "ok"
             except Exception:
                 continue
+    if _switch_to_video_capable_model(page):
+        _open_plus_menu(page)
+        for text in CREATE_VIDEO_TEXTS:
+            for candidate in _visible_menu_text_candidates(page, text):
+                try:
+                    candidate.click(timeout=1200)
+                    page.wait_for_timeout(800)
+                    _handle_tool_switch_dialog(page)
+                    _log(f"tool: clicked '{text}' after switching model")
+                    return "ok"
+                except Exception:
+                    continue
 
     if _is_video_tool_disabled(page):
         _log("tool: video creation entry is present in the '+' menu but DISABLED (quota/capacity limit in effect)")
@@ -1198,14 +1247,17 @@ def _attach_image(page, image, timeout_s=45):
     chosen = False
     for attempt in range(2):
         for text in UPLOAD_TEXTS:
-            try:
-                with page.expect_file_chooser(timeout=1500) as chooser_info:
-                    page.get_by_text(text, exact=False).first.click(timeout=800)
-                chooser_info.value.set_files(image)
-                chosen = True
+            for candidate in _visible_menu_text_candidates(page, text):
+                try:
+                    with page.expect_file_chooser(timeout=1500) as chooser_info:
+                        candidate.click(timeout=800)
+                    chooser_info.value.set_files(image)
+                    chosen = True
+                    break
+                except Exception:
+                    continue
+            if chosen:
                 break
-            except Exception:
-                continue
         if chosen:
             break
         if attempt == 0 and not _open_plus_menu(page):
@@ -1230,25 +1282,30 @@ def _select_aspect(page, prompt):
         return
     opened = False
     for name in ("Paysage", "Portrait", "Landscape", "16:9", "9:16"):
-        try:
-            page.get_by_role("button", name=name, exact=False).first.click(timeout=800)
-            opened = True
+        for candidate in _visible_matches(page.get_by_role("button", name=name, exact=False)):
+            try:
+                candidate.click(timeout=800)
+                opened = True
+                break
+            except Exception:
+                continue
+        if opened:
             break
-        except Exception:
-            continue
     if not opened:
         _log("aspect: format selector not found")
         return
     page.wait_for_timeout(600)
     targets = ("Portrait", "9:16") if want_portrait else ("Paysage", "Landscape", "16:9")
     for text in targets:
-        try:
-            page.get_by_text(text, exact=False).last.click(timeout=800)
-            _log(f"aspect: selected '{text}'")
-            page.wait_for_timeout(500)
-            return
-        except Exception:
-            continue
+        candidates = _visible_menu_text_candidates(page, text)
+        for candidate in reversed(candidates):
+            try:
+                candidate.click(timeout=800)
+                _log(f"aspect: selected '{text}'")
+                page.wait_for_timeout(500)
+                return
+            except Exception:
+                continue
     _log("aspect: wanted option not found")
 
 
