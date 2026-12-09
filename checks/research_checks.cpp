@@ -6004,6 +6004,136 @@ void checkResearch(const QDir &callerWorkingDir)
                                         && extPane.logText().contains(QStringLiteral("[RESUME]")),
                                     "PanePublishing::resumeFailedOrStoppedQueue re-queues all Stopped/Failed items and resumes job");
                     extPane.stopJob();
+
+                    // Regression: duplicate future-dated Published rows + duplicate Queued/Stopped rows
+                    // must NEVER push the next post days into the future on restore or resume!
+                    {
+                        const QString healDir = root.filePath(QStringLiteral("heal_future_published_test"));
+                        QDir().mkpath(healDir);
+                        WorkingDirectoryManager::instance()->setWorkingDir(healDir);
+                        TableAccounts healAccounts(healDir);
+                        TableProjects healProjects(healDir);
+                        TableVideos healVideos(healDir);
+
+                        const int pRow = healProjects.addProject(spyImgPath, {}, QStringLiteral("heels"), {});
+                        const QUuid projId = healProjects.projectId(pRow);
+                        const auto makeVid = [&](bool published, const QDateTime &pubUtc) -> QString {
+                            const QUuid vid = healVideos.addVideo({}, {}, QStringLiteral("auto_batch"), projId);
+                            const auto *rec = healVideos.recordFromId(vid);
+                            const QString code = rec->shortCode;
+                            const QDir gDir = healProjects.generationDir(pRow, code, true);
+                            writeResearch(gDir.filePath(QStringLiteral("video.mp4")), QByteArray("fake-mp4"));
+                            if (published)
+                            {
+                                healVideos.setPublished(vid, true);
+                                healVideos.addPublication(
+                                    vid, accA.platformId,
+                                    QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/123"),
+                                    pubUtc, 1022);
+                            }
+                            return code;
+                        };
+
+                        const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+                        const QString codePub = makeVid(true, nowUtc.addSecs(-14 * 3600));
+                        const QString codeNext1 = makeVid(false, {});
+                        const QString codeNext2 = makeVid(false, {});
+
+                        const auto makeQueueJsonItem = [&](const QString &code,
+                                                           const QString &status,
+                                                           const QDateTime &schedUtc,
+                                                           const QString &reason) {
+                            return QJsonObject{
+                                {QStringLiteral("shortCode"), code},
+                                {QStringLiteral("platformId"), accA.platformId},
+                                {QStringLiteral("platformName"), accA.platformName},
+                                {QStringLiteral("accountUrl"), accA.accountUrl},
+                                {QStringLiteral("followers"), 1022},
+                                {QStringLiteral("delayMinutesFromPrevious"), 120},
+                                {QStringLiteral("scheduledAt"), schedUtc.toString(Qt::ISODate)},
+                                {QStringLiteral("addVideoText"), false},
+                                {QStringLiteral("aiSuggestedVideoText"), false},
+                                {QStringLiteral("videoOverlayText"), QString{}},
+                                {QStringLiteral("videoTextStyle"), QString{}},
+                                {QStringLiteral("aiReason"), reason},
+                                {QStringLiteral("status"), status}
+                            };
+                        };
+
+                        const QJsonObject persistedCorrupt{
+                            {QStringLiteral("schemaVersion"), 1},
+                            {QStringLiteral("updatedAt"), nowUtc.toString(Qt::ISODate)},
+                            {QStringLiteral("jobActive"), true},
+                            {QStringLiteral("armed"), true},
+                            {QStringLiteral("config"), QJsonObject{
+                                {QStringLiteral("targets"), QJsonArray{QJsonObject{
+                                    {QStringLiteral("platformId"), accA.platformId},
+                                    {QStringLiteral("platformName"), accA.platformName},
+                                    {QStringLiteral("accountUrl"), accA.accountUrl},
+                                    {QStringLiteral("followers"), 1022}
+                                }}},
+                                {QStringLiteral("maxDaysOld"), 10},
+                                {QStringLiteral("postsPerDay"), 6},
+                                {QStringLiteral("totalPosts"), 4},
+                                {QStringLiteral("spacingMode"), QStringLiteral("fixed")},
+                                {QStringLiteral("fixedIntervalMinutes"), 120},
+                                {QStringLiteral("dryRun"), true},
+                                {QStringLiteral("uploadUrlOverride"), QStringLiteral("file:///tmp/offline_heal.html")}
+                            }},
+                            {QStringLiteral("items"), QJsonArray{
+                                // Real published item from 14h ago
+                                makeQueueJsonItem(codePub, QStringLiteral("Published"), nowUtc.addSecs(-14 * 3600),
+                                                  QStringLiteral("Published via Chrome (TikTok)")),
+                                // Bogus duplicate Published item with future +48h timestamp (the exact production bug!)
+                                makeQueueJsonItem(codePub, QStringLiteral("Published"), nowUtc.addSecs(48 * 3600),
+                                                  QStringLiteral("Verified already published")),
+                                // Queued items pushed to +50h/+52h, plus a duplicate of codeNext1
+                                makeQueueJsonItem(codeNext1, QStringLiteral("Queued"), nowUtc.addSecs(50 * 3600),
+                                                  QStringLiteral("Resumed after previous failure/stop")),
+                                makeQueueJsonItem(codeNext2, QStringLiteral("Queued"), nowUtc.addSecs(52 * 3600),
+                                                  QStringLiteral("Resumed after previous failure/stop")),
+                                makeQueueJsonItem(codeNext1, QStringLiteral("Queued"), nowUtc.addSecs(54 * 3600),
+                                                  QStringLiteral("Resumed after previous failure/stop"))
+                            }}
+                        };
+                        writeResearch(QDir(healDir).filePath(QStringLiteral("publish_queue.json")),
+                                      QJsonDocument(persistedCorrupt).toJson(QJsonDocument::Indented));
+
+                        PanePublishing healPane(&healAccounts, &healProjects, &healVideos, {});
+                        const auto &healedQueue = healPane.activeQueue();
+                        const QDateTime nowLocalAfterRestore = QDateTime::currentDateTime();
+                        requireResearch(healedQueue.size() == 3
+                                            && healedQueue[0].creative.shortCode == codePub
+                                            && healedQueue[0].status == QLatin1String("Published")
+                                            && healedQueue[1].creative.shortCode == codeNext1
+                                            && healedQueue[1].status == QLatin1String("Queued")
+                                            && healedQueue[2].creative.shortCode == codeNext2
+                                            && healedQueue[2].status == QLatin1String("Queued")
+                                            && qAbs(nowLocalAfterRestore.secsTo(healedQueue[1].scheduledAt)) <= 120
+                                            && qAbs(healedQueue[1].scheduledAt.secsTo(healedQueue[2].scheduledAt) - 120 * 60) <= 60,
+                                        "restorePersistedQueue removes duplicate future-dated Published/Queued rows and reschedules next post to now (+120m spacing)");
+                        healPane.stopJob();
+
+                        // Also verify appending a creative whose Stopped copy exists drops the stale Stopped row
+                        // so a later Resume never resurrects duplicates or pushes timestamps into the future.
+                        PanePublishing::PublishJobConfig appendCfg = liveCfg;
+                        PanePublishing::ScheduledItem freshNext1;
+                        freshNext1.creative.shortCode = codeNext1;
+                        freshNext1.creative.format = QStringLiteral("video");
+                        freshNext1.creative.mediaPaths = {healProjects.generationDir(pRow, codeNext1, false).filePath(QStringLiteral("video.mp4"))};
+                        freshNext1.target = accA;
+                        freshNext1.status = QStringLiteral("Queued");
+                        const int addedDup = healPane.appendToPublishQueue(appendCfg, {freshNext1}, true);
+                        requireResearch(addedDup == 1 && healPane.activeQueue().size() == 3,
+                                        "appendToPublishQueue removes superseded Stopped row instead of creating duplicate");
+                        healPane.stopJob();
+                        const int resumedClean = healPane.resumeFailedOrStoppedQueue();
+                        requireResearch(resumedClean == 2
+                                            && healPane.activeQueue().size() == 3
+                                            && healPane.queuedItemCount() == 2,
+                                        "resumeFailedOrStoppedQueue keeps queue strictly deduplicated");
+                        healPane.stopJob();
+                    }
                     WorkingDirectoryManager::instance()->setWorkingDir(r2Work);
                 }
             }

@@ -78,6 +78,68 @@ QString codeTagFromShortCodePub(const QString &shortCode)
     return QStringLiteral("qs") + digits.toLower();
 }
 
+QString queueItemKey(const PanePublishing::ScheduledItem &it)
+{
+    return QStringLiteral("%1|%2|%3")
+        .arg(it.creative.shortCode.trimmed().toUpper(),
+             it.target.platformId.trimmed().toLower(),
+             it.target.accountUrl.trimmed().toLower());
+}
+
+bool isCompletedPublishStatus(const QString &status)
+{
+    return status == QLatin1String("Published") || status == QLatin1String("Dry-run OK");
+}
+
+QDateTime resolvedPublishedLocalTime(const TableVideos::VideoRecord *rec,
+                                     const QString &platformId,
+                                     const QDateTime &fallbackLocal,
+                                     const QDateTime &nowLocal)
+{
+    QDateTime bestMatchingPlatform;
+    QDateTime bestAnyPlatform;
+    if (rec)
+    {
+        for (const auto &pub : rec->publications)
+        {
+            if (!pub.publishDate.isValid())
+            {
+                continue;
+            }
+            const QDateTime pubLocal = pub.publishDate.toLocalTime();
+            if (pubLocal > nowLocal)
+            {
+                continue;
+            }
+            if (!platformId.isEmpty()
+                && pub.platformId.compare(platformId, Qt::CaseInsensitive) == 0)
+            {
+                if (!bestMatchingPlatform.isValid() || pubLocal > bestMatchingPlatform)
+                {
+                    bestMatchingPlatform = pubLocal;
+                }
+            }
+            if (!bestAnyPlatform.isValid() || pubLocal > bestAnyPlatform)
+            {
+                bestAnyPlatform = pubLocal;
+            }
+        }
+    }
+    if (bestMatchingPlatform.isValid())
+    {
+        return bestMatchingPlatform;
+    }
+    if (bestAnyPlatform.isValid())
+    {
+        return bestAnyPlatform;
+    }
+    if (fallbackLocal.isValid() && fallbackLocal <= nowLocal)
+    {
+        return fallbackLocal;
+    }
+    return nowLocal;
+}
+
 QJsonObject parseJsonObjFromText(const QString &raw)
 {
     const qsizetype first = raw.indexOf(QLatin1Char('{'));
@@ -1062,10 +1124,25 @@ int PanePublishing::queuedItemCount() const
 
 int PanePublishing::retryableItemCount() const
 {
+    QSet<QString> activeOrDoneKeys;
+    for (const auto &it : m_queue)
+    {
+        if (it.status != QLatin1String("Failed") && it.status != QLatin1String("Stopped"))
+        {
+            activeOrDoneKeys.insert(queueItemKey(it));
+        }
+    }
+
+    QSet<QString> seenRetryKeys;
     int count = 0;
     for (const auto &it : m_queue)
     {
         if (it.status != QLatin1String("Failed") && it.status != QLatin1String("Stopped"))
+        {
+            continue;
+        }
+        const QString key = queueItemKey(it);
+        if (activeOrDoneKeys.contains(key) || seenRetryKeys.contains(key))
         {
             continue;
         }
@@ -1081,6 +1158,7 @@ int PanePublishing::retryableItemCount() const
         }
         if (!it.creative.mediaPaths.isEmpty())
         {
+            seenRetryKeys.insert(key);
             ++count;
         }
     }
@@ -2220,7 +2298,11 @@ bool PanePublishing::_applyExternalPostsToQueue(const AccountTarget &target,
                 if (qi.status == QLatin1String("Queued")
                     && qi.creative.shortCode.trimmed().toUpper() == codeUpper)
                 {
+                    const QDateTime nowLocal = QDateTime::currentDateTime();
                     qi.status = QStringLiteral("Published");
+                    qi.scheduledAt = (ev.publishDateUtc.isValid() && ev.publishDateUtc.toLocalTime() <= nowLocal)
+                        ? ev.publishDateUtc.toLocalTime()
+                        : nowLocal;
                     qi.aiReason = tr("Detected published externally on %1").arg(target.accountUrl);
                     _appendLog(tr("[%1] %2 was already published externally on %3 — skipping duplicate upload.")
                         .arg(contextTag, codeUpper, target.accountUrl));
@@ -3205,36 +3287,81 @@ int PanePublishing::resumeFailedOrStoppedQueue()
         return 0;
     }
 
+    const QDateTime nowLocal = QDateTime::currentDateTime();
+    QSet<QString> keptCompletedOrActiveKeys;
+    for (const auto &it : m_queue)
+    {
+        if (it.status != QLatin1String("Failed") && it.status != QLatin1String("Stopped"))
+        {
+            keptCompletedOrActiveKeys.insert(queueItemKey(it));
+        }
+    }
+
     QList<ScheduledItem> keptItems;
     QList<ScheduledItem> retryItems;
+    QSet<QString> seenKeptKeys;
+    QSet<QString> seenRetryKeys;
     for (ScheduledItem it : m_queue)
     {
+        const QString key = queueItemKey(it);
         if (it.status == QLatin1String("Failed") || it.status == QLatin1String("Stopped"))
         {
+            if (keptCompletedOrActiveKeys.contains(key))
+            {
+                continue;
+            }
             if (m_videos)
             {
                 if (const auto *rec = m_videos->recordFromShortCode(it.creative.shortCode))
                 {
                     if (rec->published)
                     {
-                        it.status = QStringLiteral("Published");
-                        it.aiReason = tr("Verified already published");
-                        keptItems.append(it);
+                        if (!seenKeptKeys.contains(key))
+                        {
+                            it.status = QStringLiteral("Published");
+                            it.aiReason = tr("Verified already published");
+                            it.scheduledAt = resolvedPublishedLocalTime(
+                                rec, it.target.platformId, it.scheduledAt, nowLocal);
+                            keptItems.append(it);
+                            seenKeptKeys.insert(key);
+                            keptCompletedOrActiveKeys.insert(key);
+                        }
                         continue;
                     }
                 }
             }
             if (it.creative.mediaPaths.isEmpty())
             {
-                keptItems.append(it);
+                if (!seenKeptKeys.contains(key))
+                {
+                    keptItems.append(it);
+                    seenKeptKeys.insert(key);
+                }
                 continue;
             }
+            if (seenRetryKeys.contains(key))
+            {
+                continue;
+            }
+            seenRetryKeys.insert(key);
             it.status = QStringLiteral("Queued");
             it.aiReason = tr("Resumed after previous failure/stop");
             retryItems.append(it);
         }
         else
         {
+            if (seenKeptKeys.contains(key))
+            {
+                continue;
+            }
+            if (isCompletedPublishStatus(it.status)
+                && it.scheduledAt.isValid() && it.scheduledAt > nowLocal)
+            {
+                const auto *rec = m_videos ? m_videos->recordFromShortCode(it.creative.shortCode) : nullptr;
+                it.scheduledAt = resolvedPublishedLocalTime(
+                    rec, it.target.platformId, QDateTime{}, nowLocal);
+            }
+            seenKeptKeys.insert(key);
             keptItems.append(it);
         }
     }
@@ -3420,6 +3547,9 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
             {
                 m_uploadingNow = false;
                 m_queue[itemIndex].status = QStringLiteral("Published");
+                m_queue[itemIndex].scheduledAt = resolvedPublishedLocalTime(
+                    recNow, m_queue[itemIndex].target.platformId,
+                    m_queue[itemIndex].scheduledAt, QDateTime::currentDateTime());
                 m_queue[itemIndex].aiReason = tr("Verified already live on account after restart");
                 _appendLog(tr("[CRASH-RECOVERY] %1 is already published on %2 — skipping duplicate upload.")
                     .arg(m_queue[itemIndex].creative.shortCode, m_queue[itemIndex].target.accountUrl));
@@ -3749,6 +3879,7 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
         }
 
         m_queue[itemIndex].status = QStringLiteral("Published");
+        m_queue[itemIndex].scheduledAt = publishedNowUtc.toLocalTime();
         m_queue[itemIndex].aiReason = tr("Published via Chrome (%1)").arg(item.target.platformName);
         _savePersistedQueue();
         _refreshQueueTable();
@@ -3950,18 +4081,38 @@ void PanePublishing::_scheduleAppendedItems(QList<ScheduledItem> &existingQueue,
     bool anyImmediateAssigned = false;
 
     // Seed per-account counters & last scheduled timestamps from active/recent items in existingQueue
+    QSet<QString> seenAccountPostKeys;
     for (const auto &ex : existingQueue)
     {
+        const bool isCompleted = isCompletedPublishStatus(ex.status);
         if (ex.status != QLatin1String("Queued")
             && ex.status != QLatin1String("Uploading")
-            && ex.status != QLatin1String("Published")
-            && ex.status != QLatin1String("Dry-run OK"))
+            && !isCompleted)
         {
             continue;
         }
-        if (!ex.scheduledAt.isValid() || ex.scheduledAt.secsTo(now) > 86400)
+        if (!ex.scheduledAt.isValid())
         {
             continue;
+        }
+        // Completed ("Published" / "Dry-run OK") entries can never legitimately lie in the future;
+        // ignore any corrupted future timestamp so it cannot push new slots days ahead.
+        if (isCompleted && ex.scheduledAt > now)
+        {
+            continue;
+        }
+        if (ex.scheduledAt.secsTo(now) > 86400)
+        {
+            continue;
+        }
+        const QString dedupKey = queueItemKey(ex);
+        if (!ex.creative.shortCode.trimmed().isEmpty())
+        {
+            if (seenAccountPostKeys.contains(dedupKey))
+            {
+                continue;
+            }
+            seenAccountPostKeys.insert(dedupKey);
         }
         const QString accKey = QStringLiteral("%1|%2")
             .arg(ex.target.platformId, ex.target.accountUrl.trimmed().toLower());
@@ -4150,6 +4301,21 @@ int PanePublishing::appendToPublishQueue(const PublishJobConfig &config,
         m_continuousArmed = true;
     }
 
+    // Remove superseded Failed/Stopped rows for any (shortCode, target) being freshly appended
+    // so a later Retry/Resume never resurrects duplicate entries with stale timestamps.
+    QSet<QString> appendedKeys;
+    for (const auto &it : filtered)
+    {
+        appendedKeys.insert(queueItemKey(it));
+    }
+    m_queue.erase(std::remove_if(m_queue.begin(), m_queue.end(),
+                                 [&appendedKeys](const ScheduledItem &ex) {
+                                     return (ex.status == QLatin1String("Failed")
+                                             || ex.status == QLatin1String("Stopped"))
+                                         && appendedKeys.contains(queueItemKey(ex));
+                                 }),
+                  m_queue.end());
+
     const int prevSize = m_queue.size();
     _scheduleAppendedItems(m_queue, filtered, m_activeConfig);
     const int addedCount = m_queue.size() - prevSize;
@@ -4244,9 +4410,13 @@ bool PanePublishing::restorePersistedQueue()
         eligibleByCode.insert(ec.shortCode.toUpper(), ec);
     }
 
+    const QDateTime now = QDateTime::currentDateTime();
     QList<ScheduledItem> historyItems;
     QList<ScheduledItem> pendingItems;
+    QSet<QString> seenCompletedKeys;
+    QSet<QString> seenPendingKeys;
     bool hadInterruptedUpload = false;
+    int repairedCount = 0;
     int unresolvedCount = 0;
 
     for (const QJsonValue &iv : savedItemsArr)
@@ -4285,7 +4455,7 @@ bool PanePublishing::restorePersistedQueue()
         item.target.followers = io.value(QStringLiteral("followers")).toInteger(-1);
         item.delayMinutesFromPrevious = io.value(QStringLiteral("delayMinutesFromPrevious")).toInt(0);
         const QDateTime utcTime = QDateTime::fromString(io.value(QStringLiteral("scheduledAt")).toString(), Qt::ISODate);
-        item.scheduledAt = utcTime.isValid() ? utcTime.toLocalTime() : QDateTime::currentDateTime();
+        item.scheduledAt = utcTime.isValid() ? utcTime.toLocalTime() : now;
         item.addVideoText = io.value(QStringLiteral("addVideoText")).toBool(false);
         item.aiSuggestedVideoText = io.value(QStringLiteral("aiSuggestedVideoText")).toBool(false);
         item.videoOverlayText = io.value(QStringLiteral("videoOverlayText")).toString();
@@ -4293,9 +4463,12 @@ bool PanePublishing::restorePersistedQueue()
         item.aiReason = io.value(QStringLiteral("aiReason")).toString();
         item.status = io.value(QStringLiteral("status")).toString();
 
+        const QString key = queueItemKey(item);
         if (rec->published && item.status != QLatin1String("Published"))
         {
             item.status = QStringLiteral("Published");
+            item.scheduledAt = resolvedPublishedLocalTime(rec, item.target.platformId, item.scheduledAt, now);
+            ++repairedCount;
         }
         else if (item.status == QLatin1String("Uploading"))
         {
@@ -4303,10 +4476,31 @@ bool PanePublishing::restorePersistedQueue()
             item.status = QStringLiteral("Queued");
         }
 
-        if (item.status == QLatin1String("Queued"))
+        if (isCompletedPublishStatus(item.status))
         {
+            if (seenCompletedKeys.contains(key))
+            {
+                ++repairedCount;
+                continue;
+            }
+            if (item.scheduledAt.isValid() && item.scheduledAt > now)
+            {
+                item.scheduledAt = resolvedPublishedLocalTime(rec, item.target.platformId, QDateTime{}, now);
+                ++repairedCount;
+            }
+            seenCompletedKeys.insert(key);
+            historyItems.append(item);
+        }
+        else if (item.status == QLatin1String("Queued"))
+        {
+            if (seenCompletedKeys.contains(key) || seenPendingKeys.contains(key))
+            {
+                ++repairedCount;
+                continue;
+            }
             if (!item.creative.mediaPaths.isEmpty())
             {
+                seenPendingKeys.insert(key);
                 pendingItems.append(item);
             }
         }
@@ -4314,6 +4508,27 @@ bool PanePublishing::restorePersistedQueue()
         {
             historyItems.append(item);
         }
+    }
+
+    // Drop any Failed/Stopped history rows superseded by a Completed or Queued row (or duplicated)
+    {
+        QList<ScheduledItem> cleanedHistory;
+        QSet<QString> seenRetryableKeys;
+        for (const auto &h : historyItems)
+        {
+            if (h.status == QLatin1String("Failed") || h.status == QLatin1String("Stopped"))
+            {
+                const QString key = queueItemKey(h);
+                if (seenCompletedKeys.contains(key) || seenPendingKeys.contains(key) || seenRetryableKeys.contains(key))
+                {
+                    ++repairedCount;
+                    continue;
+                }
+                seenRetryableKeys.insert(key);
+            }
+            cleanedHistory.append(h);
+        }
+        historyItems = cleanedHistory;
     }
 
     if (!savedItemsArr.isEmpty() && pendingItems.isEmpty() && historyItems.isEmpty() && unresolvedCount > 0)
@@ -4342,7 +4557,6 @@ bool PanePublishing::restorePersistedQueue()
     m_currentIndex = -1;
     m_cancelFlag = std::make_shared<bool>(false);
 
-    const QDateTime now = QDateTime::currentDateTime();
     bool hasOverduePending = false;
     for (const auto &p : pendingItems)
     {
@@ -4353,9 +4567,10 @@ bool PanePublishing::restorePersistedQueue()
         }
     }
 
-    if (!pendingItems.isEmpty() && hasOverduePending)
+    if (!pendingItems.isEmpty() && (hasOverduePending || repairedCount > 0))
     {
-        // Burst protection on crash/reboot recovery: re-space overdue items cleanly from now
+        // Burst protection on crash/reboot recovery (and automatic healing when stale duplicate
+        // or future-dated Published entries were cleaned): re-space pending items cleanly from now.
         m_queue = historyItems;
         _scheduleAppendedItems(m_queue, pendingItems, m_activeConfig);
     }
@@ -4375,6 +4590,11 @@ bool PanePublishing::restorePersistedQueue()
         .arg(restoredRetryCount)
         .arg(historyItems.size() - restoredRetryCount)
         .arg(m_continuousArmed ? QStringLiteral("true") : QStringLiteral("false")));
+    if (repairedCount > 0)
+    {
+        _appendLog(tr("[CRASH-RECOVERY] Cleaned %1 duplicate or future-dated queue row(s) and rescheduled pending posts cleanly.")
+            .arg(repairedCount));
+    }
     if (!m_jobActive && restoredRetryCount > 0 && m_statusLabel)
     {
         m_statusLabel->setText(
