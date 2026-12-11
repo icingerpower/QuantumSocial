@@ -87,6 +87,17 @@ class FlowWorkerHelpersTest(unittest.TestCase):
         self.assertFalse(flow._is_valid_video_bytes(junk))
         self.assertFalse(flow._is_valid_video_bytes(b"short"))
 
+    def test_credits_cost_parsing(self):
+        self.assertEqual(flow._parse_generation_credits_cost("La génération utilisera 12\u00a0crédits"), 12)
+        self.assertEqual(flow._parse_generation_credits_cost("La génération utilisera 0 crédits"), 0)
+        self.assertEqual(flow._parse_generation_credits_cost("This generation will use 5 credits"), 5)
+        self.assertIsNone(flow._parse_generation_credits_cost("No credit line here"))
+        # Veo 3.1 Ingredients requires 8s duration, while Frames supports 4s/6s/8s
+        self.assertEqual(flow._effective_veo_lite_duration("ingredients_to_video", 4, True), 8)
+        self.assertEqual(flow._effective_veo_lite_duration("ingredients_to_video", 6, True), 8)
+        self.assertEqual(flow._effective_veo_lite_duration("frames_to_video", 4, True), 4)
+        self.assertEqual(flow._effective_veo_lite_duration("start_end_frames", 6, True), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,8 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QUrl>
+#include <QVideoFrame>
+#include <QVideoSink>
 #include <QVideoWidget>
 
 DialogPickIntroVideo::DialogPickIntroVideo(const QList<AbstractMultiVideoWorkflow::TakeInfo> &introTakes,
@@ -236,6 +238,11 @@ DialogPickIntroVideo::~DialogPickIntroVideo()
     if (m_mediaPlayer)
     {
         m_mediaPlayer->stop();
+        m_mediaPlayer->setSource(QUrl{});
+    }
+    if (m_videoWidget && m_videoWidget->videoSink())
+    {
+        m_videoWidget->videoSink()->setVideoFrame(QVideoFrame{});
     }
 }
 
@@ -295,6 +302,11 @@ void DialogPickIntroVideo::_onTakeSelectionChanged()
         }
         else
         {
+            m_mediaPlayer->setSource(QUrl{});
+            if (m_videoWidget && m_videoWidget->videoSink())
+            {
+                m_videoWidget->videoSink()->setVideoFrame(QVideoFrame{});
+            }
             m_buttonPlayPause->setText(tr("Play"));
             m_slider->setRange(0, 0);
             m_labelTime->setText(QStringLiteral("0:00 / 0:00"));

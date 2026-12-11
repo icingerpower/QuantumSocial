@@ -32,6 +32,7 @@ AbstractVideoGenerator::Capabilities VideoGeneratorGoogleFlow::capabilities() co
     Capabilities caps;
     caps.supportsSubjectReferenceImages = true;
     caps.supportsStartEndFrames = true;
+    caps.supportsStrictFirstFrameLock = true;
     caps.supportsNativeContinuation = true;
     caps.supportsTimelineExtensions = true;
     caps.minDurationSec = 3;
@@ -69,8 +70,11 @@ QList<AbstractVideoGenerator::SettingSpec> VideoGeneratorGoogleFlow::availableSe
          QObject::tr("Seconds without any progress before one attempt is considered stalled and retried"),
          300},
         {QStringLiteral("veoModel"),
-         QObject::tr("Preferred Google Flow model label (e.g. 'Omni 1.2 Flash', 'Veo 3.1 - Lite'; empty keeps Flow default)"),
+         QObject::tr("Preferred Google Flow model label ('Omni 1.2 Flash', 'Veo 3.1 - Lite', 'Veo 3.1 - Lite [Lower Priority]'; empty keeps Flow default)"),
          QStringLiteral("Omni 1.2 Flash")},
+        {QStringLiteral("resolution"),
+         QObject::tr("Preferred Google Flow resolution when supported ('720p' or '360p' draft)"),
+         QStringLiteral("720p")},
         {QStringLiteral("imageInputMode"),
          QObject::tr("How Flow uses input images: 'auto' (Ingredients for raw product photos, Frames for composed scenes), 'ingredients', 'frames', or 'start_end_frames'"),
          QStringLiteral("auto")},

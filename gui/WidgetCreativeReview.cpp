@@ -9,6 +9,7 @@
 #include <QDesktopServices>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QHideEvent>
@@ -26,6 +27,8 @@
 #include <QTableWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QVideoFrame>
+#include <QVideoSink>
 #include <QVideoWidget>
 
 #include <algorithm>
@@ -322,6 +325,19 @@ WidgetCreativeReview::WidgetCreativeReview(QWidget *parent)
         m_audioOutput->setMuted(muted);
         m_btnMuteVideo->setText(muted ? tr("🔇") : tr("🔊"));
     });
+
+    if (qApp)
+    {
+        connect(qApp, &QGuiApplication::applicationStateChanged, this,
+                [this](Qt::ApplicationState state) {
+            if (state != Qt::ApplicationActive
+                && m_mediaPlayer
+                && m_mediaPlayer->playbackState() == QMediaPlayer::PlayingState)
+            {
+                m_mediaPlayer->pause();
+            }
+        });
+    }
 
     connect(m_table, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *changed) {
         if (m_updatingUi || !changed || changed->column() != 0)
@@ -924,6 +940,10 @@ void WidgetCreativeReview::_stopInlineVideo()
     }
     m_mediaPlayer->stop();
     m_mediaPlayer->setSource(QUrl{});
+    if (m_videoWidget && m_videoWidget->videoSink())
+    {
+        m_videoWidget->videoSink()->setVideoFrame(QVideoFrame{});
+    }
     m_loadedVideoPath.clear();
     if (m_previewStack && m_largePreviewLbl)
     {
@@ -957,6 +977,7 @@ void WidgetCreativeReview::_startInlineVideoForRow(int row)
     const QString vPath = c.mediaPaths.first();
     if (m_loadedVideoPath != vPath)
     {
+        m_mediaPlayer->stop();
         m_loadedVideoPath = vPath;
         m_mediaPlayer->setSource(QUrl::fromLocalFile(vPath));
     }
@@ -1029,10 +1050,13 @@ void WidgetCreativeReview::_refreshInspector(int row)
         m_editVideoText->setEnabled(st.addVideoText);
         if (m_loadedVideoPath != c.mediaPaths.first())
         {
-            _stopInlineVideo();
             if (m_autoPlayVideosOnSelect && isVisible())
             {
                 _startInlineVideoForRow(row);
+            }
+            else
+            {
+                _stopInlineVideo();
             }
         }
     }

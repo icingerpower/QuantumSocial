@@ -12,6 +12,7 @@
 #include <QSet>
 #include <QSettings>
 #include <algorithm>
+#include <cmath>
 
 namespace {
 constexpr int kMinHighResDimension = 200;
@@ -184,14 +185,377 @@ QStringList resolveHighResImages(const APlusFolder &folder, const QString &color
     return {};
 }
 
+struct CachedPrice
+{
+    double amount = -1.0;
+    QString currency;
+    QString marketplace;
+};
+
+double parsePositiveAmount(const QJsonValue &val)
+{
+    double amount = -1.0;
+    if (val.isDouble())
+    {
+        amount = val.toDouble(-1.0);
+    }
+    else if (val.isString())
+    {
+        bool ok = false;
+        const double parsed = val.toString().trimmed().toDouble(&ok);
+        if (ok)
+        {
+            amount = parsed;
+        }
+    }
+    return (std::isfinite(amount) && amount > 0.0 && amount < 1000000.0) ? amount : -1.0;
+}
+
+QString defaultCurrencyForMarketplace(const QString &mp)
+{
+    if (mp == QLatin1String("ATVPDKIKX0DER")) return QStringLiteral("USD");
+    if (mp == QLatin1String("A1F83G8C2ARO7P")) return QStringLiteral("GBP");
+    if (mp == QLatin1String("A2EUQ1WTGCTBG2")) return QStringLiteral("CAD");
+    if (mp == QLatin1String("A1VC38T7YXB528")) return QStringLiteral("JPY");
+    return QStringLiteral("EUR");
+}
+
+QStringList findAmazonListingCacheDirs(const QDir &root)
+{
+    QStringList dirs;
+    const QDir v1Dir(root.filePath(QStringLiteral("cache/amazon/v1")));
+    if (!v1Dir.exists())
+    {
+        return dirs;
+    }
+    const QString listingHash = QString::fromLatin1(
+        QCryptographicHash::hash(QByteArrayLiteral("listing"), QCryptographicHash::Sha256).toHex());
+    for (const QFileInfo &accInfo : v1Dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name))
+    {
+        const QDir listingDir(QDir(accInfo.absoluteFilePath()).filePath(listingHash));
+        if (listingDir.exists())
+        {
+            dirs.append(listingDir.absolutePath());
+        }
+    }
+    return dirs;
+}
+
+CachedPrice readCachedListingPrice(const QStringList &listingDirs,
+                                   const QString &marketplaceId,
+                                   const QString &sku)
+{
+    CachedPrice best;
+    if (listingDirs.isEmpty() || marketplaceId.isEmpty() || sku.isEmpty())
+    {
+        return best;
+    }
+    const QByteArray keyBytes = QJsonDocument(QJsonArray{marketplaceId, sku}).toJson(QJsonDocument::Compact);
+    const QString fileName = QString::fromLatin1(
+        QCryptographicHash::hash(keyBytes, QCryptographicHash::Sha256).toHex()) + QStringLiteral(".json");
+    qint64 bestFetchedUtc = -1;
+    for (const QString &dirPath : listingDirs)
+    {
+        const QString filePath = QDir(dirPath).filePath(fileName);
+        if (!QFileInfo::exists(filePath))
+        {
+            continue;
+        }
+        QFile f(filePath);
+        if (!f.open(QIODevice::ReadOnly))
+        {
+            continue;
+        }
+        const QJsonObject rec = QJsonDocument::fromJson(f.readAll()).object();
+        const qint64 fetched = rec.value(QStringLiteral("fetchedUtc")).toInteger(0);
+        if (best.amount > 0.0 && fetched <= bestFetchedUtc)
+        {
+            continue;
+        }
+        const QJsonObject payload = rec.value(QStringLiteral("payload")).toObject();
+        const QJsonObject body = payload.value(QStringLiteral("body")).toObject();
+
+        double price = parsePositiveAmount(payload.value(QStringLiteral("price")));
+        QString currency;
+
+        for (const QJsonValue &ov : body.value(QStringLiteral("offers")).toArray())
+        {
+            const QJsonObject offer = ov.toObject();
+            if (offer.value(QStringLiteral("marketplaceId")).toString() != marketplaceId
+                || offer.value(QStringLiteral("offerType")).toString() == QLatin1String("B2B"))
+            {
+                continue;
+            }
+            const QJsonObject priceObj = offer.value(QStringLiteral("price")).toObject();
+            const QString c = priceObj.value(QStringLiteral("currencyCode")).toString().trimmed();
+            const QString c2 = priceObj.value(QStringLiteral("currency")).toString().trimmed();
+            if (currency.isEmpty())
+            {
+                currency = !c.isEmpty() ? c : c2;
+            }
+            if (price <= 0.0)
+            {
+                price = parsePositiveAmount(priceObj.value(QStringLiteral("amount")));
+            }
+            if (price <= 0.0)
+            {
+                price = parsePositiveAmount(priceObj.value(QStringLiteral("listingPrice")).toObject().value(QStringLiteral("amount")));
+            }
+            if (price <= 0.0)
+            {
+                price = parsePositiveAmount(offer.value(QStringLiteral("listingPrice")).toObject().value(QStringLiteral("amount")));
+            }
+            if (price > 0.0 && !currency.isEmpty())
+            {
+                break;
+            }
+        }
+
+        if (price <= 0.0 || currency.isEmpty())
+        {
+            const QJsonObject attrs = body.value(QStringLiteral("attributes")).toObject();
+            for (const QJsonValue &pv : attrs.value(QStringLiteral("purchasable_offer")).toArray())
+            {
+                const QJsonObject po = pv.toObject();
+                const QString audience = po.value(QStringLiteral("audience")).toString();
+                if (po.value(QStringLiteral("marketplace_id")).toString() != marketplaceId
+                    || (!audience.isEmpty() && audience != QLatin1String("ALL")))
+                {
+                    continue;
+                }
+                if (currency.isEmpty())
+                {
+                    currency = po.value(QStringLiteral("currency")).toString().trimmed();
+                }
+                if (price <= 0.0)
+                {
+                    const QJsonArray ourPrice = po.value(QStringLiteral("our_price")).toArray();
+                    if (!ourPrice.isEmpty())
+                    {
+                        const QJsonArray sched = ourPrice.first().toObject().value(QStringLiteral("schedule")).toArray();
+                        if (!sched.isEmpty())
+                        {
+                            price = parsePositiveAmount(sched.first().toObject().value(QStringLiteral("value_with_tax")));
+                        }
+                    }
+                }
+                if (price > 0.0 && !currency.isEmpty())
+                {
+                    break;
+                }
+            }
+        }
+
+        if (price > 0.0)
+        {
+            best.amount = price;
+            best.currency = currency.isEmpty() ? defaultCurrencyForMarketplace(marketplaceId) : currency.toUpper();
+            best.marketplace = marketplaceId;
+            bestFetchedUtc = fetched;
+        }
+    }
+    return best;
+}
+
+void resolveCachedPricesForProduct(const QStringList &listingDirs, QJsonObject &product)
+{
+    QStringList skus;
+    const QString topSku = product.value(QStringLiteral("sku")).toString().trimmed();
+    if (!topSku.isEmpty())
+    {
+        skus.append(topSku);
+    }
+    for (const QJsonValue &vv : product.value(QStringLiteral("variants")).toArray())
+    {
+        const QString s = vv.toObject().value(QStringLiteral("sku")).toString().trimmed();
+        if (!s.isEmpty() && !skus.contains(s))
+        {
+            skus.append(s);
+        }
+    }
+
+    // Fallback: direct price on store catalog item if present
+    double directPrice = parsePositiveAmount(product.value(QStringLiteral("price")));
+    QString directCurrency = product.value(QStringLiteral("currency")).toString().trimmed().toUpper();
+    const QString primaryMp = product.value(QStringLiteral("marketplace")).toString().trimmed();
+
+    QStringList mpOrder;
+    auto addMp = [&](const QString &mp) {
+        if (!mp.isEmpty() && !mpOrder.contains(mp))
+        {
+            mpOrder.append(mp);
+        }
+    };
+    addMp(primaryMp);
+    // Prefer EU EUR marketplaces first, then US/UK/CA
+    addMp(QStringLiteral("A13V1IB3VIYZZH")); // FR (EUR)
+    addMp(QStringLiteral("A1PA6795UKMFR9")); // DE (EUR)
+    addMp(QStringLiteral("APJ6JRA9NG5V4"));  // IT (EUR)
+    addMp(QStringLiteral("A1RKKUPIHCS9HS")); // ES (EUR)
+    addMp(QStringLiteral("ATVPDKIKX0DER"));  // US (USD)
+    addMp(QStringLiteral("A1F83G8C2ARO7P")); // UK (GBP)
+    addMp(QStringLiteral("A2EUQ1WTGCTBG2")); // CA (CAD)
+
+    CachedPrice primaryFound;
+    QJsonObject pricesByCurrency;
+
+    if (!listingDirs.isEmpty() && !skus.isEmpty())
+    {
+        for (const QString &mp : mpOrder)
+        {
+            const QString expectedCur = defaultCurrencyForMarketplace(mp);
+            if (primaryFound.amount > 0.0 && pricesByCurrency.contains(expectedCur))
+            {
+                continue;
+            }
+            for (const QString &sku : skus)
+            {
+                const CachedPrice cp = readCachedListingPrice(listingDirs, mp, sku);
+                if (cp.amount > 0.0)
+                {
+                    if (!pricesByCurrency.contains(cp.currency))
+                    {
+                        pricesByCurrency.insert(cp.currency, cp.amount);
+                    }
+                    if (primaryFound.amount <= 0.0)
+                    {
+                        primaryFound = cp;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (primaryFound.amount > 0.0)
+    {
+        product.insert(QStringLiteral("price"), primaryFound.amount);
+        product.insert(QStringLiteral("currency"), primaryFound.currency);
+        product.insert(QStringLiteral("priceMarketplace"), primaryFound.marketplace);
+        product.insert(QStringLiteral("priceSource"), QStringLiteral("amazon-cache"));
+        if (!pricesByCurrency.isEmpty())
+        {
+            product.insert(QStringLiteral("pricesByCurrency"), pricesByCurrency);
+        }
+    }
+    else if (directPrice > 0.0)
+    {
+        product.insert(QStringLiteral("price"), directPrice);
+        product.insert(QStringLiteral("currency"),
+                       directCurrency.isEmpty() ? defaultCurrencyForMarketplace(primaryMp) : directCurrency);
+        product.insert(QStringLiteral("priceSource"), QStringLiteral("catalog"));
+    }
+}
+
+QStringList extractItemCategories(const QJsonObject &item)
+{
+    QStringList out;
+    const auto addCat = [&](const QString &cat) {
+        const QString trimmed = cat.trimmed();
+        if (!trimmed.isEmpty() && !out.contains(trimmed, Qt::CaseInsensitive))
+        {
+            out.append(trimmed);
+        }
+    };
+    addCat(item.value(QStringLiteral("category")).toString());
+    for (const auto &v : item.value(QStringLiteral("categories")).toArray())
+    {
+        addCat(v.toString());
+    }
+    for (const auto &placement : item.value(QStringLiteral("placements")).toArray())
+    {
+        const auto path = placement.toObject().value(QStringLiteral("path")).toArray();
+        if (path.size() > 1)
+        {
+            addCat(path.at(1).toString());
+        }
+    }
+    return out;
+}
+
 class AmazonTemplateSource final : public ProductSource
 {
 public:
     QString id() const override { return QStringLiteral("amazon-template3"); }
     QString name() const override { return QStringLiteral("AmazonTemplate3 working directory"); }
-    Result read(const QString &directory) const override
+    CatalogFacets discoverFacets(const QString &directory, const QString &brandFilter = {}) const override
+    {
+        CatalogFacets facets;
+        const QString trimmed = directory.trimmed();
+        if (trimmed.isEmpty() || !QDir(trimmed).exists())
+        {
+            facets.error = QStringLiteral("Select an existing AmazonTemplate3 working directory.");
+            return facets;
+        }
+        const QDir root(QFileInfo(trimmed).canonicalFilePath());
+        const QDir stores(root.filePath(QStringLiteral("stores")));
+        if (!stores.exists())
+        {
+            facets.error = QStringLiteral("Folder \"stores\" not found in \"%1\".").arg(QDir::toNativeSeparators(trimmed));
+            return facets;
+        }
+        const QString wantBrand = brandFilter.trimmed();
+        QMap<QString, QString> brandsByLower;
+        QMap<QString, QString> catsByLower;
+        const QRegularExpression validMarketplace(QStringLiteral("^[A-Z0-9]{10,20}$"));
+        for (const QFileInfo &info : stores.entryInfoList({QStringLiteral("*.json")}, QDir::Files, QDir::Name))
+        {
+            if (!validMarketplace.match(info.baseName()).hasMatch())
+            {
+                continue;
+            }
+            QFile file(info.absoluteFilePath());
+            if (!file.open(QIODevice::ReadOnly))
+            {
+                continue;
+            }
+            const auto doc = QJsonDocument::fromJson(file.readAll());
+            if (!doc.isArray())
+            {
+                continue;
+            }
+            for (const auto &val : doc.array())
+            {
+                const auto item = val.toObject();
+                if (item.isEmpty() || item.value(QStringLiteral("deleted")).toBool())
+                {
+                    continue;
+                }
+                const QString brand = item.value(QStringLiteral("brand")).toString().trimmed();
+                if (!brand.isEmpty() && !brandsByLower.contains(brand.toLower()))
+                {
+                    brandsByLower.insert(brand.toLower(), brand);
+                }
+                if (!wantBrand.isEmpty() && brand.compare(wantBrand, Qt::CaseInsensitive) != 0)
+                {
+                    continue;
+                }
+                for (const QString &cat : extractItemCategories(item))
+                {
+                    if (!catsByLower.contains(cat.toLower()))
+                    {
+                        catsByLower.insert(cat.toLower(), cat);
+                    }
+                }
+            }
+        }
+        facets.brands = brandsByLower.values();
+        facets.categories = catsByLower.values();
+        return facets;
+    }
+    Result read(const QString &directory, const ScopeFilter &scope) const override
     {
         Result result;
+        const QString requiredBrand = scope.brand.trimmed();
+        QSet<QString> allowedCategoryLower;
+        for (const QString &cat : scope.allowedCategories)
+        {
+            const QString clean = cat.trimmed().toLower();
+            if (!clean.isEmpty())
+            {
+                allowedCategoryLower.insert(clean);
+            }
+        }
         const QString trimmed = directory.trimmed();
         if (trimmed.isEmpty())
         {
@@ -390,6 +754,33 @@ public:
                 if (seen.contains(variantKey)) continue;
                 seen.insert(variantKey);
 
+                if (!requiredBrand.isEmpty())
+                {
+                    const QString itemBrand = item.value(QStringLiteral("brand")).toString().trimmed();
+                    if (itemBrand.compare(requiredBrand, Qt::CaseInsensitive) != 0)
+                    {
+                        ++result.skippedByWorkspaceScope;
+                        continue;
+                    }
+                }
+                if (!allowedCategoryLower.isEmpty())
+                {
+                    bool catMatch = false;
+                    for (const QString &cat : extractItemCategories(item))
+                    {
+                        if (allowedCategoryLower.contains(cat.toLower()))
+                        {
+                            catMatch = true;
+                            break;
+                        }
+                    }
+                    if (!catMatch)
+                    {
+                        ++result.skippedByWorkspaceScope;
+                        continue;
+                    }
+                }
+
                 const QString sku = item.value("sku").toString().trimmed();
                 const int folderIdx = asinToFolder.contains(asin)
                     ? asinToFolder.value(asin)
@@ -463,10 +854,29 @@ public:
         }
         else if (aplusFolders.isEmpty() || groups.isEmpty())
         {
-            result.error = QStringLiteral("No products with A+ content and high-resolution images were found in \"%1\".")
-                .arg(QDir::toNativeSeparators(trimmed));
+            if (result.skippedByWorkspaceScope > 0 && (!requiredBrand.isEmpty() || !allowedCategoryLower.isEmpty()))
+            {
+                const QString scopeDesc = requiredBrand.isEmpty()
+                    ? QStringLiteral("Categories: %1").arg(scope.allowedCategories.join(QStringLiteral(", ")))
+                    : (allowedCategoryLower.isEmpty()
+                        ? QStringLiteral("Brand: %1").arg(requiredBrand)
+                        : QStringLiteral("Brand: %1, Categories: %2").arg(requiredBrand, scope.allowedCategories.join(QStringLiteral(", "))));
+                result.error = QStringLiteral("No products matching workspace scope (%1) with A+ content and high-resolution images were found in \"%2\" (%3 records skipped outside workspace scope).")
+                    .arg(scopeDesc, QDir::toNativeSeparators(trimmed))
+                    .arg(result.skippedByWorkspaceScope);
+            }
+            else
+            {
+                result.error = QStringLiteral("No products with A+ content and high-resolution images were found in \"%1\".")
+                    .arg(QDir::toNativeSeparators(trimmed));
+            }
         }
-        for (const auto &product : groups) result.products.append(product);
+        const QStringList listingCacheDirs = findAmazonListingCacheDirs(root);
+        for (auto it = groups.begin(); it != groups.end(); ++it)
+        {
+            resolveCachedPricesForProduct(listingCacheDirs, it.value());
+            result.products.append(it.value());
+        }
         return result;
     }
 };

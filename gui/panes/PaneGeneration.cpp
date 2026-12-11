@@ -32,6 +32,7 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QHideEvent>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
@@ -57,6 +58,8 @@
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QVideoFrame>
+#include <QVideoSink>
 #include <QVideoWidget>
 
 #include <QJsonArray>
@@ -67,6 +70,7 @@
 
 #include "../../../common/workingdirectory/WorkingDirectoryManager.h"
 
+#include "../DialogEditProductDetails.h"
 #include "../DialogGenerateAgain.h"
 #include "../DialogGenerationOptions.h"
 #include "../DialogGenerationPlan.h"
@@ -75,6 +79,12 @@
 #include "../DialogNewProject.h"
 #include "../DialogPickIntroVideo.h"
 #include "../DialogReviewNewProperties.h"
+#include "../DialogStoryGeneration.h"
+#include "../WidgetStoryStudio.h"
+#include "model/research/ResearchStore.h"
+#include "model/storytelling/StoryPlanner.h"
+#include "model/storytelling/StoryProductionWorkflow.h"
+#include "model/storytelling/StorySchemas.h"
 #include "model/CreatorSearchKeywords.h"
 #include "model/FavoriteHooks.h"
 #include "model/FavoriteVideoPrompts.h"
@@ -609,7 +619,8 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
                                FavoriteVideoPrompts *favoriteVideoPrompts,
                                SavedPrompts *savedPrompts,
                                QWidget *parent,
-                               CreatorSearchKeywords *creatorSearchKeywords)
+                               CreatorSearchKeywords *creatorSearchKeywords,
+                               ResearchStore *researchStore)
     : QWidget(parent)
     , ui(new Ui::PaneGeneration)
     , m_properties(properties)
@@ -624,6 +635,7 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     , m_favoriteHooks(favoriteHooks)
     , m_favoriteVideoPrompts(favoriteVideoPrompts)
     , m_creatorSearchKeywords(creatorSearchKeywords)
+    , m_researchStore(researchStore)
     , m_savedPrompts(savedPrompts)
     , m_filesModel(new QFileSystemModel(this))
     , m_hooksModel(new QStandardItemModel(this))
@@ -663,18 +675,159 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     _loadPausedAutoBatch();
 
     // Default split: 1/4 for the project list, 3/4 for the source/generation
-    // side (still user-adjustable).
+    // or embedded Human-in-the-Loop Story Studio side (still user-adjustable).
+    m_rightPanelContainer = new QWidget(ui->splitter_3);
+    m_rightPanelContainer->setMinimumWidth(420);
+    auto *rightContainerLay = new QVBoxLayout(m_rightPanelContainer);
+    rightContainerLay->setContentsMargins(0, 0, 0, 0);
+    rightContainerLay->setSpacing(4);
+
+    m_storyModeBar = new QWidget(m_rightPanelContainer);
+    m_storyModeBar->setObjectName(QStringLiteral("widgetGenerationStoryModeBar"));
+    m_storyModeBar->setStyleSheet(QStringLiteral(
+        "QWidget#widgetGenerationStoryModeBar { background: rgba(37, 99, 235, 0.14); "
+        "border: 1px solid rgba(59, 130, 246, 0.40); border-radius: 6px; }"));
+    auto *modeLay = new QHBoxLayout(m_storyModeBar);
+    modeLay->setContentsMargins(8, 4, 8, 4);
+    modeLay->setSpacing(6);
+    m_btnModeStoryStudio = new QPushButton(tr("🎬 Story Studio (Human-in-the-Loop)"), m_storyModeBar);
+    m_btnModeStoryStudio->setObjectName(QStringLiteral("buttonGenerationModeStoryStudio"));
+    m_btnModeStoryStudio->setCheckable(true);
+    m_btnModeStoryStudio->setChecked(true);
+    m_btnModeSavedGens = new QPushButton(tr("📁 Saved Generations && Publish Status"), m_storyModeBar);
+    m_btnModeSavedGens->setObjectName(QStringLiteral("buttonGenerationModeSavedGens"));
+    m_btnModeSavedGens->setCheckable(true);
+    m_btnPopOutStoryStudio = new QPushButton(tr("↗ Pop Out Window"), m_storyModeBar);
+    modeLay->addWidget(m_btnModeStoryStudio);
+    modeLay->addWidget(m_btnModeSavedGens);
+    modeLay->addStretch();
+    modeLay->addWidget(m_btnPopOutStoryStudio);
+    m_storyModeBar->hide();
+    rightContainerLay->addWidget(m_storyModeBar);
+
+    m_rightModeStack = new QStackedWidget(m_rightPanelContainer);
+    m_rightModeStack->setObjectName(QStringLiteral("stackedGenerationRightMode"));
+    // Reparent ui->toolBox into Page 0 of m_rightModeStack so all existing widgets/findChild keep working!
+    m_rightModeStack->addWidget(ui->toolBox);
+    m_storyStudio = new WidgetStoryStudio(m_availableClis, m_generationSettings, m_researchStore, m_rightModeStack);
+    m_storyStudio->setObjectName(QStringLiteral("widgetEmbeddedStoryStudio"));
+    m_rightModeStack->addWidget(m_storyStudio);
+    m_rightModeStack->setCurrentWidget(ui->toolBox);
+    rightContainerLay->addWidget(m_rightModeStack, 1);
+
+    ui->splitter_3->addWidget(m_rightPanelContainer);
     ui->splitter_3->setStretchFactor(0, 1);
     ui->splitter_3->setStretchFactor(1, 3);
-    ui->splitter_3->setSizes({420, 820});
+    ui->splitter_3->setSizes({340, 1020});
 
+    connect(m_btnModeStoryStudio, &QPushButton::clicked, this, [this]() { _setStoryRightViewMode(true); });
+    connect(m_btnModeSavedGens, &QPushButton::clicked, this, [this]() { _setStoryRightViewMode(false); });
+    connect(m_btnPopOutStoryStudio, &QPushButton::clicked, this, [this]() {
+        const int r = ui->tableViewProjects->currentIndex().row();
+        if (r >= 0) _openStoryStudioForRow(r);
+    });
+    connect(m_storyStudio, &WidgetStoryStudio::assembledVideoReady, this,
+            [this](const QString &videoPath, const Storytelling::StoryProductionState &state, const QString &deliveryPart) {
+        const int r = ui->tableViewProjects->currentIndex().row();
+        if (r >= 0)
+        {
+            const QString sc = _finalizeStoryGeneration(r, m_projects->projectId(r), videoPath, state, deliveryPart);
+            if (!sc.isEmpty())
+            {
+                QMessageBox::information(this, tr("Story Video Saved"),
+                    tr("Saved confirmed story video (%1) as %2.\nSwitch to 'Saved Generations & Publish Status' anytime to publish, patch a failed part, or generate Part 2 later.")
+                        .arg(deliveryPart, sc));
+            }
+        }
+    });
+    connect(m_storyStudio, &WidgetStoryStudio::storyMetadataChanged, this,
+            [this](const QString &title, const QString &hookText, const QString &) {
+        const int r = ui->tableViewProjects->currentIndex().row();
+        if (r >= 0 && m_projects->isStoryProject(r))
+        {
+            if (!title.trimmed().isEmpty())
+            {
+                m_projects->setData(m_projects->index(r, TableProjects::IND_NAME), title.trimmed());
+            }
+            if (!hookText.trimmed().isEmpty())
+            {
+                m_projects->setData(m_projects->index(r, TableProjects::IND_HOOK), hookText.trimmed());
+            }
+        }
+    });
+
+    // Also add a Catalog Product Selector bar on the standard Source page for regular projects!
+    m_sourceProductBar = new QWidget(ui->page);
+    m_sourceProductBar->setObjectName(QStringLiteral("widgetSourceCatalogProductBar"));
+    auto *srcProdLay = new QHBoxLayout(m_sourceProductBar);
+    srcProdLay->setContentsMargins(0, 0, 0, 4);
+    srcProdLay->setSpacing(6);
+    srcProdLay->addWidget(new QLabel(tr("Catalog Product:"), m_sourceProductBar));
+    m_comboSourceProduct = new QComboBox(m_sourceProductBar);
+    m_comboSourceProduct->setObjectName(QStringLiteral("comboGenerationSourceProduct"));
+    m_comboSourceProduct->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboSourceProduct->setMinimumContentsLength(14);
+    m_comboSourceProduct->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_btnApplySourceProduct = new QPushButton(tr("Apply Product to Project"), m_sourceProductBar);
+    m_btnEditSourceProduct = new QPushButton(tr("Edit name / price…"), m_sourceProductBar);
+    srcProdLay->addWidget(m_comboSourceProduct, 1);
+    srcProdLay->addWidget(m_btnApplySourceProduct);
+    srcProdLay->addWidget(m_btnEditSourceProduct);
+    ui->verticalLayout_4->insertWidget(0, m_sourceProductBar);
+    connect(m_btnApplySourceProduct, &QPushButton::clicked, this, &PaneGeneration::_applySelectedSourceCatalogProduct);
+    connect(m_btnEditSourceProduct, &QPushButton::clicked, this, &PaneGeneration::_editSelectedSourceCatalogProduct);
+    _refreshSourceCatalogProducts();
+
+    auto *buttonAddStory = new QPushButton{tr("🎬 Story Video"), this};
+    buttonAddStory->setObjectName(QStringLiteral("buttonProjectAddStory"));
+    buttonAddStory->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #2563eb; color: white; font-weight: 700; padding: 3px 8px; border-radius: 5px; }"));
+    buttonAddStory->setToolTip(
+        tr("Create a Pradize AI Story Video project right inside PaneGeneration (Product Picker, Batch Per-Clip Feedback, Google Flow, and optional gaming/luxury upgrade overlay)."));
+    ui->horizontalLayout->insertWidget(2, buttonAddStory);
+    connect(buttonAddStory, &QPushButton::clicked, this, &PaneGeneration::_addStoryVideoProject);
+
+    // Move Remove + Auto-publish onto a clean second toolbar row above the project table
+    // so the left pane stays compact and never pushes the right Story Studio off-screen.
+    ui->horizontalLayout->removeWidget(ui->buttonProjectRemove);
+    auto *projRow2 = new QHBoxLayout;
+    projRow2->setSpacing(4);
+    projRow2->addWidget(ui->buttonProjectRemove);
     auto *buttonAutoPublish = new QPushButton{tr("Auto-publish…"), this};
     buttonAutoPublish->setObjectName(QStringLiteral("buttonAutoPublish"));
     buttonAutoPublish->setStyleSheet(QStringLiteral("font-weight: 600;"));
     buttonAutoPublish->setToolTip(
         tr("Schedule and auto-publish mature creatives (videos & carousels) to social accounts with live browser logs."));
-    ui->horizontalLayout->addWidget(buttonAutoPublish);
+    projRow2->addWidget(buttonAutoPublish);
+    projRow2->addStretch(1);
+    ui->verticalLayout->insertLayout(1, projRow2);
     connect(buttonAutoPublish, &QPushButton::clicked, this, &PaneGeneration::autoPublishRequested);
+
+    // Split Generation page's 11-widget toolbar into 2 compact rows so ui->toolBox inside
+    // m_rightModeStack never inflates MainWindow's minimum width past 1280px.
+    auto *genToolbarRow2 = new QHBoxLayout;
+    genToolbarRow2->setSpacing(4);
+    for (QWidget *w : {static_cast<QWidget *>(ui->buttonViewSource),
+                       static_cast<QWidget *>(ui->buttonDeleteGenerated),
+                       static_cast<QWidget *>(ui->buttonOpenFolder),
+                       static_cast<QWidget *>(ui->buttonHooks),
+                       static_cast<QWidget *>(ui->buttonPublish)})
+    {
+        ui->horizontalLayout_2->removeWidget(w);
+        genToolbarRow2->addWidget(w);
+    }
+    auto *buttonFixStoryOrPart2 = new QPushButton{tr("🔧 Fix Part / Part 2…"), this};
+    buttonFixStoryOrPart2->setObjectName(QStringLiteral("buttonGenerationFixStoryPart"));
+    buttonFixStoryOrPart2->setToolTip(
+        tr("Open the selected saved storytelling creative directly in the Shot Filmstrip & Surgical Patch UI "
+           "to fix a failed segment OR generate & upload standalone Part 2 later."));
+    genToolbarRow2->addWidget(buttonFixStoryOrPart2);
+    genToolbarRow2->addStretch(1);
+    ui->verticalLayout_2->insertLayout(1, genToolbarRow2);
+    connect(buttonFixStoryOrPart2, &QPushButton::clicked,
+            this, &PaneGeneration::_openSelectedGenerationStoryFixOrPart2);
+
+    ui->lineEditExtraPrompt->setMinimumWidth(110);
 
     m_planProxy = new VideoPlanProxy(this);
     m_planProxy->setSourceModel(m_properties);
@@ -937,8 +1090,32 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
 
 PaneGeneration::~PaneGeneration()
 {
+    _releaseMediaPlayer();
     AbstractVideoGenerator::stopAllWorkers();
     delete ui;
+}
+
+void PaneGeneration::hideEvent(QHideEvent *event)
+{
+    _releaseMediaPlayer();
+    if (m_storyStudio)
+    {
+        m_storyStudio->stopPlayback();
+    }
+    QWidget::hideEvent(event);
+}
+
+void PaneGeneration::_releaseMediaPlayer()
+{
+    if (m_mediaPlayer)
+    {
+        m_mediaPlayer->stop();
+        m_mediaPlayer->setSource(QUrl{});
+    }
+    if (m_videoPreview && m_videoPreview->videoSink())
+    {
+        m_videoPreview->videoSink()->setVideoFrame(QVideoFrame{});
+    }
 }
 
 void PaneGeneration::setAvailableClis(const QList<AbstractCli *> &clis)
@@ -969,6 +1146,10 @@ void PaneGeneration::setAvailableClis(const QList<AbstractCli *> &clis)
         }
     }
     ui->comboBoxCli->setCurrentIndex(restored >= 0 ? restored : fallback);
+    if (m_storyStudio)
+    {
+        m_storyStudio->setAvailableClis(clis);
+    }
 }
 
 void PaneGeneration::setSelectedPromptCli(const QString &cliName)
@@ -982,6 +1163,10 @@ void PaneGeneration::setSelectedPromptCli(const QString &cliName)
     {
         QSignalBlocker blocker{ui->comboBoxCli};
         ui->comboBoxCli->setCurrentIndex(idx);
+    }
+    if (m_storyStudio)
+    {
+        m_storyStudio->setSelectedPromptCli(cliName);
     }
     QSettings().setValue(SETTING_PROMPT_CLI, cliName.trimmed());
 }
@@ -1055,6 +1240,408 @@ void PaneGeneration::_addMultiVideoProject()
                     dialog.decisionCli(), dialog.imageCli(), dialog.videoFormatLabel());
 }
 
+void PaneGeneration::_addStoryVideoProject()
+{
+    const int row = m_projects->addStoryProject(tr("Story Video"));
+    ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
+    if (m_storyStudio)
+    {
+        m_storyStudio->refreshCatalogProducts();
+        m_storyStudio->setProjectDir(m_projects->projectDir(row).absolutePath());
+        _setStoryRightViewMode(true);
+    }
+}
+
+void PaneGeneration::_setStoryRightViewMode(bool showStudio)
+{
+    if (!m_rightModeStack || !m_storyStudio)
+    {
+        return;
+    }
+    if (showStudio)
+    {
+        _releaseMediaPlayer();
+        m_rightModeStack->setCurrentWidget(m_storyStudio);
+        if (m_btnModeStoryStudio) m_btnModeStoryStudio->setChecked(true);
+        if (m_btnModeSavedGens) m_btnModeSavedGens->setChecked(false);
+    }
+    else
+    {
+        m_storyStudio->stopPlayback();
+        m_rightModeStack->setCurrentWidget(ui->toolBox);
+        ui->toolBox->setCurrentIndex(1);
+        if (m_btnModeStoryStudio) m_btnModeStoryStudio->setChecked(false);
+        if (m_btnModeSavedGens) m_btnModeSavedGens->setChecked(true);
+    }
+}
+
+void PaneGeneration::refreshCatalogProducts()
+{
+    _refreshSourceCatalogProducts();
+    if (m_storyStudio)
+    {
+        m_storyStudio->refreshCatalogProducts();
+    }
+}
+
+void PaneGeneration::_refreshSourceCatalogProducts()
+{
+    if (!m_comboSourceProduct || !m_sourceProductBar)
+    {
+        return;
+    }
+    const QString prevId = m_comboSourceProduct->currentData().toString();
+    const QSignalBlocker block(m_comboSourceProduct);
+    m_comboSourceProduct->clear();
+    m_comboSourceProduct->addItem(tr("(Choose a curated product…)"), QString{});
+    if (m_researchStore)
+    {
+        for (const QJsonValue &v : m_researchStore->curatedProducts())
+        {
+            const QJsonObject p = v.toObject();
+            const QString pid = p.value(QStringLiteral("id")).toString();
+            const QString disp = ResearchStore::productDisplayName(p);
+            const QString price = ResearchStore::productFormattedPrice(p);
+            const QString type = ResearchStore::productEffectiveType(p);
+            const bool isManual = p.value(QStringLiteral("isManual")).toBool(false);
+            QString label = isManual ? (QStringLiteral("★ ") + disp) : disp;
+            if (!type.isEmpty())
+            {
+                label += QStringLiteral(" · ") + type;
+            }
+            if (!price.isEmpty())
+            {
+                label += QStringLiteral(" [%1]").arg(price);
+            }
+            m_comboSourceProduct->addItem(label.left(95), pid);
+        }
+    }
+    const int idx = m_comboSourceProduct->findData(prevId);
+    m_comboSourceProduct->setCurrentIndex(idx >= 0 ? idx : 0);
+    m_sourceProductBar->setVisible(m_researchStore != nullptr);
+}
+
+void PaneGeneration::_applySelectedSourceCatalogProduct()
+{
+    if (!m_researchStore || !m_comboSourceProduct)
+    {
+        return;
+    }
+    const int row = ui->tableViewProjects->currentIndex().row();
+    const QString pid = m_comboSourceProduct->currentData().toString();
+    if (row < 0 || pid.isEmpty())
+    {
+        return;
+    }
+    const QJsonObject prod = m_researchStore->product(pid);
+    if (prod.isEmpty())
+    {
+        return;
+    }
+    const QString disp = ResearchStore::productDisplayName(prod);
+    const QString img = prod.value(QStringLiteral("localImage")).toString();
+    if (!disp.isEmpty())
+    {
+        m_projects->setData(m_projects->index(row, TableProjects::IND_NAME), disp);
+        if (ui->lineEditKeyword->text().trimmed().isEmpty())
+        {
+            m_projects->setData(m_projects->index(row, TableProjects::IND_KEYWORD),
+                                ResearchStore::productEffectiveType(prod));
+        }
+    }
+    if (!img.isEmpty() && QFileInfo::exists(img))
+    {
+        const QString ext = QFileInfo(img).suffix().isEmpty() ? QStringLiteral("jpg") : QFileInfo(img).suffix();
+        const QString dest = m_projects->projectDir(row).absoluteFilePath(QStringLiteral("source.") + ext);
+        QFile::remove(dest);
+        if (QFile::copy(img, dest))
+        {
+            const QString rel = m_projects->workingDir().relativeFilePath(dest);
+            m_projects->setData(m_projects->index(row, TableProjects::IND_IMAGE), rel);
+            const QPixmap pm(dest);
+            if (!pm.isNull())
+            {
+                ui->labelImage->setPixmap(pm.scaled(
+                    ui->labelImage->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            }
+        }
+    }
+}
+
+void PaneGeneration::_editSelectedSourceCatalogProduct()
+{
+    if (!m_researchStore || !m_comboSourceProduct)
+    {
+        return;
+    }
+    const QString pid = m_comboSourceProduct->currentData().toString();
+    if (pid.isEmpty())
+    {
+        QMessageBox::information(this, tr("Select a Product"), tr("Choose a catalog product from the dropdown first."));
+        return;
+    }
+    const QJsonObject prod = m_researchStore->product(pid);
+    if (prod.isEmpty())
+    {
+        return;
+    }
+    DialogEditProductDetails dlg(prod, this);
+    if (dlg.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+    if (!m_researchStore->updateProductCustomization(pid, dlg.customizationFields()))
+    {
+        QMessageBox::warning(this, tr("Could not save product details"), m_researchStore->lastError());
+        return;
+    }
+    _refreshSourceCatalogProducts();
+    if (m_storyStudio)
+    {
+        m_storyStudio->refreshCatalogProducts();
+    }
+}
+
+void PaneGeneration::_openStoryStudioForRow(int row)
+{
+    if (row < 0 || row >= m_projects->rowCount())
+    {
+        return;
+    }
+    _openStoryStudioForDir(row, m_projects->projectDir(row).absolutePath());
+}
+
+void PaneGeneration::_openStoryStudioForDir(int row,
+                                            const QString &storyDir,
+                                            bool jumpToPatchTab,
+                                            const QString &existingVideoPath)
+{
+    if (row < 0 || row >= m_projects->rowCount() || storyDir.isEmpty())
+    {
+        return;
+    }
+    const QUuid projectId = m_projects->projectId(row);
+    QDir().mkpath(storyDir);
+
+    DialogStoryGeneration dlg(storyDir, m_availableClis, m_generationSettings, m_researchStore, this);
+    if (jumpToPatchTab)
+    {
+        dlg.openProductionPatchTab(existingVideoPath);
+    }
+    connect(&dlg, &DialogStoryGeneration::assembledVideoReady, this,
+            [this, row, projectId](const QString &videoPath,
+                                   const Storytelling::StoryProductionState &state,
+                                   const QString &deliveryPart) {
+        _finalizeStoryGeneration(row, projectId, videoPath, state, deliveryPart);
+    });
+    dlg.exec();
+
+    // Sync project name & hook only when editing the project's primary root story studio
+    if (QDir::cleanPath(storyDir) == QDir::cleanPath(m_projects->projectDir(row).absolutePath()))
+    {
+        const auto finalState = dlg.currentState();
+        if (!finalState.title.trimmed().isEmpty())
+        {
+            m_projects->setData(m_projects->index(row, TableProjects::IND_NAME), finalState.title.trimmed());
+        }
+        if (!finalState.hookText.trimmed().isEmpty())
+        {
+            m_projects->setData(m_projects->index(row, TableProjects::IND_HOOK), finalState.hookText.trimmed());
+        }
+    }
+    _refreshGenerationsView(row);
+    _updateResumeButtonState(row);
+}
+
+void PaneGeneration::_openSelectedGenerationStoryFixOrPart2()
+{
+    QTreeWidgetItem *cur = ui->treeViewGenerations->currentItem();
+    if (!cur)
+    {
+        QMessageBox::information(this, tr("Select a Creative"),
+            tr("Select a saved storytelling creative in the Generations list first."));
+        return;
+    }
+    QTreeWidgetItem *top = cur->parent() ? cur->parent() : cur;
+    const QString sc = top->text(0).trimmed();
+    if (!openStoryContinuationForShortCode(sc))
+    {
+        QMessageBox::information(this, tr("Not a Storytelling Creative"),
+            tr("Creative %1 was not created by the Story Studio (no story_production.json found).").arg(sc));
+    }
+}
+
+QString PaneGeneration::_finalizeStoryGeneration(int row,
+                                                 const QUuid &projectId,
+                                                 const QString &assembledVideoPath,
+                                                 const Storytelling::StoryProductionState &state,
+                                                 const QString &deliveryPart)
+{
+    if (row < 0 || assembledVideoPath.isEmpty() || !QFileInfo::exists(assembledVideoPath))
+    {
+        return {};
+    }
+    const QString cleanPart = deliveryPart.trimmed().toLower().isEmpty()
+        ? QStringLiteral("full")
+        : deliveryPart.trimmed().toLower();
+    const QDir staging(m_projects->stagingDir(row).absoluteFilePath(
+        QStringLiteral("story_%1").arg(QDateTime::currentMSecsSinceEpoch())));
+    staging.mkpath(QStringLiteral("."));
+
+    const QString destName = (cleanPart == QLatin1String("part1"))
+        ? QStringLiteral("story_part1.mp4")
+        : (cleanPart == QLatin1String("part2")
+               ? QStringLiteral("story_part2.mp4")
+               : QStringLiteral("story_video.mp4"));
+    const QString stagedVideo = staging.absoluteFilePath(destName);
+    QFile::remove(stagedVideo);
+    if (!QFile::copy(assembledVideoPath, stagedVideo))
+    {
+        return {};
+    }
+
+    QString shortCode;
+    const QDir genDir = _finalizeGeneration(row, projectId, {stagedVideo}, staging, {}, &shortCode);
+    const QDir tempDir = m_projects->generationTempDir(row, shortCode);
+
+    // Save story manifest copy into the generation folder so Part 2 continuation & surgical patching work from any creative
+    Storytelling::StoryProductionState savedState = state;
+    savedState.finalizedShortCode = shortCode;
+    if (cleanPart == QLatin1String("part1")) savedState.part1ShortCode = shortCode;
+    else if (cleanPart == QLatin1String("part2")) savedState.part2ShortCode = shortCode;
+    else savedState.fullShortCode = shortCode;
+    savedState.saveToFile(genDir.absoluteFilePath(QStringLiteral("story_production.json")));
+    savedState.saveToFile(m_projects->projectDir(row).absoluteFilePath(QStringLiteral("story_production.json")));
+    if (!savedState.storyId.isEmpty())
+    {
+        const QString dedicatedManifest = m_projects->projectDir(row).absoluteFilePath(
+            QStringLiteral("stories/story_%1/story_production.json").arg(savedState.storyId));
+        if (QFileInfo::exists(dedicatedManifest))
+        {
+            savedState.saveToFile(dedicatedManifest);
+        }
+    }
+
+    // Save hook/description & suggested hooks pool
+    const QString baseHook = !state.hookText.trimmed().isEmpty() ? state.hookText.trimmed() : state.title;
+    const QString hook = (cleanPart == QLatin1String("part2") && !baseHook.contains(QLatin1String("Part 2"), Qt::CaseInsensitive))
+        ? QStringLiteral("Part 2: %1").arg(baseHook)
+        : baseHook;
+    const QString desc = !state.postDescription.trimmed().isEmpty()
+        ? state.postDescription.trimmed()
+        : QStringLiteral("#pradize #highheels #outfitupgrade #fashionstory");
+    QList<QPair<QString, QString>> hooksList = state.suggestedHooks;
+    if (hooksList.isEmpty())
+    {
+        hooksList << qMakePair(hook, desc);
+    }
+    saveHooksFile(tempDir, hooksList, shortCode, state.userBrief);
+    saveHooksFile(genDir, hooksList, shortCode, state.userBrief);
+    _saveChosenHookDescription(row, {{genDir, shortCode}}, hook, desc);
+
+    // Save enriched creative_dna.json & product.json
+    QJsonObject dna = savedState.toCreativeDna(shortCode, {}, cleanPart);
+    QJsonObject prodObj;
+    if (m_researchStore && !state.bible.productId.isEmpty())
+    {
+        prodObj = m_researchStore->product(state.bible.productId);
+        if (!prodObj.isEmpty())
+        {
+            ProductVideoIndex::applyProductFieldsToDna(dna, prodObj);
+        }
+    }
+    {
+        QSaveFile df(genDir.absoluteFilePath(QStringLiteral("creative_dna.json")));
+        if (df.open(QIODevice::WriteOnly))
+        {
+            df.write(QJsonDocument(dna).toJson(QJsonDocument::Indented));
+            df.commit();
+        }
+    }
+    if (!prodObj.isEmpty())
+    {
+        ProductVideoIndex::writeGenerationMetadata(
+            genDir, prodObj, shortCode, projectId.toString(QUuid::WithoutBraces));
+    }
+
+    _refreshGenerationsView(row);
+    _showPreview(genDir);
+    emit creativeGenerated(shortCode);
+    return shortCode;
+}
+
+bool PaneGeneration::openStoryContinuationForShortCode(const QString &shortCode)
+{
+    if (!m_videos || !m_projects || shortCode.trimmed().isEmpty())
+    {
+        return false;
+    }
+    const auto *rec = m_videos->recordFromShortCode(shortCode);
+    if (!rec)
+    {
+        return false;
+    }
+    const int row = m_projects->rowOfId(rec->projectId);
+    if (row < 0)
+    {
+        return false;
+    }
+    const QDir genDir = m_projects->generationDir(row, rec->shortCode, false);
+    const QString genManifest = genDir.absoluteFilePath(QStringLiteral("story_production.json"));
+    const QDir projDir = m_projects->projectDir(row);
+    const QString projManifest = projDir.absoluteFilePath(QStringLiteral("story_production.json"));
+
+    QString targetDir;
+    if (QFileInfo::exists(genManifest))
+    {
+        Storytelling::StoryProductionState st;
+        if (Storytelling::StoryProductionState::loadFromFile(genManifest, &st) && !st.storyId.isEmpty())
+        {
+            const QString dedicatedDir = projDir.absoluteFilePath(
+                QStringLiteral("stories/story_%1").arg(st.storyId));
+            if (QFileInfo::exists(QDir(dedicatedDir).absoluteFilePath(QStringLiteral("story_production.json"))))
+            {
+                targetDir = dedicatedDir;
+            }
+            else if (QFileInfo::exists(projManifest))
+            {
+                Storytelling::StoryProductionState rootSt;
+                if (Storytelling::StoryProductionState::loadFromFile(projManifest, &rootSt)
+                    && rootSt.storyId == st.storyId)
+                {
+                    targetDir = projDir.absolutePath();
+                }
+            }
+            if (targetDir.isEmpty())
+            {
+                QDir().mkpath(dedicatedDir);
+                QFile::copy(genManifest, QDir(dedicatedDir).absoluteFilePath(QStringLiteral("story_production.json")));
+                targetDir = dedicatedDir;
+            }
+        }
+    }
+    if (targetDir.isEmpty() && QFileInfo::exists(projManifest))
+    {
+        targetDir = projDir.absolutePath();
+    }
+    if (targetDir.isEmpty())
+    {
+        return false;
+    }
+    QString savedMp4;
+    const QFileInfoList vids = genDir.entryInfoList(
+        {QStringLiteral("*.mp4"), QStringLiteral("*.mov"), QStringLiteral("*.webm")},
+        QDir::Files, QDir::Name);
+    if (!vids.isEmpty())
+    {
+        savedMp4 = vids.first().absoluteFilePath();
+    }
+    ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
+    ui->toolBox->setCurrentIndex(1);
+    _openStoryStudioForDir(row, targetDir, /*jumpToPatchTab=*/true, savedMp4);
+    return true;
+}
+
 void PaneGeneration::_resumeMultiVideoGeneration()
 {
     const QModelIndex current = ui->tableViewProjects->currentIndex();
@@ -1063,6 +1650,11 @@ void PaneGeneration::_resumeMultiVideoGeneration()
         return;
     }
     const int row = current.row();
+    if (m_projects->isStoryProject(row))
+    {
+        _openStoryStudioForRow(row);
+        return;
+    }
     const QUuid projectId = m_projects->projectId(row);
     const QDir projDir = m_projects->projectDir(row);
     QString manifestPath = m_projects->projectGenerationsDir(row).absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
@@ -1354,6 +1946,29 @@ void PaneGeneration::_regenerateMultiVideoStep(int row, const QUuid &projectId,
 
 void PaneGeneration::_updateResumeButtonState(int row)
 {
+    if (row >= 0 && m_projects->isStoryProject(row))
+    {
+        Storytelling::StoryProductionState st;
+        const QString storyManifest = m_projects->projectDir(row).absoluteFilePath(QStringLiteral("story_production.json"));
+        int approved = 0;
+        int total = 0;
+        if (Storytelling::StoryProductionState::loadFromFile(storyManifest, &st))
+        {
+            total = int(st.shots.size());
+            for (const auto &s : st.shots)
+            {
+                if (s.state == QLatin1String("APPROVED")) ++approved;
+            }
+        }
+        ui->buttonResumeGeneration->setEnabled(true);
+        ui->buttonResumeGeneration->setText(total > 0
+            ? tr("Open Story Studio… (%1/%2 shots)").arg(approved).arg(total)
+            : tr("Open Story Studio…"));
+        ui->buttonResumeGeneration->setToolTip(
+            tr("Open the AI Story Video Studio to edit shots, resume Google Flow generation, complete a teaser story, or re-assemble."));
+        ui->buttonResetStep->setEnabled(false);
+        return;
+    }
     if (row < 0 || !m_projects->isMultiVideoProject(row))
     {
         ui->buttonResumeGeneration->setEnabled(false);
@@ -1707,13 +2322,17 @@ void PaneGeneration::_currentProjectChanged(const QModelIndex &current)
 {
     if (!current.isValid())
     {
+        if (m_storyStudio) m_storyStudio->stopPlayback();
+        if (m_storyModeBar) m_storyModeBar->hide();
+        if (m_rightModeStack) m_rightModeStack->setCurrentWidget(ui->toolBox);
         ui->lineEditKeyword->clear();
         ui->lineEditHookIdea->clear();
         ui->labelImage->clear();
         ui->labelImage2->clear();
         m_hooksModel->removeRows(0, m_hooksModel->rowCount());
         ui->treeViewGenerations->clear();
-        m_mediaPlayer->stop();
+        m_currentVideoPreviewPath.clear();
+        _releaseMediaPlayer();
         m_previewImageFiles.clear();
         m_buttonPrevImage->hide();
         m_buttonNextImage->hide();
@@ -1783,6 +2402,20 @@ void PaneGeneration::_currentProjectChanged(const QModelIndex &current)
             ui->labelImage2->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
     }
     _updateResumeButtonState(row);
+    _refreshSourceCatalogProducts();
+    if (m_projects->isStoryProject(row) && m_storyStudio && m_rightModeStack && m_storyModeBar)
+    {
+        m_storyModeBar->show();
+        m_storyStudio->refreshCatalogProducts();
+        m_storyStudio->setProjectDir(m_projects->projectDir(row).absolutePath());
+        _setStoryRightViewMode(true);
+    }
+    else
+    {
+        if (m_storyStudio) m_storyStudio->stopPlayback();
+        if (m_storyModeBar) m_storyModeBar->hide();
+        if (m_rightModeStack) m_rightModeStack->setCurrentWidget(ui->toolBox);
+    }
 }
 
 AbstractCli *PaneGeneration::_promptCli() const
@@ -1807,6 +2440,11 @@ void PaneGeneration::_generate()
         return;
     }
     const int row = current.row();
+    if (m_projects->isStoryProject(row))
+    {
+        _openStoryStudioForRow(row);
+        return;
+    }
     const QUuid projectId = m_projects->projectId(row);
 
     const QString imagePath = m_projects->absoluteImagePath(row);
@@ -3952,7 +4590,8 @@ void PaneGeneration::_onGenerationSelected(QTreeWidgetItem *current, QTreeWidget
         ui->buttonPublish->setEnabled(false);
         ui->buttonPublish->setText(tr("Mark published"));
         ui->buttonPublish->setToolTip(tr("Mark this video as published"));
-        m_mediaPlayer->stop();
+        m_currentVideoPreviewPath.clear();
+        _releaseMediaPlayer();
         m_previewImageFiles.clear();
         m_buttonPrevImage->hide();
         m_buttonNextImage->hide();
@@ -4104,7 +4743,6 @@ void PaneGeneration::_applyGenerationPublishedStyle(QTreeWidgetItem *topItem, bo
 
 void PaneGeneration::_showPreview(const QDir &generationDir)
 {
-    m_mediaPlayer->stop();
     m_previewImageFiles.clear();
     m_previewImageIndex = 0;
     m_buttonPrevImage->hide();
@@ -4118,12 +4756,18 @@ void PaneGeneration::_showPreview(const QDir &generationDir)
     {
         const QString preferred = QFileInfo::exists(generationDir.absoluteFilePath(QStringLiteral("final_video.mp4")))
             ? QStringLiteral("final_video.mp4") : videoFiles.first();
-        m_mediaPlayer->setSource(
-            QUrl::fromLocalFile(generationDir.absoluteFilePath(preferred)));
+        m_currentVideoPreviewPath = generationDir.absoluteFilePath(preferred);
         m_stackedPreview->setCurrentWidget(m_videoPreview);
-        m_mediaPlayer->play();
+        m_mediaPlayer->stop();
+        m_mediaPlayer->setSource(QUrl::fromLocalFile(m_currentVideoPreviewPath));
+        if (isVisible())
+        {
+            m_mediaPlayer->play();
+        }
         return;
     }
+    m_currentVideoPreviewPath.clear();
+    _releaseMediaPlayer();
     // A slideshow produces several images at the generation folder's top
     // level (image_01.png...) — load all of them and let prev/next browse
     // the set, instead of only ever showing the first one.
@@ -4369,7 +5013,16 @@ void PaneGeneration::_togglePreviewPlayback()
     }
     else
     {
-        m_mediaPlayer->play();
+        if (m_mediaPlayer->source().isEmpty()
+            && !m_currentVideoPreviewPath.isEmpty()
+            && QFileInfo::exists(m_currentVideoPreviewPath))
+        {
+            m_mediaPlayer->setSource(QUrl::fromLocalFile(m_currentVideoPreviewPath));
+        }
+        if (!m_mediaPlayer->source().isEmpty())
+        {
+            m_mediaPlayer->play();
+        }
     }
 }
 
@@ -4535,7 +5188,8 @@ void PaneGeneration::_deleteGenerated()
     m_videos->removeVideo(videoId);
     ProductVideoIndex::syncWorkingDirectory(m_projects->workingDir().absolutePath());
 
-    m_mediaPlayer->stop();
+    m_currentVideoPreviewPath.clear();
+    _releaseMediaPlayer();
     m_previewImageFiles.clear();
     m_buttonPrevImage->hide();
     m_buttonNextImage->hide();
@@ -5706,7 +6360,8 @@ bool PaneGeneration::startAutoBatch(const QJsonObject &batchSpec)
     const bool incImg = batchSpec.value(QStringLiteral("includeImage")).toBool(false);
     const bool incCar = batchSpec.value(QStringLiteral("includeCarousel")).toBool(false);
     const bool incVid = batchSpec.value(QStringLiteral("includeVideo")).toBool(false);
-    if (products.isEmpty() || (!incImg && !incCar && !incVid))
+    const bool incStory = batchSpec.value(QStringLiteral("includeStoryVideo")).toBool(false);
+    if (products.isEmpty() || (!incImg && !incCar && !incVid && !incStory))
     {
         return false;
     }
@@ -5735,6 +6390,7 @@ int enabledFormatCountForSpec(const QJsonObject &spec)
     if (spec.value(QStringLiteral("includeImage")).toBool(true)) ++count;
     if (spec.value(QStringLiteral("includeCarousel")).toBool(true)) ++count;
     if (spec.value(QStringLiteral("includeVideo")).toBool(true)) ++count;
+    if (spec.value(QStringLiteral("includeStoryVideo")).toBool(false)) ++count;
     return qMax(1, count);
 }
 
@@ -5985,6 +6641,10 @@ void PaneGeneration::cancelAutoBatch()
     {
         m_activeMultiVideoWorkflow->cancel();
     }
+    if (m_activeStoryWorkflow)
+    {
+        m_activeStoryWorkflow->cancel();
+    }
     _stopVideoGeneratorsIfConfigured();
     _logProgress(tr("Cancelling remaining generations after the current steps finish..."));
 }
@@ -6012,11 +6672,8 @@ bool PaneGeneration::deleteUnpublishedCreative(const QString &shortCode, QString
     const int projRow = m_projects->rowOfId(rec->projectId);
 
     // Stop inline preview if currently playing a file from this generation folder
-    if (m_mediaPlayer)
-    {
-        m_mediaPlayer->stop();
-        m_mediaPlayer->setSource(QUrl{});
-    }
+    m_currentVideoPreviewPath.clear();
+    _releaseMediaPlayer();
 
     if (projRow >= 0)
     {
@@ -6060,6 +6717,13 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     const bool includeImage = batchSpec.value(QStringLiteral("includeImage")).toBool(true);
     const bool includeCarousel = batchSpec.value(QStringLiteral("includeCarousel")).toBool(true);
     const bool includeVideo = batchSpec.value(QStringLiteral("includeVideo")).toBool(true);
+    const bool includeStoryVideo = batchSpec.value(QStringLiteral("includeStoryVideo")).toBool(false);
+    const QString storyTemplateId = batchSpec.value(QStringLiteral("storyTemplateId"))
+        .toString(QStringLiteral("mix")).trimmed();
+    const QString storyUpgradePolicy = batchSpec.value(QStringLiteral("storyUpgradePolicy"))
+        .toString(QStringLiteral("ab_test")).trimmed();
+    const bool storyShowPrice = batchSpec.value(QStringLiteral("storyShowPrice")).toBool(true);
+    const bool storyTeaserMode = batchSpec.value(QStringLiteral("storyTeaserMode")).toBool(true);
     const bool carouselHookOverlay = batchSpec.value(QStringLiteral("carouselHookOverlay")).toBool(false);
     const QString videoFormatLabel = batchSpec.value(QStringLiteral("videoFormat"))
         .toString(QStringLiteral("vertical (9:16)"));
@@ -6082,11 +6746,12 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     if (includeImage) enabledFormats << GenerationJob::Image;
     if (includeCarousel) enabledFormats << GenerationJob::Slideshow;
     if (includeVideo && videoRouter.hasAvailable()) enabledFormats << GenerationJob::Video;
+    if (includeStoryVideo && videoRouter.hasAvailable()) enabledFormats << GenerationJob::StoryVideo;
     if (enabledFormats.isEmpty())
     {
         co_return;
     }
-    if (includeVideo && videoRouter.hasAvailable())
+    if ((includeVideo || includeStoryVideo) && videoRouter.hasAvailable())
     {
         const QString routingDesc = videoRouter.isPinned()
             ? (AbstractVideoGenerator::ALL_VIDEO_GENERATORS().contains(requestedVideoGeneratorId)
@@ -6518,6 +7183,91 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             StrategyEvolution::EducationTopic eduTopic;
             CreatorSearchKeywords::KeywordMatch creatorSearchMatch;
             bool useCardExecution = false;
+
+            QString cardExecutionFormat() const
+            {
+                return useCardExecution ? strategyCard.executionFormat : QString{};
+            }
+            bool hasDedicatedKeywordScene() const
+            {
+                const QString &kw = creatorSearchMatch.strategyId;
+                return kw == QLatin1String("walking_confidence_stride")
+                    || kw == QLatin1String("office_work_styling")
+                    || kw == QLatin1String("full_outfit_styling");
+            }
+            bool isTwoStepMethod() const
+            {
+                return method && method->isTwoStepVideoStrategy();
+            }
+            bool isBeliefOpposition() const
+            {
+                const QString fmt = cardExecutionFormat();
+                return !isTwoStepMethod() && !hasDedicatedKeywordScene()
+                    && (fmt == QLatin1String("belief_opposition_cut")
+                        || (useCardExecution && creatorSearchMatch.strategyId == QLatin1String("belief_opposition_cut")));
+            }
+            bool isOutfitUpgrade() const
+            {
+                const QString fmt = cardExecutionFormat();
+                return !isTwoStepMethod() && !hasDedicatedKeywordScene()
+                    && (fmt == QLatin1String("outfit_upgrade_steps")
+                        || (useCardExecution && creatorSearchMatch.strategyId == QLatin1String("outfit_upgrade_steps")));
+            }
+            bool isInspiringQuote() const
+            {
+                const QString fmt = cardExecutionFormat();
+                return !hasDedicatedKeywordScene()
+                    && (fmt == QLatin1String("inspiring_outfit_quote")
+                        || (useCardExecution && creatorSearchMatch.strategyId == QLatin1String("inspiring_outfit_quote")));
+            }
+            bool isChainedSingleModelCard() const
+            {
+                return isOutfitUpgrade() || isBeliefOpposition();
+            }
+            // Chained outfit_upgrade_steps cards strictly own the single-woman
+            // 3-step wardrobe progression and must never pull A/B scene properties
+            // (e.g. "2 models" or "slit midi dress") into prompts or Creative DNA.
+            bool allowsSceneProperties() const
+            {
+                if (isOutfitUpgrade())
+                {
+                    return false;
+                }
+                return !method || method->usesSceneProperties();
+            }
+            // For belief_opposition_cut and inspiring_outfit_quote, allow lighting/mood
+            // A/B properties while blocking properties that override model count or wardrobe.
+            bool propertyConflictsWithCard(const QString &propName,
+                                           const QString &valName,
+                                           const QString &fragment) const
+            {
+                if (isOutfitUpgrade())
+                {
+                    return true;
+                }
+                if (!isBeliefOpposition() && !isInspiringQuote())
+                {
+                    return false;
+                }
+                const QString propLow = propName.trimmed().toLower();
+                if (propLow.contains(QLatin1String("model"))
+                    || propLow.contains(QLatin1String("subject"))
+                    || propLow.contains(QLatin1String("person"))
+                    || propLow.contains(QLatin1String("outfit"))
+                    || propLow.contains(QLatin1String("wardrobe"))
+                    || propLow.contains(QLatin1String("cloth"))
+                    || propLow.contains(QLatin1String("dress")))
+                {
+                    return true;
+                }
+                const QString combined = (valName + QLatin1Char(' ') + fragment).toLower();
+                return combined.contains(QLatin1String("2 models"))
+                    || combined.contains(QLatin1String("two models"))
+                    || combined.contains(QLatin1String("two women"))
+                    || combined.contains(QLatin1String("both women"))
+                    || combined.contains(QLatin1String("slit midi dress"))
+                    || combined.contains(QLatin1String("evening dress"));
+            }
         };
 
         const QDate currentSeasonDate = InspirationAdaptationMethod::effectiveCurrentDate();
@@ -6573,11 +7323,13 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             const bool isVideoSlot = (slot.kind == GenerationJob::Video);
             const int poolSlotIdx = isVideoSlot ? batchVideoSlotCounter++ : batchStillSlotCounter++;
             const int methodSlotIndex = poolSlotIdx + roundOrdinal;
-            slot.formatName = slot.kind == GenerationJob::Video
-                ? QStringLiteral("video")
-                : (slot.kind == GenerationJob::Slideshow
-                       ? QStringLiteral("carousel")
-                       : QStringLiteral("image"));
+            slot.formatName = slot.kind == GenerationJob::StoryVideo
+                ? QStringLiteral("story_video")
+                : (slot.kind == GenerationJob::Video
+                       ? QStringLiteral("video")
+                       : (slot.kind == GenerationJob::Slideshow
+                              ? QStringLiteral("carousel")
+                              : QStringLiteral("image")));
 
             // Determine whether this slot prefers an AI-picked inspiration vs Human-approved inspiration
             // using deterministic Bresenham routing (e.g. 50% -> H, A, H, A; 67% -> A, H, A, A, H, A).
@@ -6762,10 +7514,14 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     productSummary, productCategory, globalSlot, currentSeasonDate, allowRoundup);
             }
 
-            if (!slot.method || slot.method->usesSceneProperties())
+            if (slot.allowsSceneProperties())
             {
                 for (const auto &sp : sampledVariants.value(s))
                 {
+                    if (slot.propertyConflictsWithCard(sp.propertyName, sp.valueName, sp.promptFragment))
+                    {
+                        continue;
+                    }
                     if (InspirationAdaptationMethod::hasTextSeasonalClash(
                             sp.valueName + QLatin1Char(' ') + sp.promptFragment,
                             productSeasonText,
@@ -6780,11 +7536,24 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             slotsForProduct << slot;
         }
 
-        // Single async AI planning call for all N slots of this product
+        // Single async AI planning call for all standard (non-story) slots of this product.
+        // StoryVideo slots use StoryPlanner::planAndScoreStory() directly.
+        bool hasNonStorySlot = false;
+        for (const auto &sl : slotsForProduct)
+        {
+            if (sl.kind != GenerationJob::StoryVideo)
+            {
+                hasNonStorySlot = true;
+                break;
+            }
+        }
         const QString planFileName = QStringLiteral("auto_plan.json");
         QFile::remove(planDir.absoluteFilePath(planFileName));
         const bool catalogWasEmpty = m_properties->topLevelNodes().isEmpty();
 
+        QJsonObject planObj;
+        if (hasNonStorySlot)
+        {
         QString planPrompt = QStringLiteral(
             "Plan an unattended creative batch of %1 social-media post(s) in %2 format.\n"
             "Product: %3\n"
@@ -6810,6 +7579,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         for (int s = 0; s < slotsForProduct.size(); ++s)
         {
             const auto &sl = slotsForProduct[s];
+            if (sl.kind == GenerationJob::StoryVideo)
+            {
+                continue;
+            }
             QStringList propFrags;
             for (const auto &sp : sl.sampledProps)
             {
@@ -6828,18 +7601,19 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             planCtx.adaptationNotes = refNotes;
             planCtx.videoFormatLabel = videoFormatLabel;
 
+            const bool includeRefInPlan = !sl.isChainedSingleModelCard();
             planPrompt += QStringLiteral(
                 "- Slot %1: format=%2 | method=%3 (%4)%5%6%7\n")
                 .arg(s)
                 .arg(sl.formatName,
                      sl.strategy,
                      sl.method ? sl.method->name() : QStringLiteral("Editorial"),
-                     refTitle.isEmpty() ? QString{} : QStringLiteral(" | reference=\"%1\"").arg(refTitle),
-                     refNotes.isEmpty() ? QString{} : QStringLiteral(" | notes=\"%1\"").arg(refNotes),
-                     sl.stagedPlanRefFrames.isEmpty()
+                     (!includeRefInPlan || refTitle.isEmpty()) ? QString{} : QStringLiteral(" | reference=\"%1\"").arg(refTitle),
+                     (!includeRefInPlan || refNotes.isEmpty()) ? QString{} : QStringLiteral(" | notes=\"%1\"").arg(refNotes),
+                     (!includeRefInPlan || sl.stagedPlanRefFrames.isEmpty())
                          ? QString{}
                          : QStringLiteral(" | reference frames: %1").arg(sl.stagedPlanRefFrames.join(QStringLiteral(", "))));
-            if (sl.method)
+            if (sl.method && !sl.isChainedSingleModelCard())
             {
                 planPrompt += QStringLiteral("  Method rule: %1\n").arg(sl.method->plannerSlotInstruction(planCtx));
             }
@@ -6848,6 +7622,25 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 planPrompt += QStringLiteral("  Assigned Strategy Card: [%1] format=%2 | hook inspiration=\"%3\" | direction: %4\n")
                     .arg(sl.strategyCard.id, sl.strategyCard.executionFormat,
                          sl.strategyCard.hookTemplate, sl.strategyCard.visualDirection);
+                if (sl.isChainedSingleModelCard())
+                {
+                    if (!sl.strategyCard.stepActions.isEmpty())
+                    {
+                        planPrompt += QStringLiteral("  Card progression steps: %1\n")
+                            .arg(sl.strategyCard.stepActions.join(QStringLiteral(" -> ")));
+                    }
+                    else if (!sl.strategyCard.beliefADirection.isEmpty())
+                    {
+                        planPrompt += QStringLiteral("  Card Beat 1 ('Before'): %1\n")
+                            .arg(sl.strategyCard.beliefADirection);
+                    }
+                    planPrompt += QStringLiteral(
+                        "  MANDATORY SINGLE-WOMAN CHAINED PROGRESSION RULE: Earlier still beat(s) and Frame 0 "
+                        "(generation_source.png) show ONE woman in this exact card outfit and setting. "
+                        "Write \"prompt\" to animate ONLY that exact single woman, her exact final-step outfit, "
+                        "and her exact room — NEVER introduce a second woman, NEVER change her wardrobe (e.g. to evening "
+                        "or slit dresses), and NEVER copy subjects or outfits from external reference clips.\n");
+                }
                 if (!sl.eduTopic.id.isEmpty())
                 {
                     planPrompt += QStringLiteral("  Curated Fashion Education Topic: \"%1\" (%2) — suggested 4 slides: %3\n")
@@ -6868,7 +7661,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                              sl.creatorSearchMatch.visualDirective);
                 }
             }
-            if (!propFrags.isEmpty() && (!sl.method || sl.method->usesSceneProperties()))
+            if (!propFrags.isEmpty() && sl.allowsSceneProperties())
             {
                 planPrompt += QStringLiteral("  A/B properties: %1\n").arg(propFrags.join(QStringLiteral("; ")));
             }
@@ -6972,7 +7765,6 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             break;
         }
 
-        QJsonObject planObj;
         QFile planFile{planDir.absoluteFilePath(planFileName)};
         if (planFile.open(QIODevice::ReadOnly))
         {
@@ -6982,6 +7774,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         {
             planObj = parseFirstJsonObject(planResult.output);
         }
+        } // end if (hasNonStorySlot)
 
         // Auto-seed initial A/B properties when starting on a brand-new empty catalog
         if (catalogWasEmpty)
@@ -7015,11 +7808,16 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 {
                     for (int s = 0; s < slotsForProduct.size(); ++s)
                     {
-                        if (slotsForProduct[s].method && !slotsForProduct[s].method->usesSceneProperties())
+                        if (!slotsForProduct[s].allowsSceneProperties())
                         {
                             continue;
                         }
                         const int pick = s % addedValIds.size();
+                        if (slotsForProduct[s].propertyConflictsWithCard(
+                                propName, QString{}, addedFragments[pick]))
+                        {
+                            continue;
+                        }
                         slotsForProduct[s].keptValueIds << addedValIds[pick];
                         PropertySampler::SampledValue sv;
                         sv.id = addedValIds[pick];
@@ -7082,10 +7880,14 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     : QStringLiteral("editorial_ab");
                 sl.method = InspirationAdaptationMethod::all().value(fallbackMethodId, nullptr);
                 sl.strategy = fallbackMethodId;
-                if (sl.sampledProps.isEmpty())
+                if (sl.sampledProps.isEmpty() && sl.allowsSceneProperties())
                 {
                     for (const auto &sp : sampledVariants.value(s))
                     {
+                        if (sl.propertyConflictsWithCard(sp.propertyName, sp.valueName, sp.promptFragment))
+                        {
+                            continue;
+                        }
                         if (!InspirationAdaptationMethod::hasTextSeasonalClash(
                                 sp.valueName + QLatin1Char(' ') + sp.promptFragment,
                                 productSeasonText,
@@ -7125,7 +7927,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 }
             }
             QStringList slotPropFragments;
-            if (!sl.method || sl.method->usesSceneProperties())
+            if (sl.allowsSceneProperties())
             {
                 for (const auto &sp : sl.sampledProps)
                 {
@@ -7341,7 +8143,302 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             QString slotUsedVideoGeneratorId;
             QString slotStep1VideoGeneratorId;
 
-            if (sl.kind == GenerationJob::Video)
+            if (sl.kind == GenerationJob::StoryVideo)
+            {
+                // Full multi-shot storytelling pipeline using StoryPlanner + StoryProductionWorkflow
+                // Persist story workspace under projects/<id>/stories/story_<id>/ so teaser-to-full
+                // continuation from Step 2 survives staging cleanup and never collides across slots!
+                const int storyOrdinal = (pIdx * slotsForProduct.size()) + s;
+                const QString persistentStoryId = slotCkptObj.value(QStringLiteral("storyId")).toString().trimmed().isEmpty()
+                    ? QUuid::createUuid().toString(QUuid::WithoutBraces).left(12)
+                    : slotCkptObj.value(QStringLiteral("storyId")).toString().trimmed();
+                const QString storyWorkDir = m_projects->projectDir(row).absoluteFilePath(
+                    QStringLiteral("stories/story_%1").arg(persistentStoryId));
+                QDir().mkpath(storyWorkDir);
+                const QString storyManifestPath = QDir(storyWorkDir).absoluteFilePath(QStringLiteral("story_production.json"));
+
+                // Save storyId into slot checkpoint so quota-pause resume picks up the exact same story workspace
+                {
+                    QJsonObject ckpt = slotCkptObj;
+                    ckpt.insert(QStringLiteral("storyId"), persistentStoryId);
+                    QSaveFile sf(slotCkptPath);
+                    if (sf.open(QIODevice::WriteOnly))
+                    {
+                        sf.write(QJsonDocument(ckpt).toJson(QJsonDocument::Indented));
+                        sf.commit();
+                    }
+                }
+
+                Storytelling::StoryProductionState storyState;
+                const bool resumedStory = QFileInfo::exists(storyManifestPath)
+                    && Storytelling::StoryProductionState::loadFromFile(storyManifestPath, &storyState);
+                if (!resumedStory)
+                {
+                    storyState.storyId = persistentStoryId;
+                    const auto allTpls = Storytelling::availableTemplates();
+                    QString chosenTplId = storyTemplateId;
+                    if ((chosenTplId.isEmpty() || chosenTplId == QLatin1String("mix")) && !allTpls.isEmpty())
+                    {
+                        chosenTplId = allTpls[storyOrdinal % allTpls.size()].id;
+                    }
+                    const auto tplInfo = Storytelling::templateById(chosenTplId);
+                    storyState.templateId = tplInfo.id;
+                    storyState.emotionalTerritory = tplInfo.emotionalTerritory;
+                    storyState.primaryTransformation = tplInfo.primaryTransformation;
+                    storyState.narrativeMechanism = tplInfo.narrativeMechanism;
+                    storyState.teaserMode = storyTeaserMode;
+                    storyState.videoFormatLabel = videoFormatLabel;
+
+                    // Prefer Google Flow for multi-shot storytelling when available
+                    const auto allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
+                    if (allGens.contains(QStringLiteral("google-flow-browser")))
+                    {
+                        storyState.generatorId = QStringLiteral("google-flow-browser");
+                    }
+                    else if (!videoRouter.activeGeneratorIds().isEmpty())
+                    {
+                        storyState.generatorId = videoRouter.activeGeneratorIds().first();
+                    }
+
+                    // Populate Production Bible with product's customized display name & effective price
+                    const QString displayName = ResearchStore::productDisplayName(product);
+                    const QString prodType = ResearchStore::productEffectiveType(product);
+                    const QString priceText = ResearchStore::productFormattedPrice(product);
+                    storyState.bible.productId = productId;
+                    storyState.bible.productDisplayName = displayName.isEmpty() ? productTitle : displayName;
+                    storyState.bible.productType = prodType.isEmpty() ? productCategory : prodType;
+                    storyState.bible.productPriceText = priceText;
+                    storyState.bible.productUrl = product.value(QStringLiteral("url")).toString().trimmed();
+                    if (storyState.bible.productUrl.isEmpty())
+                    {
+                        storyState.bible.productUrl = product.value(QStringLiteral("productUrl")).toString().trimmed();
+                    }
+                    if (!projectProductImg.isEmpty() && QFileInfo::exists(projectProductImg))
+                    {
+                        storyState.bible.productImagePaths = {projectProductImg};
+                    }
+
+                    // Configure optional Pradize upgrade overlay (A/B test or explicit mode)
+                    QString effectiveStyle = storyUpgradePolicy;
+                    if (effectiveStyle == QLatin1String("ab_test"))
+                    {
+                        static const QStringList kAbCycle{
+                            QStringLiteral("none"),
+                            QStringLiteral("luxury_upgrade"),
+                            QStringLiteral("luxury_gaming")
+                        };
+                        effectiveStyle = kAbCycle[storyOrdinal % kAbCycle.size()];
+                    }
+                    if (effectiveStyle == QLatin1String("none"))
+                    {
+                        storyState.upgradeOverlay.enabled = false;
+                        storyState.upgradeOverlay.visualStyle = QStringLiteral("none");
+                    }
+                    else
+                    {
+                        storyState.upgradeOverlay = UpgradeOverlayComposer::UpgradeOverlaySpec::fromProduct(
+                            product, effectiveStyle, storyShowPrice && !priceText.isEmpty());
+                        storyState.upgradeOverlay.enabled = true;
+                        if (storyState.upgradeOverlay.productName.isEmpty())
+                        {
+                            storyState.upgradeOverlay.productName = storyState.bible.productDisplayName;
+                        }
+                        if (storyState.upgradeOverlay.productType.isEmpty())
+                        {
+                            storyState.upgradeOverlay.productType = storyState.bible.productType;
+                        }
+                        if (storyState.upgradeOverlay.thumbnailPath.isEmpty() && QFileInfo::exists(projectProductImg))
+                        {
+                            storyState.upgradeOverlay.thumbnailPath = projectProductImg;
+                        }
+                    }
+
+                    storyState.userBrief = QStringLiteral(
+                        "Create a compelling Pradize %1 vertical short story featuring \"%2\" (%3%4). "
+                        "Keep shoe sizes completely out of the story. Focus on female aspiration, visual contrast, "
+                        "and authentic product showcase.")
+                        .arg(tplInfo.name,
+                             storyState.bible.productDisplayName,
+                             storyState.bible.productType,
+                             priceText.isEmpty() ? QString{} : QStringLiteral(", %1").arg(priceText));
+
+                    _logProgress(tr("[%1] Planning %2 story (%3, overlay=%4)...")
+                        .arg(slotTag, tplInfo.name,
+                             storyTeaserMode ? tr("teaser ~30%") : tr("full"),
+                             storyState.upgradeOverlay.enabled ? storyState.upgradeOverlay.visualStyle : QStringLiteral("none")));
+
+                    const bool plannedOk = co_await Storytelling::StoryPlanner::planAndScoreStory(
+                        storyState, promptCli, storyWorkDir,
+                        [this, slotTag](const QString &m) {
+                            _logProgress(QStringLiteral("[%1] %2").arg(slotTag, m));
+                        });
+                    if (!plannedOk || storyState.shots.isEmpty())
+                    {
+                        Storytelling::StoryPlanner::buildFallbackPlan(storyState);
+                    }
+                    storyState.saveToFile(storyManifestPath);
+                }
+                else
+                {
+                    _logProgress(tr("[%1] Resuming existing story \"%2\" (%3 shots)...")
+                        .arg(slotTag, storyState.title).arg(storyState.shots.size()));
+                }
+
+                if (m_batchCancelled)
+                {
+                    break;
+                }
+
+                Storytelling::StoryProductionWorkflow storyWf;
+                m_activeStoryWorkflow = &storyWf;
+                storyWf.setManifestPath(storyManifestPath);
+                storyWf.setState(storyState);
+                QString storyPauseReason;
+                connect(&storyWf, &Storytelling::StoryProductionWorkflow::progress, this,
+                        [this, slotTag](const QString &m) {
+                            _logProgress(QStringLiteral("[%1] %2").arg(slotTag, m));
+                        });
+                connect(&storyWf, &Storytelling::StoryProductionWorkflow::paused, this,
+                        [&storyPauseReason](const QString &reason) {
+                            storyPauseReason = reason;
+                        });
+
+                const bool assetsOk = co_await storyWf.generateAssets(
+                    storyWorkDir, imgCli, promptCli, /*forceRegenerate=*/false);
+                if (m_batchCancelled)
+                {
+                    m_activeStoryWorkflow.clear();
+                    break;
+                }
+                if (!assetsOk && !storyPauseReason.isEmpty())
+                {
+                    const bool isQuota = (imgCli && imgCli->classifyError(storyPauseReason) != CliErrorKind::Other)
+                        || storyPauseReason.contains(QLatin1String("quota"), Qt::CaseInsensitive)
+                        || storyPauseReason.contains(QLatin1String("limit"), Qt::CaseInsensitive)
+                        || storyPauseReason.contains(QLatin1String("login"), Qt::CaseInsensitive);
+                    m_activeStoryWorkflow.clear();
+                    if (isQuota)
+                    {
+                        hitHardStopError = true;
+                        hardStopReason = storyPauseReason;
+                        pausedProductIdx = pIdx;
+                        pausedSlotIdx = s;
+                        _logProgress(tr("[%1] ⚠ Story asset limit reached — pausing batch: %2")
+                            .arg(slotTag, storyPauseReason));
+                        break;
+                    }
+                    _logProgress(tr("[%1] Story assets paused: %2").arg(slotTag, storyPauseReason));
+                    continue;
+                }
+
+                const bool prodOk = co_await storyWf.runProduction(
+                    storyWorkDir, m_generationSettings, promptCli, imgCli, storyTeaserMode);
+                if (m_batchCancelled)
+                {
+                    m_activeStoryWorkflow.clear();
+                    break;
+                }
+                if (!prodOk && !storyPauseReason.isEmpty())
+                {
+                    const bool isQuota = storyPauseReason.contains(QLatin1String("quota"), Qt::CaseInsensitive)
+                        || storyPauseReason.contains(QLatin1String("limit"), Qt::CaseInsensitive)
+                        || storyPauseReason.contains(QLatin1String("credit"), Qt::CaseInsensitive)
+                        || storyPauseReason.contains(QLatin1String("sign in"), Qt::CaseInsensitive)
+                        || storyPauseReason.contains(QLatin1String("login"), Qt::CaseInsensitive);
+                    if (isQuota)
+                    {
+                        m_activeStoryWorkflow.clear();
+                        hitHardStopError = true;
+                        hardStopReason = storyPauseReason;
+                        pausedProductIdx = pIdx;
+                        pausedSlotIdx = s;
+                        _logProgress(tr("[%1] ⚠ Story video limit reached — pausing batch: %2")
+                            .arg(slotTag, storyPauseReason));
+                        break;
+                    }
+                    _logProgress(tr("[%1] Story production paused/escalated: %2 (open Story Studio to review).")
+                        .arg(slotTag, storyPauseReason));
+                }
+
+                const QString outFile = QDir(storyWorkDir).absoluteFilePath(
+                    storyTeaserMode ? QStringLiteral("assembled_teaser.mp4") : QStringLiteral("assembled_story.mp4"));
+                const QString assembledPath = co_await storyWf.assembleVideo(storyWorkDir, outFile, storyTeaserMode);
+                const Storytelling::StoryProductionState finalStoryState = storyWf.state();
+                m_activeStoryWorkflow.clear();
+
+                if (assembledPath.isEmpty() || !QFileInfo::exists(assembledPath))
+                {
+                    _logProgress(tr("[%1] Story assembly produced no video (shots may need manual review in Story Studio).")
+                        .arg(slotTag));
+                    continue;
+                }
+
+                const QString storyShortCode = _finalizeStoryGeneration(
+                    row, projectId, assembledPath, finalStoryState,
+                    storyTeaserMode ? QStringLiteral("part1") : QStringLiteral("full"));
+                if (storyShortCode.isEmpty())
+                {
+                    _logProgress(tr("[%1] Failed to finalize assembled story video.").arg(slotTag));
+                    continue;
+                }
+                // Record accountId into creative_dna.json alongside story telemetry
+                {
+                    const QDir gDir = m_projects->generationDir(row, storyShortCode, false);
+                    const QString dnaPath = gDir.absoluteFilePath(QStringLiteral("creative_dna.json"));
+                    QFile rf(dnaPath);
+                    if (rf.open(QIODevice::ReadOnly))
+                    {
+                        QJsonObject dna = QJsonDocument::fromJson(rf.readAll()).object();
+                        rf.close();
+                        dna.insert(QStringLiteral("accountId"), accountId);
+                        dna.insert(QStringLiteral("productId"), productId);
+                        dna.insert(QStringLiteral("productTitle"), productTitle);
+                        dna.insert(QStringLiteral("productColor"), productColor);
+                        dna.insert(QStringLiteral("productCategory"), SocialStatistics::inferProductCategory(productTitle, productCategory));
+                        ProductVideoIndex::applyProductFieldsToDna(dna, product);
+                        QSaveFile sf(dnaPath);
+                        if (sf.open(QIODevice::WriteOnly))
+                        {
+                            sf.write(QJsonDocument(dna).toJson(QJsonDocument::Indented));
+                            sf.commit();
+                        }
+                    }
+                }
+                QFile::remove(slotCkptPath);
+
+                ++completedCreatives;
+                m_autoBatchCompleted = completedCreatives;
+                if (m_progress.bar)
+                {
+                    m_progress.bar->setValue(completedCreatives);
+                }
+                _logProgress(tr("[%1] Saved Story %2 (%3/%4 complete).")
+                    .arg(slotTag, storyShortCode).arg(completedCreatives).arg(totalCreatives));
+
+                ++generatedThisCall;
+                m_lastBatchGeneratedCount = generatedThisCall;
+                if (maxThisRun > 0 && generatedThisCall >= targetThisWindow)
+                {
+                    const int nextProd = (s + 1 < slotsForProduct.size()) ? pIdx : (pIdx + 1);
+                    const int nextSlot = (s + 1 < slotsForProduct.size()) ? (s + 1) : 0;
+                    if (nextProd < products.size())
+                    {
+                        reachedWindowCap = true;
+                        m_lastBatchReachedWindowCap = true;
+                        m_lastBatchNextProductIndex = nextProd;
+                        m_lastBatchNextSlotIndex = nextSlot;
+                    }
+                    else
+                    {
+                        m_lastBatchReachedWindowCap = false;
+                        m_lastBatchNextProductIndex = 0;
+                        m_lastBatchNextSlotIndex = 0;
+                    }
+                    break;
+                }
+                continue;
+            }
+            else if (sl.kind == GenerationJob::Video)
             {
                 // Step 1: Unattended starting-frame generation + AI product-fidelity gate
                 const QString swappedTarget = slotStaging.absoluteFilePath(GENERATED_IMAGE_NAME);
@@ -7357,7 +8454,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                           nullptr);
 
                 QStringList variantPropHints;
-                if (!slotMethod || slotMethod->usesSceneProperties())
+                if (sl.allowsSceneProperties())
                 {
                     for (const auto &sp : sl.sampledProps)
                     {
@@ -7400,21 +8497,33 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     _logProgress(tr("[%1] Reusing checkpointed starting frame from interrupted slot.").arg(slotTag));
                 }
 
-                const QString cardExecFormat = sl.useCardExecution ? sl.strategyCard.executionFormat : QString{};
-                const QString kwStrategy = sl.creatorSearchMatch.strategyId;
-                const bool kwDedicatedScene = (kwStrategy == QLatin1String("walking_confidence_stride")
-                    || kwStrategy == QLatin1String("office_work_styling")
-                    || kwStrategy == QLatin1String("full_outfit_styling"));
-                const bool isBeliefOpposition = !kwDedicatedScene
-                    && (cardExecFormat == QLatin1String("belief_opposition_cut")
-                        || (sl.useCardExecution && kwStrategy == QLatin1String("belief_opposition_cut")));
-                const bool isOutfitUpgrade = !kwDedicatedScene
-                    && (cardExecFormat == QLatin1String("outfit_upgrade_steps")
-                        || (sl.useCardExecution && kwStrategy == QLatin1String("outfit_upgrade_steps")));
-                const bool isInspiringQuote = !kwDedicatedScene
-                    && (cardExecFormat == QLatin1String("inspiring_outfit_quote")
-                        || (sl.useCardExecution && kwStrategy == QLatin1String("inspiring_outfit_quote")));
+                const QString cardExecFormat = sl.cardExecutionFormat();
+                const bool isBeliefOpposition = sl.isBeliefOpposition();
+                const bool isOutfitUpgrade = sl.isOutfitUpgrade();
+                const bool isInspiringQuote = sl.isInspiringQuote();
                 QStringList preHeroBeatImages; // Optional Beat-1/Beat-2 stills merged before the animated hero clip
+                if (haveStartingFrame)
+                {
+                    if (isBeliefOpposition)
+                    {
+                        const QString existingA = slotStaging.absoluteFilePath(QStringLiteral("frame_a.png"));
+                        if (QFileInfo::exists(existingA) && QFileInfo{existingA}.size() > 0)
+                        {
+                            preHeroBeatImages << existingA;
+                        }
+                    }
+                    else if (isOutfitUpgrade)
+                    {
+                        for (const QString &stepFile : {QStringLiteral("upgrade_step_1.png"), QStringLiteral("upgrade_step_2.png")})
+                        {
+                            const QString existingStep = slotStaging.absoluteFilePath(stepFile);
+                            if (QFileInfo::exists(existingStep) && QFileInfo{existingStep}.size() > 0)
+                            {
+                                preHeroBeatImages << existingStep;
+                            }
+                        }
+                    }
+                }
 
                 auto generateChainedFrame = [&](const QString &fileName, const QString &framePrompt) -> QCoro::Task<bool> {
                     const QString targetPath = slotStaging.absoluteFilePath(fileName);
@@ -8040,6 +9149,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         req.imageInputMode = haveStartingFrame
                             ? AbstractVideoGenerator::ImageInputMode::ComposedStartFrame
                             : AbstractVideoGenerator::ImageInputMode::SubjectReference;
+                        req.strictStartFrameContinuity = !preHeroBeatImages.isEmpty();
                         // Format-matched Google Flow duration:
                         // - 5s loopable clip for Inspiring Outfit + Quote (high female completion/re-watch!)
                         // - 4s snappy hero clip when preceded by Belief Opposition / Outfit Upgrade beat(s)

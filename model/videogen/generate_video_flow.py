@@ -687,15 +687,39 @@ def _open_settings_popover(page):
     return False
 
 
-def _configure_video_settings(page, mode, aspect_ratio, settings):
-    """Configure Video mode, Frames/Ingredients, 9:16/16:9, model, duration, and x1 count."""
+# Credit-cost indicator inside the Flow settings popover, e.g.:
+#   "La génération utilisera 12 crédits" / "This generation will use 5 credits" / "0 crédits"
+CREDITS_COST_RE = re.compile(
+    r"(?:utilisera|will\s+use|uses?)\s+(\d+)\s*(?:ai\s+)?cr[eé]dits?",
+    re.IGNORECASE,
+)
+
+
+def _parse_generation_credits_cost(text):
+    """Parse Flow's displayed per-generation credit cost (e.g. 0, 4, 5, 12) or None."""
+    m = CREDITS_COST_RE.search(text or "")
+    return int(m.group(1)) if m else None
+
+
+def _effective_veo_lite_duration(mode, target_duration, has_images):
+    """Veo 3.1 - Lite only allows Ingredients with 8s duration (4s/6s disable the chip)."""
+    if mode == "ingredients_to_video" and has_images:
+        return 8
+    return target_duration
+
+
+def _configure_video_settings(page, mode, aspect_ratio, settings, has_images=False):
+    """Configure Video mode, Frames/Ingredients, 9:16/16:9, model, resolution, duration, and x1 count.
+    Returns (ok, credits_cost_or_none)."""
     veo_model = str((settings or {}).get("veoModel") or "").strip()
+    resolution = str((settings or {}).get("resolution") or "720p").strip().lower()
     outputs_per_prompt = max(1, min(4, int((settings or {}).get("outputsPerPrompt") or 1)))
     target_duration = int((settings or {}).get("durationSec") or 0)
+    credits_cost = None
 
     if not _open_settings_popover(page):
         _log("warning: could not open Flow settings popover")
-        return False
+        return False, None
 
     try:
         # 1. Select Vidéo / Video radio
@@ -736,26 +760,51 @@ def _configure_video_settings(page, mode, aspect_ratio, settings):
                 time.sleep(0.3)
                 _log(f"selected Flow aspect ratio: {aspect_ratio}")
 
-        # 4. Select preferred video model if configured
+        # 4. Select preferred video model if configured (match exact variant so
+        #    "Veo 3.1 - Lite" never accidentally picks "[Lower Priority]" and vice versa!)
         if veo_model:
             mod_btn = page.locator(
                 'button[aria-label*="modèles" i], button[aria-label*="model" i]'
             ).first
             if mod_btn.count() > 0 and mod_btn.is_visible(timeout=1000):
                 cur_text = (mod_btn.inner_text() or "").strip()
-                if veo_model.lower() not in cur_text.lower():
+                want_low = "lower priority" in veo_model.lower()
+                already_matches = (
+                    veo_model.lower() in cur_text.lower()
+                    and (("lower priority" in cur_text.lower()) == want_low)
+                )
+                if not already_matches:
                     mod_btn.click(timeout=3000)
                     time.sleep(0.5)
-                    opt = page.locator(
-                        f'button[role="menuitem"]:has-text("{veo_model}")'
-                    ).first
-                    if opt.count() > 0 and opt.is_visible(timeout=1000):
-                        opt.click(timeout=3000)
+                    chosen_opt = None
+                    menu_items = page.locator('button[role="menuitem"]')
+                    for idx in range(menu_items.count()):
+                        cand = menu_items.nth(idx)
+                        try:
+                            if not cand.is_visible(timeout=200):
+                                continue
+                            txt = (cand.inner_text() or "").strip()
+                            if veo_model.lower() in txt.lower() and (("lower priority" in txt.lower()) == want_low):
+                                chosen_opt = cand
+                                break
+                        except Exception:
+                            pass
+                    if chosen_opt is not None:
+                        chosen_opt.click(timeout=3000)
                         time.sleep(0.4)
                         _log(f"selected Flow model: {veo_model}")
                     else:
                         page.keyboard.press("Escape")
                         time.sleep(0.3)
+
+        # 4b. Select resolution when available (e.g. Omni 1.2 Flash 360p vs 720p)
+        if resolution in ("360p", "720p"):
+            res_radio = page.locator(f'.cdk-overlay-pane button[role="radio"]:has-text("{resolution}")').first
+            if res_radio.count() > 0 and res_radio.is_visible(timeout=500):
+                if res_radio.get_attribute("aria-checked") != "true":
+                    res_radio.click(timeout=3000)
+                    time.sleep(0.3)
+                    _log(f"selected Flow resolution: {resolution}")
 
         # 5. Select clip duration if requested (Omni 1.2 Flash 3..15s slider OR Veo 3.1 - Lite 4/6/8s radios)
         if target_duration > 0:
@@ -769,7 +818,10 @@ def _configure_video_settings(page, mode, aspect_ratio, settings):
                 except Exception as exc:
                     _log(f"duration slider warning: {exc}")
             else:
-                dur_label = _veo_lite_duration_label(target_duration)
+                eff_dur = _effective_veo_lite_duration(mode, target_duration, has_images)
+                if eff_dur != target_duration:
+                    _log(f"Veo 3.1 Ingredients requires 8s duration — auto-selecting {eff_dur}s (requested {target_duration}s)")
+                dur_label = _veo_lite_duration_label(eff_dur)
                 dur_radio = page.locator(f'button[role="radio"]:has-text("{dur_label}")').first
                 if dur_radio.count() > 0 and dur_radio.is_visible(timeout=600):
                     if dur_radio.get_attribute("aria-checked") != "true":
@@ -786,13 +838,22 @@ def _configure_video_settings(page, mode, aspect_ratio, settings):
                 out_radio.click(timeout=3000)
                 time.sleep(0.3)
                 _log(f"selected Flow outputs count: x{outputs_per_prompt}")
+
+        # 7. Capture displayed credit cost for Production Learning telemetry
+        try:
+            pane_text = page.locator('.cdk-overlay-pane').inner_text(timeout=800)
+            credits_cost = _parse_generation_credits_cost(pane_text)
+            if credits_cost is not None:
+                _log(f"Flow estimated generation cost: {credits_cost} credits")
+        except Exception:
+            pass
     finally:
         try:
             page.keyboard.press("Escape")
             time.sleep(0.4)
         except Exception:
             pass
-    return True
+    return True, credits_cost
 
 
 def _accept_upload_consent_if_present(page):
@@ -1007,13 +1068,36 @@ def _submit_prompt_in_flow(page, prompt):
     time.sleep(0.5)
 
     submit = page.locator(
-        'button[type="submit"][aria-label*="génération" i], '
-        'button[type="submit"][aria-label*="Generate" i], '
-        'button[type="submit"]:has-text("arrow_forward"), '
+        'button[aria-label*="génération" i], '
+        'button[aria-label*="Generate" i], '
+        'button:has-text("arrow_forward"), '
         'button[type="submit"]'
     ).last
+
+    # Never press Enter silently if Flow marked an attached chip invalid / disabled!
     try:
-        if submit.count() > 0 and submit.is_visible(timeout=2000) and not submit.is_disabled():
+        disabled_chips = page.locator('.chip-container-disabled')
+        if disabled_chips.count() > 0 and disabled_chips.first.is_visible(timeout=400):
+            tip_text = ""
+            try:
+                disabled_chips.first.hover()
+                time.sleep(0.6)
+                tips = [t.strip() for t in page.locator('[role="tooltip"], .cdk-overlay-pane').all_inner_texts() if t.strip()]
+                if tips:
+                    tip_text = tips[-1]
+            except Exception:
+                pass
+            _dump_state(page, "disabled_attachment_chip")
+            detail = f" ({tip_text})" if tip_text else ""
+            return False, f"Google Flow disabled the attached image chip for the current mode/duration{detail}."
+    except Exception:
+        pass
+
+    try:
+        if submit.count() > 0 and submit.is_visible(timeout=2000):
+            if submit.is_disabled():
+                _dump_state(page, "submit_disabled")
+                return False, "Google Flow Generate button remained disabled after filling prompt and images."
             submit.click(timeout=5000)
             _log("submitted Flow prompt via submit button")
             return True, None
@@ -1279,7 +1363,7 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
     mode = _desired_generation_mode(image_paths, settings)
     aspect_ratio = _detect_aspect_ratio(prompt, settings)
     _log(f"Flow generation plan: mode={mode}, aspect={aspect_ratio}, duration={settings.get('durationSec', 8)}s")
-    _configure_video_settings(page, mode, aspect_ratio, settings)
+    _, credits_cost = _configure_video_settings(page, mode, aspect_ratio, settings, has_images=bool(image_paths))
 
     if image_paths:
         ok, attach_err = _attach_images_in_flow(page, image_paths, mode)
@@ -1349,6 +1433,7 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
                     "quotaExceeded": False,
                     "conversationUrl": page.url,
                     "promptSubmitted": True,
+                    "creditsUsed": credits_cost if credits_cost is not None else -1,
                 }
             return {
                 "video": None,

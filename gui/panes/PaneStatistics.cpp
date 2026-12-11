@@ -22,6 +22,7 @@
 #include <QSplitter>
 #include <QTableWidget>
 #include <QTime>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -302,12 +303,18 @@ PaneStatistics::PaneStatistics(TableVideos *videos, StatisticsScheduler *schedul
     connect(m_btnPutInTestAgain, &QPushButton::clicked,
             this, &PaneStatistics::_putSelectedArchivedStrategyInTestAgain);
 
+    m_strategyRefreshTimer = new QTimer(this);
+    m_strategyRefreshTimer->setSingleShot(true);
+    m_strategyRefreshTimer->setInterval(150);
+    connect(m_strategyRefreshTimer, &QTimer::timeout, this, &PaneStatistics::refreshStrategyTables);
+
     if (m_videos)
     {
         const auto onVideosChanged = [this]() {
-            if (!m_retrieving)
+            m_strategyTablesDirty = true;
+            if (!m_retrieving && isVisible())
             {
-                refreshStrategyTables();
+                m_strategyRefreshTimer->start();
             }
         };
         connect(m_videos, &QAbstractItemModel::rowsInserted, this, onVideosChanged);
@@ -315,7 +322,7 @@ PaneStatistics::PaneStatistics(TableVideos *videos, StatisticsScheduler *schedul
         connect(m_videos, &QAbstractItemModel::dataChanged, this, onVideosChanged);
         connect(m_videos, &QAbstractItemModel::modelReset, this, onVideosChanged);
     }
-    refreshStrategyTables();
+    m_strategyTablesDirty = true;
 }
 
 PaneStatistics::~PaneStatistics()
@@ -459,11 +466,19 @@ QCoro::Task<void> PaneStatistics::_retrieveStatistics()
 void PaneStatistics::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
-    refreshStrategyTables();
+    if (m_strategyTablesDirty)
+    {
+        refreshStrategyTables();
+    }
 }
 
 void PaneStatistics::refreshStrategyTables()
 {
+    if (m_strategyRefreshTimer)
+    {
+        m_strategyRefreshTimer->stop();
+    }
+    m_strategyTablesDirty = false;
     if (!m_tableActiveStrategies || !m_tableArchivedStrategies)
     {
         return;
@@ -475,7 +490,7 @@ void PaneStatistics::refreshStrategyTables()
     }
 
     const auto summary = SocialStatistics::summarizeReferenceExperiment(m_videos);
-    const QHash<QString, int> diskCounts = SocialStatistics::countGeneratedCreativesByStrategy(m_videos);
+    const QHash<QString, int> &diskCounts = summary.generatedCountByStrategy;
     const QHash<QString, SocialStatistics::StrategyExperimentState> states =
         SocialStatistics::loadStrategyExperimentStates();
     const auto &allMethods = InspirationAdaptationMethod::all();

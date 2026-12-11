@@ -2,29 +2,50 @@
 #include "ui_PaneSettings.h"
 
 #include <QComboBox>
+#include <QDir>
+#include <QFileInfo>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
+#include <QSet>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
 #include "AvailableCliTable.h"
+#include "gui/ProductTypeSelector.h"
+#include "model/research/ProductSource.h"
+#include "model/research/ResearchStore.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
 
 PaneSettings::PaneSettings(TableGenerationSettings *generationSettings,
                            AvailableCliTable *availableClis,
-                           QWidget *parent)
+                           QWidget *parent,
+                           ResearchStore *researchStore)
     : QWidget(parent)
     , ui(new Ui::PaneSettings)
     , m_generationSettings(generationSettings)
     , m_availableClis(availableClis ? availableClis : new AvailableCliTable(this))
+    , m_researchStore(researchStore)
 {
     ui->setupUi(this);
+
+    if (m_researchStore)
+    {
+        _buildWorkspaceScopeUi();
+        connect(m_researchStore, &ResearchStore::changed,
+                this, &PaneSettings::_refreshWorkspaceScopeUi);
+        _refreshWorkspaceScopeUi();
+    }
 
     ui->tableViewClis->setModel(m_availableClis);
     ui->tableViewClis->horizontalHeader()->setStretchLastSection(true);
@@ -51,10 +72,312 @@ PaneSettings::~PaneSettings()
     delete ui;
 }
 
+void PaneSettings::_buildWorkspaceScopeUi()
+{
+    auto *group = new QGroupBox(
+        tr("Workspace Brand, Language && Default Categories (One Brand && One Language per Working Directory)"),
+        this);
+    group->setObjectName(QStringLiteral("groupWorkspaceScope"));
+    auto *groupLayout = new QVBoxLayout(group);
+
+    auto *row = new QHBoxLayout;
+    row->addWidget(new QLabel(tr("Brand:"), group));
+
+    m_comboWorkspaceBrand = new QComboBox(group);
+    m_comboWorkspaceBrand->setObjectName(QStringLiteral("comboWorkspaceBrand"));
+    m_comboWorkspaceBrand->setEditable(true);
+    m_comboWorkspaceBrand->setInsertPolicy(QComboBox::NoInsert);
+    m_comboWorkspaceBrand->setMinimumContentsLength(12);
+    m_comboWorkspaceBrand->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    if (auto *le = m_comboWorkspaceBrand->lineEdit())
+    {
+        le->setPlaceholderText(tr("Single brand (e.g. Pradize)"));
+    }
+    m_comboWorkspaceBrand->setToolTip(
+        tr("Each working directory is bound to one and only one brand so imported catalog products stay relevant."));
+    row->addWidget(m_comboWorkspaceBrand, 1);
+
+    row->addWidget(new QLabel(tr("Language:"), group));
+    m_comboWorkspaceLanguage = new QComboBox(group);
+    m_comboWorkspaceLanguage->setObjectName(QStringLiteral("comboWorkspaceLanguage"));
+    m_comboWorkspaceLanguage->setEditable(true);
+    m_comboWorkspaceLanguage->setInsertPolicy(QComboBox::NoInsert);
+    m_comboWorkspaceLanguage->setMinimumContentsLength(11);
+    m_comboWorkspaceLanguage->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboWorkspaceLanguage->addItems({
+        QStringLiteral("English (US)"),
+        QStringLiteral("English (UK)"),
+        QStringLiteral("French"),
+        QStringLiteral("Spanish"),
+        QStringLiteral("German"),
+        QStringLiteral("Italian"),
+        QStringLiteral("Portuguese")
+    });
+    m_comboWorkspaceLanguage->setToolTip(
+        tr("Single language for this working directory. All actor voices, spoken dialogue, subtitles, hooks, and captions are always produced in this language."));
+    row->addWidget(m_comboWorkspaceLanguage, 1);
+
+    row->addWidget(new QLabel(tr("Categories:"), group));
+    m_selectorWorkspaceCategories = new ProductTypeSelector(group);
+    m_selectorWorkspaceCategories->setObjectName(QStringLiteral("selectorWorkspaceCategories"));
+    m_selectorWorkspaceCategories->setToolTip(
+        tr("Optional default product categories for this working directory. Leave as All to include every category of the selected brand."));
+    row->addWidget(m_selectorWorkspaceCategories, 1);
+
+    m_btnSaveWorkspaceScope = new QPushButton(tr("Save Workspace"), group);
+    m_btnSaveWorkspaceScope->setObjectName(QStringLiteral("buttonSaveWorkspaceScope"));
+    row->addWidget(m_btnSaveWorkspaceScope);
+
+    m_btnReimportScopedCatalog = new QPushButton(tr("Re-import Catalog"), group);
+    m_btnReimportScopedCatalog->setObjectName(QStringLiteral("buttonReimportScopedCatalog"));
+    m_btnReimportScopedCatalog->setToolTip(
+        tr("Re-reads the configured AmazonTemplate3 working directory using this workspace's brand and optional categories."));
+    row->addWidget(m_btnReimportScopedCatalog);
+
+    groupLayout->addLayout(row);
+
+    m_labelWorkspaceScopeStatus = new QLabel(group);
+    m_labelWorkspaceScopeStatus->setObjectName(QStringLiteral("labelWorkspaceScopeStatus"));
+    m_labelWorkspaceScopeStatus->setWordWrap(true);
+    groupLayout->addWidget(m_labelWorkspaceScopeStatus);
+
+    if (auto *vLayout = qobject_cast<QVBoxLayout *>(layout()))
+    {
+        vLayout->insertWidget(0, group);
+    }
+
+    connect(m_comboWorkspaceBrand, &QComboBox::currentTextChanged,
+            this, [this](const QString &) {
+        if (!m_updatingWorkspaceUi)
+        {
+            _refreshWorkspaceCategoryChoices();
+        }
+    });
+    connect(m_btnSaveWorkspaceScope, &QPushButton::clicked,
+            this, &PaneSettings::_saveWorkspaceScope);
+    connect(m_btnReimportScopedCatalog, &QPushButton::clicked,
+            this, &PaneSettings::_reimportScopedCatalog);
+}
+
+void PaneSettings::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    if (!m_externalFacetsLoaded)
+    {
+        _ensureExternalFacetsLoaded();
+    }
+}
+
+void PaneSettings::_ensureExternalFacetsLoaded()
+{
+    m_externalFacetsLoaded = true;
+    if (!m_researchStore)
+    {
+        return;
+    }
+    const QString srcDir = m_researchStore->lastProductDirectory().trimmed();
+    if (srcDir.isEmpty() || !QDir(srcDir).exists() || srcDir == m_cachedFacetsDir)
+    {
+        return;
+    }
+    if (const auto *source = ProductSource::all().value(QStringLiteral("amazon-template3")))
+    {
+        const auto facets = source->discoverFacets(srcDir);
+        m_cachedFacetsDir = srcDir;
+        m_cachedExternalBrands = facets.brands;
+        m_cachedExternalCategories = facets.categories;
+        _refreshWorkspaceScopeUi();
+    }
+}
+
+void PaneSettings::_refreshWorkspaceCategoryChoices()
+{
+    if (!m_researchStore || !m_selectorWorkspaceCategories || !m_comboWorkspaceBrand)
+    {
+        return;
+    }
+    const QString chosenBrand = m_comboWorkspaceBrand->currentText().trimmed();
+    QSet<QString> categories;
+    for (const QJsonValue &v : m_researchStore->allStoredProducts())
+    {
+        const QJsonObject p = v.toObject();
+        const QString b = p.value(QStringLiteral("brand")).toString().trimmed();
+        if (!chosenBrand.isEmpty() && b.compare(chosenBrand, Qt::CaseInsensitive) != 0)
+        {
+            continue;
+        }
+        const QString singleCat = p.value(QStringLiteral("category")).toString().trimmed();
+        if (!singleCat.isEmpty())
+        {
+            categories.insert(singleCat);
+        }
+        for (const QJsonValue &cv : p.value(QStringLiteral("categories")).toArray())
+        {
+            const QString c = cv.toString().trimmed();
+            if (!c.isEmpty())
+            {
+                categories.insert(c);
+            }
+        }
+    }
+    for (const QString &cat : m_cachedExternalCategories)
+    {
+        if (!cat.trimmed().isEmpty())
+        {
+            categories.insert(cat.trimmed());
+        }
+    }
+    const QSignalBlocker block(m_selectorWorkspaceCategories);
+    m_selectorWorkspaceCategories->setChoices(categories);
+}
+
+void PaneSettings::_refreshWorkspaceScopeUi()
+{
+    if (!m_researchStore || !m_comboWorkspaceBrand || !m_selectorWorkspaceCategories)
+    {
+        return;
+    }
+    m_updatingWorkspaceUi = true;
+
+    QSet<QString> brands;
+    for (const QJsonValue &v : m_researchStore->allStoredProducts())
+    {
+        const QString b = v.toObject().value(QStringLiteral("brand")).toString().trimmed();
+        if (!b.isEmpty())
+        {
+            brands.insert(b);
+        }
+    }
+    const QString srcDir = m_researchStore->lastProductDirectory().trimmed();
+    for (const QString &b : m_cachedExternalBrands)
+    {
+        if (!b.trimmed().isEmpty())
+        {
+            brands.insert(b.trimmed());
+        }
+    }
+    const QString currentBrand = m_researchStore->workspaceBrand();
+    if (!currentBrand.isEmpty())
+    {
+        brands.insert(currentBrand);
+    }
+
+    QStringList sortedBrands = brands.values();
+    sortedBrands.sort(Qt::CaseInsensitive);
+
+    {
+        const QSignalBlocker block(m_comboWorkspaceBrand);
+        m_comboWorkspaceBrand->clear();
+        m_comboWorkspaceBrand->addItem(QString{});
+        for (const QString &b : sortedBrands)
+        {
+            m_comboWorkspaceBrand->addItem(b, b);
+        }
+        m_comboWorkspaceBrand->setCurrentText(currentBrand);
+    }
+
+    _refreshWorkspaceCategoryChoices();
+    if (m_comboWorkspaceLanguage)
+    {
+        const QSignalBlocker block(m_comboWorkspaceLanguage);
+        m_comboWorkspaceLanguage->setCurrentText(m_researchStore->workspaceLanguage());
+    }
+    {
+        const QSignalBlocker block(m_selectorWorkspaceCategories);
+        m_selectorWorkspaceCategories->setSelectedValues(m_researchStore->workspaceCategories());
+    }
+
+    const int visibleCount = m_researchStore->products().size();
+    const int storedCount = m_researchStore->allStoredProducts().size();
+    if (m_btnReimportScopedCatalog)
+    {
+        m_btnReimportScopedCatalog->setEnabled(!srcDir.isEmpty() && QDir(srcDir).exists());
+    }
+
+    if (m_labelWorkspaceScopeStatus)
+    {
+        const QString brandLabel = currentBrand.isEmpty() ? tr("(Unrestricted — any brand)") : currentBrand;
+        const QString langLabel = m_researchStore->workspaceLanguage();
+        const QStringList cats = m_researchStore->workspaceCategories();
+        const QString catLabel = cats.isEmpty() ? tr("All categories") : cats.join(QStringLiteral(", "));
+        m_labelWorkspaceScopeStatus->setText(
+            tr("Active workspace: Brand = %1 · Language = %2 (all voices & text) · Categories = %3 · Showing %4 of %5 stored catalog products (saved in settings.ini).")
+                .arg(brandLabel, langLabel, catLabel)
+                .arg(visibleCount)
+                .arg(storedCount));
+    }
+
+    m_updatingWorkspaceUi = false;
+}
+
+void PaneSettings::_saveWorkspaceScope()
+{
+    if (!m_researchStore || !m_comboWorkspaceBrand || !m_selectorWorkspaceCategories)
+    {
+        return;
+    }
+    const QString brand = m_comboWorkspaceBrand->currentText().trimmed();
+    const QString language = m_comboWorkspaceLanguage ? m_comboWorkspaceLanguage->currentText().trimmed() : QString{};
+    const QStringList categories = m_selectorWorkspaceCategories->selectedValues();
+    if (!m_researchStore->setWorkspaceScope(brand, categories, language))
+    {
+        QMessageBox::warning(this, tr("Workspace scope"), m_researchStore->lastError());
+        return;
+    }
+    _refreshWorkspaceScopeUi();
+}
+
+void PaneSettings::_reimportScopedCatalog()
+{
+    if (!m_researchStore)
+    {
+        return;
+    }
+    _saveWorkspaceScope();
+    const QString srcDir = m_researchStore->lastProductDirectory().trimmed();
+    if (srcDir.isEmpty() || !QDir(srcDir).exists())
+    {
+        QMessageBox::information(
+            this,
+            tr("No catalog source configured"),
+            tr("Import products once from the Research tab to link an AmazonTemplate3 working directory."));
+        return;
+    }
+    const auto *source = ProductSource::all().value(QStringLiteral("amazon-template3"));
+    if (!source)
+    {
+        return;
+    }
+    ProductSource::ScopeFilter scope;
+    scope.brand = m_researchStore->workspaceBrand();
+    scope.allowedCategories = m_researchStore->workspaceCategories();
+    const auto result = source->read(srcDir, scope);
+    if (!result.error.isEmpty())
+    {
+        QMessageBox::warning(this, tr("Catalog re-import failed"), result.error);
+        return;
+    }
+    const QString canonicalDir = QFileInfo(srcDir).canonicalFilePath();
+    if (!m_researchStore->replaceProducts(result.products, canonicalDir))
+    {
+        QMessageBox::warning(this, tr("Could not save imported products"), m_researchStore->lastError());
+        return;
+    }
+    _refreshWorkspaceScopeUi();
+    if (m_labelWorkspaceScopeStatus)
+    {
+        m_labelWorkspaceScopeStatus->setText(
+            tr("Re-imported %1 product groups for Brand = %2 (skipped %3 records outside workspace scope).")
+                .arg(result.products.size())
+                .arg(scope.brand.isEmpty() ? tr("Any") : scope.brand)
+                .arg(result.skippedByWorkspaceScope));
+    }
+}
+
 void PaneSettings::_buildRoutingUi()
 {
     auto *group = new QGroupBox(
-        tr("Video Generator Routing & Quota Failover (saved in working directory)"),
+        tr("Video Generator Routing && Quota Failover (saved in working directory)"),
         this);
     group->setObjectName(QStringLiteral("groupVideoRouting"));
     auto *groupLayout = new QVBoxLayout(group);

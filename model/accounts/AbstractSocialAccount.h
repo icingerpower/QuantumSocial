@@ -304,6 +304,12 @@ public:
     {
     public:
         explicit Recorder(AbstractSocialAccount *account);
+        ~Recorder();
+
+    private:
+        QString m_id;
+        AbstractSocialAccount *m_account = nullptr;
+        AbstractSocialAccount *m_previous = nullptr;
     };
 
 protected:

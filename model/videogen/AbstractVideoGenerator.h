@@ -45,6 +45,8 @@ public:
         bool promptSubmitted = false;
         // True when generation was blocked because of an account quota or rate limit.
         bool quotaExceeded = false;
+        // Credits reported by the backend for this generation (-1 = unknown).
+        int creditsUsed = -1;
     };
 
     // Describes how input images should be interpreted by a video backend.
@@ -72,6 +74,11 @@ public:
     {
         bool supportsSubjectReferenceImages = true;
         bool supportsStartEndFrames = false;
+        // True when the backend strictly pixel-locks Frame 0 to the input
+        // image in ComposedStartFrame / StartAndEndFrames mode (e.g. Google
+        // Flow Frames/Début), false when the backend treats the image as
+        // visual guidance that can drift if the prompt contradicts it (e.g. Gemini).
+        bool supportsStrictFirstFrameLock = false;
         bool supportsNativeContinuation = false;
         bool supportsTimelineExtensions = false;
         int minDurationSec = 0;
@@ -152,7 +159,7 @@ public:
 
     // Shuts down this backend's persistent worker process (if running),
     // which cleanly closes the browser context and releases any profile locks.
-    void stopWorker();
+    virtual void stopWorker();
 
     // True when the persistent worker process is currently running.
     bool isWorkerRunning() const;

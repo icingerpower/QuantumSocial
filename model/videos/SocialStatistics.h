@@ -319,6 +319,7 @@ public:
         ReachHealthStatus reachHealth;
         OriginLeagueStats humanOriginStats;
         OriginLeagueStats aiOriginStats;
+        QHash<QString, int> generatedCountByStrategy;
         int recommendedAiSharePct = 50; // 50% initially; adapts in [20..80]% once both sides >= 8 posts
 
         QJsonObject toJson() const;

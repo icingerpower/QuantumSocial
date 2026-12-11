@@ -4,6 +4,7 @@
 
 #include "PaneResearch.h"
 
+#include "../DialogEditProductDetails.h"
 #include "AbstractCli.h"
 #include "model/TableAccounts.h"
 #include "model/research/AiInspirationScout.h"
@@ -28,6 +29,7 @@
 #include <QFrame>
 #include <QGridLayout>
 #include <QHeaderView>
+#include <QHideEvent>
 #include <QIcon>
 #include <QImageReader>
 #include <QJsonDocument>
@@ -60,6 +62,8 @@
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QVideoFrame>
+#include <QVideoSink>
 #include <QVideoWidget>
 #include <QVBoxLayout>
 
@@ -448,6 +452,12 @@ PaneResearch::PaneResearch(TableAccounts *accounts, ResearchStore *store,
     layout->addWidget(m_tabs, 1);
     m_tabs->addTab(buildProducts(), tr("Products"));
     m_tabs->addTab(buildReferences(), tr("References"));
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this](int idx) {
+        if (idx != 1)
+        {
+            _releaseMediaPlayer();
+        }
+    });
     m_status = new QLabel;
     m_status->setObjectName("researchStatus");
     m_status->setTextFormat(Qt::PlainText);
@@ -456,7 +466,7 @@ PaneResearch::PaneResearch(TableAccounts *accounts, ResearchStore *store,
     connect(rules, &QPushButton::clicked, this, &PaneResearch::editProfile);
     connect(m_account, &QComboBox::currentIndexChanged, this, [this] {
         if (!saveReference()) return;
-        m_productId.clear(); m_referenceId.clear(); m_player->stop();
+        m_productId.clear(); m_referenceId.clear(); m_currentVideoPath.clear(); _releaseMediaPlayer();
         {
             const QSignalBlocker blockAllowed(m_onlyAllowed);
             m_onlyAllowed->setChecked(hasAccountRules(m_store->profile(accountId())));
@@ -506,11 +516,31 @@ PaneResearch::PaneResearch(TableAccounts *accounts, ResearchStore *store,
 
 PaneResearch::~PaneResearch()
 {
+    _releaseMediaPlayer();
     m_store->directory().mkpath(".");
     QSettings settings(m_store->directory().filePath("ui.ini"), QSettings::IniFormat);
     settings.setValue("productDirectory", m_directory->text());
     settings.setValue("nextAfterReview", m_nextAfterReview->isChecked());
     for (int i = 0; i < m_splitters.size(); ++i) settings.setValue(QString("splitter%1").arg(i), m_splitters[i]->saveState());
+}
+
+void PaneResearch::hideEvent(QHideEvent *event)
+{
+    _releaseMediaPlayer();
+    QWidget::hideEvent(event);
+}
+
+void PaneResearch::_releaseMediaPlayer()
+{
+    if (m_player)
+    {
+        m_player->stop();
+        m_player->setSource(QUrl{});
+    }
+    if (m_videoWidget && m_videoWidget->videoSink())
+    {
+        m_videoWidget->videoSink()->setVideoFrame(QVideoFrame{});
+    }
 }
 
 bool PaneResearch::eventFilter(QObject *watched, QEvent *event)
@@ -567,7 +597,7 @@ QWidget *PaneResearch::buildProducts()
     m_productTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_productTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_products = new QStandardItemModel(this);
-    m_products->setHorizontalHeaderLabels({tr("Product"), tr("Brand"), tr("Categories"), tr("Color"), tr("Variants"), tr("ASIN / SKU")});
+    m_products->setHorizontalHeaderLabels({tr("Product"), tr("Custom Name"), tr("Price"), tr("Brand"), tr("Categories"), tr("Color"), tr("Variants"), tr("ASIN / SKU")});
     m_productProxy = new QSortFilterProxyModel(this);
     m_productProxy->setSourceModel(m_products);
     m_productProxy->setFilterKeyColumn(-1);
@@ -587,6 +617,11 @@ QWidget *PaneResearch::buildProducts()
     m_productDetails->setWordWrap(true);
     m_productDetails->setTextInteractionFlags(Qt::TextSelectableByMouse);
     detailLayout->addWidget(m_productDetails);
+    auto *editProductBtn = new QPushButton(tr("Edit name / price…"));
+    editProductBtn->setObjectName(QStringLiteral("researchEditProductDetails"));
+    detailLayout->addWidget(editProductBtn);
+    connect(editProductBtn, &QPushButton::clicked, this, &PaneResearch::editSelectedProduct);
+    connect(m_productTable, &QTableView::doubleClicked, this, [this](const QModelIndex &) { editSelectedProduct(); });
     auto *use = new QPushButton(tr("Use product → References"));
     detailLayout->addWidget(use);
     connect(use, &QPushButton::clicked, this, [this] {
@@ -730,15 +765,15 @@ QWidget *PaneResearch::buildReferences()
     m_referenceImage->setWordWrap(true);
     m_referenceImage->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     m_preview->addWidget(m_referenceImage);
-    auto *video = new QVideoWidget;
-    m_preview->addWidget(video);
+    m_videoWidget = new QVideoWidget;
+    m_preview->addWidget(m_videoWidget);
     m_preview->setMinimumSize(250, 180);
     details->addWidget(m_preview, 2);
 
     m_player = new QMediaPlayer(this);
     auto *audio = new QAudioOutput(this);
     m_player->setAudioOutput(audio);
-    m_player->setVideoOutput(video);
+    m_player->setVideoOutput(m_videoWidget);
     connect(m_player, &QMediaPlayer::errorOccurred, this, [this] { report(false, m_player->errorString()); });
 
     auto *media = new QHBoxLayout;
@@ -746,7 +781,23 @@ QWidget *PaneResearch::buildReferences()
     m_playPauseBtn = button(media, tr("Play / pause"));
     m_playPauseBtn->setVisible(false);
     connect(m_playPauseBtn, &QPushButton::clicked, this, [this] {
-        if (m_player->playbackState() == QMediaPlayer::PlayingState) m_player->pause(); else m_player->play();
+        if (m_player->playbackState() == QMediaPlayer::PlayingState)
+        {
+            m_player->pause();
+        }
+        else
+        {
+            if (m_player->source().isEmpty()
+                && !m_currentVideoPath.isEmpty()
+                && QFileInfo::exists(m_currentVideoPath))
+            {
+                m_player->setSource(QUrl::fromLocalFile(m_currentVideoPath));
+            }
+            if (!m_player->source().isEmpty())
+            {
+                m_player->play();
+            }
+        }
     });
     connect(button(media, tr("Open in Chrome")), &QPushButton::clicked, this, [this] {
         const auto reference = m_store->reference(effectiveReferenceId());
@@ -969,15 +1020,20 @@ void PaneResearch::refreshProjectProducts()
         }
         const QString brand = text(p, "brand");
         const QString color = text(p, "color");
-        const QString title = text(p, "title");
+        const QString displayName = ResearchStore::productDisplayName(p);
+        const QString priceLabel = ResearchStore::productFormattedPrice(p);
         QString label = brand;
         if (!color.isEmpty())
         {
             label += (label.isEmpty() ? QString{} : QStringLiteral(" · ")) + color;
         }
-        if (!title.isEmpty())
+        if (!displayName.isEmpty())
         {
-            label += (label.isEmpty() ? QString{} : QStringLiteral(" — ")) + title;
+            label += (label.isEmpty() ? QString{} : QStringLiteral(" — ")) + displayName;
+        }
+        if (!priceLabel.isEmpty())
+        {
+            label += QStringLiteral(" [%1]").arg(priceLabel);
         }
         m_projectProductCombo->addItem(label.left(110), text(p, "id"));
     }
@@ -1009,6 +1065,36 @@ void PaneResearch::refreshProjectProducts()
     updateCreateProjectButton();
 }
 
+void PaneResearch::editSelectedProduct()
+{
+    if (m_productId.isEmpty())
+    {
+        report(false, tr("Select a product first."));
+        return;
+    }
+    const QJsonObject product = m_store->product(m_productId);
+    if (product.isEmpty())
+    {
+        return;
+    }
+    DialogEditProductDetails dlg(product, this);
+    if (dlg.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+    if (!m_store->updateProductCustomization(m_productId, dlg.customizationFields()))
+    {
+        report(false, m_store->lastError());
+        QMessageBox::warning(this, tr("Could not save product details"), m_store->lastError());
+        return;
+    }
+    m_lastProducts = QJsonArray{};
+    refreshProducts();
+    showProduct();
+    report(true, tr("Updated product details for %1.")
+        .arg(ResearchStore::productDisplayName(m_store->product(m_productId))));
+}
+
 void PaneResearch::refreshProducts()
 {
     const auto profile = m_store->profile(accountId());
@@ -1034,7 +1120,9 @@ void PaneResearch::refreshProducts()
         if (m_onlyAllowed->isChecked() && !restriction.isEmpty()) continue;
         QStringList identifiers;
         for (const auto &v : product.value("variants").toArray()) identifiers << text(v.toObject(), "asin") << text(v.toObject(), "sku");
-        const QStringList columns{text(product, "title"), text(product, "brand"), strings(product.value("categories").toArray()).join(", "),
+        const QString customName = text(product, "customName");
+        const QString priceLabel = ResearchStore::productFormattedPrice(product);
+        const QStringList columns{text(product, "title"), customName, priceLabel, text(product, "brand"), strings(product.value("categories").toArray()).join(", "),
             text(product, "color"), QString::number(product.value("variants").toArray().size()), identifiers.join(" ")};
         QList<QStandardItem *> row;
         for (const auto &column : columns) { auto *item = new QStandardItem(column); item->setToolTip(restriction); row << item; }
@@ -1082,12 +1170,17 @@ void PaneResearch::showProduct()
     const QString photoInfo = resolution.isEmpty()
         ? tr("%1 high-res photo(s)").arg(photoCount)
         : tr("%1 high-res photo(s) (%2)").arg(photoCount).arg(resolution);
-    m_productDetails->setText(tr("%1\nBrand: %2\nCategories: %3\nMarketplace: %4\n%5 variants · %6\nCatalog snapshot: %7\n%8")
-        .arg(text(product, "title"), text(product, "brand"), strings(product.value("categories").toArray()).join(", "),
+    const QString customName = text(product, "customName");
+    const QString priceLabel = ResearchStore::productFormattedPrice(product);
+    const QString effType = ResearchStore::productEffectiveType(product);
+    const QString customLine = customName.isEmpty() ? QString{} : tr("Custom name: %1 (%2)\n").arg(customName, effType);
+    const QString priceLine = priceLabel.isEmpty() ? QString{} : tr("Price: %1\n").arg(priceLabel);
+    m_productDetails->setText(tr("%1\n%2%3Brand: %4\nCategories: %5\nMarketplace: %6\n%7 variants · %8\nCatalog snapshot: %9\n%10")
+        .arg(text(product, "title"), customLine, priceLine, text(product, "brand"), strings(product.value("categories").toArray()).join(", "),
              text(product, "marketplace"), QString::number(product.value("variants").toArray().size()),
              photoInfo, text(product, "sourceModifiedAt"),
              ResearchStore::productRestriction(product, m_store->profile(accountId()))));
-    m_chosenProduct->setText(tr("Selected product: %1").arg(text(product, "title")));
+    m_chosenProduct->setText(tr("Selected product: %1").arg(ResearchStore::productDisplayName(product)));
     if (m_projectProductCombo)
     {
         const int idx = m_projectProductCombo->findData(m_productId);
@@ -1697,12 +1790,21 @@ void PaneResearch::showReference()
     }
     if (isVideo)
     {
+        m_currentVideoPath = path;
         m_preview->setCurrentIndex(1);
-        m_player->setSource(QUrl::fromLocalFile(path));
+        if (isVisible())
+        {
+            m_player->setSource(QUrl::fromLocalFile(path));
+        }
+        else
+        {
+            _releaseMediaPlayer();
+        }
     }
     else
     {
-        m_player->setSource({});
+        m_currentVideoPath.clear();
+        _releaseMediaPlayer();
         m_preview->setCurrentIndex(0);
         previewImage(m_referenceImage, path, QSize(420, 330),
                      r.isEmpty()
@@ -2035,7 +2137,10 @@ void PaneResearch::importProducts()
 {
     const QString directory = m_directory->text().trimmed();
     const auto *source = ProductSource::all().value("amazon-template3");
-    const auto result = source->read(directory);
+    ProductSource::ScopeFilter scope;
+    scope.brand = m_store->workspaceBrand();
+    scope.allowedCategories = m_store->workspaceCategories();
+    const auto result = source->read(directory, scope);
     if (!result.error.isEmpty())
     {
         report(false, result.error);
@@ -2088,15 +2193,19 @@ void PaneResearch::importProducts()
         ? tr("no new products")
         : tr("%1 new").arg(newlyImported.size());
 
+    const QString scopeSkipTag = result.skippedByWorkspaceScope > 0
+        ? tr(", %1 outside workspace brand/categories").arg(result.skippedByWorkspaceScope)
+        : QString{};
+
     if (!hasAccountRules(profile))
     {
-        report(true, tr("Imported %1 A+ product/color groups (%2 · excluded %3 archived, %4 without A+ / high-res photos). Showing all A+ products — click \"Account rules…\" to allow brands and categories for this account.")
-            .arg(result.products.size()).arg(newSummaryTag).arg(result.archivedRecords).arg(result.skippedWithoutAPlus));
+        report(true, tr("Imported %1 A+ product/color groups (%2 · excluded %3 archived, %4 without A+ / high-res photos%5). Showing all A+ products — click \"Account rules…\" to allow brands and categories for this account.")
+            .arg(result.products.size()).arg(newSummaryTag).arg(result.archivedRecords).arg(result.skippedWithoutAPlus).arg(scopeSkipTag));
     }
     else
     {
-        report(true, tr("Imported %1 A+ product/color groups (%2 · excluded %3 archived, %4 without A+ / high-res photos); %5 allowed for this account.")
-            .arg(result.products.size()).arg(newSummaryTag).arg(result.archivedRecords).arg(result.skippedWithoutAPlus).arg(m_products->rowCount()));
+        report(true, tr("Imported %1 A+ product/color groups (%2 · excluded %3 archived, %4 without A+ / high-res photos%5); %6 allowed for this account.")
+            .arg(result.products.size()).arg(newSummaryTag).arg(result.archivedRecords).arg(result.skippedWithoutAPlus).arg(scopeSkipTag).arg(m_products->rowCount()));
     }
 
     if (!newlyImported.isEmpty())
@@ -3139,8 +3248,8 @@ bool PaneResearch::deleteReferenceIds(const QStringList &ids)
     }
     if (ids.contains(m_referenceId))
     {
-        m_player->stop();
-        m_player->setSource({});
+        m_currentVideoPath.clear();
+        _releaseMediaPlayer();
         m_referenceId.clear();
     }
     const bool ok = m_store->removeReferences(ids);

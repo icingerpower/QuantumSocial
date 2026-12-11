@@ -400,6 +400,41 @@ int TableProjects::addMultiVideoProject(const QString &keyword, const QString &f
     return row;
 }
 
+int TableProjects::addStoryProject(const QString &title, const QString &firstImagePath)
+{
+    const QUuid id = QUuid::createUuid();
+    const QString idString = id.toString(QUuid::WithoutBraces);
+    m_workingDir.mkpath(PROJECTS_SUBDIR + QLatin1Char('/') + idString);
+
+    const QString storedImagePath = !firstImagePath.isEmpty()
+        ? storeProjectImage(m_workingDir, idString, QStringLiteral("source"), firstImagePath)
+        : QString{};
+
+    const QString name = title.trimmed().isEmpty()
+        ? tr("Story Video %1").arg(m_listOfVariantList.size() + 1)
+        : title.trimmed();
+
+    const int row = m_listOfVariantList.size();
+    beginInsertRows(QModelIndex{}, row, row);
+    m_listOfVariantList << QVariantList{
+        name
+        , QDateTime::currentDateTimeUtc().toString(Qt::ISODate)
+        , title
+        , QString{} // hook idea
+        , storedImagePath
+        , QString{} // gen prompt
+        , QString{} // gen hook
+        , QString{} // gen desc
+        , QString{} // image 2
+        , QStringLiteral("story")
+        , QString{} // last update
+        , idString
+    };
+    endInsertRows();
+    _saveInFile();
+    return row;
+}
+
 bool TableProjects::isMultiVideoProject(int row) const
 {
     if (row < 0 || row >= m_listOfVariantList.size())
@@ -413,6 +448,19 @@ bool TableProjects::isMultiVideoProject(int row) const
     }
     return projectDir(row).exists(QStringLiteral("multi_video_workflow.json"))
         || projectGenerationsDir(row).exists(QStringLiteral("multi_video_workflow.json"));
+}
+
+bool TableProjects::isStoryProject(int row) const
+{
+    if (row < 0 || row >= m_listOfVariantList.size())
+    {
+        return false;
+    }
+    if (m_listOfVariantList[row][IND_TYPE].toString() == QLatin1String("story"))
+    {
+        return true;
+    }
+    return projectDir(row).exists(QStringLiteral("story_production.json"));
 }
 
 QString TableProjects::projectType(int row) const

@@ -3,6 +3,7 @@
 #include "panes/PaneAccounts.h"
 #include "panes/PaneGeneration.h"
 #include "panes/PaneInspiration.h"
+#include "panes/PaneProducts.h"
 #include "panes/PanePublishing.h"
 #include "panes/PaneResearch.h"
 #include "panes/PaneWorkflow.h"
@@ -13,6 +14,8 @@
 #include "panes/PaneStatistics.h"
 
 #include <QDir>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QStandardPaths>
 
 #include "AbstractCli.h"
@@ -98,9 +101,11 @@ MainWindow::MainWindow(QWidget *parent)
 
     auto *paneAccounts = new PaneAccounts(m_accounts, this);
     ui->tabWidget->addTab(paneAccounts, tr("Accounts"));
-    auto *researchStore = new ResearchStore(workingDir.absolutePath());
+    auto *researchStore = new ResearchStore(workingDir.absolutePath(), this);
+    researchStore->autoInferWorkspaceScopeFromProfilesIfUnset();
+    auto *paneProducts = new PaneProducts(researchStore, this);
+    ui->tabWidget->addTab(paneProducts, tr("Products"));
     auto *research = new PaneResearch(m_accounts, researchStore, m_availableClis, this);
-    researchStore->setParent(research);
     ui->tabWidget->addTab(research, tr("Research"));
     ui->tabWidget->addTab(new PaneInspiration(m_hashtags, m_favoriteHooks,
                                               m_favoriteVideoPrompts,
@@ -111,7 +116,7 @@ MainWindow::MainWindow(QWidget *parent)
                                               m_generationSettings, m_hashtags,
                                               m_promptLessons, m_favoriteHooks,
                                               m_favoriteVideoPrompts, m_savedPrompts, this,
-                                              m_creatorSearchKeywords);
+                                              m_creatorSearchKeywords, researchStore);
     paneGeneration->setAvailableClis(m_availableClis);
     ui->tabWidget->addTab(paneGeneration, tr("Generation"));
     auto *panePublishing = new PanePublishing(m_accounts, paneGeneration->projectsModel(),
@@ -150,10 +155,47 @@ MainWindow::MainWindow(QWidget *parent)
                                              m_hashtags, m_favoriteHooks, researchStore),
                           tr("Statistics"));
     ui->tabWidget->addTab(new PaneSettings(m_generationSettings, m_availableCliTable,
-                                          this),
+                                          this, researchStore),
                           tr("Settings"));
 
+    const auto updateWindowTitle = [this, workingDir, researchStore]() {
+        const QString brand = researchStore ? researchStore->workspaceBrand() : QString{};
+        const QString dirName = workingDir.dirName();
+        if (!brand.isEmpty() && !dirName.isEmpty())
+        {
+            setWindowTitle(QStringLiteral("QuantumSocial — %1 [%2]").arg(dirName, brand));
+        }
+        else if (!brand.isEmpty())
+        {
+            setWindowTitle(QStringLiteral("QuantumSocial [%1]").arg(brand));
+        }
+        else if (!dirName.isEmpty())
+        {
+            setWindowTitle(QStringLiteral("QuantumSocial — %1").arg(dirName));
+        }
+        else
+        {
+            setWindowTitle(QStringLiteral("QuantumSocial"));
+        }
+    };
+    updateWindowTitle();
+    connect(researchStore, &ResearchStore::changed, this,
+            [updateWindowTitle, paneGeneration, paneWorkflow]() {
+        updateWindowTitle();
+        paneGeneration->refreshCatalogProducts();
+        paneWorkflow->refreshStep1Products();
+    });
+
     paneWorkflow->scheduleStartupStatisticsCheck();
+
+    // Ensure MainWindow starts cleanly inside the user's screen bounds (never clipped horizontally/vertically).
+    if (const QScreen *screen = QGuiApplication::primaryScreen())
+    {
+        const QRect avail = screen->availableGeometry();
+        const int targetW = qMin(qMax(1280, avail.width() - 60), avail.width());
+        const int targetH = qMin(qMax(800, avail.height() - 60), avail.height());
+        resize(targetW, targetH);
+    }
 }
 
 MainWindow::~MainWindow()

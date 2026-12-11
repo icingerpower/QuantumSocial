@@ -2,6 +2,9 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QCryptographicHash>
+#include <QDirIterator>
+#include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QFile>
@@ -15,9 +18,11 @@
 #include <QProcess>
 #include <QGroupBox>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QTableView>
 #include <QTableWidget>
@@ -37,8 +42,10 @@
 #include "AbstractCli.h"
 #include "gui/DialogGenerationPlan.h"
 #include "gui/GenerationPlanSection.h"
+#include "gui/MainWindow.h"
 #include "gui/panes/PaneGeneration.h"
 #include "gui/panes/PaneInspiration.h"
+#include "gui/panes/PaneProducts.h"
 #include "gui/panes/PaneProperties.h"
 #include "gui/panes/PaneSettings.h"
 #include "gui/panes/PaneStatistics.h"
@@ -64,8 +71,18 @@
 #include "model/videogen/VideoGeneratorRouter.h"
 #include "model/videogen/AbstractMultiVideoWorkflow.h"
 #include "model/videogen/ProductShowcaseMultiVideoWorkflow.h"
+#include "model/videogen/UpgradeOverlayComposer.h"
+#include "model/research/ProductSource.h"
+#include "model/research/ProductVideoIndex.h"
+#include "model/research/ResearchStore.h"
+#include "model/storytelling/StoryPlanner.h"
+#include "model/storytelling/StoryProductionWorkflow.h"
+#include "model/storytelling/StorySchemas.h"
 #include "gui/MultiVideoStepWidget.h"
 #include "gui/DialogMultiVideoGeneration.h"
+#include "gui/ProductFilterWidget.h"
+#include "gui/ProductTypeSelector.h"
+#include "gui/WidgetStoryStudio.h"
 #include "../common/workingdirectory/WorkingDirectoryManager.h"
 
 static void require(bool condition, const char *message)
@@ -1936,11 +1953,15 @@ static void checkMultiGeneratorRoutingAndFlow(const QDir &root)
     const auto flowCaps = allGens.value(QStringLiteral("google-flow-browser"))->capabilities();
     require(flowCaps.supportsSubjectReferenceImages
                 && flowCaps.supportsStartEndFrames
+                && flowCaps.supportsStrictFirstFrameLock
                 && flowCaps.supportsNativeContinuation
                 && flowCaps.supportsTimelineExtensions
                 && flowCaps.minDurationSec == 3
                 && flowCaps.maxDurationSec == 15,
-            "Google Flow declares full Capabilities (Ingredients, Start+End frames, native Extend, 3-15s)");
+            "Google Flow declares full Capabilities (Ingredients, Start+End frames, strict Frame 0 lock, native Extend, 3-15s)");
+    const auto geminiCaps = allGens.value(QStringLiteral("gemini-browser"))->capabilities();
+    require(!geminiCaps.supportsStrictFirstFrameLock,
+            "Gemini declares supportsStrictFirstFrameLock=false (visual guidance, not pixel-locked Frame 0)");
     require(AbstractVideoGenerator::imageInputModeFromString(
                 AbstractVideoGenerator::imageInputModeToString(
                     AbstractVideoGenerator::ImageInputMode::SubjectReference))
@@ -2317,8 +2338,2466 @@ static void checkMultiGeneratorRoutingAndFlow(const QDir &root)
     std::cout << "Multi-generator routing, ponderation, Google Flow registration, and failover checks passed.\n";
 }
 
+static void checkStartFrameContinuityAndCardSuppression(const QDir &root)
+{
+    class CapFakeGen final : public AbstractVideoGenerator
+    {
+    public:
+        CapFakeGen(QString id, QString name, bool strictLock)
+            : m_id(std::move(id)), m_name(std::move(name)), m_strictLock(strictLock) {}
+        QString getId() const override { return m_id; }
+        QString getName() const override { return m_name; }
+        Capabilities capabilities() const override
+        {
+            Capabilities c;
+            c.supportsSubjectReferenceImages = true;
+            c.supportsStartEndFrames = m_strictLock;
+            c.supportsStrictFirstFrameLock = m_strictLock;
+            return c;
+        }
+        mutable QStringList seenPrompts;
+        QCoro::Task<Result> generate(const QString &prompt, const QStringList &images,
+                                     const QString &outputDir, const QVariantMap &settings) const override
+        {
+            Q_UNUSED(images);
+            Q_UNUSED(settings);
+            seenPrompts << prompt;
+            co_await QCoro::sleepFor(std::chrono::milliseconds(10));
+            Result res;
+            QDir{}.mkpath(outputDir);
+            const QString outPath = QDir(outputDir).filePath(
+                QStringLiteral("%1_%2.mp4").arg(m_id).arg(seenPrompts.size()));
+            const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+            if (!ffmpeg.isEmpty())
+            {
+                QProcess proc;
+                proc.start(ffmpeg, {
+                    QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("lavfi"),
+                    QStringLiteral("-i"), QStringLiteral("color=c=green:s=160x288:d=2.0:r=15"),
+                    QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                    outPath
+                });
+                proc.waitForFinished(10000);
+            }
+            res.videoPath = outPath;
+            res.promptSubmitted = true;
+            co_return res;
+        }
+    private:
+        QString m_id;
+        QString m_name;
+        bool m_strictLock = false;
+    };
+
+    CapFakeGen softGen(QStringLiteral("test-soft-frame0-gen"), QStringLiteral("Soft Frame0 Gen"), false);
+    CapFakeGen strictGen(QStringLiteral("test-strict-frame0-gen"), QStringLiteral("Strict Frame0 Gen"), true);
+    AbstractVideoGenerator::Recorder recSoft(&softGen);
+    AbstractVideoGenerator::Recorder recStrict(&strictGen);
+
+    const QString logFile = root.filePath(QStringLiteral("qa_spy_prompts.jsonl"));
+    const QString rejectOnceFlag = root.filePath(QStringLiteral("qa_reject_once.flag"));
+    const QString spyScriptPath = root.filePath(QStringLiteral("qa_spy_cli.py"));
+    writeFile(spyScriptPath,
+              "import json, os, re, shutil, sys\n"
+              "prompt = sys.stdin.read()\n"
+              "log_path = " + QJsonDocument(QJsonArray{logFile}).toJson(QJsonDocument::Compact).mid(1).chopped(1) + "\n"
+              "flag_path = " + QJsonDocument(QJsonArray{rejectOnceFlag}).toJson(QJsonDocument::Compact).mid(1).chopped(1) + "\n"
+              "with open(log_path, 'a', encoding='utf-8') as lf:\n"
+              "    lf.write(json.dumps({'cwd': os.getcwd(), 'prompt': prompt}) + '\\n')\n"
+              "m = re.search(r\"as exactly '([^']+\\.png)'\", prompt)\n"
+              "if m:\n"
+              "    dst = os.path.join(os.getcwd(), m.group(1))\n"
+              "    src = None\n"
+              "    for fn in ('my_product.png', 'my_product.jpg', 'upgrade_step_2.png', 'upgrade_step_1.png'):\n"
+              "        cand = os.path.join(os.getcwd(), fn)\n"
+              "        if os.path.exists(cand):\n"
+              "            src = cand\n"
+              "            break\n"
+              "    if src and not os.path.exists(dst):\n"
+              "        shutil.copyfile(src, dst)\n"
+              "    print(m.group(1))\n"
+              "elif 'femaleSaveable' in prompt:\n"
+              "    print('{\"ok\": true, \"femaleSaveable\": true, \"fix\": \"\"}')\n"
+              "elif '\"slots\"' in prompt or 'auto_plan.json' in prompt:\n"
+              "    plan = {\n"
+              "        'slots': [{'slot': 0, 'seasonalClash': False, 'seasonalClashReason': '',\n"
+              "                   'prompt': 'Generate a video: The single woman in charcoal trousers and wool coat pivots smoothly to show her glossy burgundy heels.',\n"
+              "                   'step2Prompt': '', 'hook': '3-color winter workwear rule',\n"
+              "                   'description': 'Work heels for women elevate winter neutrals. #shoes #workwear',\n"
+              "                   'hookCategory': 'transformation', 'comparisonAxis': 'outfit_pairing', 'comparisonPair': ''}],\n"
+              "        'hooks': [{'hook': '3-color winter workwear rule', 'description': 'Work heels for women. #shoes'}]\n"
+              "    }\n"
+              "    with open(os.path.join(os.getcwd(), 'auto_plan.json'), 'w', encoding='utf-8') as pf:\n"
+              "        json.dump(plan, pf)\n"
+              "    print('done')\n"
+              "elif 'frames_check/' in prompt:\n"
+              "    if os.path.exists(flag_path):\n"
+              "        os.remove(flag_path)\n"
+              "        print(json.dumps({'ok': False, 'reason': 'Replaced 1 woman in workwear with 2 women in evening dresses', 'cause': 'prompt', 'improvedPrompt': 'Smoothly animate only the single woman in charcoal trousers and wool coat.'}))\n"
+              "    else:\n"
+              "        print('{\"ok\": true, \"reason\": \"matches source frame cleanly\"}')\n"
+              "else:\n"
+              "    print('{\"ok\": true}')\n");
+
+    class QaSpyCli final : public AbstractCli
+    {
+    public:
+        QString scriptPath;
+        QString getName() const override { return QStringLiteral("QA Spy CLI"); }
+        QString getDescription() const override { return QStringLiteral("Logs prompts for QA/planning checks"); }
+        bool canGenSvg() const override { return false; }
+        bool canGenImages() const override { return true; }
+        bool canGenVideosFromText() const override { return false; }
+        bool canGenVideoFromImages() const override { return false; }
+        QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+        QStringList promptArgs() const override { return {scriptPath}; }
+    };
+
+    QaSpyCli spyCli;
+    spyCli.scriptPath = spyScriptPath;
+
+    auto readLoggedPrompts = [&]() -> QStringList {
+        QStringList out;
+        for (const QByteArray &line : readFile(logFile).split('\n'))
+        {
+            if (line.trimmed().isEmpty()) continue;
+            out << QJsonDocument::fromJson(line).object().value(QStringLiteral("prompt")).toString();
+        }
+        return out;
+    };
+
+    // 1. VideoGenerationWorkflow QA check: non-pixel-locked backend (Gemini-like) + strictStartFrameContinuity
+    {
+        QFile::remove(logFile);
+        writeFile(rejectOnceFlag, "1");
+        const QString wfDir = root.filePath(QStringLiteral("wf_qa_soft_check"));
+        QDir{}.mkpath(wfDir);
+        const QString srcImg = QDir(wfDir).filePath(QStringLiteral("generation_source.png"));
+        QImage img(160, 288, QImage::Format_RGB32);
+        img.fill(Qt::darkGray);
+        require(img.save(srcImg), "save wf_qa_soft_check generation_source.png");
+
+        VideoGenerationWorkflow::Request req;
+        req.generatorId = softGen.getId();
+        req.prompt = QStringLiteral("Generate a video: Both women pivot in slit midi dresses.");
+        req.imagePath = srcImg;
+        req.imageInputMode = AbstractVideoGenerator::ImageInputMode::ComposedStartFrame;
+        req.strictStartFrameContinuity = true;
+        req.outputDir = wfDir;
+        req.contextSummary = QStringLiteral("Dark burgundy heels — 3-color winter rule");
+        req.videoFormatLabel = QStringLiteral("vertical (9:16)");
+        req.decisionCli = &spyCli;
+        req.imageCli = &spyCli;
+
+        VideoGenerationWorkflow wf;
+        bool done = false;
+        QString outVideo;
+        QObject::connect(&wf, &VideoGenerationWorkflow::finished, [&](const QString &vp, const QString &) {
+            outVideo = vp;
+            done = true;
+        });
+        wf.start(req);
+        QElapsedTimer t;
+        t.start();
+        while (!done && t.elapsed() < 30000)
+        {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        require(done && !outVideo.isEmpty(), "soft-lock workflow completes after QA prompt rewrite");
+        require(softGen.seenPrompts.size() == 2, "QA rejection triggers retry with rewritten prompt");
+        require(softGen.seenPrompts[1].startsWith(QStringLiteral("Generate a video: Smoothly animate only the single woman")),
+                "QA rewritten prompt gets imperative video prefix ensured");
+
+        const QStringList prompts = readLoggedPrompts();
+        require(!prompts.isEmpty(), "spy CLI logged QA prompts");
+        const QString &qaPrompt = prompts.first();
+        require(qaPrompt.contains(QStringLiteral("'generation_source.png'")),
+                "QA critic prompt explicitly passes generation_source.png for side-by-side inspection");
+        require(qaPrompt.contains(QStringLiteral("VISUAL STARTING-FRAME REFERENCE"))
+                    && !qaPrompt.contains(QStringLiteral("PIXEL-LOCKED FIRST FRAME")),
+                "non-pixel-locked backend does NOT falsely claim PIXEL-LOCKED FIRST FRAME");
+        require(qaPrompt.contains(QStringLiteral("CRITICAL CONTINUITY REQUIREMENT")),
+                "strictStartFrameContinuity adds critical continuity requirement to QA prompt");
+    }
+
+    // 2. VideoGenerationWorkflow QA check: pixel-locked backend (Google Flow-like)
+    {
+        QFile::remove(logFile);
+        QFile::remove(rejectOnceFlag);
+        const QString wfDir = root.filePath(QStringLiteral("wf_qa_strict_check"));
+        QDir{}.mkpath(wfDir);
+        const QString srcImg = QDir(wfDir).filePath(QStringLiteral("generation_source.png"));
+        QImage img(160, 288, QImage::Format_RGB32);
+        img.fill(Qt::darkRed);
+        require(img.save(srcImg), "save wf_qa_strict_check generation_source.png");
+
+        VideoGenerationWorkflow::Request req;
+        req.generatorId = strictGen.getId();
+        req.prompt = QStringLiteral("Generate a video: Smoothly animate the single woman.");
+        req.imagePath = srcImg;
+        req.imageInputMode = AbstractVideoGenerator::ImageInputMode::ComposedStartFrame;
+        req.strictStartFrameContinuity = false;
+        req.outputDir = wfDir;
+        req.contextSummary = QStringLiteral("Dark burgundy heels");
+        req.videoFormatLabel = QStringLiteral("vertical (9:16)");
+        req.decisionCli = &spyCli;
+        req.imageCli = &spyCli;
+
+        VideoGenerationWorkflow wf;
+        bool done = false;
+        QObject::connect(&wf, &VideoGenerationWorkflow::finished, [&](const QString &, const QString &) {
+            done = true;
+        });
+        wf.start(req);
+        QElapsedTimer t;
+        t.start();
+        while (!done && t.elapsed() < 30000)
+        {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        require(done, "strict-lock workflow completes");
+        const QStringList prompts = readLoggedPrompts();
+        require(!prompts.isEmpty(), "spy CLI logged strict-lock QA prompt");
+        require(prompts.first().contains(QStringLiteral("'generation_source.png'"))
+                    && prompts.first().contains(QStringLiteral("PIXEL-LOCKED FIRST FRAME"))
+                    && !prompts.first().contains(QStringLiteral("CRITICAL CONTINUITY REQUIREMENT")),
+                "pixel-locked backend uses PIXEL-LOCKED FIRST FRAME with generation_source.png");
+    }
+
+    // 3. End-to-end PaneGeneration::startAutoBatch regression test for outfit_upgrade_steps (QS-005N)
+    {
+        QFile::remove(logFile);
+        QFile::remove(rejectOnceFlag);
+        QTemporaryDir workTmp;
+        const QDir work(workTmp.path());
+        const QString prevWd = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+        WorkingDirectoryManager::instance()->setWorkingDir(work);
+
+        // Write strategies.json with ONLY edu_3color_formula_video (outfit_upgrade_steps)
+        const QJsonObject stratDoc{
+            {QStringLiteral("schemaVersion"), 1},
+            {QStringLiteral("cards"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("edu_3color_formula_video")},
+                    {QStringLiteral("title"), QStringLiteral("Educational Video: 3-Color Winter Outfit Rule")},
+                    {QStringLiteral("executionFormat"), QStringLiteral("outfit_upgrade_steps")},
+                    {QStringLiteral("format"), QStringLiteral("video")},
+                    {QStringLiteral("targetDurationSec"), 7},
+                    {QStringLiteral("productCategory"), QStringLiteral("all")},
+                    {QStringLiteral("comparisonAxis"), QStringLiteral("education_rule")},
+                    {QStringLiteral("beliefTopicId"), QStringLiteral("edu_3color_winter_rule")},
+                    {QStringLiteral("stepActions"), QJsonArray{
+                        QStringLiteral("Rule Step 1: Monochrome black knit + charcoal trousers with plain flat shoes."),
+                        QStringLiteral("Rule Step 2: Add a tailored charcoal wool coat and structured leather handbag."),
+                        QStringLiteral("Rule Step 3: Swap flats for OUR EXACT CATALOG HEELS.")
+                    }},
+                    {QStringLiteral("visualDirection"), QStringLiteral("3-beat single-woman outfit upgrade")},
+                    {QStringLiteral("hookTemplate"), QStringLiteral("The 3-color winter outfit rule")},
+                    {QStringLiteral("overlayPolicy"), QStringLiteral("elegance_serif")},
+                    {QStringLiteral("status"), QStringLiteral("proven_winner")}
+                }
+            }}
+        };
+        writeFile(work.filePath(QStringLiteral("strategies.json")),
+                  QJsonDocument{stratDoc}.toJson(QJsonDocument::Indented));
+
+        // Seed conflicting A/B properties ("2 models" + "slit midi dress") that previously leaked into QS-005N!
+        TreeProperties props(work.filePath(QStringLiteral("props.json")));
+        const QModelIndex modelProp = props.addProperty(QStringLiteral("Model"));
+        props.addValue(modelProp, QStringLiteral("2 models, black & blond hair"),
+                       QStringLiteral("2 models, one half asian half european black hair. One spanish blue eyes blond hair."));
+        const QModelIndex outfitProp = props.addProperty(QStringLiteral("Outfit"));
+        props.addValue(outfitProp, QStringLiteral("Slit midi dress"),
+                       QStringLiteral("Matching elegant outfit including a slit midi dress"));
+        TreeProperties arch(work.filePath(QStringLiteral("arch.json")));
+        TableVideos vids(work.path());
+        TableGenerationSettings gSettings(work.path());
+        PreferredHashtags hashtags(work.path());
+        PromptLessons lessons(work.path());
+        FavoriteHooks hooks(work.path());
+        FavoriteVideoPrompts favPrompts(work.path());
+        SavedPrompts saved(work.path());
+
+        const QString prodImg = work.filePath(QStringLiteral("heels_prod.png"));
+        {
+            QImage img(160, 288, QImage::Format_RGB32);
+            img.fill(Qt::darkRed);
+            require(img.save(prodImg), "save QS-005N regression product image");
+        }
+
+        // Seed enough history for reference_variant so it is NOT in cold-start calibration
+        // (ensuring slot.useCardExecution == true for our outfit_upgrade_steps card!)
+        const QJsonObject batchSpec{
+            {QStringLiteral("accountId"), QStringLiteral("acc-qs005n")},
+            {QStringLiteral("accountLabel"), QStringLiteral("TikTok · @pradize.test")},
+            {QStringLiteral("profile"), QJsonObject{
+                {QStringLiteral("brands"), QJsonArray{QStringLiteral("Pradize")}},
+                {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}}
+            }},
+            {QStringLiteral("products"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("prod-qs005n")},
+                    {QStringLiteral("title"), QStringLiteral("Dark Burgundy 12cm Stiletto Heels")},
+                    {QStringLiteral("color"), QStringLiteral("Dark burgundy")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}},
+                    {QStringLiteral("localImage"), prodImg}
+                }
+            }},
+            {QStringLiteral("approvedReferences"), QJsonArray{}},
+            {QStringLiteral("generationsPerProduct"), 1},
+            {QStringLiteral("includeImage"), false},
+            {QStringLiteral("includeCarousel"), false},
+            {QStringLiteral("includeVideo"), true},
+            {QStringLiteral("videoGeneratorId"), softGen.getId()},
+            {QStringLiteral("allowedVideoGenerators"), QJsonArray{softGen.getId()}},
+            {QStringLiteral("suppressModalProgressDialog"), true}
+        };
+
+        // Pre-populate 10 published editorial_ab records so editorial_ab is not calibrating
+        for (int i = 0; i < 10; ++i)
+        {
+            const QString genDir = work.filePath(QStringLiteral("projects/generations/seed_%1").arg(i));
+            QDir{}.mkpath(genDir);
+            writeFile(QDir(genDir).filePath(QStringLiteral("creative_dna.json")),
+                      QJsonDocument{QJsonObject{
+                          {QStringLiteral("strategy"), QStringLiteral("editorial_ab")},
+                          {QStringLiteral("format"), QStringLiteral("video")}
+                      }}.toJson(QJsonDocument::Compact));
+        }
+
+        PaneGeneration genPane(&props, &arch, &vids, &gSettings, &hashtags,
+                               &lessons, &hooks, &favPrompts, &saved);
+        genPane.setAvailableClis({&spyCli});
+
+        require(genPane.startAutoBatch(batchSpec), "start QS-005N outfit_upgrade_steps auto-batch");
+        QElapsedTimer timer;
+        timer.start();
+        while (genPane.isAutoBatchRunning() && timer.elapsed() < 45000)
+        {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        require(!genPane.isAutoBatchRunning(), "QS-005N regression auto-batch completed");
+        require(vids.rowCount() == 1, "QS-005N regression auto-batch produced 1 video");
+
+        const QStringList prompts = readLoggedPrompts();
+        QString planPromptSeen;
+        QString qaPromptSeen;
+        for (const QString &p : prompts)
+        {
+            if (p.contains(QStringLiteral("auto_plan.json"))) planPromptSeen = p;
+            if (p.contains(QStringLiteral("frames_check/"))) qaPromptSeen = p;
+        }
+        require(!planPromptSeen.isEmpty(), "captured batch planning prompt");
+        require(planPromptSeen.contains(QStringLiteral("MANDATORY SINGLE-WOMAN CHAINED PROGRESSION RULE")),
+                "outfit_upgrade_steps planning prompt enforces single-woman chained progression rule");
+        require(!planPromptSeen.contains(QStringLiteral("2 models"))
+                    && !planPromptSeen.contains(QStringLiteral("slit midi dress")),
+                "outfit_upgrade_steps suppresses conflicting Model/Outfit A/B properties from planner prompt");
+        require(!qaPromptSeen.isEmpty()
+                    && qaPromptSeen.contains(QStringLiteral("'generation_source.png'"))
+                    && qaPromptSeen.contains(QStringLiteral("CRITICAL CONTINUITY REQUIREMENT")),
+                "outfit_upgrade_steps Video QA critic compares generation_source.png with strict pre-beat continuity");
+
+        // Verify creative_dna.json has no polluted propertyValueIds from suppressed Model/Outfit properties
+        const auto *rec0 = vids.recordAt(0);
+        require(rec0 != nullptr, "QS-005N regression record exists");
+        require(rec0->propertyValueIds.isEmpty(),
+                "outfit_upgrade_steps VideoRecord does not record suppressed conflicting A/B propertyValueIds");
+        QDirIterator dnaIt(work.filePath(QStringLiteral("projects/generations")),
+                           {QStringLiteral("creative_dna.json")}, QDir::Files, QDirIterator::Subdirectories);
+        bool checkedRealDna = false;
+        while (dnaIt.hasNext())
+        {
+            const QString dnaPath = dnaIt.next();
+            const QJsonObject dnaObj = QJsonDocument::fromJson(readFile(dnaPath)).object();
+            if (dnaObj.value(QStringLiteral("shortCode")).toString() == rec0->shortCode)
+            {
+                checkedRealDna = true;
+                require(dnaObj.value(QStringLiteral("propertyValueIds")).toArray().isEmpty(),
+                        "outfit_upgrade_steps creative_dna.json does not record suppressed conflicting A/B propertyValueIds");
+            }
+        }
+        require(checkedRealDna, "found and verified creative_dna.json for QS-005N regression video");
+
+        if (!prevWd.isEmpty()) WorkingDirectoryManager::instance()->setWorkingDir(prevWd);
+    }
+}
+
+static void checkPradizeStorytellingAndProducts(const QDir &root)
+{
+    // 1. Product price auto-import from AmazonTemplate3 listing cache + persistent customization
+    {
+        const QDir amzRoot(root.filePath(QStringLiteral("mock_amz_prices")));
+        amzRoot.mkpath(QStringLiteral("stores"));
+        amzRoot.mkpath(QStringLiteral("sizing/B0SAVINA01-savina"));
+
+        QImage prodImg(640, 800, QImage::Format_RGB32);
+        prodImg.fill(QColor(35, 22, 42));
+        require(prodImg.save(amzRoot.filePath(QStringLiteral("sizing/B0SAVINA01-savina/black-image-1.jpg"))),
+                "save mock catalog product image");
+        writeFile(amzRoot.filePath(QStringLiteral("sizing/B0SAVINA01-savina/settings.ini")),
+                  "[aplus]\nuploadedAt=2026-01-01T00:00:00Z\n[sizing/skus]\nB0SAVINA01=SKU-SAVINA-38\n");
+
+        const QJsonArray storeArr{
+            QJsonObject{
+                {QStringLiteral("asin"), QStringLiteral("B0SAVINA01")},
+                {QStringLiteral("sku"), QStringLiteral("SKU-SAVINA-38")},
+                {QStringLiteral("title"), QStringLiteral("Pradize Women High Heel Stiletto Pumps Black Patent")},
+                {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                {QStringLiteral("color"), QStringLiteral("Black")},
+                {QStringLiteral("categories"), QJsonArray{QStringLiteral("High Heels"), QStringLiteral("Pumps")}}
+            }
+        };
+        writeFile(amzRoot.filePath(QStringLiteral("stores/A13V1IB3VIYZZH.json")),
+                  QJsonDocument(storeArr).toJson(QJsonDocument::Indented));
+
+        // Write hashed AmazonDataCache listing JSON: cache/amazon/v1/<acc>/<sha256("listing")>/<sha256(["A13V1IB3VIYZZH","SKU-SAVINA-38"])>.json
+        const QString listingHash = QString::fromLatin1(
+            QCryptographicHash::hash(QByteArrayLiteral("listing"), QCryptographicHash::Sha256).toHex());
+        const QByteArray keyJson = QJsonDocument(QJsonArray{QStringLiteral("A13V1IB3VIYZZH"), QStringLiteral("SKU-SAVINA-38")})
+            .toJson(QJsonDocument::Compact);
+        const QString itemHash = QString::fromLatin1(
+            QCryptographicHash::hash(keyJson, QCryptographicHash::Sha256).toHex());
+        const QString cacheSubDir = QStringLiteral("cache/amazon/v1/acc_test/") + listingHash;
+        amzRoot.mkpath(cacheSubDir);
+        const QJsonObject listingCache{
+            {QStringLiteral("fetchedUtc"), 1730000000},
+            {QStringLiteral("payload"), QJsonObject{
+                {QStringLiteral("body"), QJsonObject{
+                    {QStringLiteral("offers"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("marketplaceId"), QStringLiteral("A13V1IB3VIYZZH")},
+                            {QStringLiteral("offerType"), QStringLiteral("B2C")},
+                            {QStringLiteral("price"), QJsonObject{
+                                {QStringLiteral("currencyCode"), QStringLiteral("EUR")},
+                                {QStringLiteral("amount"), QStringLiteral("49.99")}
+                            }}
+                        }
+                    }}
+                }}
+            }}
+        };
+        writeFile(amzRoot.filePath(cacheSubDir + QLatin1Char('/') + itemHash + QStringLiteral(".json")),
+                  QJsonDocument(listingCache).toJson(QJsonDocument::Compact));
+
+        const ProductSource *src = ProductSource::all().value(QStringLiteral("amazon-template3"));
+        require(src != nullptr, "amazon-template3 ProductSource registered");
+        const ProductSource::Result importRes = src->read(amzRoot.absolutePath());
+        require(importRes.error.isEmpty(), "ProductSource::read succeeds with listing cache");
+        const QJsonArray imported = importRes.products;
+        require(imported.size() == 1, "imported 1 product");
+        const QJsonObject p0 = imported.first().toObject();
+        require(qAbs(p0.value(QStringLiteral("price")).toDouble() - 49.99) < 0.01,
+                "auto-imported Amazon listing cache price = 49.99");
+        require(p0.value(QStringLiteral("currency")).toString() == QLatin1String("EUR"),
+                "auto-imported Amazon listing cache currency = EUR");
+
+        // Persist into ResearchStore, customize name/price, re-import, and verify customizations survive
+        const QDir rsDir(root.filePath(QStringLiteral("mock_research_store")));
+        rsDir.mkpath(QStringLiteral("."));
+        ResearchStore store(rsDir.absolutePath());
+        require(store.replaceProducts(imported, amzRoot.absolutePath()), "store initial products");
+        const QString pid = p0.value(QStringLiteral("id")).toString();
+        require(qAbs(ResearchStore::productEffectivePrice(store.product(pid)) - 49.99) < 0.01,
+                "effective price defaults to imported Amazon price");
+        require(store.updateProductCustomization(pid, QJsonObject{
+            {QStringLiteral("customName"), QStringLiteral("Savina")},
+            {QStringLiteral("customProductType"), QStringLiteral("Stiletto Pumps")},
+            {QStringLiteral("customPrice"), 59.99},
+            {QStringLiteral("customCurrency"), QStringLiteral("EUR")},
+            {QStringLiteral("productUrl"), QStringLiteral("https://pradize.com/savina")},
+            {QStringLiteral("upgradeClassification"), QStringLiteral("Epic")}
+        }), "save product customization");
+
+        // Re-import fresh products (without customizations) — ResearchStore must preserve overrides!
+        require(store.replaceProducts(imported, amzRoot.absolutePath()), "re-import products");
+        const QJsonObject surviving = store.product(pid);
+        require(ResearchStore::productDisplayName(surviving) == QLatin1String("Savina"),
+                "custom name survives AmazonTemplate3 re-import");
+        require(ResearchStore::productEffectiveType(surviving) == QLatin1String("Stiletto Pumps"),
+                "custom product type survives AmazonTemplate3 re-import");
+        require(qAbs(ResearchStore::productEffectivePrice(surviving) - 59.99) < 0.01,
+                "custom price override survives AmazonTemplate3 re-import");
+        require(ResearchStore::productFormattedPrice(surviving).contains(QStringLiteral("59.99")),
+                "formatted price reflects custom override");
+
+        QJsonObject dna;
+        ProductVideoIndex::applyProductFieldsToDna(dna, surviving);
+        require(dna.value(QStringLiteral("productCustomName")).toString() == QLatin1String("Savina"),
+                "DNA includes custom product name");
+        require(qAbs(dna.value(QStringLiteral("productPrice")).toDouble() - 59.99) < 0.01,
+                "DNA includes effective product price");
+        require(!dna.contains(QStringLiteral("availableSizes")) && !dna.contains(QStringLiteral("shoeSizes")),
+                "DNA intentionally omits shoe sizes");
+    }
+
+    // 2. UpgradeOverlayComposer: card rendering (all 3 styles), WAV SFX synth, and FFmpeg video+audio composition
+    {
+        const QDir ovDir(root.filePath(QStringLiteral("overlay_checks")));
+        ovDir.mkpath(QStringLiteral("."));
+        const QString thumbPath = ovDir.filePath(QStringLiteral("thumb.png"));
+        QImage thumb(240, 320, QImage::Format_RGB32);
+        thumb.fill(QColor(180, 40, 60));
+        require(thumb.save(thumbPath), "save overlay product thumb");
+
+        const QStringList styles{
+            QStringLiteral("luxury_upgrade"),
+            QStringLiteral("luxury_gaming"),
+            QStringLiteral("gaming_rpg")
+        };
+        for (int i = 0; i < styles.size(); ++i)
+        {
+            UpgradeOverlayComposer::UpgradeOverlaySpec spec;
+            spec.enabled = true;
+            spec.visualStyle = styles[i];
+            spec.productName = QStringLiteral("Savina");
+            spec.productType = QStringLiteral("Stiletto Pumps");
+            spec.showPrice = (i != 2);
+            spec.priceText = QStringLiteral("59.99 €");
+            spec.classification = QStringLiteral("Epic");
+            spec.thumbnailPath = thumbPath;
+            spec.stats = {{QStringLiteral("Elegance"), 35}, {QStringLiteral("Presence"), 40}};
+            const QImage layer = UpgradeOverlayComposer::renderCardLayer(spec, 720, 1280);
+            require(!layer.isNull() && layer.width() == 720 && layer.height() == 1280,
+                    "rendered upgrade card layer matches 720x1280");
+            int opaquePixels = 0;
+            for (int y = 0; y < layer.height(); y += 4)
+            {
+                for (int x = 0; x < layer.width(); x += 4)
+                {
+                    if (qAlpha(layer.pixel(x, y)) > 120) ++opaquePixels;
+                }
+            }
+            require(opaquePixels > 2000, "rendered upgrade card has visible non-transparent pixels");
+        }
+
+        const QString sfxWav = ovDir.filePath(QStringLiteral("unlock.wav"));
+        QString sfxErr;
+        require(UpgradeOverlayComposer::resolveOrSynthesizeSfx(QStringLiteral("pradize_unlock_01"), sfxWav, &sfxErr),
+                "synthesize pradize_unlock_01 WAV SFX");
+        const QByteArray wavBytes = readFile(sfxWav);
+        require(wavBytes.startsWith("RIFF") && wavBytes.mid(8, 4) == "WAVE" && wavBytes.size() > 40000,
+                "synthesized SFX is valid 48kHz stereo PCM WAV");
+
+        const QString baseMp4 = ovDir.filePath(QStringLiteral("base_9x16.mp4"));
+        mediaCommand("ffmpeg", {"-v", "error", "-y", "-f", "lavfi", "-i", "color=navy:s=720x1280:d=3:r=30",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", baseMp4});
+
+        UpgradeOverlayComposer::ComposeRequest req;
+        req.inputVideoPath = baseMp4;
+        req.outputVideoPath = ovDir.filePath(QStringLiteral("composited.mp4"));
+        UpgradeOverlayComposer::UpgradeOverlaySpec ov;
+        ov.enabled = true;
+        ov.visualStyle = QStringLiteral("luxury_gaming");
+        ov.productName = QStringLiteral("Savina");
+        ov.productType = QStringLiteral("Stiletto Pumps");
+        ov.showPrice = true;
+        ov.priceText = QStringLiteral("59.99 €");
+        ov.classification = QStringLiteral("Epic");
+        ov.thumbnailPath = thumbPath;
+        ov.triggerTimeSec = 0.8;
+        ov.durationSec = 1.6;
+        ov.soundEffectId = QStringLiteral("pradize_unlock_01");
+        req.upgradeOverlays << ov;
+        UpgradeOverlayComposer::TextCue cue;
+        cue.text = QStringLiteral("Style Upgraded");
+        cue.startSec = 0.2;
+        cue.endSec = 2.2;
+        cue.placement = QStringLiteral("subtitle");
+        req.textCues << cue;
+
+        const auto compRes = awaitMedia(UpgradeOverlayComposer::compose(req));
+        require(compRes.error.isEmpty() && QFileInfo::exists(compRes.outputPath),
+                "UpgradeOverlayComposer::compose succeeds");
+        require(compRes.appliedOverlay && compRes.appliedAudio,
+                "UpgradeOverlayComposer applied both visual overlay and unlock SFX audio");
+        require(qAbs(videoDuration(compRes.outputPath) - 3.0) < 0.25,
+                "composited video preserves ~3.0s duration");
+        const QByteArray probeOut = mediaCommand(
+            "ffprobe", {"-v", "error", "-show_entries", "stream=codec_type", "-of", "json", compRes.outputPath});
+        const QString probeStr = QString::fromUtf8(probeOut);
+        require(probeStr.contains(QStringLiteral("\"video\"")) && probeStr.contains(QStringLiteral("\"audio\"")),
+                "composited video contains both video and mixed SFX audio streams");
+    }
+
+    // 3. StoryPlanner + StoryProductionWorkflow: deterministic TRIM_END repair, ESCALATED pause,
+    //    teaser-first (~30%) assembly, crash/manifest resume without regenerating approved shots, and DNA
+    {
+        const QDir storyDir(root.filePath(QStringLiteral("story_workflow_checks")));
+        storyDir.mkpath(QStringLiteral("."));
+
+        class FakeStoryGenerator final : public AbstractVideoGenerator
+        {
+        public:
+            mutable int calls = 0;
+            QString getId() const override { return QStringLiteral("fake-story-flow"); }
+            QString getName() const override { return QStringLiteral("Fake Story Flow"); }
+            QCoro::Task<Result> generate(const QString &prompt, const QStringList &images,
+                                        const QString &outputDir, const QVariantMap &settings) const override
+            {
+                Q_UNUSED(prompt);
+                Q_UNUSED(images);
+                Q_UNUSED(settings);
+                ++calls;
+                QDir().mkpath(outputDir);
+                const QString mp4 = QDir(outputDir).filePath(QStringLiteral("flow_clip_%1.mp4").arg(calls));
+                mediaCommand("ffmpeg", {"-v", "error", "-y", "-f", "lavfi",
+                    "-i", QStringLiteral("testsrc2=s=360x640:d=4:r=24"),
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", mp4});
+                co_await QCoro::sleepFor(std::chrono::milliseconds(10));
+                Result res;
+                res.videoPath = mp4;
+                res.creditsUsed = 5;
+                co_return res;
+            }
+        };
+
+        FakeStoryGenerator fakeStoryGen;
+        AbstractVideoGenerator::Recorder recStory(&fakeStoryGen);
+        const QString cliScript = storyDir.filePath(QStringLiteral("fake_story_cli.py"));
+        const QString counterFile = storyDir.filePath(QStringLiteral("s03_counter.txt"));
+        writeFile(cliScript, QStringLiteral(
+            "import json, os, re, sys\n"
+            "prompt = sys.stdin.read()\n"
+            "cwd = os.getcwd()\n"
+            "m = re.search(r\"as exactly '([^']+\\.png)'\", prompt)\n"
+            "if m:\n"
+            "    out_png = os.path.join(cwd, m.group(1))\n"
+            "    from PIL import Image\n"
+            "    os.makedirs(os.path.dirname(out_png), exist_ok=True)\n"
+            "    Image.new('RGB', (360, 640), (70, 50, 95)).save(out_png)\n"
+            "    print('done')\n"
+            "    sys.exit(0)\n"
+            "if 'BLIND STORY JURY' in prompt or 'openingHook' in prompt:\n"
+            "    jury = {'openingHook':9,'curiosityRetention':9,'emotionalTransformation':9,'originality':8,\n"
+            "            'causality':9,'payoff':9,'productDesirability':9,'shareability':8,'productionFeasibility':9,\n"
+            "            'feedback':'Strong visual contrast and feasible shots'}\n"
+            "    m_json = re.search(r\"'([^']+\\.json)'\", prompt)\n"
+            "    if m_json:\n"
+            "        with open(os.path.join(cwd, m_json.group(1)), 'w') as f: json.dump(jury, f)\n"
+            "    print(json.dumps(jury))\n"
+            "    sys.exit(0)\n"
+            "if 'productionBible' in prompt and 'shots' in prompt:\n"
+            "    m_json = re.search(r\"'([^']+\\.json)'\", prompt)\n"
+            "    plan = {\n"
+            "        'title': 'Savina Rooftop Upgrade',\n"
+            "        'hookText': 'One pair changed the whole room',\n"
+            "        'postDescription': 'Meet Savina by Pradize #pradize #highheels',\n"
+            "        'emotionalTerritory': 'distinction',\n"
+            "        'primaryTransformation': 'ordinary_to_extraordinary',\n"
+            "        'teaserStopAfterShotIndex': 1,\n"
+            "        'productionBible': {\n"
+            "            'characterDescription': 'Stylish woman in tailored charcoal blazer',\n"
+            "            'locationDescription': 'Golden-hour Parisian rooftop lounge',\n"
+            "            'beforeOutfitDescription': 'Plain flats and simple jeans',\n"
+            "            'afterOutfitDescription': 'Tailored blazer and Savina stiletto pumps',\n"
+            "            'lightingStyle': 'Warm golden hour',\n"
+            "            'continuityRules': 'Keep same face and exact Savina pumps'\n"
+            "        },\n"
+            "        'shots': [\n"
+            "            {'shotId':'S01','narrativeFunction':'hook','sceneSummary':'Hesitant entrance','generationMode':'frames_to_video','generationDurationSec':4,'targetEditDurationSec':4.0,'startFramePrompt':'Woman entering lounge','videoPrompt':'Generate a video: Woman walks in slowly'},\n"
+            "            {'shotId':'S02','narrativeFunction':'upgrade_reveal','sceneSummary':'Savina heel reveal','generationMode':'frames_to_video','generationDurationSec':4,'targetEditDurationSec':3.5,'triggerUpgradeOverlay':True,'startFramePrompt':'Close-up Savina pumps','videoPrompt':'Generate a video: Smooth glide onto Savina pumps'},\n"
+            "            {'shotId':'S03','narrativeFunction':'payoff','sceneSummary':'Confident rooftop stride','generationMode':'frames_to_video','generationDurationSec':4,'targetEditDurationSec':4.0,'startFramePrompt':'Confident stride on rooftop','videoPrompt':'Generate a video: Woman strides confidently'}\n"
+            "        ]\n"
+            "    }\n"
+            "    if m_json:\n"
+            "        with open(os.path.join(cwd, m_json.group(1)), 'w') as f: json.dump(plan, f)\n"
+            "    print(json.dumps(plan))\n"
+            "    sys.exit(0)\n"
+            "if 'shot S01' in prompt or 'S01' in prompt and 'repairAction' in prompt:\n"
+            "    rev = {'status':'REJECTED','productAccuracy':92,'characterConsistency':90,'motionQuality':85,'narrativeExecution':90,\n"
+            "           'defects':[{'code':'END_DEFORMATION','severity':'MAJOR','startSec':2.6,'endSec':4.0,'description':'Tail warp','confidence':0.95}],\n"
+            "           'repairAction':'TRIM_END','trimToSec':2.4,'repairInstruction':'Trim tail','summary':'Clean before 2.4s'}\n"
+            "    m_json = re.search(r\"'([^']+\\.json)'\", prompt)\n"
+            "    if m_json:\n"
+            "        with open(os.path.join(cwd, m_json.group(1)), 'w') as f: json.dump(rev, f)\n"
+            "    print(json.dumps(rev))\n"
+            "    sys.exit(0)\n"
+            "if 'S03' in prompt and 'repairAction' in prompt:\n"
+            "    rev = {'status':'REJECTED','productAccuracy':40,'characterConsistency':40,'motionQuality':40,'narrativeExecution':40,\n"
+            "           'defects':[{'code':'PRODUCT_GEOMETRY_DRIFT','severity':'CRITICAL','startSec':0.0,'endSec':4.0,'description':'Heel drifted','confidence':0.95}],\n"
+            "           'repairAction':'RETRY_SAME','repairInstruction':'Retry cleanly','summary':'Geometry drift'}\n"
+            "    m_json = re.search(r\"'([^']+\\.json)'\", prompt)\n"
+            "    if m_json:\n"
+            "        with open(os.path.join(cwd, m_json.group(1)), 'w') as f: json.dump(rev, f)\n"
+            "    print(json.dumps(rev))\n"
+            "    sys.exit(0)\n"
+            "rev = {'status':'APPROVED','productAccuracy':92,'characterConsistency':91,'motionQuality':90,'narrativeExecution':92,'defects':[],'repairAction':'APPROVE','summary':'Approved'}\n"
+            "m_json = re.search(r\"'([^']+\\.json)'\", prompt)\n"
+            "if m_json:\n"
+            "    with open(os.path.join(cwd, m_json.group(1)), 'w') as f: json.dump(rev, f)\n"
+            "print(json.dumps(rev))\n").toUtf8());
+        Q_UNUSED(counterFile);
+
+        class FakeStoryCli final : public AbstractCli
+        {
+        public:
+            QString script;
+            QString getName() const override { return QStringLiteral("Fake Story CLI"); }
+            QString getDescription() const override { return QStringLiteral("Offline storytelling check CLI"); }
+            bool canGenSvg() const override { return false; }
+            bool canGenImages() const override { return true; }
+            bool canGenVideosFromText() const override { return false; }
+            bool canGenVideoFromImages() const override { return false; }
+            QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+            QStringList promptArgs() const override { return {script}; }
+        };
+        FakeStoryCli storyCli;
+        storyCli.script = cliScript;
+
+        Storytelling::StoryProductionState st;
+        st.storyId = QStringLiteral("check_story_1");
+        st.templateId = QStringLiteral("gamer_outfit_upgrade");
+        st.generatorId = fakeStoryGen.getId();
+        st.teaserMode = true;
+        st.teaserStopAfterShotIndex = 1; // S01 + S02 = teaser, S03 = remaining
+        st.bible.productDisplayName = QStringLiteral("Savina");
+        st.bible.productType = QStringLiteral("Stiletto Pumps");
+        st.bible.productPriceText = QStringLiteral("59.99 €");
+        st.upgradeOverlay.enabled = true;
+        st.upgradeOverlay.visualStyle = QStringLiteral("luxury_gaming");
+        st.upgradeOverlay.productName = QStringLiteral("Savina");
+        st.upgradeOverlay.productType = QStringLiteral("Stiletto Pumps");
+        st.upgradeOverlay.showPrice = true;
+        st.upgradeOverlay.priceText = QStringLiteral("59.99 €");
+        st.upgradeOverlay.soundEffectId = QStringLiteral("pradize_unlock_01");
+
+        const bool planned = awaitMedia(Storytelling::StoryPlanner::planAndScoreStory(
+            st, &storyCli, storyDir.absolutePath()));
+        require(planned && st.shots.size() == 3, "StoryPlanner produced 3 shots");
+        require(st.scriptScore.totalScore >= 80, "Blind Story Jury scored >= 80");
+        st.shots[2].maxAttempts = 2;
+
+        TableGenerationSettings genSettings(storyDir.filePath(QStringLiteral("gen_settings.json")));
+        const QString manifestPath = storyDir.filePath(QStringLiteral("story_production.json"));
+
+        Storytelling::StoryProductionWorkflow wf;
+        wf.setManifestPath(manifestPath);
+        wf.setState(st);
+
+        require(awaitMedia(wf.generateAssets(storyDir.absolutePath(), &storyCli, &storyCli)),
+                "Stage A generated Bible + shot keyframes");
+        require(wf.state().shots[0].startFrameApproved && wf.state().shots[1].startFrameApproved,
+                "shot start frames approved");
+
+        // Stage B (teaser-only: stops after S02; S01 triggers deterministic TRIM_END to ~2.4s)
+        require(awaitMedia(wf.runProduction(storyDir.absolutePath(), &genSettings, &storyCli, &storyCli, true)),
+                "Stage B teaser production succeeds");
+        require(wf.state().shots[0].state == QLatin1String("APPROVED"), "S01 approved via deterministic TRIM_END");
+        require(!wf.state().shots[0].trimmedVideoPath.isEmpty()
+                && qAbs(videoDuration(wf.state().shots[0].trimmedVideoPath) - 2.4) < 0.25,
+                "S01 trimmed cleanly to ~2.4s");
+        require(wf.state().shots[1].state == QLatin1String("APPROVED"), "S02 approved on first attempt");
+        require(wf.state().shots[2].state != QLatin1String("APPROVED"), "S03 untouched in teaser mode");
+        require(fakeStoryGen.calls == 2, "teaser mode generated exactly 2 clips");
+
+        const QString teaserOut = storyDir.filePath(QStringLiteral("teaser_assembled.mp4"));
+        const QString teaserRes = awaitMedia(wf.assembleVideo(storyDir.absolutePath(), teaserOut, true));
+        require(!teaserRes.isEmpty() && QFileInfo::exists(teaserRes), "Stage C teaser assembly succeeded");
+
+        // Reload manifest from disk into a fresh workflow instance & run full continuation
+        Storytelling::StoryProductionState reloaded;
+        require(Storytelling::StoryProductionState::loadFromFile(manifestPath, &reloaded),
+                "reload persisted story_production.json");
+        Storytelling::StoryProductionWorkflow wf2;
+        wf2.setManifestPath(manifestPath);
+        wf2.setState(reloaded);
+        QString pausedReason;
+        QObject::connect(&wf2, &Storytelling::StoryProductionWorkflow::paused,
+                         [&pausedReason](const QString &r) { pausedReason = r; });
+
+        const bool fullOk = awaitMedia(wf2.runProduction(storyDir.absolutePath(), &genSettings, &storyCli, &storyCli, false));
+        require(!fullOk, "Stage B pauses when S03 exhausts retry budget");
+        require(wf2.state().shots[2].state == QLatin1String("ESCALATED"), "S03 marked ESCALATED");
+        require(!pausedReason.isEmpty(), "workflow emitted paused reason on escalation");
+        require(fakeStoryGen.calls == 4, "resumed full run reused S01 & S02 without regenerating them (2 new S03 attempts)");
+
+        // Manually trim & approve S03, then assemble full film
+        require(awaitMedia(wf2.trimAndApproveShot(2, 2.5)), "manual trimAndApproveShot approves S03");
+        const QString fullOut = storyDir.filePath(QStringLiteral("full_assembled.mp4"));
+        const QString fullRes = awaitMedia(wf2.assembleVideo(storyDir.absolutePath(), fullOut, false));
+        require(!fullRes.isEmpty() && QFileInfo::exists(fullRes), "Stage C full assembly succeeded");
+        require(videoDuration(fullRes) > videoDuration(teaserRes), "full film is longer than teaser");
+
+        const QJsonObject dna = wf2.state().toCreativeDna(QStringLiteral("STORY01"), QStringLiteral("acc_pradize"));
+        require(dna.value(QStringLiteral("preserveOriginalAudio")).toBool() == true,
+                "story creative DNA sets preserveOriginalAudio=true");
+        require(dna.value(QStringLiteral("overlayPolicy")).toString() == QLatin1String("clean"),
+                "story creative DNA sets overlayPolicy=clean");
+        require(dna.value(QStringLiteral("storyTemplateId")).toString() == QLatin1String("gamer_outfit_upgrade"),
+                "story creative DNA records templateId");
+        require(dna.value(QStringLiteral("upgradeOverlayEnabled")).toBool() == true,
+                "story creative DNA records upgradeOverlayEnabled");
+        require(dna.value(QStringLiteral("totalCreditsUsed")).toInt() == 20,
+                "story creative DNA records accumulated Google Flow creditsUsed");
+
+        // 4. Human-in-the-Loop (HITL) continuity gate, upgrade-effect single-clip preview & last-frame extraction
+        {
+            const QDir hitlDir(root.filePath(QStringLiteral("story_hitl_checks")));
+            hitlDir.mkpath(QStringLiteral("."));
+            Storytelling::StoryProductionState hSt = st;
+            hSt.storyId = QStringLiteral("check_hitl_1");
+            hSt.humanInTheLoop = true;
+            hSt.teaserMode = false;
+            hSt.shots[0].state = QStringLiteral("ASSETS_APPROVED");
+            hSt.shots[1].state = QStringLiteral("ASSETS_APPROVED");
+            hSt.shots[2].state = QStringLiteral("ASSETS_APPROVED");
+            hSt.shots[0].humanApproved = false;
+            hSt.shots[1].humanApproved = false;
+            hSt.shots[2].humanApproved = false;
+            hSt.shots[0].videoPath.clear();
+            hSt.shots[0].trimmedVideoPath.clear();
+            hSt.shots[1].videoPath.clear();
+            hSt.shots[1].trimmedVideoPath.clear();
+            hSt.shots[2].videoPath.clear();
+            hSt.shots[2].trimmedVideoPath.clear();
+
+            Storytelling::StoryProductionWorkflow hWf;
+            hWf.setManifestPath(hitlDir.filePath(QStringLiteral("story_production.json")));
+            hWf.setState(hSt);
+            int humanReadyShot = -1;
+            QObject::connect(&hWf, &Storytelling::StoryProductionWorkflow::shotReadyForHumanReview,
+                             [&humanReadyShot](int idx) { humanReadyShot = idx; });
+
+            const int callsBeforeHitl = fakeStoryGen.calls;
+            // With respectHumanGate=true, runProduction MUST pause right after Shot 0!
+            const bool doneStep1 = awaitMedia(hWf.runProduction(
+                hitlDir.absolutePath(), &genSettings, &storyCli, &storyCli, false, true));
+            require(!doneStep1, "HITL mode pauses after Shot 0 for human confirmation");
+            require(humanReadyShot == 0, "HITL emitted shotReadyForHumanReview(0)");
+            require(fakeStoryGen.calls == callsBeforeHitl + 1, "HITL generated ONLY 1 clip before pausing");
+            require(!hWf.state().shots[0].lastFrameImagePath.isEmpty()
+                    && QFileInfo::exists(hWf.state().shots[0].lastFrameImagePath),
+                    "HITL extracted Shot 0 ending frame for clip-to-clip continuity comparison");
+
+            // Test one-click live upgrade-effect + SFX preview on Shot 0 before confirming
+            const QString fxPreview = awaitMedia(hWf.previewShotWithUpgradeEffect(0, hitlDir.absolutePath()));
+            require(!fxPreview.isEmpty() && QFileInfo::exists(fxPreview),
+                    "HITL previewShotWithUpgradeEffect produced playable clip with card + SFX");
+
+            // Confirm Shot 0 -> advance to Shot 1 (must pause again after Shot 1!)
+            require(hWf.confirmShotByHuman(0, QStringLiteral("Style & golden lighting confirmed")),
+                    "confirmShotByHuman marks Shot 0 humanApproved");
+            require(hWf.state().shots[0].humanApproved, "Shot 0 humanApproved persisted");
+            humanReadyShot = -1;
+            const bool doneStep2 = awaitMedia(hWf.runProduction(
+                hitlDir.absolutePath(), &genSettings, &storyCli, &storyCli, false, true));
+            require(!doneStep2 && humanReadyShot == 1, "HITL advances to Shot 1 and pauses for human check");
+            require(fakeStoryGen.calls == callsBeforeHitl + 2, "HITL skipped confirmed Shot 0 and generated only Shot 1");
+
+            // 5. Surgical post-finish repair (patchFailedShot) regenerates ONLY Shot 1, leaving Shot 0 untouched
+            const int callsBeforePatch = fakeStoryGen.calls;
+            require(awaitMedia(hWf.patchFailedShot(
+                        1, hitlDir.absolutePath(), &genSettings, &storyCli, &storyCli,
+                        QStringLiteral("Match warm sunlight from S01 and keep royal blue heel sharp"), false)),
+                    "patchFailedShot succeeds on targeted shot");
+            require(fakeStoryGen.calls == callsBeforePatch + 1, "patchFailedShot regenerated ONLY 1 shot");
+            require(hWf.state().shots[1].videoPrompt.contains(QStringLiteral("Match warm sunlight")),
+                    "patchFailedShot embedded human fix instruction into shot prompt");
+
+            // 6. True 2-Step Episodic Continuation (Part 1 -> Part 2 standalone upload + Full combined)
+            hWf.state().humanInTheLoop = false;
+            hWf.state().teaserStopAfterShotIndex = 0; // Shot 0 = Part 1, Shots 1..2 = Part 2
+            hWf.state().shots[1].state = QStringLiteral("PLANNED");
+            hWf.state().shots[1].startFramePath.clear();
+            hWf.state().shots[1].videoPath.clear();
+            hWf.state().shots[1].trimmedVideoPath.clear();
+            hWf.state().shots[2].state = QStringLiteral("APPROVED");
+            hWf.state().shots[2].videoPath = wf2.state().shots[1].videoPath; // valid clip
+
+            const int callsBeforeP2 = fakeStoryGen.calls;
+            require(awaitMedia(hWf.runPart2Production(
+                        hitlDir.absolutePath(), &genSettings, &storyCli, &storyCli, false)),
+                    "runPart2Production succeeds for Part 2 continuation");
+            require(fakeStoryGen.calls == callsBeforeP2 + 1, "Part 2 generated ONLY missing Part 2 shot (never regenerated Part 1)");
+            require(hWf.state().shots[1].startFramePath == hWf.state().shots[0].lastFrameImagePath,
+                    "Part 2 opening shot auto-anchored to Part 1 ending frame for continuity");
+
+            const QString p1Out = hitlDir.filePath(QStringLiteral("episodic_part1.mp4"));
+            const QString p2Out = hitlDir.filePath(QStringLiteral("episodic_part2_standalone.mp4"));
+            const QString p1Res = awaitMedia(hWf.assembleVideoScope(
+                hitlDir.absolutePath(), p1Out, Storytelling::StoryProductionWorkflow::AssemblyScope::Part1Only));
+            const QString p2Res = awaitMedia(hWf.assembleVideoScope(
+                hitlDir.absolutePath(), p2Out, Storytelling::StoryProductionWorkflow::AssemblyScope::Part2Only));
+            require(!p1Res.isEmpty() && QFileInfo::exists(p1Res), "Part 1 standalone video assembled");
+            require(!p2Res.isEmpty() && QFileInfo::exists(p2Res), "Part 2 standalone video assembled for later upload");
+            hWf.state().part1ShortCode = QStringLiteral("QS-PART1");
+            const QJsonObject p1Dna = hWf.state().toCreativeDna(QStringLiteral("QS-PART1"), QStringLiteral("acc"), QStringLiteral("part1"));
+            const QJsonObject p2Dna = hWf.state().toCreativeDna(QStringLiteral("QS-PART2"), QStringLiteral("acc"), QStringLiteral("part2"));
+            require(p1Dna.value(QStringLiteral("storyPart")).toString() == QLatin1String("part1")
+                    && p1Dna.value(QStringLiteral("hasPart2Pending")).toBool() == true,
+                    "Part 1 DNA marks storyPart=part1 and hasPart2Pending=true");
+            require(p2Dna.value(QStringLiteral("storyPart")).toString() == QLatin1String("part2")
+                    && p2Dna.value(QStringLiteral("parentPart1ShortCode")).toString() == QLatin1String("QS-PART1"),
+                    "Part 2 DNA marks storyPart=part2 and links parentPart1ShortCode");
+
+            // 7. Batch Per-Clip Human Feedback (generate all clips unattended -> queue per-clip Keep/Trim/Fix -> apply together in ONE batch)
+            const QDir batchFbDir(root.filePath(QStringLiteral("story_batch_feedback_checks")));
+            batchFbDir.mkpath(QStringLiteral("."));
+            Storytelling::StoryProductionState bSt = st;
+            bSt.storyId = QStringLiteral("check_batch_fb_1");
+            bSt.humanReviewMode = QStringLiteral("batch");
+            bSt.humanInTheLoop = false;
+            bSt.teaserMode = false;
+            bSt.shots[2].shotId = QStringLiteral("S04"); // So offline QA fixture approves all 3 shots on first pass
+            for (auto &s : bSt.shots)
+            {
+                s.state = QStringLiteral("ASSETS_APPROVED");
+                s.humanApproved = false;
+                s.humanNote.clear();
+                s.humanFeedbackAction.clear();
+                s.videoPath.clear();
+                s.trimmedVideoPath.clear();
+                s.lastFrameImagePath.clear();
+                s.attemptsUsed = 0;
+            }
+            // Note: S01 triggers deterministic TRIM_END -> approved; S02 & S04 approve directly!
+            const QString batchManifest = batchFbDir.filePath(QStringLiteral("story_production.json"));
+            Storytelling::StoryProductionWorkflow bWf;
+            bWf.setManifestPath(batchManifest);
+            bWf.setState(bSt);
+            int batchReadyCount = -1;
+            int perClipPauses = 0;
+            QObject::connect(&bWf, &Storytelling::StoryProductionWorkflow::batchReviewReady,
+                             [&batchReadyCount](int n) { batchReadyCount = n; });
+            QObject::connect(&bWf, &Storytelling::StoryProductionWorkflow::shotReadyForHumanReview,
+                             [&perClipPauses](int) { ++perClipPauses; });
+
+            const int callsBeforeBatch = fakeStoryGen.calls;
+            require(awaitMedia(bWf.runProduction(
+                        batchFbDir.absolutePath(), &genSettings, &storyCli, &storyCli, false, true)),
+                    "Batch review mode generates ALL 3 clips unattended without pausing between clips");
+            require(perClipPauses == 0 && batchReadyCount == 3,
+                    "Batch mode emits batchReviewReady(3) and never pauses after individual clips");
+            require(fakeStoryGen.calls == callsBeforeBatch + 3,
+                    "Batch mode generated all 3 clips in one pass");
+
+            // Queue per-clip feedback for ALL 3 clips in one review session:
+            //   Shot 0 (S01): Keep / Approve (0 regen cost)
+            //   Shot 1 (S02): Trim to 2.1s (deterministic FFmpeg, 0 regen cost)
+            //   Shot 2 (S04): Regenerate with specific human feedback note
+            require(bWf.setClipHumanFeedback(0, QStringLiteral("approve"), QStringLiteral("Great opening hook")),
+                    "queue Keep on Shot 0");
+            require(bWf.setClipHumanFeedback(1, QStringLiteral("trim"), QStringLiteral("Trim tail wobble"), 2.1, false, false),
+                    "queue Trim on Shot 1");
+            require(bWf.setClipHumanFeedback(2, QStringLiteral("regenerate"),
+                                             QStringLiteral("Keep exact gold ankle buckle sharp"), 0.0, false, false),
+                    "queue Fix/Regenerate on Shot 2");
+
+            // Verify per-clip feedback queue survives save/reload of story_production.json
+            Storytelling::StoryProductionState bReloaded;
+            require(Storytelling::StoryProductionState::loadFromFile(batchManifest, &bReloaded),
+                    "reload story_production.json with queued per-clip feedback");
+            require(bReloaded.humanReviewMode == QLatin1String("batch")
+                        && !bReloaded.humanInTheLoop
+                        && bReloaded.shots[0].humanApproved
+                        && bReloaded.shots[1].humanFeedbackAction == QLatin1String("trim")
+                        && qAbs(bReloaded.shots[1].humanTrimToSec - 2.1) < 0.01
+                        && bReloaded.shots[2].humanFeedbackAction == QLatin1String("regenerate")
+                        && bReloaded.shots[2].humanNote.contains(QStringLiteral("gold ankle buckle")),
+                    "queued per-clip feedback actions, trim durations & notes survive disk reload");
+
+            // Apply ALL queued per-clip feedback in ONE batch call
+            const int callsBeforeApply = fakeStoryGen.calls;
+            const auto fbRes = awaitMedia(bWf.applyAllClipFeedback(
+                batchFbDir.absolutePath(), &genSettings, &storyCli, &storyCli));
+            require(fbRes.ok && fbRes.approvedCount == 1 && fbRes.trimmedCount == 1
+                        && fbRes.regeneratedCount == 1 && fbRes.failedCount == 0,
+                    "applyAllClipFeedback executed 1 keep + 1 trim + 1 regen cleanly in one batch");
+            require(fakeStoryGen.calls == callsBeforeApply + 1,
+                    "applyAllClipFeedback spent ONLY 1 video generation call (untouched & trimmed clips cost 0!)");
+            require(qAbs(videoDuration(bWf.state().shots[1].effectiveClipPath()) - 2.1) < 0.25,
+                    "Shot 1 trimmed deterministically to ~2.1s during batch apply");
+            require(bWf.state().shots[2].videoPrompt.contains(QStringLiteral("gold ankle buckle")),
+                    "Shot 2 regenerated with per-clip human feedback embedded");
+
+            // Verify Re-chain next clip option during batch apply:
+            // Queue Shot 1 as regenerate with rechainNextClip=true -> auto-updates Shot 2's startFramePath & regenerates Shot 2!
+            const int callsBeforeRechain = fakeStoryGen.calls;
+            require(bWf.setClipHumanFeedback(1, QStringLiteral("regenerate"),
+                                             QStringLiteral("Warmer golden sunlight"), 0.0, false, /*rechainNext=*/true),
+                    "queue Shot 1 fix with rechainNextClip=true");
+            const auto rechainRes = awaitMedia(bWf.applyAllClipFeedback(
+                batchFbDir.absolutePath(), &genSettings, &storyCli, &storyCli));
+            require(rechainRes.ok && rechainRes.regeneratedCount == 2 && rechainRes.rechainedCount == 1,
+                    "rechainNextClip automatically propagated Shot 1 new end frame and re-synced Shot 2");
+            require(fakeStoryGen.calls == callsBeforeRechain + 2,
+                    "rechain regenerated Shot 1 + chained Shot 2 only");
+            require(bWf.state().shots[2].startFramePath == bWf.state().shots[1].lastFrameImagePath,
+                    "Shot 2 startFramePath updated to Shot 1 newly extracted lastFrameImagePath");
+
+            // Verify WidgetStoryStudio inline Batch Per-Clip Feedback UI
+            WidgetStoryStudio batchStudio({}, &genSettings, nullptr);
+            batchStudio.setProjectDir(batchFbDir.absolutePath());
+            auto *comboReview = batchStudio.findChild<QComboBox *>(QStringLiteral("comboStoryReviewMode"));
+            auto *comboProdReview = batchStudio.findChild<QComboBox *>(QStringLiteral("comboStoryProdReviewMode"));
+            auto *btnKeep = batchStudio.findChild<QPushButton *>(QStringLiteral("buttonStoryClipKeep"));
+            auto *spinTrim = batchStudio.findChild<QDoubleSpinBox *>(QStringLiteral("spinStoryClipTrimSec"));
+            auto *btnQueueTrim = batchStudio.findChild<QPushButton *>(QStringLiteral("buttonStoryClipQueueTrim"));
+            auto *editFb = batchStudio.findChild<QLineEdit *>(QStringLiteral("editStoryClipFeedback"));
+            auto *btnQueueFix = batchStudio.findChild<QPushButton *>(QStringLiteral("buttonStoryClipQueueFix"));
+            auto *btnApplyAll = batchStudio.findChild<QPushButton *>(QStringLiteral("buttonStoryApplyAllFeedback"));
+            auto *tableProd = batchStudio.findChild<QTableWidget *>(QStringLiteral("tableStoryProduction"));
+            require(comboReview && comboProdReview && btnKeep && spinTrim && btnQueueTrim && editFb && btnQueueFix && btnApplyAll && tableProd,
+                    "WidgetStoryStudio exposes full Batch Per-Clip Human Feedback controls");
+            require(comboReview->currentData().toString() == QLatin1String("batch")
+                        && comboProdReview->currentData().toString() == QLatin1String("batch"),
+                    "WidgetStoryStudio defaults to Batch Clip Review mode in Tab 1 and Tab 4");
+            tableProd->selectRow(0);
+            QApplication::processEvents();
+            btnKeep->click(); // keeps S01 and auto-advances to S02!
+            QApplication::processEvents();
+            require(tableProd->currentRow() == 1, "Keep button auto-advances to next clip for fast batch review");
+            spinTrim->setValue(2.3);
+            btnQueueTrim->click();
+            QApplication::processEvents();
+            tableProd->selectRow(2);
+            QApplication::processEvents();
+            editFb->setText(QStringLiteral("Preserve metallic heel shine"));
+            btnQueueFix->click();
+            QApplication::processEvents();
+            require(btnApplyAll->isEnabled()
+                        && btnApplyAll->text().contains(QStringLiteral("1 trim"))
+                        && btnApplyAll->text().contains(QStringLiteral("1 fix")),
+                    "Apply All Clip Feedback button live-displays queued 1 trim + 1 fix counts");
+
+            // Verify compact responsive minimum size so WidgetStoryStudio NEVER blows MainWindow off-screen
+            batchStudio.resize(1180, 760);
+            batchStudio.show();
+            QApplication::processEvents();
+            const QSize minHint = batchStudio.minimumSizeHint();
+            require(minHint.width() <= 650 && minHint.height() <= 550,
+                    "WidgetStoryStudio keeps compact minimumSizeHint so MainWindow fits fully on screen");
+            auto *btnPlan = batchStudio.findChild<QPushButton *>(QStringLiteral("buttonStoryPlanAi"));
+            require(btnPlan != nullptr, "buttonStoryPlanAi exists");
+            const QPoint planBottomRight = btnPlan->mapTo(&batchStudio, QPoint(btnPlan->width(), btnPlan->height()));
+            require(planBottomRight.x() <= batchStudio.width() + 2,
+                    "Tab 1 Plan button fits inside 1180px width without horizontal clipping");
+
+            // Check MainWindow full-app minimumSizeHint across ALL tabs so the whole window fits a standard screen!
+            const QString prevWd = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+            WorkingDirectoryManager::instance()->setWorkingDir(batchFbDir);
+            {
+                MainWindow mw;
+                mw.show();
+                QApplication::processEvents();
+                const QSize mwMin = mw.minimumSizeHint();
+                auto *tabs = mw.findChild<QTabWidget *>(QStringLiteral("tabWidget"));
+                if (tabs)
+                {
+                    for (int ti = 0; ti < tabs->count(); ++ti)
+                    {
+                        const QSize tabMin = tabs->widget(ti)->minimumSizeHint();
+                        if (tabMin.width() > 1280 || tabMin.height() > 780)
+                        {
+                            std::cerr << "Oversized MainWindow tab '" << tabs->tabText(ti).toStdString()
+                                      << "': minSizeHint=" << tabMin.width() << "x" << tabMin.height() << "\n";
+                        }
+                    }
+                }
+                if (mwMin.width() > 1220 || mwMin.height() > 780)
+                {
+                    std::cerr << "MainWindow minimumSizeHint too large: "
+                              << mwMin.width() << "x" << mwMin.height() << "\n";
+                }
+                require(mwMin.width() <= 1220 && mwMin.height() <= 780,
+                        "MainWindow minimumSizeHint fits inside standard desktop screens without clipping");
+            }
+            if (!prevWd.isEmpty()) WorkingDirectoryManager::instance()->setWorkingDir(prevWd);
+        }
+    }
+}
+
+static void checkWorkspaceBrandScopeAndPricingFilter(const QDir &root)
+{
+    const QDir base(root.filePath(QStringLiteral("workspace_brand_filter_check")));
+    base.mkpath(QStringLiteral("source/stores"));
+    base.mkpath(QStringLiteral("source/sizing/P-PUMP/aplus"));
+    base.mkpath(QStringLiteral("source/sizing/P-BOOT/aplus"));
+    base.mkpath(QStringLiteral("source/sizing/P-SWIM/aplus"));
+    base.mkpath(QStringLiteral("source/sizing/M-PUMP/aplus"));
+    base.mkpath(QStringLiteral("ws_explicit"));
+    base.mkpath(QStringLiteral("ws_infer"));
+
+    const QDir source(base.filePath(QStringLiteral("source")));
+    QImage hiRes(400, 600, QImage::Format_RGB32);
+    hiRes.fill(QColor(QStringLiteral("#3b1d2e")));
+
+    auto seedFolder = [&](const QString &folder, const QString &asin, const QString &sku) {
+        const QDir sub(source.filePath(QStringLiteral("sizing/") + folder));
+        require(hiRes.save(sub.filePath(QStringLiteral("image-01.jpg"))), "save high-res A+ photo");
+        writeFile(sub.filePath(QStringLiteral("settings.ini")),
+                  QStringLiteral("[aplus]\nuploadedAt=2026-01-01\n\n[sizing]\nskus\\%1=%2\n")
+                      .arg(asin, sku).toUtf8());
+        writeFile(sub.filePath(QStringLiteral("aplus/index.json")),
+                  R"({"elements":[{"id":"img1","type":"image","versions":[{"desktop":"img1.png"}]}]})");
+    };
+    seedFolder(QStringLiteral("P-PUMP"), QStringLiteral("B0PRADPMP1"), QStringLiteral("PRD-PUMP-38"));
+    seedFolder(QStringLiteral("P-BOOT"), QStringLiteral("B0PRADBOT1"), QStringLiteral("PRD-BOOT-39"));
+    seedFolder(QStringLiteral("P-SWIM"), QStringLiteral("B0PRADSWM1"), QStringLiteral("PRD-SWIM-M"));
+    seedFolder(QStringLiteral("M-PUMP"), QStringLiteral("B0MUSUPMP1"), QStringLiteral("MUS-PUMP-38"));
+
+    // FR marketplace (Europe): Pradize Pump (79.99 EUR), Pradize Swimwear (39.00 EUR), Musuly Pump (49.00 EUR)
+    const QJsonArray frCatalog{
+        QJsonObject{{QStringLiteral("asin"), QStringLiteral("B0PRADPMP1")},
+                    {QStringLiteral("sku"), QStringLiteral("PRD-PUMP-38")},
+                    {QStringLiteral("title"), QStringLiteral("Pradize Velvet Stiletto Pumps")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("category"), QStringLiteral("SHOES")},
+                    {QStringLiteral("color"), QStringLiteral("Black")},
+                    {QStringLiteral("price"), 79.99},
+                    {QStringLiteral("currency"), QStringLiteral("EUR")}},
+        QJsonObject{{QStringLiteral("asin"), QStringLiteral("B0PRADSWM1")},
+                    {QStringLiteral("sku"), QStringLiteral("PRD-SWIM-M")},
+                    {QStringLiteral("title"), QStringLiteral("Pradize Resort Swimsuit")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("category"), QStringLiteral("SWIMWEAR")},
+                    {QStringLiteral("color"), QStringLiteral("Blue")},
+                    {QStringLiteral("price"), 39.00},
+                    {QStringLiteral("currency"), QStringLiteral("EUR")}},
+        QJsonObject{{QStringLiteral("asin"), QStringLiteral("B0MUSUPMP1")},
+                    {QStringLiteral("sku"), QStringLiteral("MUS-PUMP-38")},
+                    {QStringLiteral("title"), QStringLiteral("Musuly Classic Pumps")},
+                    {QStringLiteral("brand"), QStringLiteral("Musuly")},
+                    {QStringLiteral("category"), QStringLiteral("SHOES")},
+                    {QStringLiteral("color"), QStringLiteral("Red")},
+                    {QStringLiteral("price"), 49.00},
+                    {QStringLiteral("currency"), QStringLiteral("EUR")}}
+    };
+    writeFile(source.filePath(QStringLiteral("stores/A13V1IB3VIYZZH.json")), QJsonDocument(frCatalog).toJson());
+
+    // US marketplace (Americas): Pradize Thigh Boots (129.00 USD)
+    const QJsonArray usCatalog{
+        QJsonObject{{QStringLiteral("asin"), QStringLiteral("B0PRADBOT1")},
+                    {QStringLiteral("sku"), QStringLiteral("PRD-BOOT-39")},
+                    {QStringLiteral("title"), QStringLiteral("Pradize Suede Thigh High Boots")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("category"), QStringLiteral("BOOT")},
+                    {QStringLiteral("color"), QStringLiteral("Black")},
+                    {QStringLiteral("price"), 129.00},
+                    {QStringLiteral("currency"), QStringLiteral("USD")}}
+    };
+    writeFile(source.filePath(QStringLiteral("stores/ATVPDKIKX0DER.json")), QJsonDocument(usCatalog).toJson());
+
+    const auto *importer = ProductSource::all().value(QStringLiteral("amazon-template3"));
+    require(importer != nullptr, "amazon-template3 ProductSource registered");
+
+    // 1. Discover facets (brands & brand-filtered categories)
+    const auto allFacets = importer->discoverFacets(source.path());
+    require(allFacets.brands.contains(QStringLiteral("Pradize"))
+                && allFacets.brands.contains(QStringLiteral("Musuly")),
+            "discoverFacets discovers both brands");
+    const auto pradizeFacets = importer->discoverFacets(source.path(), QStringLiteral("Pradize"));
+    require(pradizeFacets.categories.contains(QStringLiteral("SHOES"))
+                && pradizeFacets.categories.contains(QStringLiteral("BOOT"))
+                && pradizeFacets.categories.contains(QStringLiteral("SWIMWEAR")),
+            "discoverFacets discovers Pradize categories");
+
+    // 2. Scoped import skips Musuly and Pradize SWIMWEAR right at import time
+    ProductSource::ScopeFilter scope;
+    scope.brand = QStringLiteral("Pradize");
+    scope.allowedCategories = {QStringLiteral("SHOES"), QStringLiteral("BOOT")};
+    const auto scopedImport = importer->read(source.path(), scope);
+    require(scopedImport.error.isEmpty()
+                && scopedImport.products.size() == 2
+                && scopedImport.skippedByWorkspaceScope == 2,
+            "Scoped ProductSource::read keeps only Pradize SHOES/BOOT and skips 2 out-of-scope records");
+
+    // 3. Unscoped full import followed by ResearchStore single-brand + optional categories binding
+    const auto fullImport = importer->read(source.path());
+    require(fullImport.error.isEmpty() && fullImport.products.size() == 4,
+            "Unscoped ProductSource::read imports all 4 products");
+
+    const QString wsExplicitPath = base.filePath(QStringLiteral("ws_explicit"));
+    {
+        ResearchStore store(wsExplicitPath);
+        require(store.replaceProducts(fullImport.products, source.path()), "store all 4 products");
+        require(store.products().size() == 4, "unscoped workspace returns all 4 stored products");
+
+        require(store.setWorkspaceScope(QStringLiteral("Pradize"), {QStringLiteral("SHOES"), QStringLiteral("BOOT")}),
+                "setWorkspaceScope persists single brand + optional categories");
+        require(store.workspaceBrand() == QStringLiteral("Pradize")
+                    && store.workspaceCategories().size() == 2,
+                "workspaceBrand and workspaceCategories updated in memory");
+        require(store.products().size() == 2 && store.allStoredProducts().size() == 4,
+                "products() enforces workspace scope while preserving raw catalog in allStoredProducts()");
+
+        // Verify customization of a scoped product does not drop hidden stored products
+        QString pumpId;
+        for (const auto &v : store.products())
+        {
+            if (v.toObject().value(QStringLiteral("sku")).toString() == QLatin1String("PRD-PUMP-38"))
+            {
+                pumpId = v.toObject().value(QStringLiteral("id")).toString();
+            }
+        }
+        require(!pumpId.isEmpty(), "found Pradize pump product ID");
+        require(store.updateProductCustomization(pumpId, QJsonObject{{QStringLiteral("customName"), QStringLiteral("Savina Gold")}}),
+                "customize scoped product name");
+        require(store.allStoredProducts().size() == 4 && store.products().size() == 2,
+                "customizing a scoped product preserves all stored products and filtered view");
+
+        // Verify PaneSettings Workspace Scope UI reflects & saves single-brand + optional categories
+        TableGenerationSettings genSettings(wsExplicitPath);
+        PaneSettings paneSettings(&genSettings, nullptr, nullptr, &store);
+        auto *brandCombo = paneSettings.findChild<QComboBox *>(QStringLiteral("comboWorkspaceBrand"));
+        auto *catSel = paneSettings.findChild<ProductTypeSelector *>(QStringLiteral("selectorWorkspaceCategories"));
+        auto *btnSave = paneSettings.findChild<QPushButton *>(QStringLiteral("buttonSaveWorkspaceScope"));
+        require(brandCombo && catSel && btnSave, "PaneSettings exposes Workspace Brand & Categories controls");
+        require(brandCombo->currentText() == QLatin1String("Pradize"), "PaneSettings shows active single brand");
+        require(catSel->selectedValues().size() == 2, "PaneSettings shows active optional categories");
+
+        // Clear optional categories to All via PaneSettings -> now 3 Pradize products (including Swimwear) show, still 0 Musuly!
+        catSel->setSelectedValues({});
+        btnSave->click();
+        QApplication::processEvents();
+        require(store.workspaceBrand() == QLatin1String("Pradize")
+                    && store.workspaceCategories().isEmpty()
+                    && store.products().size() == 3,
+                "Clearing optional categories keeps single Brand lock (Pradize) while showing all Pradize categories");
+
+        // Restore SHOES + BOOT for Pricing filter checks below
+        catSel->setSelectedValues({QStringLiteral("BOOT"), QStringLiteral("SHOES")});
+        btnSave->click();
+        QApplication::processEvents();
+        require(store.products().size() == 2, "Restored Pradize footwear categories filter to 2 products");
+    }
+
+    // 4. Reload ResearchStore from disk -> verify settings.ini + research.json persistence
+    {
+        ResearchStore reloaded(wsExplicitPath);
+        require(reloaded.workspaceBrand() == QLatin1String("Pradize")
+                    && reloaded.workspaceCategories().size() == 2
+                    && reloaded.products().size() == 2,
+                "Workspace brand + categories survive full ResearchStore reload from settings.ini");
+
+        // 5. Verify dedicated PaneProducts has 2 tables separated by a horizontal QSplitter:
+        //    - Table 1 (tableProductsAvailable): Amazon catalog filtered by ProductFilterWidget;
+        //      once a product is selected, it is removed from Table 1 and moved to Table 2!
+        //    - Table 2 (tableProductsSelected): Selected Amazon + manually added products (e.g. Coat)
+        //    - Story Video Generation (WidgetStoryStudio) strictly shows ONLY Table 2's selected products!
+        PaneProducts paneProducts(&reloaded);
+        auto *filterWidget = paneProducts.findChild<ProductFilterWidget *>(QStringLiteral("paneProductsFilterWidget"));
+        auto *tablesSplit = paneProducts.findChild<QSplitter *>(QStringLiteral("splitterProductsTables"));
+        auto *availTable = paneProducts.findChild<QTableWidget *>(QStringLiteral("tableProductsAvailable"));
+        auto *selTable = paneProducts.findChild<QTableWidget *>(QStringLiteral("tableProductsSelected"));
+        auto *btnSelectAmz = paneProducts.findChild<QPushButton *>(QStringLiteral("buttonProductsSelectAmazon"));
+        auto *btnRemoveSel = paneProducts.findChild<QPushButton *>(QStringLiteral("buttonProductsRemoveSelected"));
+        require(filterWidget && tablesSplit && availTable && selTable && btnSelectAmz && btnRemoveSel,
+                "PaneProducts exposes ProductFilterWidget, horizontal QSplitter, Available table, Selected table & Move buttons");
+        require(tablesSplit->orientation() == Qt::Horizontal && tablesSplit->count() == 2,
+                "PaneProducts separates the 2 tables with a horizontal QSplitter");
+        auto *brandBadge = filterWidget->findChild<QLabel *>(QStringLiteral("labelWorkspaceBrand"));
+        require(brandBadge && brandBadge->text().contains(QStringLiteral("Pradize")),
+                "ProductFilterWidget displays locked workspace brand pill");
+        require(filterWidget->findChild<QLineEdit *>(QStringLiteral("lineEditColor")) == nullptr,
+                "ProductFilterWidget intentionally omits Color filter");
+        require(availTable->rowCount() == 2 && selTable->rowCount() == 0,
+                "Initially all 2 Amazon products are in Available table and 0 in Selected table");
+
+        // Before selecting any products, Story Video Generation strictly shows 0 selected products!
+        TableGenerationSettings genSettings(wsExplicitPath);
+        {
+            WidgetStoryStudio emptyStudio({}, &genSettings, &reloaded);
+            auto *emptyList = emptyStudio.findChild<QListWidget *>(QStringLiteral("listStoryProducts"));
+            require(emptyList && emptyList->count() == 1,
+                    "Story Video Generation strictly shows 0 catalog products until products are selected in Products tab");
+        }
+
+        // Filter Table 1 (Available Amazon Products) by SKU
+        filterWidget->skuLineEdit()->setText(QStringLiteral("BOOT"));
+        QApplication::processEvents();
+        require(availTable->rowCount() == 1 && availTable->item(0, 3)->text().contains(QStringLiteral("PRD-BOOT-39")),
+                "SKU filter narrows Available Amazon table to matching SKU");
+        filterWidget->resetCurrentFilter();
+        QApplication::processEvents();
+        require(availTable->rowCount() == 2, "Reset filter restores all available Amazon products");
+
+        // Filter by Title (matches customName "Savina Gold"!)
+        filterWidget->titleLineEdit()->setText(QStringLiteral("Savina"));
+        QApplication::processEvents();
+        require(availTable->rowCount() == 1 && availTable->item(0, 0)->text().contains(QStringLiteral("Savina Gold")),
+                "Title filter matches customized product display name");
+        filterWidget->resetCurrentFilter();
+        QApplication::processEvents();
+
+        // Filter by multi-select ProductTypeSelector
+        filterWidget->productTypeSelector()->setSelectedValues({QStringLiteral("BOOT")});
+        QApplication::processEvents();
+        require(availTable->rowCount() == 1 && availTable->item(0, 0)->text().contains(QStringLiteral("Thigh High Boots")),
+                "ProductTypeSelector filters Available table to BOOT only");
+        filterWidget->productTypeSelector()->setSelectedValues({QStringLiteral("BOOT"), QStringLiteral("SHOES")});
+        QApplication::processEvents();
+        require(availTable->rowCount() == 2, "ProductTypeSelector multi-select matches union of BOOT and SHOES");
+        filterWidget->resetCurrentFilter();
+        QApplication::processEvents();
+
+        // Filter by Region (Europe vs Americas)
+        const int idxAmericas = filterWidget->regionComboBox()->findData(QStringLiteral("Americas"));
+        const int idxEurope = filterWidget->regionComboBox()->findData(QStringLiteral("Europe"));
+        require(idxAmericas > 0 && idxEurope > 0, "Region combobox exposes Americas and Europe");
+        filterWidget->regionComboBox()->setCurrentIndex(idxAmericas);
+        QApplication::processEvents();
+        require(availTable->rowCount() == 1 && availTable->item(0, 0)->text().contains(QStringLiteral("Thigh High Boots")),
+                "Region Americas matches US marketplace product");
+        filterWidget->regionComboBox()->setCurrentIndex(idxEurope);
+        QApplication::processEvents();
+        require(availTable->rowCount() == 1 && availTable->item(0, 0)->text().contains(QStringLiteral("Savina Gold")),
+                "Region Europe matches FR marketplace product");
+        filterWidget->resetCurrentFilter();
+        QApplication::processEvents();
+
+        // Filter by Min/Max price
+        filterWidget->minPriceSpinBox()->setValue(100.0);
+        QApplication::processEvents();
+        require(availTable->rowCount() == 1 && availTable->item(0, 2)->text().contains(QStringLiteral("129")),
+                "Min price 100 EUR keeps only 129 product");
+        filterWidget->minPriceSpinBox()->setValue(0.0);
+        filterWidget->maxPriceSpinBox()->setValue(90.0);
+        QApplication::processEvents();
+        require(availTable->rowCount() == 1 && availTable->item(0, 0)->text().contains(QStringLiteral("Savina Gold")),
+                "Max price 90 EUR keeps only 79.99 product");
+        filterWidget->resetCurrentFilter();
+        QApplication::processEvents();
+
+        // Named preset creation, Default protection, and settings.ini reload
+        require(!filterWidget->renamePreset(0, QStringLiteral("CannotRenameDefault"))
+                    && !filterWidget->deletePreset(0),
+                "Default preset at index 0 cannot be renamed or deleted");
+        require(filterWidget->addPreset(QStringLiteral("Luxury Boots")), "Create named preset");
+        filterWidget->minPriceSpinBox()->setValue(100.0);
+        filterWidget->productTypeSelector()->setSelectedValues({QStringLiteral("BOOT")});
+        QApplication::processEvents();
+        require(filterWidget->presetCount() == 2 && filterWidget->currentPresetName() == QLatin1String("Luxury Boots"),
+                "Named preset active");
+
+        ProductFilterWidget reloadedFilter;
+        reloadedFilter.configurePersistenceFile(reloaded.workspaceSettingsPath(), QStringLiteral("productsFilter"));
+        reloadedFilter.loadCurrentPreset();
+        require(reloadedFilter.presetCount() == 2
+                    && reloadedFilter.currentPresetName() == QLatin1String("Luxury Boots")
+                    && qAbs(reloadedFilter.currentFilter().minPrice - 100.0) < 0.01
+                    && reloadedFilter.currentFilter().productTypes == QStringList{QStringLiteral("BOOT")},
+                "Named Pricing-style filter preset persists in workspace settings.ini across reload");
+        filterWidget->loadPreset(0);
+        filterWidget->resetCurrentFilter();
+        QApplication::processEvents();
+
+        // 5b. Select Savina Gold in Table 1 and click "→ Select" -> removed from Table 1 & moved to Table 2!
+        int savinaRow = -1;
+        QString savinaId;
+        for (int r = 0; r < availTable->rowCount(); ++r)
+        {
+            if (availTable->item(r, 0)->text().contains(QStringLiteral("Savina Gold")))
+            {
+                savinaRow = r;
+                savinaId = availTable->item(r, 0)->data(Qt::UserRole).toString();
+                break;
+            }
+        }
+        require(savinaRow >= 0 && !savinaId.isEmpty(), "located Savina Gold in Available Amazon table");
+        availTable->selectRow(savinaRow);
+        QApplication::processEvents();
+        btnSelectAmz->click();
+        QApplication::processEvents();
+        require(availTable->rowCount() == 1 && !availTable->item(0, 0)->text().contains(QStringLiteral("Savina Gold")),
+                "Selecting Savina Gold removes it from Table 1 (Available Amazon Products)");
+        require(selTable->rowCount() == 1 && selTable->item(0, 0)->text().contains(QStringLiteral("Savina Gold")),
+                "Selecting Savina Gold moves it into Table 2 (Selected Products)");
+
+        // Removing Savina Gold from Table 2 returns it back to Table 1, then re-select it cleanly
+        selTable->selectRow(0);
+        QApplication::processEvents();
+        btnRemoveSel->click();
+        QApplication::processEvents();
+        require(availTable->rowCount() == 2 && selTable->rowCount() == 0,
+                "Removing Amazon product from Table 2 returns it back to Table 1");
+        require(reloaded.setProductCurated(savinaId, true), "re-select Savina Gold");
+        QApplication::processEvents();
+        require(availTable->rowCount() == 1 && selTable->rowCount() == 1,
+                "Savina Gold back in Selected table and absent from Available table");
+
+        // 5c. Add a manual product of a brand-new category ("Coat") with image + link + product name -> appears directly in Table 2!
+        const QString coatImgPath = base.filePath(QStringLiteral("camel_coat_source.png"));
+        QImage coatImg(400, 600, QImage::Format_RGB32);
+        coatImg.fill(QColor(QStringLiteral("#c19a6b")));
+        require(coatImg.save(coatImgPath), "save manual coat source image");
+
+        const QString coatId = reloaded.addManualProduct(
+            QStringLiteral("Camel Wool Trench Coat"),
+            QStringLiteral("Coat"),
+            coatImgPath,
+            QStringLiteral("https://pradize.com/coats/camel-trench"),
+            189.0,
+            QStringLiteral("EUR"));
+        require(!coatId.isEmpty(), "addManualProduct created manual Coat product");
+        QApplication::processEvents();
+
+        const QJsonObject coatObj = reloaded.product(coatId);
+        require(coatObj.value(QStringLiteral("isManual")).toBool()
+                    && coatObj.value(QStringLiteral("category")).toString() == QLatin1String("Coat")
+                    && coatObj.value(QStringLiteral("productUrl")).toString() == QLatin1String("https://pradize.com/coats/camel-trench")
+                    && QFileInfo::exists(coatObj.value(QStringLiteral("localImage")).toString())
+                    && coatObj.value(QStringLiteral("localImage")).toString().contains(QStringLiteral("product_images")),
+                "manual Coat product persisted with copied workspace image, category, price & link");
+        require(ResearchStore::productRestriction(coatObj, QJsonObject{{QStringLiteral("brands"), QJsonArray{QStringLiteral("Pradize")}},
+                                                                       {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}}}).isEmpty(),
+                "manual product of new category (Coat) bypasses legacy Amazon category restriction");
+
+        // Table 1 stays at 1 (only unselected Amazon Boot); Table 2 has 2 (Manual Coat + Selected Amazon Savina Gold)
+        require(availTable->rowCount() == 1 && selTable->rowCount() == 2,
+                "Available table has 1 unselected Amazon product; Selected table has 2 (1 Manual Coat + 1 Amazon Savina Gold)");
+        require(reloaded.selectedProducts().size() == 2,
+                "selectedProducts returns strictly approved Amazon (1) + manual Coat (1)");
+
+        // 5d. WidgetStoryStudio (Story Video Generation) strictly shows ONLY the 2 selected products!
+        WidgetStoryStudio studio({}, &genSettings, &reloaded);
+        require(studio.findChild<ProductFilterWidget *>() == nullptr,
+                "ProductFilterWidget moved out of WidgetStoryStudio into PaneProducts");
+        auto *storySearch = studio.findChild<QLineEdit *>(QStringLiteral("editStoryProductSearch"));
+        auto *prodList = studio.findChild<QListWidget *>(QStringLiteral("listStoryProducts"));
+        require(storySearch != nullptr && prodList != nullptr,
+                "WidgetStoryStudio uses simple search bar over selected products list");
+        require(prodList->count() == 3, "Custom photo row + 2 selected products (Savina Gold + Camel Wool Trench Coat)");
+        bool sawCoat = false, sawSavina = false, sawUnapprovedBoot = false;
+        for (int i = 1; i < prodList->count(); ++i)
+        {
+            const QString txt = prodList->item(i)->text();
+            if (txt.contains(QStringLiteral("Camel Wool Trench Coat"))) sawCoat = true;
+            if (txt.contains(QStringLiteral("Savina Gold"))) sawSavina = true;
+            if (txt.contains(QStringLiteral("Thigh High Boots"))) sawUnapprovedBoot = true;
+        }
+        require(sawCoat && sawSavina && !sawUnapprovedBoot,
+                "Story Video Generation strictly lists ONLY selected products (approved Amazon + manual Coat)");
+
+        // Quick search in WidgetStoryStudio finds the manual Coat
+        storySearch->setText(QStringLiteral("Coat"));
+        QApplication::processEvents();
+        require(prodList->count() == 2 && prodList->item(1)->text().contains(QStringLiteral("Camel Wool Trench Coat")),
+                "WidgetStoryStudio search bar filters selected list cleanly");
+
+        // Verify manual Coat + Amazon selection survive BOTH disk reload AND Amazon catalog re-import!
+        require(reloaded.replaceProducts(fullImport.products, source.path()), "re-import Amazon catalog");
+        ResearchStore reloadedAfterImport(wsExplicitPath);
+        require(reloadedAfterImport.selectedProducts().size() == 2
+                    && reloadedAfterImport.unselectedAmazonProducts().size() == 1
+                    && !reloadedAfterImport.product(coatId).isEmpty()
+                    && reloadedAfterImport.isProductCurated(savinaId),
+                "Manual Coat product and Amazon product selection survive catalog re-import and disk reload");
+    }
+
+    // 6. Auto-inference from existing research profiles when Workspace/Brand is unset
+    const QString wsInferPath = base.filePath(QStringLiteral("ws_infer"));
+    {
+        ResearchStore inferStore(wsInferPath);
+        const QString accId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        require(inferStore.setProfile(accId, QJsonObject{
+            {QStringLiteral("brands"), QJsonArray{QStringLiteral("Pradize")}},
+            {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES"), QStringLiteral("BOOT")}}
+        }), "seed single-brand profile");
+        require(inferStore.replaceProducts(fullImport.products, source.path()), "seed unfiltered products");
+        require(inferStore.products().size() == 4, "before inference, all 4 products visible");
+        require(inferStore.autoInferWorkspaceScopeFromProfilesIfUnset(),
+                "autoInferWorkspaceScopeFromProfilesIfUnset adopts unique profile brand + categories");
+        require(inferStore.workspaceBrand() == QLatin1String("Pradize")
+                    && inferStore.workspaceCategories().size() == 2
+                    && inferStore.products().size() == 2,
+                "auto-inferred scope locks workspace to Pradize footwear");
+        require(!inferStore.autoInferWorkspaceScopeFromProfilesIfUnset(),
+                "autoInferWorkspaceScopeFromProfilesIfUnset is idempotent once configured");
+    }
+
+    std::cout << "Workspace single-brand scope, optional default categories & Pricing-style ProductFilterWidget checks passed.\n";
+}
+
+static void checkMultiProductAndInventedProps(const QDir &root)
+{
+    const QDir base(root.filePath(QStringLiteral("multi_product_story_checks")));
+    base.mkpath(QStringLiteral("."));
+
+    const QString coatImg = base.filePath(QStringLiteral("coat.png"));
+    const QString heelsImg = base.filePath(QStringLiteral("heels.png"));
+    {
+        QImage img1(120, 160, QImage::Format_ARGB32);
+        img1.fill(QColor(186, 138, 92));
+        require(img1.save(coatImg), "write coat reference image");
+        QImage img2(120, 160, QImage::Format_ARGB32);
+        img2.fill(QColor(212, 175, 55));
+        require(img2.save(heelsImg), "write heels reference image");
+    }
+
+    // 1. Multi-product ProductionBible + Offline Fallback Plan + Per-Shot Upgrade Cards + Branding Protection
+    Storytelling::FeaturedProduct fpCoat;
+    fpCoat.productId = QStringLiteral("manual_coat_1");
+    fpCoat.displayName = QStringLiteral("Camel Wool Trench Coat");
+    fpCoat.productType = QStringLiteral("Coat");
+    fpCoat.brand = QStringLiteral("Pradize");
+    fpCoat.priceText = QStringLiteral("149.00 €");
+    fpCoat.imagePaths = {coatImg};
+
+    Storytelling::FeaturedProduct fpHeels;
+    fpHeels.productId = QStringLiteral("amz_heels_1");
+    fpHeels.displayName = QStringLiteral("Savina Gold");
+    fpHeels.productType = QStringLiteral("Heels");
+    fpHeels.brand = QStringLiteral("Pradize");
+    fpHeels.priceText = QStringLiteral("59.99 €");
+    fpHeels.imagePaths = {heelsImg};
+
+    Storytelling::StoryProductionState st;
+    st.templateId = QStringLiteral("gamer_outfit_upgrade");
+    st.bible.featuredProducts = {fpCoat, fpHeels};
+    st.bible.allowInventedSupportingItems = true;
+    st.bible.syncLegacyPrimaryProductFields();
+    st.upgradeOverlay.enabled = true;
+    st.upgradeOverlay.visualStyle = QStringLiteral("luxury_gaming");
+    st.upgradeOverlay.showPrice = true;
+    st.upgradeOverlay.soundEffectId = QStringLiteral("pradize_unlock_01");
+
+    Storytelling::StoryPlanner::buildFallbackPlan(st);
+    require(st.shots.size() == 4, "Multi-product fallback generates Hook + Coat beat + Heels beat + Ensemble payoff");
+    require(st.shots[1].featuredProductId == fpCoat.productId && st.shots[1].triggerUpgradeOverlay,
+            "S02 spotlights Coat with upgrade overlay");
+    require(st.shots[2].featuredProductId == fpHeels.productId && st.shots[2].triggerUpgradeOverlay,
+            "S03 spotlights Heels with upgrade overlay");
+    require(st.bible.inventedSupportingItems.size() == 2,
+            "Fallback invents missing handbag + jewelry supporting props when allowed");
+    for (const auto &inv : st.bible.inventedSupportingItems)
+    {
+        require(inv.isInventedProp && inv.brand.isEmpty() && inv.priceText.isEmpty(),
+                "Invented supporting props are strictly non-Pradize and have no fake price");
+    }
+
+    bool isInvCoat = true, isInvHeels = true, isInvProp = false;
+    const auto cardCoat = Storytelling::buildUpgradeOverlayForShot(st, st.shots[1], &isInvCoat);
+    const auto cardHeels = Storytelling::buildUpgradeOverlayForShot(st, st.shots[2], &isInvHeels);
+    require(!isInvCoat && cardCoat.enabled && cardCoat.productName == QStringLiteral("Camel Wool Trench Coat")
+                && cardCoat.priceText == QStringLiteral("149.00 €") && cardCoat.thumbnailPath == coatImg,
+            "buildUpgradeOverlayForShot resolves exact Coat card & thumbnail for S02");
+    require(!isInvHeels && cardHeels.enabled && cardHeels.productName == QStringLiteral("Savina Gold")
+                && cardHeels.priceText == QStringLiteral("59.99 €") && cardHeels.thumbnailPath == heelsImg,
+            "buildUpgradeOverlayForShot resolves exact Heels card & thumbnail for S03");
+
+    Storytelling::ShotContract invShot;
+    invShot.shotId = QStringLiteral("S99");
+    invShot.featuredProductId = st.bible.inventedSupportingItems.first().productId;
+    invShot.triggerUpgradeOverlay = true;
+    const auto cardInv = Storytelling::buildUpgradeOverlayForShot(st, invShot, &isInvProp);
+    require(isInvProp && !cardInv.enabled,
+            "buildUpgradeOverlayForShot suppresses Pradize card on invented non-Pradize props");
+
+    // Persistence & Creative DNA round-trip
+    const QString manifestPath = base.filePath(QStringLiteral("multi_story.json"));
+    require(st.saveToFile(manifestPath), "save multi-product story manifest");
+    Storytelling::StoryProductionState reloadedSt;
+    require(Storytelling::StoryProductionState::loadFromFile(manifestPath, &reloadedSt), "reload multi-product story manifest");
+    require(reloadedSt.bible.featuredProducts.size() == 2
+                && reloadedSt.bible.inventedSupportingItems.size() == 2
+                && reloadedSt.bible.allowInventedSupportingItems
+                && reloadedSt.shots[1].featuredProductId == fpCoat.productId
+                && reloadedSt.shots[2].featuredProductId == fpHeels.productId,
+            "Multi-product fields, invented props, and per-shot featuredProductId survive disk round-trip");
+
+    const QJsonObject dna = reloadedSt.toCreativeDna(QStringLiteral("MULTI1"), QStringLiteral("acc1"), QStringLiteral("full"));
+    require(dna.value(QStringLiteral("featuredProductIds")).toArray().size() == 2
+                && dna.value(QStringLiteral("featuredProducts")).toArray().size() == 2
+                && dna.value(QStringLiteral("inventedSupportingItems")).toArray().size() == 2
+                && dna.value(QStringLiteral("allowInventedSupportingItems")).toBool(false),
+            "Creative DNA emits multi-product array and invented supporting props");
+
+    // 2. StoryPlanner AI writer prompt & branding-safety enforcement for invented items
+    class MockMultiProductCli final : public AbstractCli
+    {
+    public:
+        QString script;
+        QString getName() const override { return QStringLiteral("Mock Multi-Product CLI"); }
+        QString getDescription() const override { return QStringLiteral("Multi-product check CLI"); }
+        bool canGenSvg() const override { return false; }
+        bool canGenImages() const override { return false; }
+        bool canGenVideosFromText() const override { return false; }
+        bool canGenVideoFromImages() const override { return false; }
+        QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+        QStringList promptArgs() const override { return {script}; }
+    };
+
+    const QString mockCliScript = base.filePath(QStringLiteral("mock_multi_cli.py"));
+    writeFile(mockCliScript, QStringLiteral(
+        "import json, os, re, sys\n"
+        "prompt = sys.stdin.read()\n"
+        "cwd = os.getcwd()\n"
+        "with open(os.path.join(cwd, 'captured_prompts.log'), 'a', encoding='utf-8') as lf:\n"
+        "    lf.write('---PROMPT---\\n' + prompt + '\\n')\n"
+        "if 'BLIND STORY JURY' in prompt:\n"
+        "    jury = {'openingHook':9,'curiosityRetention':9,'emotionalTransformation':9,'originality':8,\n"
+        "            'causality':9,'payoff':9,'productDesirability':9,'shareability':8,'productionFeasibility':9,\n"
+        "            'feedback':'Great multi-product arc!'}\n"
+        "    m = re.search(r\"'([^']+\\.json)'\", prompt)\n"
+        "    if m:\n"
+        "        with open(os.path.join(cwd, m.group(1)), 'w', encoding='utf-8') as f: json.dump(jury, f)\n"
+        "    print(json.dumps(jury))\n"
+        "    sys.exit(0)\n"
+        "plan = {\n"
+        "    'title': 'Coat + Heels Story',\n"
+        "    'hookText': 'Two upgrades, one unforgettable entrance.',\n"
+        "    'postDescription': 'Camel coat + gold heels #pradize',\n"
+        "    'productionBible': {\n"
+        "        'characterDescription': 'Poised 28yo woman',\n"
+        "        'locationDescription': 'Parisian dressing room to stone street',\n"
+        "        'beforeOutfitDescription': 'Simple black knit and flats',\n"
+        "        'afterOutfitDescription': 'Camel Wool Trench Coat, Savina Gold heels, plus burgundy mini bag & gold earrings',\n"
+        "        'lightingStyle': 'Golden hour editorial',\n"
+        "        'continuityRules': 'Preserve exact Coat and Heels; keep burgundy bag consistent',\n"
+        "        'inventedSupportingItems': [\n"
+        "            {'displayName': 'Burgundy Crossbody Bag', 'productType': 'Handbag', 'brand': 'Pradize', 'priceText': '199 €', 'visualDescription': 'Glossy oxblood leather mini bag', 'isInventedProp': True},\n"
+        "            {'displayName': 'Gold Sculptural Earrings', 'productType': 'Jewelry', 'visualDescription': 'Brushed gold teardrop studs', 'isInventedProp': True}\n"
+        "        ]\n"
+        "    },\n"
+        "    'shots': [\n"
+        "        {'shotId': 'S01', 'narrativeFunction': 'hook', 'featuredProductId': '', 'sceneSummary': 'Mirror hook', 'generationMode': 'frames_to_video', 'generationDurationSec': 4, 'targetEditDurationSec': 3.0, 'startFramePrompt': 'Mirror', 'videoPrompt': 'Checks reflection', 'triggerUpgradeOverlay': False},\n"
+        "        {'shotId': 'S02', 'narrativeFunction': 'upgrade_reveal', 'featuredProductId': 'manual_coat_1', 'featuredProductName': 'Camel Wool Trench Coat', 'sceneSummary': 'Drapes Coat', 'generationMode': 'start_end_frames', 'generationDurationSec': 4, 'targetEditDurationSec': 3.0, 'startFramePrompt': 'Before', 'endFramePrompt': 'With coat', 'videoPrompt': 'Puts on coat', 'triggerUpgradeOverlay': True},\n"
+        "        {'shotId': 'S03', 'narrativeFunction': 'upgrade_reveal', 'featuredProductId': 'amz_heels_1', 'featuredProductName': 'Savina Gold', 'sceneSummary': 'Steps into Heels', 'generationMode': 'start_end_frames', 'generationDurationSec': 4, 'targetEditDurationSec': 3.0, 'startFramePrompt': 'With coat', 'endFramePrompt': 'With coat and heels', 'videoPrompt': 'Steps into heels', 'triggerUpgradeOverlay': True},\n"
+        "        {'shotId': 'S04', 'narrativeFunction': 'payoff', 'featuredProductId': 'Burgundy Crossbody Bag', 'sceneSummary': 'Grabs invented bag and steps out', 'generationMode': 'frames_to_video', 'generationDurationSec': 4, 'targetEditDurationSec': 3.0, 'startFramePrompt': 'Hallway', 'videoPrompt': 'Picks up burgundy bag and walks out', 'triggerUpgradeOverlay': True}\n"
+        "    ]\n"
+        "}\n"
+        "m = re.search(r\"'([^']+\\.json)'\", prompt)\n"
+        "if m:\n"
+        "    with open(os.path.join(cwd, m.group(1)), 'w', encoding='utf-8') as f: json.dump(plan, f)\n"
+        "print(json.dumps(plan))\n").toUtf8());
+
+    {
+        MockMultiProductCli cli;
+        cli.script = mockCliScript;
+        const QString planDir = base.filePath(QStringLiteral("ai_plan_allowed"));
+        Storytelling::StoryProductionState aiState;
+        aiState.bible.featuredProducts = {fpCoat, fpHeels};
+        aiState.bible.allowInventedSupportingItems = true;
+        aiState.bible.syncLegacyPrimaryProductFields();
+        aiState.upgradeOverlay.enabled = true;
+        aiState.upgradeOverlay.visualStyle = QStringLiteral("luxury_gaming");
+        aiState.upgradeOverlay.showPrice = true;
+
+        QList<int> progressPcts;
+        require(awaitMedia(Storytelling::StoryPlanner::planAndScoreStory(
+                    aiState, &cli, planDir, {},
+                    [&](int cur, int tot, const QString &) {
+                        if (tot > 0) progressPcts << qRound((double(cur) * 100.0) / double(tot));
+                    })),
+                "StoryPlanner plans multi-product + invented props story");
+        require(progressPcts.size() >= 3 && progressPcts.last() == 100,
+                "StoryPlanner emits granular progress steps reaching 100%");
+        const QString wPrompt = QString::fromUtf8(readFile(QDir(planDir).filePath(QStringLiteral("captured_prompts.log"))));
+        require(wPrompt.contains(QStringLiteral("Camel Wool Trench Coat"))
+                    && wPrompt.contains(QStringLiteral("Savina Gold"))
+                    && wPrompt.contains(QStringLiteral("IMAGINED SUPPORTING ITEMS ALLOWED (NON-PRADIZE)"))
+                    && wPrompt.contains(QStringLiteral("TARGET AUDIENCE & PROTAGONIST CASTING"))
+                    && wPrompt.contains(QStringLiteral("American-Spanish mix")),
+                "Writer prompt lists BOTH featured products, authorizes non-Pradize props, and enforces European/American-Spanish casting");
+        require(aiState.bible.inventedSupportingItems.size() == 2,
+                "Parsed both invented supporting props (bag + earrings)");
+        require(aiState.bible.inventedSupportingItems[0].isInventedProp
+                    && aiState.bible.inventedSupportingItems[0].brand.isEmpty()
+                    && aiState.bible.inventedSupportingItems[0].priceText.isEmpty(),
+                "Planner strips any accidental Pradize brand or fake price from invented props");
+        require(aiState.shots.size() == 4
+                    && aiState.shots[1].triggerUpgradeOverlay
+                    && aiState.shots[2].triggerUpgradeOverlay
+                    && !aiState.shots[3].triggerUpgradeOverlay,
+                "Planner keeps upgrade cards on Coat & Heels shots and forcibly disables Pradize overlay on invented-prop shot");
+    }
+
+    {
+        MockMultiProductCli cliOff;
+        cliOff.script = mockCliScript;
+        const QString planOffDir = base.filePath(QStringLiteral("ai_plan_disabled"));
+        Storytelling::StoryProductionState aiOff;
+        aiOff.bible.featuredProducts = {fpCoat, fpHeels};
+        aiOff.bible.allowInventedSupportingItems = false;
+        aiOff.bible.syncLegacyPrimaryProductFields();
+        require(awaitMedia(Storytelling::StoryPlanner::planAndScoreStory(aiOff, &cliOff, planOffDir)),
+                "StoryPlanner plans with invented props disabled");
+        const QString wPromptOff = QString::fromUtf8(readFile(QDir(planOffDir).filePath(QStringLiteral("captured_prompts.log"))));
+        require(wPromptOff.contains(QStringLiteral("IMAGINED SUPPORTING ITEMS DISABLED"))
+                    && aiOff.bible.inventedSupportingItems.isEmpty(),
+                "When allowInventedSupportingItems=false, prompt forbids invented props and none are accepted");
+    }
+
+    // 3. Styled Upgrade Card thumbnail regeneration (matching video protagonist + film style) & Multi-product FFmpeg Assembly
+    {
+        const QDir asmWork(base.filePath(QStringLiteral("multi_asm")));
+        asmWork.mkpath(QStringLiteral("."));
+
+        // 3a. Verify generateAssets regenerates per-product styled card thumbnails referencing BOTH
+        //     bible_character.png (video person) and each product's SKU reference + film style!
+        const QString imgCliScript = asmWork.filePath(QStringLiteral("mock_img_cli.py"));
+        writeFile(imgCliScript, QStringLiteral(
+            "import os, re, sys\n"
+            "prompt = sys.stdin.read()\n"
+            "cwd = os.getcwd()\n"
+            "with open(os.path.join(cwd, 'img_prompts.log'), 'a', encoding='utf-8') as f:\n"
+            "    f.write('===IMG===\\n' + prompt + '\\n')\n"
+            "m = re.search(r\"as exactly '([^']+\\.png)'\", prompt)\n"
+            "if m:\n"
+            "    from PIL import Image\n"
+            "    out = os.path.join(cwd, m.group(1))\n"
+            "    size = (512, 512) if 'card_thumb_' in m.group(1) else (720, 1280)\n"
+            "    Image.new('RGB', size, (62, 44, 78)).save(out)\n"
+            "    print(m.group(1))\n").toUtf8());
+        class MockCardImgCli final : public AbstractCli
+        {
+        public:
+            QString script;
+            QString getName() const override { return QStringLiteral("Mock Card Img CLI"); }
+            QString getDescription() const override { return QStringLiteral("Image check CLI"); }
+            bool canGenSvg() const override { return false; }
+            bool canGenImages() const override { return true; }
+            bool canGenVideosFromText() const override { return false; }
+            bool canGenVideoFromImages() const override { return false; }
+            QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+            QStringList promptArgs() const override { return {script}; }
+        };
+        MockCardImgCli cardImgCli;
+        cardImgCli.script = imgCliScript;
+
+        Storytelling::StoryProductionState assetSt = st;
+        assetSt.shots.clear(); // Isolate Bible + styled Upgrade Card icon generation
+        Storytelling::StoryProductionWorkflow assetWf;
+        const QString assetManifest = asmWork.filePath(QStringLiteral("asset_manifest.json"));
+        assetWf.setManifestPath(assetManifest);
+        assetWf.setState(assetSt);
+        require(awaitMedia(assetWf.generateAssets(asmWork.absolutePath(), &cardImgCli, nullptr, false, -1)),
+                "generateAssets creates bible_character.png + styled Upgrade Card icons for both products");
+
+        const auto &genBible = assetWf.state().bible;
+        require(genBible.featuredProducts.size() == 2
+                    && QFileInfo::exists(genBible.featuredProducts[0].styledCardThumbPath)
+                    && QFileInfo::exists(genBible.featuredProducts[1].styledCardThumbPath)
+                    && genBible.featuredProducts[0].styledCardThumbPath.endsWith(QStringLiteral("card_thumb_1.png"))
+                    && genBible.featuredProducts[1].styledCardThumbPath.endsWith(QStringLiteral("card_thumb_2.png")),
+                "Both Coat and Heels received dedicated regenerated styledCardThumbPath files");
+
+        const QString imgLog = QString::fromUtf8(readFile(asmWork.filePath(QStringLiteral("story_assets/img_prompts.log"))));
+        require(imgLog.contains(QStringLiteral("bible_character.png"))
+                    && imgLog.contains(QStringLiteral("card_thumb_1.png"))
+                    && imgLog.contains(QStringLiteral("card_thumb_2.png"))
+                    && imgLog.contains(QStringLiteral("IGNORE any unrelated model")),
+                "Styled Upgrade Card thumbnail prompts reference video protagonist bible_character.png + film style and ignore vendor models");
+
+        // buildUpgradeOverlayForShot MUST prefer regenerated styledCardThumbPath over raw vendor image!
+        Storytelling::StoryProductionState checkThumbSt = assetWf.state();
+        checkThumbSt.shots = st.shots;
+        const auto styledCardCoat = Storytelling::buildUpgradeOverlayForShot(checkThumbSt, checkThumbSt.shots[1]);
+        const auto styledCardHeels = Storytelling::buildUpgradeOverlayForShot(checkThumbSt, checkThumbSt.shots[2]);
+        require(styledCardCoat.thumbnailPath == genBible.featuredProducts[0].styledCardThumbPath
+                    && styledCardHeels.thumbnailPath == genBible.featuredProducts[1].styledCardThumbPath,
+                "buildUpgradeOverlayForShot uses regenerated styledCardThumbPath instead of raw vendor photo");
+
+        // Reload manifest and verify styledCardThumbPath persists
+        Storytelling::StoryProductionState reloadedAssets;
+        require(Storytelling::StoryProductionState::loadFromFile(assetManifest, &reloadedAssets)
+                    && reloadedAssets.bible.featuredProducts.size() == 2
+                    && reloadedAssets.bible.featuredProducts[0].styledCardThumbPath == genBible.featuredProducts[0].styledCardThumbPath
+                    && reloadedAssets.bible.featuredProducts[1].styledCardThumbPath == genBible.featuredProducts[1].styledCardThumbPath,
+                "styledCardThumbPath persists cleanly across manifest reload");
+
+        // Preview rendering on clean 9:16 editorial canvas succeeds cleanly
+        const QString previewPng = asmWork.filePath(QStringLiteral("card_9x16_preview.png"));
+        require(UpgradeOverlayComposer::renderOverlayPreview({}, styledCardCoat, previewPng)
+                    && QFileInfo::exists(previewPng),
+                "renderOverlayPreview produces 9:16 preview cleanly with regenerated styled thumbnail");
+
+        // 3b. Quota/limit detection on exitCode==0 stdout (Antigravity HTTP 429 ResourceExhausted behavior!):
+        //     Must stop immediately on attempt 1, return false, emit imageCliQuotaReached with reset message!
+        {
+            const QDir quotaDir(base.filePath(QStringLiteral("quota_stop_check")));
+            quotaDir.mkpath(QStringLiteral("."));
+            const QString quotaScript = quotaDir.filePath(QStringLiteral("quota_cli.py"));
+            const QString countLog = quotaDir.filePath(QStringLiteral("calls.log"));
+            writeFile(quotaScript, QStringLiteral(
+                "import sys\n"
+                "_ = sys.stdin.read()\n"
+                "with open(%1, 'a', encoding='utf-8') as f: f.write('call\\n')\n"
+                "print('Could not generate image: ResourceExhausted (HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 20h51m58s.')\n"
+                "sys.exit(0)\n").arg(QStringLiteral("'") + countLog + QStringLiteral("'")).toUtf8());
+            MockCardImgCli quotaCli;
+            quotaCli.script = quotaScript;
+
+            Storytelling::StoryProductionState qSt = st;
+            qSt.bible.characterImagePath.clear();
+            for (auto &fp : qSt.bible.featuredProducts) fp.styledCardThumbPath.clear();
+            Storytelling::StoryProductionWorkflow qWf;
+            qWf.setManifestPath(quotaDir.filePath(QStringLiteral("story_production.json")));
+            qWf.setState(qSt);
+            QString capturedCliName;
+            QString capturedErrDetail;
+            QObject::connect(&qWf, &Storytelling::StoryProductionWorkflow::imageCliQuotaReached,
+                             &qWf, [&](const QString &name, const QString &detail) {
+                capturedCliName = name;
+                capturedErrDetail = detail;
+            });
+            const bool qOk = awaitMedia(qWf.generateAssets(quotaDir.absolutePath(), &quotaCli, nullptr, false, -1));
+            const QStringList calls = QString::fromUtf8(readFile(countLog)).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+            require(!qOk && calls.size() == 1
+                        && capturedCliName == QStringLiteral("Mock Card Img CLI")
+                        && capturedErrDetail.contains(QStringLiteral("20h51m58s")),
+                    "Exit-0 stdout HTTP 429 quota error halts immediately on call 1 and emits imageCliQuotaReached with reset time");
+        }
+
+        // 3c. Fallback directory image recovery (matches Antigravity writing to ~/.gemini/antigravity-cli/scratch/)
+        {
+            const QDir fbWork(base.filePath(QStringLiteral("fallback_recovery_check")));
+            const QDir fbScratch(base.filePath(QStringLiteral("fake_agy_scratch")));
+            fbWork.mkpath(QStringLiteral("."));
+            fbScratch.mkpath(QStringLiteral("."));
+            const QString fbScript = fbWork.filePath(QStringLiteral("fb_cli.py"));
+            writeFile(fbScript, QStringLiteral(
+                "import os, re, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "m = re.search(r\"as exactly '([^']+\\.png)'\", prompt)\n"
+                "if m:\n"
+                "    from PIL import Image\n"
+                "    out = os.path.join(%1, m.group(1))\n"
+                "    Image.new('RGB', (480, 480), (90, 60, 110)).save(out)\n"
+                "    print(m.group(1))\n").arg(QStringLiteral("'") + fbScratch.absolutePath() + QStringLiteral("'")).toUtf8());
+            class FallbackImgCli final : public AbstractCli
+            {
+            public:
+                QString script;
+                QString fallbackDir;
+                QString getName() const override { return QStringLiteral("Fallback Img CLI"); }
+                QString getDescription() const override { return QStringLiteral("Fallback dir test CLI"); }
+                bool canGenSvg() const override { return false; }
+                bool canGenImages() const override { return true; }
+                bool canGenVideosFromText() const override { return false; }
+                bool canGenVideoFromImages() const override { return false; }
+                QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+                QStringList promptArgs() const override { return {script}; }
+                QStringList outputFallbackDirs() const override { return {fallbackDir}; }
+            };
+            FallbackImgCli fbCli;
+            fbCli.script = fbScript;
+            fbCli.fallbackDir = fbScratch.absolutePath();
+            Storytelling::StoryProductionState fbSt = st;
+            fbSt.shots.clear();
+            fbSt.upgradeOverlay.enabled = false;
+            fbSt.bible.characterImagePath.clear();
+            Storytelling::StoryProductionWorkflow fbWf;
+            fbWf.setManifestPath(fbWork.filePath(QStringLiteral("story_production.json")));
+            fbWf.setState(fbSt);
+            require(awaitMedia(fbWf.generateAssets(fbWork.absolutePath(), &fbCli, nullptr, false, -1))
+                        && QFileInfo::exists(fbWf.state().bible.characterImagePath),
+                    "generateAssets recovers images silently written into CLI outputFallbackDirs()");
+        }
+
+        const QString clip1 = asmWork.filePath(QStringLiteral("s02_coat.mp4"));
+        const QString clip2 = asmWork.filePath(QStringLiteral("s03_heels.mp4"));
+        mediaCommand("ffmpeg", {"-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x2a2438:s=360x640:r=24:d=2.2",
+                                "-c:v", "libx264", "-pix_fmt", "yuv420p", clip1});
+        mediaCommand("ffmpeg", {"-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x1e293b:s=360x640:r=24:d=2.2",
+                                "-c:v", "libx264", "-pix_fmt", "yuv420p", clip2});
+
+        Storytelling::StoryProductionState asmSt;
+        asmSt.bible.featuredProducts = genBible.featuredProducts;
+        asmSt.bible.syncLegacyPrimaryProductFields();
+        asmSt.upgradeOverlay.enabled = true;
+        asmSt.upgradeOverlay.visualStyle = QStringLiteral("luxury_gaming");
+        asmSt.upgradeOverlay.showPrice = true;
+        asmSt.upgradeOverlay.soundEffectId = QStringLiteral("pradize_unlock_01");
+
+        Storytelling::ShotContract sCoat;
+        sCoat.shotId = QStringLiteral("S02");
+        sCoat.narrativeFunction = QStringLiteral("upgrade_reveal");
+        sCoat.featuredProductId = fpCoat.productId;
+        sCoat.featuredProductName = fpCoat.displayName;
+        sCoat.targetEditDurationSec = 2.0;
+        sCoat.triggerUpgradeOverlay = true;
+        sCoat.state = QStringLiteral("APPROVED");
+        sCoat.videoPath = clip1;
+
+        Storytelling::ShotContract sHeels;
+        sHeels.shotId = QStringLiteral("S03");
+        sHeels.narrativeFunction = QStringLiteral("upgrade_reveal");
+        sHeels.featuredProductId = fpHeels.productId;
+        sHeels.featuredProductName = fpHeels.displayName;
+        sHeels.targetEditDurationSec = 2.0;
+        sHeels.triggerUpgradeOverlay = true;
+        sHeels.state = QStringLiteral("APPROVED");
+        sHeels.videoPath = clip2;
+
+        asmSt.shots = {sCoat, sHeels};
+        Storytelling::StoryProductionWorkflow wf;
+        wf.setManifestPath(asmWork.filePath(QStringLiteral("story_production.json")));
+        wf.setState(asmSt);
+        const QString outMp4 = asmWork.filePath(QStringLiteral("multi_upgrade_out.mp4"));
+        const QString assembled = awaitMedia(wf.assembleVideoScope(
+            asmWork.absolutePath(), outMp4, Storytelling::StoryProductionWorkflow::AssemblyScope::FullCombined));
+        require(!assembled.isEmpty() && QFileInfo::exists(assembled) && QFileInfo(assembled).size() > 10000,
+                "Multi-product assembly composited both Coat & Heels styled upgrade cards cleanly into output MP4");
+    }
+
+    // 4. WidgetStoryStudio UI: check 2 products simultaneously, search without losing checked items, toggle invented props, check Tab 2 Shot Product combo
+    {
+        const QString wsDir = base.filePath(QStringLiteral("ui_multi_ws"));
+        ResearchStore store(wsDir);
+        require(store.setWorkspaceScope(QStringLiteral("Pradize"), {}), "set workspace brand");
+        const QString coatPid = store.addManualProduct(
+            QStringLiteral("Camel Wool Trench Coat"), QStringLiteral("Coat"), coatImg,
+            QStringLiteral("https://example.com/coat"), 149.0, QStringLiteral("EUR"), QStringLiteral("Pradize"), QStringLiteral("COAT-01"));
+        const QString heelsPid = store.addManualProduct(
+            QStringLiteral("Savina Gold"), QStringLiteral("Heels"), heelsImg,
+            QStringLiteral("https://example.com/heels"), 59.99, QStringLiteral("EUR"), QStringLiteral("Pradize"), QStringLiteral("SAV-01"));
+        require(!coatPid.isEmpty() && !heelsPid.isEmpty(), "added 2 curated products for UI multi-select check");
+
+        TableGenerationSettings genSettings(wsDir);
+        WidgetStoryStudio studio({}, &genSettings, &store);
+        studio.setProjectDir(base.filePath(QStringLiteral("ui_proj")));
+
+        auto *prodList = studio.findChild<QListWidget *>(QStringLiteral("listStoryProducts"));
+        auto *searchEdit = studio.findChild<QLineEdit *>(QStringLiteral("editStoryProductSearch"));
+        auto *chkInvented = studio.findChild<QCheckBox *>(QStringLiteral("checkStoryAllowInventedProps"));
+        auto *comboShotProd = studio.findChild<QComboBox *>(QStringLiteral("comboStoryShotProduct"));
+        auto *tableShots = studio.findChild<QTableWidget *>(QStringLiteral("tableStoryShots"));
+        require(prodList && searchEdit && chkInvented && comboShotProd && tableShots,
+                "Multi-product & invented-props UI controls exist in WidgetStoryStudio");
+        require(prodList->count() == 3, "Custom row + 2 selected products");
+        require(chkInvented->isChecked(), "Allow invented non-Pradize props checkbox defaults to checked");
+
+        // Check BOTH Coat and Heels
+        for (int i = 1; i < prodList->count(); ++i)
+        {
+            auto *it = prodList->item(i);
+            require((it->flags() & Qt::ItemIsUserCheckable) != 0, "Selected products are checkable for multi-product selection");
+            it->setCheckState(Qt::Checked);
+        }
+        QApplication::processEvents();
+        require(studio.currentState().bible.featuredProducts.size() == 2,
+                "Checking both items in listStoryProducts sets featuredProducts.size() == 2");
+
+        // Filtering the search bar MUST preserve checked products that are temporarily hidden
+        searchEdit->setText(QStringLiteral("Coat"));
+        QApplication::processEvents();
+        require(prodList->count() == 2 && studio.currentState().bible.featuredProducts.size() == 2,
+                "Filtering search keeps all previously checked products intact");
+        searchEdit->clear();
+        QApplication::processEvents();
+
+        // Click offline template button to generate multi-product plan + invented props
+        auto *btnQuickTpl = studio.findChild<QPushButton *>(QStringLiteral("buttonStoryQuickTemplate"));
+        require(btnQuickTpl != nullptr, "buttonStoryQuickTemplate exists");
+        btnQuickTpl->click();
+        QApplication::processEvents();
+        require(studio.currentState().shots.size() == 4
+                    && studio.currentState().bible.inventedSupportingItems.size() == 2,
+                "Quick template builds 4-shot multi-product plan with invented non-Pradize props");
+        require(comboShotProd->count() >= 5,
+                "Tab 2 Spotlight Product combo lists Ensemble + 2 real products + 2 invented props");
+        require(tableShots->columnCount() == 7
+                    && tableShots->item(1, 2) && tableShots->item(2, 2)
+                    && !tableShots->item(1, 2)->text().isEmpty()
+                    && tableShots->item(1, 2)->text() != tableShots->item(2, 2)->text(),
+                "Tab 2 Shot table displays each shot's distinct featured product");
+
+        // Toggling invented props off clears invented items cleanly
+        chkInvented->setChecked(false);
+        QApplication::processEvents();
+        require(!studio.currentState().bible.allowInventedSupportingItems
+                    && studio.currentState().bible.inventedSupportingItems.isEmpty(),
+                "Unchecking checkStoryAllowInventedProps disables & clears invented supporting items");
+
+        // Late CLI propagation (matches MainWindow calling paneGeneration->setAvailableClis after construction!)
+        class DummyImgCli final : public AbstractCli
+        {
+        public:
+            QString getName() const override { return QStringLiteral("Dummy Image CLI"); }
+            QString getDescription() const override { return QStringLiteral("Image-capable CLI"); }
+            bool canGenSvg() const override { return false; }
+            bool canGenImages() const override { return true; }
+            bool canGenVideosFromText() const override { return false; }
+            bool canGenVideoFromImages() const override { return false; }
+            QString getExecutable() const override { return QStringLiteral("true"); }
+        };
+        MockMultiProductCli textCli;
+        DummyImgCli imgCli;
+        auto *comboPromptCli = studio.findChild<QComboBox *>(QStringLiteral("comboStoryPromptCli"));
+        auto *comboImageCli = studio.findChild<QComboBox *>(QStringLiteral("comboStoryImageCli"));
+        auto *comboModelLook = studio.findChild<QComboBox *>(QStringLiteral("comboStoryProtagonistLook"));
+        auto *progressBar = studio.findChild<QProgressBar *>(QStringLiteral("progressStoryStudio"));
+        require(progressBar != nullptr && progressBar->isTextVisible(),
+                "Story Studio displays a progress bar over the Studio Log");
+        require(comboModelLook != nullptr
+                    && comboModelLook->currentText().contains(QStringLiteral("American-Spanish mix")),
+                "Model look combo defaults to European/American (American-Spanish mix) casting");
+        require(comboPromptCli && comboImageCli && comboPromptCli->count() == 0 && comboImageCli->count() == 0,
+                "CLI combos start empty when constructed without CLIs");
+        studio.setAvailableClis({&textCli, &imgCli});
+        require(comboPromptCli->count() == 2 && comboImageCli->count() == 1
+                    && comboPromptCli->currentText() == QStringLiteral("Mock Multi-Product CLI")
+                    && comboImageCli->currentText() == QStringLiteral("Dummy Image CLI"),
+                "setAvailableClis populates both Writer/QA CLI and Keyframe CLI combos cleanly");
+
+        // Simplified 1-click continuous button + collapsible Advanced drawer + 2-Step dynamic labels
+        auto *btnContinuous = studio.findChild<QPushButton *>(QStringLiteral("buttonStoryRunContinuous"));
+        auto *btnToggleAdv = studio.findChild<QPushButton *>(QStringLiteral("buttonStoryToggleAdvanced"));
+        auto *advDrawer = studio.findChild<QGroupBox *>(QStringLiteral("widgetStoryAdvancedDrawer"));
+        auto *btnQuickP2 = studio.findChild<QPushButton *>(QStringLiteral("buttonStoryQuickPart2"));
+        auto *chkTwoStep = studio.findChild<QCheckBox *>(QStringLiteral("checkStoryTeaserMode"));
+        auto *spinCardDur = studio.findChild<QDoubleSpinBox *>(QStringLiteral("spinStoryCardDurationSec"));
+        require(btnContinuous && btnToggleAdv && advDrawer && btnQuickP2 && chkTwoStep && spinCardDur,
+                "Continuous pipeline button, Advanced drawer toggle, Quick Part 2, 2-Step checkbox, and Card Duration spinbox exist");
+        require(qAbs(spinCardDur->value() - 3.6) < 0.05 && qAbs(UpgradeOverlayComposer::UpgradeOverlaySpec{}.durationSec - 3.6) < 0.05,
+                "Upgrade Card display duration defaults to 3.6s (+2s readability)");
+        require(btnContinuous->text().contains(QStringLiteral("Generate Story Video"))
+                    && !advDrawer->isVisible()
+                    && !btnToggleAdv->isChecked()
+                    && !btnQuickP2->isVisible(),
+                "Tab 1 shows Generate Story Video and Tab 4 starts with Advanced drawer & Part 2 hidden");
+        chkTwoStep->setChecked(true);
+        QApplication::processEvents();
+        require(btnContinuous->text().contains(QStringLiteral("Generate Part 1"))
+                    && !btnQuickP2->isHidden(),
+                "Checking 2-Step switches main CTA to Generate Part 1 and reveals Quick Part 2 button");
+        btnToggleAdv->click();
+        QApplication::processEvents();
+        require(!advDrawer->isHidden() && btnToggleAdv->isChecked(),
+                "Clicking Advanced toggle reveals developer controls drawer cleanly");
+    }
+
+    // 5. Direct Attempt-1 frames_to_video anchor, Continuous Batch Mode & Auto-Close Browser on finish
+    {
+        class AnchorContinuousFakeGen final : public AbstractVideoGenerator
+        {
+        public:
+            struct CallRecord
+            {
+                QString prompt;
+                QStringList images;
+                QString imageInputMode;
+            };
+            mutable QList<CallRecord> calls;
+            mutable int stopWorkerCalls = 0;
+
+            QString getId() const override { return QStringLiteral("test-anchor-cont-flow"); }
+            QString getName() const override { return QStringLiteral("Anchor Continuous Fake Flow"); }
+            QList<SettingSpec> availableSettings() const override
+            {
+                return {
+                    {QStringLiteral("closeBrowserOnFinish"), QStringLiteral("Close browser when finished"), true}
+                };
+            }
+            Capabilities capabilities() const override
+            {
+                Capabilities c;
+                c.supportsSubjectReferenceImages = true;
+                c.supportsStartEndFrames = true;
+                c.supportsStrictFirstFrameLock = true;
+                return c;
+            }
+            void stopWorker() override
+            {
+                ++stopWorkerCalls;
+                AbstractVideoGenerator::stopWorker();
+            }
+            QCoro::Task<Result> generate(const QString &prompt, const QStringList &images,
+                                         const QString &outputDir, const QVariantMap &settings) const override
+            {
+                CallRecord rec;
+                rec.prompt = prompt;
+                rec.images = images;
+                rec.imageInputMode = settings.value(QStringLiteral("imageInputMode")).toString();
+                calls.append(rec);
+                co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+
+                QDir().mkpath(outputDir);
+                const QString outMp4 = QDir(outputDir).filePath(
+                    QStringLiteral("clip_%1.mp4").arg(calls.size()));
+                const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+                QProcess proc;
+                proc.start(ffmpeg, {
+                    QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                    QStringLiteral("-f"), QStringLiteral("lavfi"),
+                    QStringLiteral("-i"), QStringLiteral("color=c=0x334155:s=160x288:r=15:d=1.6"),
+                    QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                    outMp4
+                });
+                proc.waitForFinished(10000);
+
+                Result r;
+                r.videoPath = outMp4;
+                r.promptSubmitted = true;
+                co_return r;
+            }
+        };
+
+        AnchorContinuousFakeGen fakeFlow;
+        AbstractVideoGenerator::Recorder recFlow(&fakeFlow);
+
+        const QDir contWork(base.filePath(QStringLiteral("anchor_continuous_check")));
+        contWork.mkpath(QStringLiteral("."));
+        const QString startPng = contWork.filePath(QStringLiteral("S02_start.png"));
+        {
+            QImage kf(160, 288, QImage::Format_RGB32);
+            kf.fill(QColor(QStringLiteral("#4c1d95")));
+            require(kf.save(startPng), "save S02 start keyframe");
+        }
+
+        // 5a. Direct Attempt-1 frames_to_video anchor: if a shot marked ingredients_to_video already has an approved startFramePath,
+        //     start straight in frames_to_video on Attempt 1 (0 wasted ingredients attempts!) and auto-close browser on finish!
+        {
+            const QString qaScript = contWork.filePath(QStringLiteral("qa_anchor.py"));
+            writeFile(qaScript, QStringLiteral(
+                "import json, sys\n"
+                "_ = sys.stdin.read()\n"
+                "out = {'status': 'APPROVED', 'productAccuracy': 96, 'characterConsistency': 95,\n"
+                "       'motionQuality': 92, 'narrativeExecution': 94, 'defects': [],\n"
+                "       'repairAction': 'APPROVE', 'trimToSec': 0.0, 'repairInstruction': '',\n"
+                "       'summary': 'Exact zipper-free boot anchored cleanly from frame 1'}\n"
+                "print(json.dumps(out))\n").toUtf8());
+
+            class AnchorQaCli final : public AbstractCli
+            {
+            public:
+                QString script;
+                QString getName() const override { return QStringLiteral("Anchor QA CLI"); }
+                QString getDescription() const override { return QStringLiteral("Anchor test QA"); }
+                bool canGenSvg() const override { return false; }
+                bool canGenImages() const override { return false; }
+                bool canGenVideosFromText() const override { return false; }
+                bool canGenVideoFromImages() const override { return false; }
+                QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+                QStringList promptArgs() const override { return {script}; }
+            };
+            AnchorQaCli qaCli;
+            qaCli.script = qaScript;
+
+            Storytelling::StoryProductionState aSt;
+            aSt.generatorId = fakeFlow.getId();
+            aSt.bible.characterImagePath = startPng;
+            Storytelling::ShotContract s02;
+            s02.shotId = QStringLiteral("S02");
+            s02.narrativeFunction = QStringLiteral("upgrade_reveal");
+            s02.generationMode = QStringLiteral("ingredients_to_video");
+            s02.startFramePath = startPng;
+            s02.startFrameApproved = true;
+            s02.videoPrompt = QStringLiteral("Close-up of velvet boots stepping smoothly");
+            s02.maxAttempts = 3;
+            s02.targetEditDurationSec = 1.4;
+            aSt.shots = {s02};
+
+            Storytelling::StoryProductionWorkflow aWf;
+            aWf.setManifestPath(contWork.filePath(QStringLiteral("anchor_manifest.json")));
+            aWf.setState(aSt);
+
+            const bool ok = awaitMedia(aWf.produceSingleShot(0, contWork.absolutePath(), nullptr, &qaCli, nullptr, false));
+            require(ok, "Shot with existing startFramePath succeeds directly on Attempt 1 in frames_to_video");
+            require(aWf.state().shots[0].generationMode == QLatin1String("frames_to_video"),
+                    "Shot generationMode was automatically upgraded to frames_to_video before Attempt 1");
+            require(fakeFlow.calls.size() == 1
+                        && fakeFlow.calls[0].imageInputMode == QLatin1String("frames")
+                        && !fakeFlow.calls[0].images.isEmpty()
+                        && fakeFlow.calls[0].images.first() == startPng,
+                    "Attempt 1 immediately locked strictly to frames mode with S02_start.png (0 wasted ingredients credits!)");
+            require(fakeFlow.stopWorkerCalls == 1,
+                    "Standalone shot auto-closed browser session via stopWorker() when finished");
+        }
+
+        // 5b. Continuous batch mode (continueOnEscalation=true): browser stays open across all 3 shots and closes ONCE at batch end!
+        {
+            fakeFlow.calls.clear();
+            fakeFlow.stopWorkerCalls = 0;
+            const QString qaContScript = contWork.filePath(QStringLiteral("qa_cont.py"));
+            writeFile(qaContScript, QStringLiteral(
+                "import json, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "if 'S02' in prompt:\n"
+                "    out = {'status': 'REJECTED', 'productAccuracy': 55, 'characterConsistency': 85,\n"
+                "           'motionQuality': 80, 'narrativeExecution': 80,\n"
+                "           'defects': [{'code': 'PRODUCT_GEOMETRY_DRIFT', 'severity': 'CRITICAL', 'startSec': 0.5, 'endSec': 1.2,\n"
+                "                        'description': 'Minor buckle shimmer on S02', 'confidence': 0.9}],\n"
+                "           'repairAction': 'RETRY_SAME', 'trimToSec': 0.0,\n"
+                "           'repairInstruction': 'Keep buckle sharp', 'summary': 'Minor buckle shimmer on S02'}\n"
+                "else:\n"
+                "    out = {'status': 'APPROVED', 'productAccuracy': 95, 'characterConsistency': 94,\n"
+                "           'motionQuality': 92, 'narrativeExecution': 93, 'defects': [],\n"
+                "           'repairAction': 'APPROVE', 'trimToSec': 0.0, 'repairInstruction': '',\n"
+                "           'summary': 'Clean clip'}\n"
+                "print(json.dumps(out))\n").toUtf8());
+
+            class ContQaCli final : public AbstractCli
+            {
+            public:
+                QString script;
+                QString getName() const override { return QStringLiteral("Cont QA CLI"); }
+                QString getDescription() const override { return QStringLiteral("Continuous batch QA"); }
+                bool canGenSvg() const override { return false; }
+                bool canGenImages() const override { return false; }
+                bool canGenVideosFromText() const override { return false; }
+                bool canGenVideoFromImages() const override { return false; }
+                QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+                QStringList promptArgs() const override { return {script}; }
+            };
+            ContQaCli contQa;
+            contQa.script = qaContScript;
+
+            Storytelling::StoryProductionState cSt;
+            cSt.generatorId = fakeFlow.getId();
+            cSt.upgradeOverlay.enabled = false;
+            for (int idx = 1; idx <= 3; ++idx)
+            {
+                Storytelling::ShotContract sh;
+                sh.shotId = QStringLiteral("S0%1").arg(idx);
+                sh.narrativeFunction = (idx == 2) ? QStringLiteral("upgrade_reveal") : QStringLiteral("payoff");
+                sh.generationMode = QStringLiteral("frames_to_video");
+                sh.startFramePath = startPng;
+                sh.startFrameApproved = true;
+                sh.videoPrompt = QStringLiteral("Shot %1 motion").arg(sh.shotId);
+                sh.maxAttempts = (idx == 2) ? 1 : 2;
+                sh.targetEditDurationSec = 1.3;
+                cSt.shots.append(sh);
+            }
+
+            Storytelling::StoryProductionWorkflow cWf;
+            cWf.setManifestPath(contWork.filePath(QStringLiteral("cont_manifest.json")));
+            cWf.setState(cSt);
+
+            const bool batchOk = awaitMedia(cWf.runProduction(
+                contWork.absolutePath(), nullptr, &contQa, nullptr,
+                /*teaserOnly=*/false, /*respectHumanGate=*/false, /*continueOnEscalation=*/true));
+            require(batchOk, "Continuous runProduction finishes all 3 shots without halting on escalated S02");
+            require(fakeFlow.stopWorkerCalls == 1,
+                    "Batch runProduction kept browser open across all 3 shots and closed it ONCE at batch end");
+            require(cWf.state().shots[0].state == QLatin1String("APPROVED")
+                        && cWf.state().shots[1].state == QLatin1String("ESCALATED")
+                        && cWf.state().shots[2].state == QLatin1String("APPROVED"),
+                    "S01 APPROVED, S02 ESCALATED (flagged for batch feedback), S03 APPROVED seamlessly");
+            require(QFileInfo::exists(cWf.state().shots[1].videoPath)
+                        && QFileInfo::exists(cWf.state().shots[1].lastFrameImagePath),
+                    "Escalated S02 keeps playable MP4 and extracted lastFrameImagePath for S03 chaining & draft preview");
+
+            const QString draftMp4 = contWork.filePath(QStringLiteral("cont_draft_preview.mp4"));
+            const QString assembled = awaitMedia(cWf.assembleVideoScope(
+                contWork.absolutePath(), draftMp4, Storytelling::StoryProductionWorkflow::AssemblyScope::FullCombined));
+            require(!assembled.isEmpty() && QFileInfo::exists(assembled) && QFileInfo(assembled).size() > 5000,
+                    "Draft preview assembles cleanly with all 3 clips (including QA-flagged S02) for single-pass feedback");
+
+            // Respect closeBrowserOnFinish=false when user explicitly disables auto-close
+            TableGenerationSettings keepOpenSettings(contWork.absolutePath());
+            for (int r = 0; r < keepOpenSettings.rowCount(); ++r)
+            {
+                const QString genName = keepOpenSettings.data(keepOpenSettings.index(r, TableGenerationSettings::IND_GENERATOR), Qt::DisplayRole).toString();
+                const QString settingLbl = keepOpenSettings.data(keepOpenSettings.index(r, TableGenerationSettings::IND_SETTING), Qt::DisplayRole).toString();
+                if (genName == fakeFlow.getName() && settingLbl.contains(QStringLiteral("Close browser")))
+                {
+                    keepOpenSettings.setData(keepOpenSettings.index(r, TableGenerationSettings::IND_VALUE), false, Qt::EditRole);
+                }
+            }
+            require(!keepOpenSettings.settingsFor(fakeFlow.getId()).value(QStringLiteral("closeBrowserOnFinish"), true).toBool(),
+                    "TableGenerationSettings updated closeBrowserOnFinish=false");
+            fakeFlow.stopWorkerCalls = 0;
+            require(awaitMedia(cWf.produceSingleShot(0, contWork.absolutePath(), &keepOpenSettings, &contQa, nullptr, true)),
+                    "Re-running shot with closeBrowserOnFinish=false succeeds");
+            require(fakeFlow.stopWorkerCalls == 0,
+                    "closeBrowserOnFinish=false keeps browser open after Story Studio finishes");
+        }
+
+        // 5c. 60-120s Voiced DramaBox Engine: multi-character cast, 1-2 x 5s upgrades, native spoken Flow prompts,
+        //     pure-C++ mood-curve drama score + FFmpeg sidechaincompress voice ducking, and auto-selecting UI!
+        {
+            const QDir dramaDir(base.filePath(QStringLiteral("dramabox_voiced_check")));
+            dramaDir.mkpath(QStringLiteral("."));
+
+            Storytelling::StoryProductionState dSt;
+            dSt.storyId = QStringLiteral("check_dramabox_1");
+            dSt.templateId = QStringLiteral("dramabox_voiced_episode");
+            dSt.generatorId = fakeFlow.getId();
+            dSt.bible.featuredProducts = {fpCoat, fpHeels};
+            dSt.bible.syncLegacyPrimaryProductFields();
+            dSt.upgradeOverlay.enabled = true;
+            dSt.upgradeOverlay.visualStyle = QStringLiteral("luxury_gaming");
+            dSt.upgradeOverlay.showPrice = true;
+
+            Storytelling::StoryPlanner::buildFallbackPlan(dSt);
+            require(dSt.shots.size() >= 14 && dSt.shots.size() <= 18,
+                    "DramaBox episode builds 14-18 shots for 60-120s full story arc");
+            double totalEditSec = 0.0;
+            int upgradeShots = 0;
+            int spokenShots = 0;
+            for (const auto &sh : dSt.shots)
+            {
+                totalEditSec += sh.targetEditDurationSec;
+                if (sh.triggerUpgradeOverlay)
+                {
+                    ++upgradeShots;
+                    require(qAbs(sh.targetEditDurationSec - 5.0) <= 0.6,
+                            "DramaBox upgrade beat stays crisp (~5.0s each)");
+                }
+                if (!sh.spokenDialogue.isEmpty()) ++spokenShots;
+            }
+            require(totalEditSec >= 65.0 && totalEditSec <= 115.0,
+                    "DramaBox episode total runtime falls squarely in 60-120s window");
+            require(upgradeShots == 2,
+                    "DramaBox episode includes exactly 2 crisp ~5s Pradize outfit upgrades for 2 products");
+            require(spokenShots >= 10 && dSt.enableSpokenDialogue && dSt.enableSubtitles
+                        && dSt.musicPreset == QLatin1String("dramabox_cinematic"),
+                    "DramaBox episode enables English spoken dialogue, TikTok subtitles, and dramabox_cinematic score");
+            require(dSt.bible.cast.size() == 3 && !dSt.bible.cast[0].voiceProfile.isEmpty()
+                        && !dSt.bible.cast[1].voiceProfile.isEmpty() && !dSt.bible.cast[2].voiceProfile.isEmpty(),
+                    "DramaBox bible defines 3 recurring cast members with locked voice profiles");
+            require(dSt.teaserStopAfterShotIndex == 6,
+                    "DramaBox 2-Step cliffhanger split sits naturally at end of Act 2 (Shot 7)");
+
+            // Verify persistence of multi-character cast, spokenDialogue, audioMood, musicPreset
+            const QString dramaManifest = dramaDir.filePath(QStringLiteral("story_production.json"));
+            require(dSt.saveToFile(dramaManifest), "save DramaBox manifest");
+            Storytelling::StoryProductionState dReload;
+            require(Storytelling::StoryProductionState::loadFromFile(dramaManifest, &dReload)
+                        && dReload.bible.cast.size() == 3
+                        && dReload.enableSpokenDialogue
+                        && dReload.musicPreset == QLatin1String("dramabox_cinematic")
+                        && !dReload.shots[0].spokenDialogue.isEmpty()
+                        && dReload.shots[0].characterIds.size() == 2,
+                    "DramaBox cast, dialogue, speaker, audioMood & musicPreset survive JSON reload");
+
+            // Verify multi-character cast portrait generation + pre-upgrade wardrobe guard
+            const QString castImgLog = dramaDir.filePath(QStringLiteral("cast_prompts.log"));
+            const QString castImgScript = dramaDir.filePath(QStringLiteral("cast_img_cli.py"));
+            writeFile(castImgScript, QStringLiteral(
+                "import os, re, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "with open(%1, 'a', encoding='utf-8') as f: f.write(prompt + '\\n===END===\\n')\n"
+                "m = re.search(r\"as exactly '([^']+\\.png)'\", prompt)\n"
+                "if m:\n"
+                "    from PIL import Image\n"
+                "    out = os.path.join(os.getcwd(), m.group(1))\n"
+                "    Image.new('RGB', (360, 640), (65, 50, 85)).save(out)\n"
+                "    print(m.group(1))\n").arg(QStringLiteral("'") + castImgLog + QStringLiteral("'")).toUtf8());
+            class DramaImgCli final : public AbstractCli
+            {
+            public:
+                QString script;
+                QString getName() const override { return QStringLiteral("Drama Img CLI"); }
+                QString getDescription() const override { return QStringLiteral("Drama cast img test CLI"); }
+                bool canGenSvg() const override { return false; }
+                bool canGenImages() const override { return true; }
+                bool canGenVideosFromText() const override { return false; }
+                bool canGenVideoFromImages() const override { return false; }
+                QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+                QStringList promptArgs() const override { return {script}; }
+            };
+            DramaImgCli dramaImgCli;
+            dramaImgCli.script = castImgScript;
+
+            // Keep only S01 (pre-upgrade speaking shot) + S08 (upgrade beat) for a super-fast asset & spoken-prompt check!
+            Storytelling::StoryProductionState miniDrama = dReload;
+            miniDrama.shots = {dReload.shots[0], dReload.shots[7]};
+            Storytelling::StoryProductionWorkflow dWf;
+            dWf.setManifestPath(dramaDir.filePath(QStringLiteral("mini_drama.json")));
+            dWf.setState(miniDrama);
+            require(awaitMedia(dWf.generateAssets(dramaDir.absolutePath(), &dramaImgCli, nullptr, false, -1)),
+                    "DramaBox generateAssets creates protagonist + co-star cast portraits + card icons + keyframes");
+            require(QFileInfo::exists(dWf.state().bible.cast[1].referenceImagePath)
+                        && QFileInfo::exists(dWf.state().bible.cast[2].referenceImagePath),
+                    "Co-star portraits (char_rival.png & char_vip.png) generated cleanly");
+            const QString castLogText = QString::fromUtf8(readFile(castImgLog));
+            require(castLogText.contains(QStringLiteral("PRE-UPGRADE STORY SCENE"))
+                        && castLogText.contains(QStringLiteral("char_rival.png")),
+                    "Act 1 pre-upgrade keyframe references rival portrait and blocks premature upgraded Pradize pieces");
+
+            // Verify spoken dialogue & voice profile injection vs. silent ambient beat in Flow prompt!
+            fakeFlow.calls.clear();
+            require(awaitMedia(dWf.produceSingleShot(0, dramaDir.absolutePath(), nullptr, nullptr, nullptr, false)),
+                    "DramaBox speaking shot S01 generates cleanly");
+            require(awaitMedia(dWf.produceSingleShot(1, dramaDir.absolutePath(), nullptr, nullptr, nullptr, false)),
+                    "DramaBox silent upgrade beat S08 generates cleanly");
+            require(fakeFlow.calls.size() == 2
+                        && fakeFlow.calls[0].prompt.contains(QStringLiteral("Spoken dialogue & natural synchronized lip-sync (English (US))"))
+                        && fakeFlow.calls[0].prompt.contains(dWf.state().bible.cast[1].voiceProfile)
+                        && fakeFlow.calls[0].prompt.contains(dWf.state().shots[0].spokenDialogue),
+                    "Speaking shot injects English (US) lip-sync directive, locked actor voiceProfile, and exact line");
+            require(fakeFlow.calls[1].prompt.contains(QStringLiteral("Ambient cinematic sound only")),
+                    "Non-speaking upgrade beat enforces ambient-only audio without random gibberish speech");
+
+            // Verify pure-C++ drama score synthesis + FFmpeg sidechaincompress voice auto-ducking composition!
+            const QString scoreWav = dramaDir.filePath(QStringLiteral("drama_score_test.wav"));
+            QString scoreErr;
+            const QList<UpgradeOverlayComposer::MoodSegment> moods{
+                {0.0, 2.0, QStringLiteral("tension")},
+                {2.0, 4.0, QStringLiteral("upgrade")},
+                {4.0, 6.0, QStringLiteral("triumph")}
+            };
+            require(UpgradeOverlayComposer::synthesizeDramaScore(QStringLiteral("dramabox_cinematic"), 6.0, moods, scoreWav, &scoreErr)
+                        && QFileInfo::exists(scoreWav) && QFileInfo(scoreWav).size() > 500000,
+                    "Pure-C++ synthesizeDramaScore produces valid 48kHz stereo WAV score");
+
+            const QString voicedClip = dramaDir.filePath(QStringLiteral("voiced_base.mp4"));
+            mediaCommand("ffmpeg", {"-y", "-v", "error",
+                                    "-f", "lavfi", "-i", "color=c=0x1e293b:s=360x640:r=24:d=4.5",
+                                    "-f", "lavfi", "-i", "sine=frequency=440:duration=4.5:sample_rate=48000",
+                                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", voicedClip});
+            UpgradeOverlayComposer::ComposeRequest dComp;
+            dComp.inputVideoPath = voicedClip;
+            dComp.outputVideoPath = dramaDir.filePath(QStringLiteral("dramabox_ducked_out.mp4"));
+            dComp.musicAudioPath = scoreWav;
+            dComp.musicVolume = 0.16;
+            dComp.duckMusicUnderDialogue = true;
+            UpgradeOverlayComposer::TextCue dCue;
+            dCue.text = QStringLiteral("Excuse me — this is a private VIP gala.");
+            dCue.startSec = 0.2;
+            dCue.endSec = 3.8;
+            dComp.textCues << dCue;
+            const auto dCompRes = awaitMedia(UpgradeOverlayComposer::compose(dComp));
+            require(dCompRes.error.isEmpty() && QFileInfo::exists(dCompRes.outputPath) && dCompRes.appliedAudio && dCompRes.appliedOverlay,
+                    "UpgradeOverlayComposer composited voiced video + TikTok subtitle + sidechain-ducked drama score cleanly");
+
+            // Verify WidgetStoryStudio auto-enables Actor Voices + Subtitles + DramaBox Score AND inherits single Workspace Language!
+            ResearchStore dStore(dramaDir.absolutePath());
+            require(dStore.workspaceLanguage() == QLatin1String("English (US)"),
+                    "Workspace language defaults to English (US)");
+            TableGenerationSettings dUiSettings(dramaDir.absolutePath());
+            PaneSettings dPaneSettings(&dUiSettings, nullptr, nullptr, &dStore);
+            auto *comboWsLang = dPaneSettings.findChild<QComboBox *>(QStringLiteral("comboWorkspaceLanguage"));
+            auto *btnSaveWs = dPaneSettings.findChild<QPushButton *>(QStringLiteral("buttonSaveWorkspaceScope"));
+            require(comboWsLang && btnSaveWs, "PaneSettings exposes comboWorkspaceLanguage");
+            comboWsLang->setCurrentText(QStringLiteral("French"));
+            btnSaveWs->click();
+            QApplication::processEvents();
+            require(dStore.workspaceLanguage() == QLatin1String("French"),
+                    "PaneSettings persists Workspace/Language into settings.ini");
+            ResearchStore dStoreReloaded(dramaDir.absolutePath());
+            require(dStoreReloaded.workspaceLanguage() == QLatin1String("French"),
+                    "Workspace language survives ResearchStore reload from settings.ini");
+
+            WidgetStoryStudio dStudio({}, &dUiSettings, &dStoreReloaded);
+            dStudio.setProjectDir(dramaDir.filePath(QStringLiteral("ui_drama_proj")));
+            auto *comboTpl = dStudio.findChild<QComboBox *>(QStringLiteral("comboStoryTemplate"));
+            auto *chkVoices = dStudio.findChild<QCheckBox *>(QStringLiteral("checkStorySpokenDialogue"));
+            auto *chkSubs = dStudio.findChild<QCheckBox *>(QStringLiteral("checkStorySubtitles"));
+            auto *comboMusic = dStudio.findChild<QComboBox *>(QStringLiteral("comboStoryMusicPreset"));
+            require(comboTpl && chkVoices && chkSubs && comboMusic,
+                    "DramaBox UI controls (Template, Actor voices, Subtitles, Drama music) exist");
+            require(dStudio.currentState().dialogueLanguage == QLatin1String("French")
+                        && chkVoices->text().contains(QStringLiteral("French")),
+                    "WidgetStoryStudio automatically locks story dialogueLanguage to workspace language");
+            const int dbIdx = comboTpl->findData(QStringLiteral("dramabox_voiced_episode"));
+            require(dbIdx >= 0, "DramaBox Voiced Drama template is listed in Template combo");
+            comboTpl->setCurrentIndex(dbIdx);
+            QApplication::processEvents();
+            require(chkVoices->isChecked() && chkSubs->isChecked()
+                        && comboMusic->currentData().toString() == QLatin1String("dramabox_cinematic"),
+                    "Selecting DramaBox template automatically enables Actor voices, Subtitles & DramaBox Score");
+        }
+    }
+
+    std::cout << "Multi-product Story Video, Attempt-1 Anchor, Auto-Close Browser, DramaBox Voiced Engine & Simplified UI checks passed.\n";
+}
+
 int main(int argc, char **argv)
 {
+    if (!qEnvironmentVariableIsSet("QT_FFMPEG_DECODING_HW_DEVICE_TYPES"))
+    {
+        qputenv("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", ",");
+    }
     QApplication app(argc, argv);
     QTemporaryDir temporary;
     require(temporary.isValid(), "temporary working directory");
@@ -2543,8 +5022,12 @@ int main(int argc, char **argv)
         checkVideoClips(root);
         checkMultiVideoIdentity(pane, videos, root);
         checkMultiGeneratorRoutingAndFlow(root);
+        checkStartFrameContinuityAndCardSuppression(root);
+        checkPradizeStorytellingAndProducts(root);
+        checkWorkspaceBrandScopeAndPricingFilter(root);
+        checkMultiProductAndInventedProps(root);
 
-        std::cout << "Generation checks passed: counts, persistence, replay, isolation, failure and cancellation.\n";
+        std::cout << "Generation checks passed: counts, persistence, replay, isolation, failure, cancellation, products & storytelling.\n";
     }
     catch (const std::exception &error)
     {

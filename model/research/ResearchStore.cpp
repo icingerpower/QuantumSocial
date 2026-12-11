@@ -9,10 +9,12 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
+#include <QSettings>
 #include <QUuid>
 #include <QUrl>
 #include <QUrlQuery>
 #include <algorithm>
+#include <cmath>
 
 namespace {
 QByteArray digest(const QByteArray &data) { return QCryptographicHash::hash(data, QCryptographicHash::Sha256); }
@@ -24,15 +26,107 @@ bool includes(const QJsonArray &values, const QString &text)
         if (!text.isEmpty() && v.toString().trimmed().compare(text.trimmed(), Qt::CaseInsensitive) == 0) return true;
     return false;
 }
+QString productFallbackKey(const QJsonObject &product)
+{
+    const QString folder = product.value(QStringLiteral("sizingFolder")).toString().trimmed().toLower();
+    const QString color = product.value(QStringLiteral("color")).toString().trimmed().toLower();
+    if (folder.isEmpty())
+    {
+        return {};
+    }
+    return folder + QLatin1Char('|') + color;
+}
+void applyCustomizationToProduct(QJsonObject &product, const QJsonObject &custom)
+{
+    const QStringList customKeys{
+        QStringLiteral("customName"),
+        QStringLiteral("customProductType"),
+        QStringLiteral("customPrice"),
+        QStringLiteral("customCurrency"),
+        QStringLiteral("productUrl"),
+        QStringLiteral("upgradeClassification"),
+        QStringLiteral("upgradeStats"),
+        QStringLiteral("customizedAt")
+    };
+    for (const QString &k : customKeys)
+    {
+        product.remove(k);
+    }
+    if (custom.isEmpty())
+    {
+        return;
+    }
+    const QString customName = custom.value(QStringLiteral("customName")).toString().trimmed();
+    if (!customName.isEmpty())
+    {
+        product.insert(QStringLiteral("customName"), customName);
+    }
+    const QString customType = custom.value(QStringLiteral("customProductType")).toString().trimmed();
+    if (!customType.isEmpty())
+    {
+        product.insert(QStringLiteral("customProductType"), customType);
+    }
+    const double customPrice = custom.value(QStringLiteral("customPrice")).toDouble(-1.0);
+    if (std::isfinite(customPrice) && customPrice > 0.0)
+    {
+        product.insert(QStringLiteral("customPrice"), customPrice);
+        const QString cur = custom.value(QStringLiteral("customCurrency")).toString().trimmed().toUpper();
+        if (!cur.isEmpty())
+        {
+            product.insert(QStringLiteral("customCurrency"), cur);
+        }
+    }
+    else
+    {
+        const QString cur = custom.value(QStringLiteral("customCurrency")).toString().trimmed().toUpper();
+        if (!cur.isEmpty())
+        {
+            product.insert(QStringLiteral("customCurrency"), cur);
+        }
+    }
+    const QString productUrl = custom.value(QStringLiteral("productUrl")).toString().trimmed();
+    if (!productUrl.isEmpty())
+    {
+        product.insert(QStringLiteral("productUrl"), productUrl);
+    }
+    const QString classification = custom.value(QStringLiteral("upgradeClassification")).toString().trimmed();
+    if (!classification.isEmpty())
+    {
+        product.insert(QStringLiteral("upgradeClassification"), classification);
+    }
+    const QJsonObject stats = custom.value(QStringLiteral("upgradeStats")).toObject();
+    if (!stats.isEmpty())
+    {
+        product.insert(QStringLiteral("upgradeStats"), stats);
+    }
+    const QString ts = custom.value(QStringLiteral("updatedAt")).toString().trimmed();
+    if (!ts.isEmpty())
+    {
+        product.insert(QStringLiteral("customizedAt"), ts);
+    }
+}
 }
 
 ResearchStore::ResearchStore(const QString &workspace, QObject *parent)
-    : QObject(parent), m_dir(QDir(workspace).filePath("research"))
+    : QObject(parent)
+    , m_workspaceDir(workspace)
+    , m_dir(QDir(workspace).filePath("research"))
 {
     m_data = {{"schemaVersion", 1}, {"profiles", QJsonObject{}}, {"products", QJsonArray{}}, {"references", QJsonArray{}}};
     QFile file(m_dir.filePath("research.json"));
-    if (!file.exists()) { m_revision = digest({}); return; }
-    if (!file.open(QIODevice::ReadOnly)) { m_readOnly = true; m_error = file.errorString(); return; }
+    if (!file.exists())
+    {
+        m_revision = digest({});
+        loadWorkspaceScope();
+        return;
+    }
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        m_readOnly = true;
+        m_error = file.errorString();
+        loadWorkspaceScope();
+        return;
+    }
     const auto bytes = file.readAll();
     m_revision = digest(bytes);
     QJsonParseError error;
@@ -44,9 +138,731 @@ ResearchStore::ResearchStore(const QString &workspace, QObject *parent)
     {
         m_readOnly = true;
         m_error = tr("Research data is invalid or uses an unsupported version. The file has been left untouched.");
+        loadWorkspaceScope();
         return;
     }
     m_data = object;
+    loadWorkspaceScope();
+}
+
+void ResearchStore::loadWorkspaceScope()
+{
+    m_workspaceBrand.clear();
+    m_workspaceCategories.clear();
+
+    const QString iniPath = workspaceSettingsPath();
+    bool hasIniBrand = false;
+    bool hasIniCategories = false;
+    bool hasIniLanguage = false;
+    m_workspaceLanguage = QStringLiteral("English (US)");
+    if (QFileInfo::exists(iniPath))
+    {
+        QSettings settings(iniPath, QSettings::IniFormat);
+        hasIniBrand = settings.contains(QStringLiteral("Workspace/Brand"));
+        hasIniCategories = settings.contains(QStringLiteral("Workspace/Categories"));
+        hasIniLanguage = settings.contains(QStringLiteral("Workspace/Language"));
+        if (hasIniBrand)
+        {
+            m_workspaceBrand = settings.value(QStringLiteral("Workspace/Brand")).toString().trimmed();
+        }
+        if (hasIniCategories)
+        {
+            const QStringList rawCats = settings.value(QStringLiteral("Workspace/Categories")).toStringList();
+            for (const QString &cat : rawCats)
+            {
+                const QString clean = cat.trimmed();
+                if (!clean.isEmpty() && !m_workspaceCategories.contains(clean, Qt::CaseInsensitive))
+                {
+                    m_workspaceCategories.append(clean);
+                }
+            }
+        }
+        if (hasIniLanguage)
+        {
+            const QString lang = settings.value(QStringLiteral("Workspace/Language")).toString().trimmed();
+            if (!lang.isEmpty())
+            {
+                m_workspaceLanguage = lang;
+            }
+        }
+    }
+    if (!hasIniBrand && m_data.contains(QStringLiteral("workspaceBrand")))
+    {
+        m_workspaceBrand = m_data.value(QStringLiteral("workspaceBrand")).toString().trimmed();
+    }
+    if (!hasIniCategories && m_data.contains(QStringLiteral("workspaceCategories")))
+    {
+        for (const auto &val : m_data.value(QStringLiteral("workspaceCategories")).toArray())
+        {
+            const QString clean = val.toString().trimmed();
+            if (!clean.isEmpty() && !m_workspaceCategories.contains(clean, Qt::CaseInsensitive))
+            {
+                m_workspaceCategories.append(clean);
+            }
+        }
+    }
+    if (!hasIniLanguage)
+    {
+        const QString jsonLang = m_data.value(QStringLiteral("workspaceLanguage")).toString().trimmed();
+        if (!jsonLang.isEmpty())
+        {
+            m_workspaceLanguage = jsonLang;
+        }
+        else
+        {
+            // Fallback: infer from existing account profile language if configured
+            const QJsonObject profiles = m_data.value(QStringLiteral("profiles")).toObject();
+            for (auto it = profiles.begin(); it != profiles.end(); ++it)
+            {
+                const QString pLang = it.value().toObject().value(QStringLiteral("language")).toString().trimmed();
+                if (!pLang.isEmpty())
+                {
+                    m_workspaceLanguage = pLang;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+bool ResearchStore::setWorkspaceLanguage(const QString &language)
+{
+    return setWorkspaceScope(m_workspaceBrand, m_workspaceCategories, language);
+}
+
+bool ResearchStore::setWorkspaceScope(const QString &brand, const QStringList &defaultCategories, const QString &language)
+{
+    const QString cleanBrand = brand.trimmed();
+    const QString cleanLanguage = language.trimmed().isEmpty()
+        ? (m_workspaceLanguage.trimmed().isEmpty() ? QStringLiteral("English (US)") : m_workspaceLanguage.trimmed())
+        : language.trimmed();
+    QStringList cleanCats;
+    for (const QString &cat : defaultCategories)
+    {
+        const QString clean = cat.trimmed();
+        if (!clean.isEmpty() && !cleanCats.contains(clean, Qt::CaseInsensitive))
+        {
+            cleanCats.append(clean);
+        }
+    }
+
+    if (!m_workspaceDir.exists())
+    {
+        m_workspaceDir.mkpath(QStringLiteral("."));
+    }
+    {
+        QSettings settings(workspaceSettingsPath(), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("Workspace/Brand"), cleanBrand);
+        settings.setValue(QStringLiteral("Workspace/Categories"), cleanCats);
+        settings.setValue(QStringLiteral("Workspace/Language"), cleanLanguage);
+        settings.sync();
+        if (settings.status() != QSettings::NoError)
+        {
+            m_error = tr("Could not write workspace brand configuration to settings.ini.");
+            return false;
+        }
+    }
+
+    m_workspaceBrand = cleanBrand;
+    m_workspaceCategories = cleanCats;
+    m_workspaceLanguage = cleanLanguage;
+
+    if (!m_readOnly)
+    {
+        auto next = m_data;
+        if (cleanBrand.isEmpty())
+        {
+            next.remove(QStringLiteral("workspaceBrand"));
+        }
+        else
+        {
+            next.insert(QStringLiteral("workspaceBrand"), cleanBrand);
+        }
+        if (cleanCats.isEmpty())
+        {
+            next.remove(QStringLiteral("workspaceCategories"));
+        }
+        else
+        {
+            next.insert(QStringLiteral("workspaceCategories"), QJsonArray::fromStringList(cleanCats));
+        }
+        next.insert(QStringLiteral("workspaceLanguage"), cleanLanguage);
+        return save(next);
+    }
+    emit changed();
+    return true;
+}
+
+bool ResearchStore::autoInferWorkspaceScopeFromProfilesIfUnset()
+{
+    if (!m_workspaceBrand.isEmpty() || !m_workspaceCategories.isEmpty())
+    {
+        return false;
+    }
+    const QString iniPath = workspaceSettingsPath();
+    if (QFileInfo::exists(iniPath))
+    {
+        QSettings settings(iniPath, QSettings::IniFormat);
+        if (settings.contains(QStringLiteral("Workspace/Brand")))
+        {
+            return false;
+        }
+    }
+
+    // 1) If existing account research profiles agree on a single unique brand, adopt it + their categories.
+    QMap<QString, QString> profileBrands;
+    QMap<QString, QString> profileCategories;
+    const QJsonObject profiles = m_data.value(QStringLiteral("profiles")).toObject();
+    for (auto it = profiles.begin(); it != profiles.end(); ++it)
+    {
+        const QJsonObject prof = it.value().toObject();
+        for (const auto &bv : prof.value(QStringLiteral("brands")).toArray())
+        {
+            const QString b = bv.toString().trimmed();
+            if (!b.isEmpty() && !profileBrands.contains(b.toLower()))
+            {
+                profileBrands.insert(b.toLower(), b);
+            }
+        }
+        for (const auto &cv : prof.value(QStringLiteral("categories")).toArray())
+        {
+            const QString c = cv.toString().trimmed();
+            if (!c.isEmpty() && !profileCategories.contains(c.toLower()))
+            {
+                profileCategories.insert(c.toLower(), c);
+            }
+        }
+    }
+    if (profileBrands.size() == 1)
+    {
+        return setWorkspaceScope(profileBrands.first(), profileCategories.values());
+    }
+
+    // 2) Otherwise inspect stored catalog brands (unique brand, or unique brand matching workspace folder name).
+    QMap<QString, QString> catalogBrands;
+    for (const auto &pv : allStoredProducts())
+    {
+        const QString b = pv.toObject().value(QStringLiteral("brand")).toString().trimmed();
+        if (!b.isEmpty() && !catalogBrands.contains(b.toLower()))
+        {
+            catalogBrands.insert(b.toLower(), b);
+        }
+    }
+    if (catalogBrands.size() == 1)
+    {
+        return setWorkspaceScope(catalogBrands.first(), {});
+    }
+    const QString dirNameLower = m_workspaceDir.dirName().toLower();
+    QStringList dirMatches;
+    for (auto it = catalogBrands.begin(); it != catalogBrands.end(); ++it)
+    {
+        if (it.key().size() >= 3 && dirNameLower.contains(it.key()))
+        {
+            dirMatches.append(it.value());
+        }
+    }
+    if (dirMatches.size() == 1)
+    {
+        return setWorkspaceScope(dirMatches.first(), {});
+    }
+    return false;
+}
+
+bool ResearchStore::matchesWorkspaceScope(const QJsonObject &product) const
+{
+    if (product.isEmpty())
+    {
+        return false;
+    }
+    if (!m_workspaceBrand.isEmpty())
+    {
+        const QString prodBrand = product.value(QStringLiteral("brand")).toString().trimmed();
+        if (prodBrand.compare(m_workspaceBrand, Qt::CaseInsensitive) != 0)
+        {
+            return false;
+        }
+    }
+    if (!m_workspaceCategories.isEmpty())
+    {
+        bool matched = false;
+        const auto checkCat = [&](const QString &cat) {
+            const QString clean = cat.trimmed();
+            if (!clean.isEmpty() && m_workspaceCategories.contains(clean, Qt::CaseInsensitive))
+            {
+                matched = true;
+            }
+        };
+        checkCat(product.value(QStringLiteral("category")).toString());
+        checkCat(product.value(QStringLiteral("customProductType")).toString());
+        for (const auto &v : product.value(QStringLiteral("categories")).toArray())
+        {
+            checkCat(v.toString());
+        }
+        if (!matched)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+QJsonArray ResearchStore::products() const
+{
+    const QJsonArray all = allStoredProducts();
+    if (!hasWorkspaceScope())
+    {
+        return all;
+    }
+    QJsonArray filtered;
+    for (const auto &v : all)
+    {
+        if (matchesWorkspaceScope(v.toObject()))
+        {
+            filtered.append(v);
+        }
+    }
+    return filtered;
+}
+
+QJsonObject ResearchStore::resolveManualProduct(const QJsonObject &raw) const
+{
+    QJsonObject out = raw;
+    out.insert(QStringLiteral("isManual"), true);
+    if (out.value(QStringLiteral("source")).toString().isEmpty())
+    {
+        out.insert(QStringLiteral("source"), QStringLiteral("manual"));
+    }
+    if (!out.contains(QStringLiteral("curated")))
+    {
+        out.insert(QStringLiteral("curated"), true);
+    }
+    auto resolvePath = [this](const QString &p) -> QString {
+        const QString clean = p.trimmed();
+        if (clean.isEmpty())
+        {
+            return {};
+        }
+        if (QDir::isAbsolutePath(clean))
+        {
+            return clean;
+        }
+        if (QDir::cleanPath(clean).startsWith(QStringLiteral("..")))
+        {
+            return {};
+        }
+        return m_dir.absoluteFilePath(clean);
+    };
+    const QString resolvedImg = resolvePath(out.value(QStringLiteral("localImage")).toString());
+    if (!resolvedImg.isEmpty())
+    {
+        out.insert(QStringLiteral("localImage"), resolvedImg);
+    }
+    QJsonArray resolvedImgs;
+    for (const auto &v : out.value(QStringLiteral("localImages")).toArray())
+    {
+        const QString rp = resolvePath(v.toString());
+        if (!rp.isEmpty())
+        {
+            resolvedImgs.append(rp);
+        }
+    }
+    if (resolvedImgs.isEmpty() && !resolvedImg.isEmpty())
+    {
+        resolvedImgs.append(resolvedImg);
+    }
+    if (!resolvedImgs.isEmpty())
+    {
+        out.insert(QStringLiteral("localImages"), resolvedImgs);
+    }
+    return out;
+}
+
+QJsonArray ResearchStore::manualProducts() const
+{
+    QJsonArray out;
+    for (const auto &v : m_data.value(QStringLiteral("manualProducts")).toArray())
+    {
+        if (v.isObject())
+        {
+            out.append(resolveManualProduct(v.toObject()));
+        }
+    }
+    return out;
+}
+
+bool ResearchStore::hasExplicitCuration() const
+{
+    if (m_data.value(QStringLiteral("hasExplicitCuration")).toBool(false))
+    {
+        return true;
+    }
+    if (!m_data.value(QStringLiteral("curatedProductIds")).toArray().isEmpty())
+    {
+        return true;
+    }
+    if (!m_data.value(QStringLiteral("manualProducts")).toArray().isEmpty())
+    {
+        return true;
+    }
+    return false;
+}
+
+bool ResearchStore::isProductCurated(const QString &id) const
+{
+    if (id.trimmed().isEmpty())
+    {
+        return false;
+    }
+    for (const auto &v : m_data.value(QStringLiteral("manualProducts")).toArray())
+    {
+        const auto obj = v.toObject();
+        if (obj.value(QStringLiteral("id")).toString() == id)
+        {
+            return obj.value(QStringLiteral("curated")).toBool(true);
+        }
+    }
+    for (const auto &v : m_data.value(QStringLiteral("curatedProductIds")).toArray())
+    {
+        if (v.toString() == id)
+        {
+            return true;
+        }
+    }
+    const QJsonArray curatedKeys = m_data.value(QStringLiteral("curatedProductKeys")).toArray();
+    if (!curatedKeys.isEmpty())
+    {
+        for (const auto &v : allStoredProducts())
+        {
+            const auto obj = v.toObject();
+            if (obj.value(QStringLiteral("id")).toString() == id)
+            {
+                const QString fbKey = productFallbackKey(obj);
+                if (!fbKey.isEmpty())
+                {
+                    for (const auto &kv : curatedKeys)
+                    {
+                        if (kv.toString() == fbKey)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+bool ResearchStore::setProductCurated(const QString &id, bool curated)
+{
+    return setProductsCurated({id}, curated);
+}
+
+bool ResearchStore::setProductsCurated(const QStringList &ids, bool curated)
+{
+    if (ids.isEmpty())
+    {
+        return true;
+    }
+    QSet<QString> targetIds;
+    for (const QString &id : ids)
+    {
+        const QString clean = id.trimmed();
+        if (!clean.isEmpty())
+        {
+            targetIds.insert(clean);
+        }
+    }
+    if (targetIds.isEmpty())
+    {
+        return true;
+    }
+
+    auto next = m_data;
+    auto manuals = next.value(QStringLiteral("manualProducts")).toArray();
+    QSet<QString> manualMatched;
+    for (int i = 0; i < manuals.size(); ++i)
+    {
+        auto obj = manuals[i].toObject();
+        const QString mid = obj.value(QStringLiteral("id")).toString();
+        if (targetIds.contains(mid))
+        {
+            obj.insert(QStringLiteral("curated"), curated);
+            obj.insert(QStringLiteral("updatedAt"), now());
+            manuals[i] = obj;
+            manualMatched.insert(mid);
+        }
+    }
+    next.insert(QStringLiteral("manualProducts"), manuals);
+
+    QSet<QString> curatedIdSet;
+    for (const auto &v : next.value(QStringLiteral("curatedProductIds")).toArray())
+    {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty()) curatedIdSet.insert(s);
+    }
+    QSet<QString> curatedKeySet;
+    for (const auto &v : next.value(QStringLiteral("curatedProductKeys")).toArray())
+    {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty()) curatedKeySet.insert(s);
+    }
+
+    QHash<QString, QString> fbById;
+    for (const auto &v : allStoredProducts())
+    {
+        const auto obj = v.toObject();
+        const QString pid = obj.value(QStringLiteral("id")).toString();
+        const QString fb = productFallbackKey(obj);
+        if (!pid.isEmpty() && !fb.isEmpty())
+        {
+            fbById.insert(pid, fb);
+        }
+    }
+
+    for (const QString &id : targetIds)
+    {
+        if (manualMatched.contains(id))
+        {
+            continue;
+        }
+        const QString fb = fbById.value(id);
+        if (curated)
+        {
+            curatedIdSet.insert(id);
+            if (!fb.isEmpty()) curatedKeySet.insert(fb);
+        }
+        else
+        {
+            curatedIdSet.remove(id);
+            if (!fb.isEmpty()) curatedKeySet.remove(fb);
+        }
+    }
+
+    QStringList sortedIds = curatedIdSet.values();
+    sortedIds.sort();
+    QStringList sortedKeys = curatedKeySet.values();
+    sortedKeys.sort();
+    next.insert(QStringLiteral("curatedProductIds"), QJsonArray::fromStringList(sortedIds));
+    next.insert(QStringLiteral("curatedProductKeys"), QJsonArray::fromStringList(sortedKeys));
+    next.insert(QStringLiteral("hasExplicitCuration"), true);
+    return save(next);
+}
+
+QString ResearchStore::addManualProduct(const QString &name,
+                                        const QString &category,
+                                        const QString &localImagePath,
+                                        const QString &productUrl,
+                                        double price,
+                                        const QString &currency,
+                                        const QString &brand,
+                                        const QString &sku)
+{
+    const QString cleanName = name.trimmed();
+    if (cleanName.isEmpty())
+    {
+        m_error = tr("Enter a product name.");
+        return {};
+    }
+    const QString cleanImg = localImagePath.trimmed();
+    if (cleanImg.isEmpty() || !QFileInfo::exists(cleanImg))
+    {
+        m_error = tr("Choose an existing product image file.");
+        return {};
+    }
+    const QString suffix = QFileInfo(cleanImg).suffix().toLower();
+    if (!QStringList{QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("png"), QStringLiteral("webp")}.contains(suffix))
+    {
+        m_error = tr("Product image must be a JPG, PNG, or WebP file.");
+        return {};
+    }
+    const QString cleanUrl = productUrl.trimmed();
+    if (!cleanUrl.isEmpty())
+    {
+        const QUrl parsed(cleanUrl);
+        if (!parsed.isValid() || (parsed.scheme() != QLatin1String("http") && parsed.scheme() != QLatin1String("https"))
+            || parsed.host().isEmpty())
+        {
+            m_error = tr("Product link must be a valid http(s) URL (or leave blank).");
+            return {};
+        }
+    }
+
+    const QString id = QStringLiteral("manual-") + uuid();
+    const QString relImg = QStringLiteral("product_images/") + id + QLatin1Char('.') + suffix;
+    if (!m_dir.mkpath(QStringLiteral("product_images")) || !QFile::copy(cleanImg, m_dir.filePath(relImg)))
+    {
+        m_error = tr("Could not copy the product image into the workspace.");
+        return {};
+    }
+
+    const QString cleanCat = category.trimmed().isEmpty() ? QStringLiteral("Custom") : category.trimmed();
+    const QString cleanBrand = brand.trimmed().isEmpty() ? m_workspaceBrand : brand.trimmed();
+    const QString cleanCur = currency.trimmed().isEmpty() ? QStringLiteral("EUR") : currency.trimmed().toUpper();
+    const QString cleanSku = sku.trimmed();
+    const QString ts = now();
+
+    QJsonObject prod{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("source"), QStringLiteral("manual")},
+        {QStringLiteral("isManual"), true},
+        {QStringLiteral("curated"), true},
+        {QStringLiteral("title"), cleanName},
+        {QStringLiteral("customName"), cleanName},
+        {QStringLiteral("brand"), cleanBrand},
+        {QStringLiteral("category"), cleanCat},
+        {QStringLiteral("categories"), QJsonArray{cleanCat}},
+        {QStringLiteral("customProductType"), cleanCat},
+        {QStringLiteral("localImage"), relImg},
+        {QStringLiteral("localImages"), QJsonArray{relImg}},
+        {QStringLiteral("createdAt"), ts},
+        {QStringLiteral("updatedAt"), ts}
+    };
+    if (!cleanUrl.isEmpty())
+    {
+        prod.insert(QStringLiteral("productUrl"), cleanUrl);
+    }
+    if (!cleanSku.isEmpty())
+    {
+        prod.insert(QStringLiteral("sku"), cleanSku);
+    }
+    if (std::isfinite(price) && price > 0.0)
+    {
+        const double rounded = std::round(price * 100.0) / 100.0;
+        prod.insert(QStringLiteral("price"), rounded);
+        prod.insert(QStringLiteral("customPrice"), rounded);
+        prod.insert(QStringLiteral("currency"), cleanCur);
+        prod.insert(QStringLiteral("customCurrency"), cleanCur);
+    }
+
+    auto next = m_data;
+    auto manuals = next.value(QStringLiteral("manualProducts")).toArray();
+    manuals.append(prod);
+    next.insert(QStringLiteral("manualProducts"), manuals);
+    if (!save(next))
+    {
+        QFile::remove(m_dir.filePath(relImg));
+        return {};
+    }
+    return id;
+}
+
+bool ResearchStore::removeManualProduct(const QString &id)
+{
+    if (id.trimmed().isEmpty())
+    {
+        m_error = tr("Select a manual product to delete.");
+        return false;
+    }
+    auto next = m_data;
+    const auto oldManuals = next.value(QStringLiteral("manualProducts")).toArray();
+    QJsonArray kept;
+    QString removedRelImg;
+    bool found = false;
+    for (const auto &v : oldManuals)
+    {
+        const auto obj = v.toObject();
+        if (obj.value(QStringLiteral("id")).toString() == id)
+        {
+            found = true;
+            removedRelImg = obj.value(QStringLiteral("localImage")).toString();
+        }
+        else
+        {
+            kept.append(obj);
+        }
+    }
+    if (!found)
+    {
+        m_error = tr("Manual product not found.");
+        return false;
+    }
+    next.insert(QStringLiteral("manualProducts"), kept);
+    if (!save(next))
+    {
+        return false;
+    }
+    if (!removedRelImg.isEmpty() && !QDir::isAbsolutePath(removedRelImg)
+        && !QDir::cleanPath(removedRelImg).startsWith(QStringLiteral("..")))
+    {
+        QFile::remove(m_dir.filePath(removedRelImg));
+    }
+    return true;
+}
+
+QJsonArray ResearchStore::allProductsWithManual() const
+{
+    QJsonArray out;
+    for (const auto &v : manualProducts())
+    {
+        QJsonObject obj = v.toObject();
+        obj.insert(QStringLiteral("isManual"), true);
+        obj.insert(QStringLiteral("curated"), obj.value(QStringLiteral("curated")).toBool(true));
+        out.append(obj);
+    }
+    for (const auto &v : products())
+    {
+        QJsonObject obj = v.toObject();
+        const QString pid = obj.value(QStringLiteral("id")).toString();
+        obj.insert(QStringLiteral("isManual"), false);
+        obj.insert(QStringLiteral("curated"), isProductCurated(pid));
+        out.append(obj);
+    }
+    return out;
+}
+
+QJsonArray ResearchStore::unselectedAmazonProducts() const
+{
+    QJsonArray out;
+    for (const auto &v : products())
+    {
+        QJsonObject obj = v.toObject();
+        const QString pid = obj.value(QStringLiteral("id")).toString();
+        if (!isProductCurated(pid))
+        {
+            obj.insert(QStringLiteral("isManual"), false);
+            obj.insert(QStringLiteral("curated"), false);
+            out.append(obj);
+        }
+    }
+    return out;
+}
+
+QJsonArray ResearchStore::selectedProducts() const
+{
+    QJsonArray out;
+    for (const auto &v : manualProducts())
+    {
+        QJsonObject obj = v.toObject();
+        if (obj.value(QStringLiteral("curated")).toBool(true))
+        {
+            obj.insert(QStringLiteral("isManual"), true);
+            obj.insert(QStringLiteral("curated"), true);
+            out.append(obj);
+        }
+    }
+    for (const auto &v : products())
+    {
+        QJsonObject obj = v.toObject();
+        const QString pid = obj.value(QStringLiteral("id")).toString();
+        if (isProductCurated(pid))
+        {
+            obj.insert(QStringLiteral("isManual"), false);
+            obj.insert(QStringLiteral("curated"), true);
+            out.append(obj);
+        }
+    }
+    return out;
+}
+
+QJsonArray ResearchStore::curatedProducts() const
+{
+    if (!hasExplicitCuration())
+    {
+        return products();
+    }
+    return selectedProducts();
 }
 
 bool ResearchStore::save(const QJsonObject &next)
@@ -89,8 +905,244 @@ bool ResearchStore::setProfile(const QString &id, const QJsonObject &profile)
 }
 QJsonObject ResearchStore::product(const QString &id) const
 {
+    for (const auto &v : manualProducts()) if (v.toObject().value("id").toString() == id) return v.toObject();
     for (const auto &v : products()) if (v.toObject().value("id").toString() == id) return v.toObject();
     return {};
+}
+QJsonObject ResearchStore::productCustomization(const QString &id) const
+{
+    if (id.isEmpty())
+    {
+        return {};
+    }
+    const QJsonObject byId = m_data.value(QStringLiteral("productCustomizations")).toObject();
+    if (byId.contains(id))
+    {
+        return byId.value(id).toObject();
+    }
+    QJsonObject prod = product(id);
+    if (prod.isEmpty())
+    {
+        for (const auto &v : allStoredProducts())
+        {
+            if (v.toObject().value(QStringLiteral("id")).toString() == id)
+            {
+                prod = v.toObject();
+                break;
+            }
+        }
+    }
+    const QString fbKey = productFallbackKey(prod);
+    if (!fbKey.isEmpty())
+    {
+        const QJsonObject byKey = m_data.value(QStringLiteral("productCustomizationsByKey")).toObject();
+        if (byKey.contains(fbKey))
+        {
+            return byKey.value(fbKey).toObject();
+        }
+    }
+    return {};
+}
+bool ResearchStore::updateProductCustomization(const QString &id, const QJsonObject &fields)
+{
+    if (id.trimmed().isEmpty())
+    {
+        m_error = tr("Select a product first.");
+        return false;
+    }
+    auto next = m_data;
+    auto manuals = next.value(QStringLiteral("manualProducts")).toArray();
+    for (int i = 0; i < manuals.size(); ++i)
+    {
+        auto mObj = manuals[i].toObject();
+        if (mObj.value(QStringLiteral("id")).toString() != id)
+        {
+            continue;
+        }
+        if (fields.contains(QStringLiteral("customName")))
+        {
+            const QString val = fields.value(QStringLiteral("customName")).toString().trimmed();
+            if (!val.isEmpty())
+            {
+                mObj.insert(QStringLiteral("customName"), val);
+                mObj.insert(QStringLiteral("title"), val);
+            }
+        }
+        if (fields.contains(QStringLiteral("customProductType")))
+        {
+            const QString val = fields.value(QStringLiteral("customProductType")).toString().trimmed();
+            if (!val.isEmpty())
+            {
+                mObj.insert(QStringLiteral("customProductType"), val);
+                mObj.insert(QStringLiteral("category"), val);
+                mObj.insert(QStringLiteral("categories"), QJsonArray{val});
+            }
+        }
+        if (fields.contains(QStringLiteral("customPrice")))
+        {
+            const double p = fields.value(QStringLiteral("customPrice")).toDouble(-1.0);
+            if (std::isfinite(p) && p > 0.0)
+            {
+                const double rounded = std::round(p * 100.0) / 100.0;
+                mObj.insert(QStringLiteral("customPrice"), rounded);
+                mObj.insert(QStringLiteral("price"), rounded);
+            }
+            else
+            {
+                mObj.remove(QStringLiteral("customPrice"));
+                mObj.remove(QStringLiteral("price"));
+            }
+        }
+        if (fields.contains(QStringLiteral("customCurrency")))
+        {
+            const QString cur = fields.value(QStringLiteral("customCurrency")).toString().trimmed().toUpper();
+            if (!cur.isEmpty())
+            {
+                mObj.insert(QStringLiteral("customCurrency"), cur);
+                mObj.insert(QStringLiteral("currency"), cur);
+            }
+        }
+        if (fields.contains(QStringLiteral("productUrl")))
+        {
+            const QString url = fields.value(QStringLiteral("productUrl")).toString().trimmed();
+            if (url.isEmpty()) mObj.remove(QStringLiteral("productUrl"));
+            else mObj.insert(QStringLiteral("productUrl"), url);
+        }
+        if (fields.contains(QStringLiteral("upgradeClassification")))
+        {
+            const QString cls = fields.value(QStringLiteral("upgradeClassification")).toString().trimmed();
+            if (cls.isEmpty()) mObj.remove(QStringLiteral("upgradeClassification"));
+            else mObj.insert(QStringLiteral("upgradeClassification"), cls);
+        }
+        if (fields.contains(QStringLiteral("upgradeStats")))
+        {
+            const QJsonObject rawStats = fields.value(QStringLiteral("upgradeStats")).toObject();
+            QJsonObject cleanedStats;
+            for (auto it = rawStats.begin(); it != rawStats.end(); ++it)
+            {
+                const QString k = it.key().trimmed();
+                const int v = it.value().toInt(0);
+                if (!k.isEmpty() && v != 0) cleanedStats.insert(k, v);
+            }
+            if (cleanedStats.isEmpty()) mObj.remove(QStringLiteral("upgradeStats"));
+            else mObj.insert(QStringLiteral("upgradeStats"), cleanedStats);
+        }
+        mObj.insert(QStringLiteral("updatedAt"), now());
+        manuals[i] = mObj;
+        next.insert(QStringLiteral("manualProducts"), manuals);
+        return save(next);
+    }
+
+    auto prods = allStoredProducts();
+    int foundIdx = -1;
+    for (int i = 0; i < prods.size(); ++i)
+    {
+        if (prods[i].toObject().value(QStringLiteral("id")).toString() == id)
+        {
+            foundIdx = i;
+            break;
+        }
+    }
+    if (foundIdx < 0)
+    {
+        m_error = tr("Product no longer exists.");
+        return false;
+    }
+
+    QJsonObject custom = productCustomization(id);
+    const auto updateString = [&](const QString &key) {
+        if (fields.contains(key))
+        {
+            const QString val = fields.value(key).toString().trimmed();
+            if (val.isEmpty())
+            {
+                custom.remove(key);
+            }
+            else
+            {
+                custom.insert(key, val);
+            }
+        }
+    };
+    updateString(QStringLiteral("customName"));
+    updateString(QStringLiteral("customProductType"));
+    updateString(QStringLiteral("customCurrency"));
+    updateString(QStringLiteral("productUrl"));
+    updateString(QStringLiteral("upgradeClassification"));
+
+    if (fields.contains(QStringLiteral("customPrice")))
+    {
+        const double p = fields.value(QStringLiteral("customPrice")).toDouble(-1.0);
+        if (std::isfinite(p) && p > 0.0)
+        {
+            custom.insert(QStringLiteral("customPrice"), std::round(p * 100.0) / 100.0);
+        }
+        else
+        {
+            custom.remove(QStringLiteral("customPrice"));
+        }
+    }
+    if (fields.contains(QStringLiteral("upgradeStats")))
+    {
+        const QJsonObject rawStats = fields.value(QStringLiteral("upgradeStats")).toObject();
+        QJsonObject cleanedStats;
+        for (auto it = rawStats.begin(); it != rawStats.end(); ++it)
+        {
+            const QString k = it.key().trimmed();
+            const int v = it.value().toInt(0);
+            if (!k.isEmpty() && v != 0)
+            {
+                cleanedStats.insert(k, v);
+            }
+        }
+        if (cleanedStats.isEmpty())
+        {
+            custom.remove(QStringLiteral("upgradeStats"));
+        }
+        else
+        {
+            custom.insert(QStringLiteral("upgradeStats"), cleanedStats);
+        }
+    }
+
+    auto customById = next.value(QStringLiteral("productCustomizations")).toObject();
+    auto customByKey = next.value(QStringLiteral("productCustomizationsByKey")).toObject();
+    QJsonObject prodObj = prods[foundIdx].toObject();
+    const QString fbKey = productFallbackKey(prodObj);
+
+    const bool hasAnyCustomField = custom.contains(QStringLiteral("customName"))
+        || custom.contains(QStringLiteral("customProductType"))
+        || custom.contains(QStringLiteral("customPrice"))
+        || custom.contains(QStringLiteral("customCurrency"))
+        || custom.contains(QStringLiteral("productUrl"))
+        || custom.contains(QStringLiteral("upgradeClassification"))
+        || custom.contains(QStringLiteral("upgradeStats"));
+
+    if (hasAnyCustomField)
+    {
+        custom.insert(QStringLiteral("updatedAt"), now());
+        customById.insert(id, custom);
+        if (!fbKey.isEmpty())
+        {
+            customByKey.insert(fbKey, custom);
+        }
+    }
+    else
+    {
+        custom = QJsonObject{};
+        customById.remove(id);
+        if (!fbKey.isEmpty())
+        {
+            customByKey.remove(fbKey);
+        }
+    }
+
+    applyCustomizationToProduct(prodObj, custom);
+    prods[foundIdx] = prodObj;
+    next.insert(QStringLiteral("products"), prods);
+    next.insert(QStringLiteral("productCustomizations"), customById);
+    next.insert(QStringLiteral("productCustomizationsByKey"), customByKey);
+    return save(next);
 }
 QJsonObject ResearchStore::reference(const QString &id) const
 {
@@ -100,11 +1152,94 @@ QJsonObject ResearchStore::reference(const QString &id) const
 bool ResearchStore::replaceProducts(const QJsonArray &incoming, const QString &sourceDirectory)
 {
     auto next = m_data;
+    auto customById = next.value(QStringLiteral("productCustomizations")).toObject();
+    auto customByKey = next.value(QStringLiteral("productCustomizationsByKey")).toObject();
+
+    // Preserve any legacy customizations embedded directly on previous products too.
+    for (const auto &v : allStoredProducts())
+    {
+        const QJsonObject oldProd = v.toObject();
+        const QString oldId = oldProd.value(QStringLiteral("id")).toString();
+        const QString fbKey = productFallbackKey(oldProd);
+        if (!customById.contains(oldId)
+            && (oldProd.contains(QStringLiteral("customName"))
+                || oldProd.contains(QStringLiteral("customPrice"))
+                || oldProd.contains(QStringLiteral("customProductType"))
+                || oldProd.contains(QStringLiteral("productUrl"))
+                || oldProd.contains(QStringLiteral("upgradeClassification"))
+                || oldProd.contains(QStringLiteral("upgradeStats"))))
+        {
+            QJsonObject extracted;
+            for (const QString &k : {QStringLiteral("customName"), QStringLiteral("customProductType"),
+                                     QStringLiteral("customPrice"), QStringLiteral("customCurrency"),
+                                     QStringLiteral("productUrl"), QStringLiteral("upgradeClassification"),
+                                     QStringLiteral("upgradeStats")})
+            {
+                if (oldProd.contains(k))
+                {
+                    extracted.insert(k, oldProd.value(k));
+                }
+            }
+            if (!extracted.isEmpty())
+            {
+                if (!oldId.isEmpty()) customById.insert(oldId, extracted);
+                if (!fbKey.isEmpty()) customByKey.insert(fbKey, extracted);
+            }
+        }
+    }
+
+    QSet<QString> curatedIdSet;
+    for (const auto &v : next.value(QStringLiteral("curatedProductIds")).toArray())
+    {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty()) curatedIdSet.insert(s);
+    }
+    QSet<QString> curatedKeySet;
+    for (const auto &v : next.value(QStringLiteral("curatedProductKeys")).toArray())
+    {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty()) curatedKeySet.insert(s);
+    }
+
     QJsonArray merged;
-    for (const auto &v : products())
+    for (const auto &v : allStoredProducts())
         if (v.toObject().value("sourceDirectory").toString() != sourceDirectory) merged.append(v);
-    for (const auto &v : incoming) merged.append(v);
+    for (const auto &v : incoming)
+    {
+        QJsonObject prod = v.toObject();
+        const QString pid = prod.value(QStringLiteral("id")).toString();
+        const QString fbKey = productFallbackKey(prod);
+        QJsonObject custom = customById.value(pid).toObject();
+        if (custom.isEmpty() && !fbKey.isEmpty())
+        {
+            custom = customByKey.value(fbKey).toObject();
+            if (!custom.isEmpty() && !pid.isEmpty())
+            {
+                customById.insert(pid, custom);
+            }
+        }
+        if (!pid.isEmpty() && !fbKey.isEmpty() && curatedKeySet.contains(fbKey))
+        {
+            curatedIdSet.insert(pid);
+        }
+        applyCustomizationToProduct(prod, custom);
+        merged.append(prod);
+    }
     next.insert("products", merged);
+    if (!curatedIdSet.isEmpty())
+    {
+        QStringList sortedIds = curatedIdSet.values();
+        sortedIds.sort();
+        next.insert(QStringLiteral("curatedProductIds"), QJsonArray::fromStringList(sortedIds));
+    }
+    if (!customById.isEmpty())
+    {
+        next.insert(QStringLiteral("productCustomizations"), customById);
+    }
+    if (!customByKey.isEmpty())
+    {
+        next.insert(QStringLiteral("productCustomizationsByKey"), customByKey);
+    }
     next.insert("lastProductDirectory", sourceDirectory);
     return save(next);
 }
@@ -659,6 +1794,7 @@ bool ResearchStore::reloadIfChangedOnDisk()
     }
     m_data = obj;
     m_revision = diskRev;
+    loadWorkspaceScope();
     emit changed();
     return true;
 }
@@ -1324,8 +2460,156 @@ QString ResearchStore::originalMediaPath(const QJsonObject &r) const
 QString ResearchStore::productRestriction(const QJsonObject &product, const QJsonObject &profile)
 {
     if (product.isEmpty()) return tr("Product is no longer available in the imported catalog.");
+    if (product.value(QStringLiteral("isManual")).toBool(false)) return {};
     if (!includes(profile.value("brands").toArray(), product.value("brand").toString())) return tr("Brand is not allowed for this account.");
     for (const auto &category : product.value("categories").toArray())
         if (includes(profile.value("categories").toArray(), category.toString())) return {};
     return tr("Category is not allowed for this account.");
+}
+
+QString ResearchStore::productDisplayName(const QJsonObject &product)
+{
+    const QString custom = product.value(QStringLiteral("customName")).toString().trimmed();
+    if (!custom.isEmpty())
+    {
+        return custom;
+    }
+    return product.value(QStringLiteral("title")).toString().trimmed();
+}
+
+QString ResearchStore::productEffectiveType(const QJsonObject &product)
+{
+    const QString custom = product.value(QStringLiteral("customProductType")).toString().trimmed();
+    if (!custom.isEmpty())
+    {
+        return custom;
+    }
+    const QString combined = (product.value(QStringLiteral("title")).toString()
+                              + QLatin1Char(' ')
+                              + product.value(QStringLiteral("category")).toString()).toLower();
+    if (combined.contains(QLatin1String("thigh")) || combined.contains(QLatin1String("over-the-knee"))
+        || combined.contains(QLatin1String("boot")) || combined.contains(QLatin1String("stiefel")))
+    {
+        return QStringLiteral("Boots");
+    }
+    if (combined.contains(QLatin1String("sandal")) || combined.contains(QLatin1String("mule")))
+    {
+        return QStringLiteral("Sandals");
+    }
+    if (combined.contains(QLatin1String("pump")) || combined.contains(QLatin1String("stiletto"))
+        || combined.contains(QLatin1String("heel")) || combined.contains(QLatin1String("slingback"))
+        || combined.contains(QLatin1String("platform")))
+    {
+        return QStringLiteral("Heels");
+    }
+    const QString cat = product.value(QStringLiteral("category")).toString().trimmed();
+    return cat.isEmpty() ? QStringLiteral("Heels") : cat;
+}
+
+double ResearchStore::productEffectivePrice(const QJsonObject &product, QString *outCurrency)
+{
+    const double customPrice = product.value(QStringLiteral("customPrice")).toDouble(-1.0);
+    if (std::isfinite(customPrice) && customPrice > 0.0)
+    {
+        if (outCurrency)
+        {
+            const QString c = product.value(QStringLiteral("customCurrency")).toString().trimmed().toUpper();
+            const QString fallback = product.value(QStringLiteral("currency")).toString().trimmed().toUpper();
+            *outCurrency = !c.isEmpty() ? c : (!fallback.isEmpty() ? fallback : QStringLiteral("EUR"));
+        }
+        return customPrice;
+    }
+    const double importedPrice = product.value(QStringLiteral("price")).toDouble(-1.0);
+    if (std::isfinite(importedPrice) && importedPrice > 0.0)
+    {
+        if (outCurrency)
+        {
+            const QString c = product.value(QStringLiteral("customCurrency")).toString().trimmed().toUpper();
+            const QString importedCur = product.value(QStringLiteral("currency")).toString().trimmed().toUpper();
+            *outCurrency = !c.isEmpty() ? c : (!importedCur.isEmpty() ? importedCur : QStringLiteral("EUR"));
+        }
+        return importedPrice;
+    }
+    if (outCurrency)
+    {
+        outCurrency->clear();
+    }
+    return -1.0;
+}
+
+QString ResearchStore::productFormattedPrice(const QJsonObject &product)
+{
+    QString currency;
+    const double price = productEffectivePrice(product, &currency);
+    if (!std::isfinite(price) || price <= 0.0)
+    {
+        return {};
+    }
+    const bool isWhole = std::abs(price - std::round(price)) < 0.005;
+    const QString numStr = isWhole ? QString::number(qRound(price)) : QString::number(price, 'f', 2);
+    if (currency == QLatin1String("EUR"))
+    {
+        return numStr + QStringLiteral(" €");
+    }
+    if (currency == QLatin1String("USD"))
+    {
+        return QStringLiteral("$") + numStr;
+    }
+    if (currency == QLatin1String("GBP"))
+    {
+        return QStringLiteral("£") + numStr;
+    }
+    if (currency == QLatin1String("CAD"))
+    {
+        return QStringLiteral("CA$") + numStr;
+    }
+    return currency.isEmpty() ? numStr : (numStr + QLatin1Char(' ') + currency);
+}
+
+QString ResearchStore::regionForMarketplace(const QString &marketplaceId)
+{
+    const QString mp = marketplaceId.trimmed().toUpper();
+    if (mp.isEmpty())
+    {
+        return {};
+    }
+    static const QHash<QString, QString> kMap{
+        // Europe
+        {QStringLiteral("A13V1IB3VIYZZH"), QStringLiteral("Europe")}, // FR
+        {QStringLiteral("A1PA6795UKMFR9"), QStringLiteral("Europe")}, // DE
+        {QStringLiteral("APJ6JRA9NG5V4"),  QStringLiteral("Europe")}, // IT
+        {QStringLiteral("A1RKKUPIHCS9HS"), QStringLiteral("Europe")}, // ES
+        {QStringLiteral("A1F83G8C2ARO7P"), QStringLiteral("Europe")}, // UK
+        {QStringLiteral("A1805IZSGTT6HS"), QStringLiteral("Europe")}, // NL
+        {QStringLiteral("AMEN7PMS3EDWL"),  QStringLiteral("Europe")}, // BE
+        {QStringLiteral("A2NODRKZP88ZB9"), QStringLiteral("Europe")}, // SE
+        {QStringLiteral("A1C3SOZRARQ6R3"), QStringLiteral("Europe")}, // PL
+        {QStringLiteral("A28R8C7NBKEWEA"), QStringLiteral("Europe")}, // IE
+        {QStringLiteral("A33AVAJ2PDY3EV"), QStringLiteral("Europe")}, // TR
+        // Americas
+        {QStringLiteral("ATVPDKIKX0DER"),  QStringLiteral("Americas")}, // US
+        {QStringLiteral("A2EUQ1WTGCTBG2"), QStringLiteral("Americas")}, // CA
+        {QStringLiteral("A1AM78C64UM0Y8"), QStringLiteral("Americas")}, // MX
+        {QStringLiteral("A2Q3Y263D00KWC"), QStringLiteral("Americas")}, // BR
+        // Middle East
+        {QStringLiteral("A2VIGQ35RCS4UG"), QStringLiteral("Middle East")}, // AE
+        {QStringLiteral("A17E79C6D8DWNP"), QStringLiteral("Middle East")}, // SA
+        {QStringLiteral("ARBP9OOSHTCHU"),  QStringLiteral("Middle East")}, // EG
+        // Asia
+        {QStringLiteral("A1VC38T7YXB528"), QStringLiteral("Asia")}, // JP
+        {QStringLiteral("A39IBJ37TRP1C6"), QStringLiteral("Asia")}, // AU
+        {QStringLiteral("A19VAU5U5O7RUS"), QStringLiteral("Asia")}, // SG
+        {QStringLiteral("A21TJRUUN4KGV"),  QStringLiteral("Asia")}, // IN
+    };
+    return kMap.value(mp);
+}
+
+QStringList ResearchStore::allProductRegions()
+{
+    return {
+        QStringLiteral("Europe"),
+        QStringLiteral("Middle East"),
+        QStringLiteral("Americas"),
+        QStringLiteral("Asia")
+    };
 }

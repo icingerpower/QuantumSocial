@@ -31,6 +31,7 @@
 #include <QHeaderView>
 #include <QIcon>
 #include <QImage>
+#include <QImageReader>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -371,6 +372,21 @@ void drawHookTextOverSlidePub(const QString &imagePath, const QString &hookText)
     img.save(imagePath, "PNG");
 }
 
+bool isReadableImageFile(const QString &path)
+{
+    if (path.isEmpty())
+    {
+        return false;
+    }
+    const QFileInfo fi{path};
+    if (!fi.exists() || !fi.isFile() || fi.size() <= 0)
+    {
+        return false;
+    }
+    QImageReader reader{path};
+    return reader.canRead();
+}
+
 } // namespace
 
 QString PanePublishing::codeTagFromShortCode(const QString &shortCode)
@@ -405,7 +421,7 @@ QString PanePublishing::resolveCreativePreviewImagePath(const QDir &genDir,
             for (const QString &thumbName : {QStringLiteral("preview_thumb.jpg"), QStringLiteral("preview_thumb.png")})
             {
                 const QString cand = dir.filePath(thumbName);
-                if (QFileInfo::exists(cand) && !QImage{cand}.isNull())
+                if (isReadableImageFile(cand))
                 {
                     return cand;
                 }
@@ -431,7 +447,7 @@ QString PanePublishing::resolveCreativePreviewImagePath(const QDir &genDir,
                         QStringLiteral("-vf"), QStringLiteral("scale=480:-2"),
                         thumbPath
                     });
-                    if (proc.waitForFinished(2500) && QFileInfo::exists(thumbPath) && !QImage{thumbPath}.isNull())
+                    if (proc.waitForFinished(2500) && isReadableImageFile(thumbPath))
                     {
                         return thumbPath;
                     }
@@ -459,7 +475,7 @@ QString PanePublishing::resolveCreativePreviewImagePath(const QDir &genDir,
         for (const QString &name : priorityNames)
         {
             const QString cand = dir.filePath(name);
-            if (QFileInfo::exists(cand) && !QImage{cand}.isNull())
+            if (isReadableImageFile(cand))
             {
                 return cand;
             }
@@ -475,7 +491,7 @@ QString PanePublishing::resolveCreativePreviewImagePath(const QDir &genDir,
                 continue;
             }
             const QString cand = dir.filePath(fn);
-            if (!QImage{cand}.isNull())
+            if (isReadableImageFile(cand))
             {
                 return cand;
             }
@@ -551,7 +567,19 @@ QPixmap PanePublishing::renderCreativeCardPixmap(const QString &imagePath,
     clip.addRoundedRect(QRectF(0, 0, targetSize.width(), targetSize.height()), 8.0, 8.0);
     p.setClipPath(clip);
 
-    QImage src = imagePath.isEmpty() ? QImage{} : QImage{imagePath};
+    QImage src;
+    if (!imagePath.isEmpty())
+    {
+        QImageReader reader{imagePath};
+        reader.setAutoTransform(true);
+        const QSize orig = reader.size();
+        if (orig.isValid()
+            && (orig.width() > targetSize.width() * 2 || orig.height() > targetSize.height() * 2))
+        {
+            reader.setScaledSize(orig.scaled(targetSize, Qt::KeepAspectRatioByExpanding));
+        }
+        src = reader.read();
+    }
     if (!src.isNull())
     {
         const QImage scaled = src.scaled(targetSize, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
@@ -1207,6 +1235,62 @@ QString PanePublishing::logText() const
     return m_logConsole ? m_logConsole->toPlainText() : QString{};
 }
 
+int PanePublishing::countEligibleCreatives(int maxDaysOld, bool skipSingleImages) const
+{
+    if (!m_videos || !m_projects)
+    {
+        return 0;
+    }
+
+    int count = 0;
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+    for (int r = 0; r < m_videos->rowCount(); ++r)
+    {
+        const auto *rec = m_videos->recordAt(r);
+        if (!rec || rec->published || !rec->publications.isEmpty())
+        {
+            continue;
+        }
+        if (maxDaysOld > 0)
+        {
+            const qint64 elapsedSecs = qMax<qint64>(0, rec->generatedDate.toUTC().secsTo(nowUtc));
+            if (int(elapsedSecs / 86400) > maxDaysOld)
+            {
+                continue;
+            }
+        }
+        const int projRow = m_projects->rowOfId(rec->projectId);
+        if (projRow < 0)
+        {
+            continue;
+        }
+        const QDir genDir = m_projects->generationDir(projRow, rec->shortCode, false);
+        if (!genDir.exists())
+        {
+            continue;
+        }
+        if (genDir.exists(QStringLiteral("final_video.mp4")))
+        {
+            ++count;
+            continue;
+        }
+        if (!genDir.entryList({QStringLiteral("*.mp4"), QStringLiteral("*.mov"), QStringLiteral("*.webm")},
+                              QDir::Files).isEmpty())
+        {
+            ++count;
+            continue;
+        }
+        const int imgCount = genDir.entryList(
+            {QStringLiteral("*.png"), QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"), QStringLiteral("*.webp")},
+            QDir::Files).size();
+        if (imgCount > 1 || (!skipSingleImages && imgCount == 1))
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
 QList<PanePublishing::EligibleCreative> PanePublishing::collectEligibleCreatives(
     int maxDaysOld, bool skipSingleImages, int *outOlderExcluded, int *outSingleImagesExcluded) const
 {
@@ -1325,7 +1409,8 @@ QList<PanePublishing::EligibleCreative> PanePublishing::_collectEligibleCreative
         {
             const QJsonObject dna = QJsonDocument::fromJson(dnaFile.readAll()).object();
             const QString pColor = dna.value(QStringLiteral("productColor")).toString().trimmed();
-            const QString pTitle = dna.value(QStringLiteral("productTitle")).toString().trimmed();
+            const QString pCustom = dna.value(QStringLiteral("productCustomName")).toString().trimmed();
+            const QString pTitle = !pCustom.isEmpty() ? pCustom : dna.value(QStringLiteral("productTitle")).toString().trimmed();
             item.productSummary = !pColor.isEmpty() && !pTitle.isEmpty()
                 ? QStringLiteral("%1 — %2").arg(pColor, pTitle)
                 : (!pTitle.isEmpty() ? pTitle : item.projectName);
@@ -1334,6 +1419,7 @@ QList<PanePublishing::EligibleCreative> PanePublishing::_collectEligibleCreative
             item.referenceUrl = dna.value(QStringLiteral("referenceUrl")).toString();
             item.dnaAccountId = dna.value(QStringLiteral("accountId")).toString();
             item.overlayPolicy = dna.value(QStringLiteral("overlayPolicy")).toString().trimmed().toLower();
+            item.preserveOriginalAudio = dna.value(QStringLiteral("preserveOriginalAudio")).toBool(false);
             item.outcomeQualityScore = dna.value(QStringLiteral("outcomeQualityScore")).toInt(-1);
         }
         else
@@ -3784,8 +3870,8 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
     }
     req.shortCode = item.creative.shortCode;
     req.useSystemChromeProfile = m_activeConfig.useSystemChromeProfile;
-    req.muteOriginalAudio = m_activeConfig.muteOriginalAudio;
-    req.useSuggestedSound = m_activeConfig.useSuggestedSound;
+    req.muteOriginalAudio = m_activeConfig.muteOriginalAudio && !item.creative.preserveOriginalAudio;
+    req.useSuggestedSound = m_activeConfig.useSuggestedSound && !item.creative.preserveOriginalAudio;
     req.dryRun = m_activeConfig.dryRun;
     req.uploadUrlOverride = m_activeConfig.uploadUrlOverride;
 

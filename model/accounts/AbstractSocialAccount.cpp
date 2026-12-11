@@ -98,8 +98,34 @@ QDateTime parsePublishDate(const QJsonValue &value)
 } // namespace
 
 AbstractSocialAccount::Recorder::Recorder(AbstractSocialAccount *account)
+    : m_id(account ? account->getId() : QString{})
+    , m_account(account)
 {
-    getSocialAccounts().insert(account->getId(), account);
+    if (m_account && !m_id.isEmpty())
+    {
+        auto &map = getSocialAccounts();
+        m_previous = map.value(m_id, nullptr);
+        map.insert(m_id, m_account);
+    }
+}
+
+AbstractSocialAccount::Recorder::~Recorder()
+{
+    if (!m_id.isEmpty())
+    {
+        auto &map = getSocialAccounts();
+        if (map.value(m_id, nullptr) == m_account)
+        {
+            if (m_previous)
+            {
+                map.insert(m_id, m_previous);
+            }
+            else
+            {
+                map.remove(m_id);
+            }
+        }
+    }
 }
 
 const QMap<QString, AbstractSocialAccount *> &AbstractSocialAccount::ALL_SOCIAL_ACCOUNTS()

@@ -26,7 +26,7 @@ AbstractVideoGenerator::AbstractVideoGenerator() = default;
 
 AbstractVideoGenerator::~AbstractVideoGenerator()
 {
-    stopWorker();
+    _stopWorkerInternal();
 }
 
 bool AbstractVideoGenerator::isWorkerRunning() const
@@ -519,6 +519,7 @@ QCoro::Task<AbstractVideoGenerator::Result> AbstractVideoGenerator::runGenerator
     result.conversationUrl = obj.value(QStringLiteral("conversationUrl")).toString();
     result.promptSubmitted = obj.value(QStringLiteral("promptSubmitted")).toBool();
     result.quotaExceeded = obj.value(QStringLiteral("quotaExceeded")).toBool();
+    result.creditsUsed = obj.value(QStringLiteral("creditsUsed")).toInt(-1);
     if (!result.videoPath.isEmpty() && !QFileInfo::exists(result.videoPath))
     {
         result.errorMessage = QObject::tr("The video generator reported %1 "

@@ -18,6 +18,7 @@ class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
 class QTableWidget;
+class QTimer;
 class ResearchStore;
 class StatisticsScheduler;
 class TableAccounts;
@@ -68,6 +69,8 @@ private:
     QLabel *m_lblRetrieveStatus = nullptr;
     QProgressBar *m_progressRetrieve = nullptr;
     QPlainTextEdit *m_retrieveLogConsole = nullptr;
+    QTimer *m_strategyRefreshTimer = nullptr;
+    bool m_strategyTablesDirty = true;
     bool m_retrieving = false;
     std::shared_ptr<bool> m_retrieveCancelFlag;
     QCoro::Task<void> m_retrieveStatisticsTask;

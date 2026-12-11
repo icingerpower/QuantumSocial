@@ -89,6 +89,7 @@ public:
         QString referenceUrl;
         QString dnaAccountId;
         QString overlayPolicy; // Optional StrategyCard override: "clean" | "elegance_serif" | "classic_black_pill" | "auto"
+        bool preserveOriginalAudio = false; // True when creative has burned-in upgrade SFX / voice-over
         int outcomeQualityScore = -1;
     };
 
@@ -149,6 +150,7 @@ public:
     bool restorePersistedQueue();
     QString persistedQueueFilePath() const;
 
+    int countEligibleCreatives(int maxDaysOld, bool skipSingleImages = true) const;
     QList<EligibleCreative> collectEligibleCreatives(int maxDaysOld,
                                                      bool skipSingleImages = true,
                                                      int *outOlderExcluded = nullptr,

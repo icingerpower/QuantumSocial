@@ -4,6 +4,7 @@
 
 #include "PaneWorkflow.h"
 
+#include "../DialogEditProductDetails.h"
 #include "../WidgetCreativeReview.h"
 #include "AbstractCli.h"
 #include "../../../common/workingdirectory/WorkingDirectoryManager.h"
@@ -17,6 +18,7 @@
 #include "model/research/AiInspirationScout.h"
 #include "model/research/InspirationAdaptationMethod.h"
 #include "model/research/ResearchStore.h"
+#include "model/storytelling/StorySchemas.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
 #include "model/videos/SocialStatistics.h"
@@ -55,6 +57,7 @@
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSlider>
@@ -221,17 +224,37 @@ PaneWorkflow::PaneWorkflow(TableAccounts *accounts,
 
     root->addWidget(headerCard);
 
-    // Stacked 3-step pages
+    // Stacked 3-step pages (each wrapped in a frameless scroll area so no step can inflate
+    // MainWindow's minimum width/height beyond standard desktop screens).
+    auto wrapStepScroll = [this](QWidget *stepWidget) -> QScrollArea * {
+        auto *sa = new QScrollArea(m_stepStack);
+        sa->setWidgetResizable(true);
+        sa->setFrameShape(QFrame::NoFrame);
+        sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        sa->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        sa->setWidget(stepWidget);
+        return sa;
+    };
     m_stepStack = new QStackedWidget(this);
     m_stepStack->setObjectName(QStringLiteral("stackedWorkflowSteps"));
-    m_stepStack->addWidget(_buildStep1Page());
-    m_stepStack->addWidget(_buildStep2Page());
-    m_stepStack->addWidget(_buildStep3Page());
+    m_stepStack->addWidget(wrapStepScroll(_buildStep1Page()));
+    m_stepStack->addWidget(wrapStepScroll(_buildStep2Page()));
+    m_stepStack->addWidget(wrapStepScroll(_buildStep3Page()));
     root->addWidget(m_stepStack, 1);
 
     m_genDaemonTimer = new QTimer(this);
     m_genDaemonTimer->setSingleShot(true);
     connect(m_genDaemonTimer, &QTimer::timeout, this, &PaneWorkflow::_onGenerationDaemonTimerTick);
+
+    m_headerBadgesTimer = new QTimer(this);
+    m_headerBadgesTimer->setSingleShot(true);
+    m_headerBadgesTimer->setInterval(100);
+    connect(m_headerBadgesTimer, &QTimer::timeout, this, &PaneWorkflow::_updateHeaderAndStepBadges);
+
+    m_prodSearchDebounceTimer = new QTimer(this);
+    m_prodSearchDebounceTimer->setSingleShot(true);
+    m_prodSearchDebounceTimer->setInterval(120);
+    connect(m_prodSearchDebounceTimer, &QTimer::timeout, this, &PaneWorkflow::refreshStep1Products);
 
     connect(m_btnStopGenerationTop, &QPushButton::clicked, this, &PaneWorkflow::stopGenerationWorkflow);
     connect(m_btnStopPublicationTop, &QPushButton::clicked, this, &PaneWorkflow::stopPublicationWorkflow);
@@ -286,13 +309,13 @@ PaneWorkflow::PaneWorkflow(TableAccounts *accounts,
     if (m_videos)
     {
         connect(m_videos, &QAbstractItemModel::rowsInserted, this, [this]() {
-            _updateHeaderAndStepBadges();
+            _scheduleHeaderBadgesRefresh();
         });
         connect(m_videos, &QAbstractItemModel::rowsRemoved, this, [this]() {
-            _updateHeaderAndStepBadges();
+            _scheduleHeaderBadgesRefresh();
         });
         connect(m_videos, &QAbstractItemModel::dataChanged, this, [this]() {
-            _updateHeaderAndStepBadges();
+            _scheduleHeaderBadgesRefresh();
         });
     }
     if (m_paneGeneration)
@@ -370,6 +393,7 @@ PaneWorkflow::PaneWorkflow(TableAccounts *accounts,
                         if (m_genDaemonBatchSpec.value(QStringLiteral("includeImage")).toBool()) ++fmtCnt;
                         if (m_genDaemonBatchSpec.value(QStringLiteral("includeCarousel")).toBool()) ++fmtCnt;
                         if (m_genDaemonBatchSpec.value(QStringLiteral("includeVideo")).toBool()) ++fmtCnt;
+                        if (m_genDaemonBatchSpec.value(QStringLiteral("includeStoryVideo")).toBool()) ++fmtCnt;
                         const int slotsPerEntry = qMax(1, m_genDaemonBatchSpec.value(QStringLiteral("generationsPerProduct")).toInt(1))
                             * qMax(1, fmtCnt);
                         const int doneInPass = cappedMidPass
@@ -568,8 +592,13 @@ QWidget *PaneWorkflow::_buildStep1Page()
     m_prodPreviewCaption->setWordWrap(true);
     m_prodPreviewCaption->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
     m_prodPreviewCaption->setStyleSheet(QStringLiteral("font-size: 11px;"));
+    m_btnEditStep1Product = new QPushButton(tr("Edit name / price…"), prodPreviewBox);
+    m_btnEditStep1Product->setObjectName(QStringLiteral("buttonWorkflowEditProductDetails"));
+    m_btnEditStep1Product->setEnabled(false);
+    connect(m_btnEditStep1Product, &QPushButton::clicked, this, &PaneWorkflow::_editSelectedStep1Product);
     prodPreviewLayout->addWidget(m_prodPreviewImg);
     prodPreviewLayout->addWidget(m_prodPreviewCaption, 1);
+    prodPreviewLayout->addWidget(m_btnEditStep1Product);
     listAndPreviewRow->addWidget(prodPreviewBox);
 
     leftLayout->addLayout(listAndPreviewRow, 1);
@@ -579,8 +608,14 @@ QWidget *PaneWorkflow::_buildStep1Page()
     leftLayout->addWidget(m_selectedProductsLabel);
     splitter->addWidget(leftBox);
 
-    // Right: Creative batch options + inline progress
-    auto *rightBox = new QGroupBox(tr("Step 1B — Batch Formats && Inline Generation"), splitter);
+    // Right: Creative batch options + inline progress (wrapped in frameless scroll area so Step 1
+    // never inflates MainWindow's minimum width/height beyond standard desktop screens!)
+    auto *rightScroll = new QScrollArea(splitter);
+    rightScroll->setWidgetResizable(true);
+    rightScroll->setFrameShape(QFrame::NoFrame);
+    rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    rightScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    auto *rightBox = new QGroupBox(tr("Step 1B — Batch Formats && Inline Generation"), rightScroll);
     auto *rightLayout = new QVBoxLayout(rightBox);
 
     m_inspirationsInfoLabel = new QLabel(rightBox);
@@ -721,6 +756,9 @@ QWidget *PaneWorkflow::_buildStep1Page()
     m_chkFormatVideo->setChecked(uiSettings.value(QStringLiteral("autoBatch/includeVideo"), true).toBool());
     m_comboVideoGen = new QComboBox(rightBox);
     m_comboVideoGen->setObjectName(QStringLiteral("comboWorkflowVideoGenerator"));
+    m_comboVideoGen->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboVideoGen->setMinimumContentsLength(14);
+    m_comboVideoGen->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     auto autoLabel = [this]() {
         const auto *genSettings = m_paneGeneration ? m_paneGeneration->generationSettings() : nullptr;
         return genSettings
@@ -785,6 +823,89 @@ QWidget *PaneWorkflow::_buildStep1Page()
     m_chkFormatImage->setObjectName(QStringLiteral("checkWorkflowFormatImage"));
     m_chkFormatImage->setChecked(uiSettings.value(QStringLiteral("autoBatch/includeImage"), false).toBool());
     form->addRow(QString{}, m_chkFormatImage);
+
+    m_chkFormatStoryVideo = new QCheckBox(
+        tr("🎬 Storytelling Video (Google Flow multi-shot, optional upgrade card)"), rightBox);
+    m_chkFormatStoryVideo->setObjectName(QStringLiteral("checkWorkflowFormatStoryVideo"));
+    m_chkFormatStoryVideo->setToolTip(
+        tr("Produces multi-shot storytelling videos piece-by-piece using Google Flow + Vision QA. "
+           "Off by default so you can test Storytelling first in the Generation tab before adding it to automated runs."));
+    m_chkFormatStoryVideo->setChecked(uiSettings.value(QStringLiteral("autoBatch/includeStoryVideo"), false).toBool());
+    form->addRow(QString{}, m_chkFormatStoryVideo);
+
+    m_storyOptionsRow = new QWidget(rightBox);
+    m_storyOptionsRow->setObjectName(QStringLiteral("widgetWorkflowStoryOptions"));
+    auto *storyOptVBox = new QVBoxLayout(m_storyOptionsRow);
+    storyOptVBox->setContentsMargins(16, 0, 0, 2);
+    storyOptVBox->setSpacing(4);
+
+    auto *storyOptRow1 = new QHBoxLayout;
+    storyOptRow1->setContentsMargins(0, 0, 0, 0);
+    storyOptRow1->setSpacing(6);
+
+    m_comboStoryTemplate = new QComboBox(m_storyOptionsRow);
+    m_comboStoryTemplate->setObjectName(QStringLiteral("comboWorkflowStoryTemplate"));
+    m_comboStoryTemplate->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboStoryTemplate->setMinimumContentsLength(12);
+    m_comboStoryTemplate->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_comboStoryTemplate->addItem(tr("Template: Auto-Mix"), QStringLiteral("mix"));
+    for (const auto &tpl : Storytelling::availableTemplates())
+    {
+        m_comboStoryTemplate->addItem(tpl.name, tpl.id);
+    }
+    const QString savedStoryTpl = uiSettings.value(QStringLiteral("autoBatch/storyTemplateId"), QStringLiteral("mix")).toString();
+    const int tplIdx = m_comboStoryTemplate->findData(savedStoryTpl);
+    if (tplIdx >= 0) m_comboStoryTemplate->setCurrentIndex(tplIdx);
+    storyOptRow1->addWidget(m_comboStoryTemplate, 1);
+
+    m_comboStoryUpgradePolicy = new QComboBox(m_storyOptionsRow);
+    m_comboStoryUpgradePolicy->setObjectName(QStringLiteral("comboWorkflowStoryUpgradePolicy"));
+    m_comboStoryUpgradePolicy->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboStoryUpgradePolicy->setMinimumContentsLength(12);
+    m_comboStoryUpgradePolicy->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_comboStoryUpgradePolicy->addItem(tr("Card: A/B Test (None / Luxury / Hybrid)"), QStringLiteral("ab_test"));
+    m_comboStoryUpgradePolicy->addItem(tr("Card: None (pure story)"), QStringLiteral("none"));
+    m_comboStoryUpgradePolicy->addItem(tr("Card: Hybrid Luxury-Gamer"), QStringLiteral("luxury_gaming"));
+    m_comboStoryUpgradePolicy->addItem(tr("Card: Quiet Luxury Editorial"), QStringLiteral("luxury_upgrade"));
+    m_comboStoryUpgradePolicy->addItem(tr("Card: Gaming RPG"), QStringLiteral("gaming_rpg"));
+    const QString savedUpgradePol = uiSettings.value(
+        QStringLiteral("autoBatch/storyUpgradePolicy"), QStringLiteral("ab_test")).toString();
+    const int upgIdx = m_comboStoryUpgradePolicy->findData(savedUpgradePol);
+    if (upgIdx >= 0) m_comboStoryUpgradePolicy->setCurrentIndex(upgIdx);
+    storyOptRow1->addWidget(m_comboStoryUpgradePolicy, 1);
+    storyOptVBox->addLayout(storyOptRow1);
+
+    auto *storyOptRow2 = new QHBoxLayout;
+    storyOptRow2->setContentsMargins(0, 0, 0, 0);
+    storyOptRow2->setSpacing(10);
+    m_chkStoryShowPrice = new QCheckBox(tr("Show price"), m_storyOptionsRow);
+    m_chkStoryShowPrice->setObjectName(QStringLiteral("checkWorkflowStoryShowPrice"));
+    m_chkStoryShowPrice->setChecked(uiSettings.value(QStringLiteral("autoBatch/storyShowPrice"), true).toBool());
+    storyOptRow2->addWidget(m_chkStoryShowPrice);
+
+    m_chkStoryTeaserMode = new QCheckBox(tr("Teaser-first (~30%)"), m_storyOptionsRow);
+    m_chkStoryTeaserMode->setObjectName(QStringLiteral("checkWorkflowStoryTeaserMode"));
+    m_chkStoryTeaserMode->setToolTip(
+        tr("Generates only the first ~30% (opening teaser) first so you can validate performance before completing the remaining ~70% from Step 2."));
+    m_chkStoryTeaserMode->setChecked(uiSettings.value(QStringLiteral("autoBatch/storyTeaserMode"), true).toBool());
+    storyOptRow2->addWidget(m_chkStoryTeaserMode);
+    storyOptRow2->addStretch(1);
+    storyOptVBox->addLayout(storyOptRow2);
+
+    m_storyOptionsRow->setEnabled(m_chkFormatStoryVideo->isChecked());
+    connect(m_chkFormatStoryVideo, &QCheckBox::toggled, m_storyOptionsRow, &QWidget::setEnabled);
+    auto updateVideoComboEnabled = [this]() {
+        if (m_comboVideoGen)
+        {
+            const bool needVideoGen = (m_chkFormatVideo && m_chkFormatVideo->isChecked())
+                || (m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked());
+            m_comboVideoGen->setEnabled(needVideoGen && m_comboVideoGen->count() > 0);
+        }
+    };
+    connect(m_chkFormatVideo, &QCheckBox::toggled, this, updateVideoComboEnabled);
+    connect(m_chkFormatStoryVideo, &QCheckBox::toggled, this, updateVideoComboEnabled);
+    updateVideoComboEnabled();
+    form->addRow(QString{}, m_storyOptionsRow);
 
     m_chkAutoSyncStats = new QCheckBox(
         tr("Auto-sync latest account statistics before generating"), rightBox);
@@ -952,7 +1073,8 @@ QWidget *PaneWorkflow::_buildStep1Page()
     progLayout->addWidget(m_genLogConsole, 1);
 
     rightLayout->addWidget(m_genProgressBox, 1);
-    splitter->addWidget(rightBox);
+    rightScroll->setWidget(rightBox);
+    splitter->addWidget(rightScroll);
     splitter->setSizes({620, 500});
 
     // Bottom action bar of Step 1
@@ -974,7 +1096,16 @@ QWidget *PaneWorkflow::_buildStep1Page()
     pageLayout->addLayout(bottomBar);
 
     // Step 1 signal connections
-    connect(m_prodSearchEdit, &QLineEdit::textChanged, this, [this]() { refreshStep1Products(); });
+    connect(m_prodSearchEdit, &QLineEdit::textChanged, this, [this]() {
+        if (m_prodSearchDebounceTimer)
+        {
+            m_prodSearchDebounceTimer->start();
+        }
+        else
+        {
+            refreshStep1Products();
+        }
+    });
     connect(m_chkOnlySelectedProducts, &QCheckBox::toggled, this, [this]() { refreshStep1Products(); });
     connect(m_btnCheckAllProducts, &QPushButton::clicked, this, [this]() {
         m_updatingUi = true;
@@ -1065,6 +1196,18 @@ QWidget *PaneWorkflow::_buildStep1Page()
     connect(m_chkFormatVideo, &QCheckBox::toggled, this, [this](bool) { _updateStep1SummaryAndButtons(); });
     connect(m_chkFormatCarousel, &QCheckBox::toggled, this, [this](bool) { _updateStep1SummaryAndButtons(); });
     connect(m_chkFormatImage, &QCheckBox::toggled, this, [this](bool) { _updateStep1SummaryAndButtons(); });
+    connect(m_chkFormatStoryVideo, &QCheckBox::toggled, this, [this](bool) {
+        _saveStep1Settings();
+        _updateStep1SummaryAndButtons();
+    });
+    connect(m_comboStoryTemplate, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        _saveStep1Settings();
+    });
+    connect(m_comboStoryUpgradePolicy, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        _saveStep1Settings();
+    });
+    connect(m_chkStoryShowPrice, &QCheckBox::toggled, this, [this](bool) { _saveStep1Settings(); });
+    connect(m_chkStoryTeaserMode, &QCheckBox::toggled, this, [this](bool) { _saveStep1Settings(); });
     connect(m_chkRepeatGeneration, &QCheckBox::toggled, this, [this](bool) {
         _saveStep1Settings();
         _updateStep1SummaryAndButtons();
@@ -1272,6 +1415,13 @@ QWidget *PaneWorkflow::_buildStep2Page()
     m_btnBackToStep1->setObjectName(QStringLiteral("buttonWorkflowBackToStep1"));
     m_btnBackToStep1->setMinimumHeight(36);
 
+    m_btnOpenStoryContinuation = new QPushButton(tr("🎬 Fix Part / Generate Part 2…"), page);
+    m_btnOpenStoryContinuation->setObjectName(QStringLiteral("buttonWorkflowOpenStory"));
+    m_btnOpenStoryContinuation->setMinimumHeight(36);
+    m_btnOpenStoryContinuation->setToolTip(
+        tr("Opens the selected storytelling creative directly in the Shot Filmstrip & Patch UI "
+           "to surgically fix a failed shot OR generate & upload standalone Part 2 after good Part 1 interactions."));
+
     m_btnAddSelectedToQueue = new QPushButton(tr("➕ Add Selected to Publish Queue"), page);
     m_btnAddSelectedToQueue->setObjectName(QStringLiteral("buttonWorkflowAddToQueue"));
     m_btnAddSelectedToQueue->setMinimumHeight(36);
@@ -1290,6 +1440,7 @@ QWidget *PaneWorkflow::_buildStep2Page()
         "QPushButton:disabled { background: #374151; color: #9ca3af; }"));
 
     bottomBar->addWidget(m_btnBackToStep1);
+    bottomBar->addWidget(m_btnOpenStoryContinuation);
     bottomBar->addStretch();
     bottomBar->addWidget(m_btnAddSelectedToQueue);
     bottomBar->addWidget(m_btnContinueToStep3);
@@ -1341,6 +1492,7 @@ QWidget *PaneWorkflow::_buildStep2Page()
         m_reviewWidget->stopPlayback();
         setCurrentStep(0);
     });
+    connect(m_btnOpenStoryContinuation, &QPushButton::clicked, this, &PaneWorkflow::_openSelectedStep2Story);
     connect(m_btnContinueToStep3, &QPushButton::clicked, this, [this]() {
         m_reviewWidget->stopPlayback();
         setCurrentStep(2);
@@ -1738,7 +1890,7 @@ void PaneWorkflow::refreshStep1Products()
 
     const QString curAccount = _selectedAccountId();
     const QJsonObject profile = m_store->profile(curAccount);
-    const QJsonArray allProducts = m_store->products();
+    const QJsonArray allProducts = m_store->curatedProducts();
 
     QList<QJsonObject> eligible;
     for (const QJsonValue &v : allProducts)
@@ -1858,7 +2010,9 @@ void PaneWorkflow::refreshStep1Products()
     }
     else if (aiCfg.enabled)
     {
-        const int effAiPct = AiInspirationScout::effectiveAiSharePct(aiCfg, m_videos);
+        const int effAiPct = (aiCfg.splitMode == QLatin1String("manual"))
+            ? qBound(0, aiCfg.manualAiSharePct, 100)
+            : (m_videos ? refExp.recommendedAiSharePct : 50);
         const QString splitTag = (aiCfg.splitMode == QLatin1String("manual"))
             ? tr("Manual split: %1% AI / %2% Human").arg(effAiPct).arg(100 - effAiPct)
             : refExp.originLeagueSummary();
@@ -1926,6 +2080,8 @@ void PaneWorkflow::refreshStep1Products()
         }
         const QString color = jsonText(p, "color");
         const QString title = jsonText(p, "title");
+        const QString customName = jsonText(p, "customName");
+        const QString priceLabel = ResearchStore::productFormattedPrice(p);
         const QString asin = jsonText(p, "asin");
         QStringList catParts;
         for (const QJsonValue &cv : p.value(QStringLiteral("categories")).toArray())
@@ -1937,11 +2093,25 @@ void PaneWorkflow::refreshStep1Products()
             catParts << jsonText(p, "category");
         }
         const QString category = catParts.join(QLatin1Char(' '));
-        const QString label = (!color.isEmpty() ? color + QStringLiteral(" — ") : QString{}) + title;
+        QString label;
+        if (!customName.isEmpty())
+        {
+            label = customName + QStringLiteral(" · ")
+                + (!color.isEmpty() ? color + QStringLiteral(" — ") : QString{}) + title;
+        }
+        else
+        {
+            label = (!color.isEmpty() ? color + QStringLiteral(" — ") : QString{}) + title;
+        }
+        if (!priceLabel.isEmpty())
+        {
+            label += QStringLiteral("  [%1]").arg(priceLabel);
+        }
 
         if (!needle.isEmpty())
         {
-            const QString hay = label + QLatin1Char(' ') + asin + QLatin1Char(' ') + category;
+            const QString hay = label + QLatin1Char(' ') + customName + QLatin1Char(' ') + priceLabel
+                + QLatin1Char(' ') + asin + QLatin1Char(' ') + category;
             if (!hay.contains(needle, Qt::CaseInsensitive))
             {
                 continue;
@@ -1952,7 +2122,24 @@ void PaneWorkflow::refreshStep1Products()
         auto *item = new QListWidgetItem(label, m_productList);
         item->setData(Qt::UserRole, pid);
         item->setData(Qt::UserRole + 1, imgPath);
-        const QPixmap thumb = loadFastProductThumb(imgPath, 48);
+        QPixmap thumb;
+        if (!imgPath.isEmpty())
+        {
+            auto itThumb = m_productThumbCache.constFind(imgPath);
+            if (itThumb != m_productThumbCache.cend())
+            {
+                thumb = itThumb.value();
+            }
+            else
+            {
+                thumb = loadFastProductThumb(imgPath, 48);
+                if (m_productThumbCache.size() >= 500)
+                {
+                    m_productThumbCache.clear();
+                }
+                m_productThumbCache.insert(imgPath, thumb);
+            }
+        }
         if (!thumb.isNull())
         {
             item->setIcon(QIcon(thumb));
@@ -1983,8 +2170,10 @@ void PaneWorkflow::_updateStep1ProductPreview()
         m_prodPreviewImg->setPixmap(QPixmap{});
         m_prodPreviewImg->setText(tr("No product"));
         m_prodPreviewCaption->clear();
+        if (m_btnEditStep1Product) m_btnEditStep1Product->setEnabled(false);
         return;
     }
+    if (m_btnEditStep1Product) m_btnEditStep1Product->setEnabled(true);
     const QString imgPath = cur->data(Qt::UserRole + 1).toString();
     const QPixmap big = loadFastProductThumb(imgPath, 168);
     if (!big.isNull())
@@ -1997,7 +2186,72 @@ void PaneWorkflow::_updateStep1ProductPreview()
         m_prodPreviewImg->setPixmap(QPixmap{});
         m_prodPreviewImg->setText(tr("No preview"));
     }
-    m_prodPreviewCaption->setText(cur->text().left(95));
+    const QString pid = cur->data(Qt::UserRole).toString();
+    const QJsonObject prod = m_store ? m_store->product(pid) : QJsonObject{};
+    if (!prod.isEmpty())
+    {
+        const QString disp = ResearchStore::productDisplayName(prod);
+        const QString priceStr = ResearchStore::productFormattedPrice(prod);
+        const QString caption = priceStr.isEmpty()
+            ? disp.left(95)
+            : QStringLiteral("%1\n%2").arg(disp.left(75), priceStr);
+        m_prodPreviewCaption->setText(caption);
+    }
+    else
+    {
+        m_prodPreviewCaption->setText(cur->text().left(95));
+    }
+}
+
+void PaneWorkflow::_editSelectedStep1Product()
+{
+    auto *cur = m_productList ? m_productList->currentItem() : nullptr;
+    if (!cur || !m_store)
+    {
+        return;
+    }
+    const QString pid = cur->data(Qt::UserRole).toString();
+    const QJsonObject prod = m_store->product(pid);
+    if (prod.isEmpty())
+    {
+        return;
+    }
+    DialogEditProductDetails dlg(prod, this);
+    if (dlg.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+    if (!m_store->updateProductCustomization(pid, dlg.customizationFields()))
+    {
+        QMessageBox::warning(this, tr("Could not save product details"), m_store->lastError());
+        return;
+    }
+    refreshStep1Products();
+}
+
+void PaneWorkflow::_openSelectedStep2Story()
+{
+    if (!m_reviewWidget || !m_paneGeneration)
+    {
+        return;
+    }
+    const QString sc = m_reviewWidget->currentShortCode();
+    if (sc.isEmpty())
+    {
+        QMessageBox::information(this, tr("No Creative Selected"),
+            tr("Click a storytelling creative in the table first to open its Story Studio."));
+        return;
+    }
+    m_reviewWidget->stopPlayback();
+    if (!m_paneGeneration->openStoryContinuationForShortCode(sc))
+    {
+        QMessageBox::information(this, tr("Not a Storytelling Creative"),
+            tr("Creative %1 does not have a Story Production manifest (story_production.json).\n"
+               "Only storytelling videos created from Story Studio or the Storytelling Video format can be opened here.")
+                .arg(sc));
+        return;
+    }
+    refreshStep2Candidates(true);
 }
 
 QStringList PaneWorkflow::_checkedStep1ProductIds() const
@@ -2021,6 +2275,7 @@ void PaneWorkflow::_updateStep1SummaryAndButtons()
     if (m_chkFormatVideo && m_chkFormatVideo->isChecked()) ++formatCount;
     if (m_chkFormatCarousel && m_chkFormatCarousel->isChecked()) ++formatCount;
     if (m_chkFormatImage && m_chkFormatImage->isChecked()) ++formatCount;
+    if (m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked()) ++formatCount;
     const bool anyFormat = formatCount > 0;
     const bool hasPromptCli = m_comboPromptCli
         && m_comboPromptCli->currentData().value<AbstractCli *>() != nullptr;
@@ -2132,6 +2387,26 @@ void PaneWorkflow::_saveStep1Settings() const
     settings.setValue(QStringLiteral("autoBatch/includeCarousel"), m_chkFormatCarousel->isChecked());
     settings.setValue(QStringLiteral("autoBatch/carouselHookOverlay"), m_chkCarouselOverlay->isChecked());
     settings.setValue(QStringLiteral("autoBatch/includeImage"), m_chkFormatImage->isChecked());
+    if (m_chkFormatStoryVideo)
+    {
+        settings.setValue(QStringLiteral("autoBatch/includeStoryVideo"), m_chkFormatStoryVideo->isChecked());
+    }
+    if (m_comboStoryTemplate)
+    {
+        settings.setValue(QStringLiteral("autoBatch/storyTemplateId"), m_comboStoryTemplate->currentData().toString());
+    }
+    if (m_comboStoryUpgradePolicy)
+    {
+        settings.setValue(QStringLiteral("autoBatch/storyUpgradePolicy"), m_comboStoryUpgradePolicy->currentData().toString());
+    }
+    if (m_chkStoryShowPrice)
+    {
+        settings.setValue(QStringLiteral("autoBatch/storyShowPrice"), m_chkStoryShowPrice->isChecked());
+    }
+    if (m_chkStoryTeaserMode)
+    {
+        settings.setValue(QStringLiteral("autoBatch/storyTeaserMode"), m_chkStoryTeaserMode->isChecked());
+    }
     if (m_chkAutoSyncStats)
     {
         settings.setValue(QStringLiteral("autoBatch/autoSyncStats"), m_chkAutoSyncStats->isChecked());
@@ -2576,7 +2851,7 @@ void PaneWorkflow::openStrategyArchiveDialog()
 
     const auto populate = [&]() {
         const auto summary = SocialStatistics::summarizeReferenceExperiment(m_videos);
-        const QHash<QString, int> diskCounts = SocialStatistics::countGeneratedCreativesByStrategy(m_videos);
+        const QHash<QString, int> &diskCounts = summary.generatedCountByStrategy;
         const QHash<QString, SocialStatistics::StrategyExperimentState> states =
             SocialStatistics::loadStrategyExperimentStates();
         const auto &allMethods = InspirationAdaptationMethod::all();
@@ -3007,6 +3282,13 @@ QJsonObject PaneWorkflow::_buildUnrolledDaemonSpec(const QStringList &chosenIds)
     {
         spec.insert(QStringLiteral("imageCli"), iCli->getName());
     }
+    spec.insert(QStringLiteral("includeStoryVideo"), m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked());
+    spec.insert(QStringLiteral("storyTemplateId"),
+                m_comboStoryTemplate ? m_comboStoryTemplate->currentData().toString() : QStringLiteral("mix"));
+    spec.insert(QStringLiteral("storyUpgradePolicy"),
+                m_comboStoryUpgradePolicy ? m_comboStoryUpgradePolicy->currentData().toString() : QStringLiteral("ab_test"));
+    spec.insert(QStringLiteral("storyShowPrice"), !m_chkStoryShowPrice || m_chkStoryShowPrice->isChecked());
+    spec.insert(QStringLiteral("storyTeaserMode"), !m_chkStoryTeaserMode || m_chkStoryTeaserMode->isChecked());
     spec.insert(QStringLiteral("autoArchiveStrategies"),
                 m_chkAutoArchiveStrategies
                     ? m_chkAutoArchiveStrategies->isChecked()
@@ -3053,6 +3335,13 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
         {
             spec.insert(QStringLiteral("imageCli"), iCli->getName());
         }
+        spec.insert(QStringLiteral("includeStoryVideo"), m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked());
+        spec.insert(QStringLiteral("storyTemplateId"),
+                    m_comboStoryTemplate ? m_comboStoryTemplate->currentData().toString() : QStringLiteral("mix"));
+        spec.insert(QStringLiteral("storyUpgradePolicy"),
+                    m_comboStoryUpgradePolicy ? m_comboStoryUpgradePolicy->currentData().toString() : QStringLiteral("ab_test"));
+        spec.insert(QStringLiteral("storyShowPrice"), !m_chkStoryShowPrice || m_chkStoryShowPrice->isChecked());
+        spec.insert(QStringLiteral("storyTeaserMode"), !m_chkStoryTeaserMode || m_chkStoryTeaserMode->isChecked());
         spec.insert(QStringLiteral("autoArchiveStrategies"),
                     m_chkAutoArchiveStrategies
                         ? m_chkAutoArchiveStrategies->isChecked()
@@ -3104,6 +3393,7 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
         if (spec.value(QStringLiteral("includeImage")).toBool()) ++fmtCount;
         if (spec.value(QStringLiteral("includeCarousel")).toBool()) ++fmtCount;
         if (spec.value(QStringLiteral("includeVideo")).toBool()) ++fmtCount;
+        if (spec.value(QStringLiteral("includeStoryVideo")).toBool()) ++fmtCount;
         const int prodCount = spec.value(QStringLiteral("products")).toArray().size();
         const int slotsPerEntry = qMax(1, spec.value(QStringLiteral("generationsPerProduct")).toInt(1))
             * qMax(1, fmtCount);
@@ -4147,8 +4437,24 @@ void PaneWorkflow::_updateLimitBanner()
     m_btnResumeBatch->setEnabled(!m_syncingStats);
 }
 
+void PaneWorkflow::_scheduleHeaderBadgesRefresh()
+{
+    if (m_headerBadgesTimer)
+    {
+        m_headerBadgesTimer->start();
+    }
+    else
+    {
+        _updateHeaderAndStepBadges();
+    }
+}
+
 void PaneWorkflow::_updateHeaderAndStepBadges()
 {
+    if (m_headerBadgesTimer)
+    {
+        m_headerBadgesTimer->stop();
+    }
     int eligibleProducts = 0;
     int approvedRefs = 0;
     if (m_store)
@@ -4176,7 +4482,7 @@ void PaneWorkflow::_updateHeaderAndStepBadges()
     }
 
     const int unpublishedCount = m_panePublishing
-        ? m_panePublishing->collectEligibleCreatives(m_spinMaxDaysOld ? m_spinMaxDaysOld->value() : 10, true).size()
+        ? m_panePublishing->countEligibleCreatives(m_spinMaxDaysOld ? m_spinMaxDaysOld->value() : 10, true)
         : 0;
     const int reviewedChecked = m_reviewWidget ? m_reviewWidget->checkedCount() : 0;
 
@@ -4233,6 +4539,7 @@ void PaneWorkflow::_updateHeaderAndStepBadges()
                 if (m_genDaemonBatchSpec.value(QStringLiteral("includeImage")).toBool()) ++fmtCnt;
                 if (m_genDaemonBatchSpec.value(QStringLiteral("includeCarousel")).toBool()) ++fmtCnt;
                 if (m_genDaemonBatchSpec.value(QStringLiteral("includeVideo")).toBool()) ++fmtCnt;
+                if (m_genDaemonBatchSpec.value(QStringLiteral("includeStoryVideo")).toBool()) ++fmtCnt;
                 const int slotsPerEntry = qMax(1, m_genDaemonBatchSpec.value(QStringLiteral("generationsPerProduct")).toInt(1))
                     * qMax(1, fmtCnt);
                 const int doneInPass = qBound(

@@ -4,7 +4,9 @@
 #include "PanePublishing.h"
 
 #include <QCoro/QCoroTask>
+#include <QHash>
 #include <QList>
+#include <QPixmap>
 #include <QSet>
 #include <QString>
 #include <QWidget>
@@ -114,6 +116,8 @@ private:
     QStringList _checkedStep1ProductIds() const;
     void _updateStep1SummaryAndButtons();
     void _updateStep1ProductPreview();
+    void _editSelectedStep1Product();
+    void _openSelectedStep2Story();
     void _updateLimitBanner();
     void _saveStep1Settings() const;
     void _launchStep1AutoBatchNow();
@@ -132,6 +136,7 @@ private:
     void _saveStep3Settings() const;
     void _refreshStep3QueueTable();
     void _updateStep3Buttons();
+    void _scheduleHeaderBadgesRefresh();
     void _updateHeaderAndStepBadges();
     QCoro::Task<void> _runAiSelectCoroutine();
 
@@ -166,6 +171,7 @@ private:
     QListWidget *m_productList = nullptr;
     QLabel *m_prodPreviewImg = nullptr;
     QLabel *m_prodPreviewCaption = nullptr;
+    QPushButton *m_btnEditStep1Product = nullptr;
     QLabel *m_inspirationsInfoLabel = nullptr;
     QSpinBox *m_spinGenPerProduct = nullptr;
     QCheckBox *m_chkRepeatGeneration = nullptr;
@@ -178,6 +184,12 @@ private:
     QCheckBox *m_chkFormatCarousel = nullptr;
     QCheckBox *m_chkCarouselOverlay = nullptr;
     QCheckBox *m_chkFormatImage = nullptr;
+    QCheckBox *m_chkFormatStoryVideo = nullptr;
+    QWidget *m_storyOptionsRow = nullptr;
+    QComboBox *m_comboStoryTemplate = nullptr;
+    QComboBox *m_comboStoryUpgradePolicy = nullptr;
+    QCheckBox *m_chkStoryShowPrice = nullptr;
+    QCheckBox *m_chkStoryTeaserMode = nullptr;
     QCheckBox *m_chkAutoSyncStats = nullptr;
     QCheckBox *m_chkAutoArchiveStrategies = nullptr;
     QPushButton *m_btnManageStrategies = nullptr;
@@ -216,6 +228,9 @@ private:
     QJsonObject _buildUnrolledDaemonSpec(const QStringList &chosenIds) const;
     QTimer *m_genDaemonTimer = nullptr;
     QTimer *m_continuousStatsTimer = nullptr;
+    QTimer *m_headerBadgesTimer = nullptr;
+    QTimer *m_prodSearchDebounceTimer = nullptr;
+    QHash<QString, QPixmap> m_productThumbCache;
     bool m_syncingStats = false;
     bool m_statsSyncCancelled = false;
     std::shared_ptr<bool> m_statsSyncCancelToken;
@@ -233,6 +248,7 @@ private:
     QPushButton *m_btnRefreshCandidates = nullptr;
     WidgetCreativeReview *m_reviewWidget = nullptr;
     QPushButton *m_btnBackToStep1 = nullptr;
+    QPushButton *m_btnOpenStoryContinuation = nullptr;
     QPushButton *m_btnAddSelectedToQueue = nullptr;
     QPushButton *m_btnContinueToStep3 = nullptr;
     bool m_step2Initialized = false;

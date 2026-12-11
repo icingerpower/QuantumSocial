@@ -8,12 +8,20 @@
 #include "model/research/ResearchCommand.h"
 
 #include <QApplication>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
+#include <QPushButton>
+#include <QSettings>
+#include <QVBoxLayout>
 
 namespace {
 
@@ -51,6 +59,68 @@ int copyReferenceImages(const QString &sourceFolder, const QDir &workingDir)
         }
     }
     return copied;
+}
+
+// Asked once on an empty working directory so every workspace is locked to one
+// and only one brand (plus optional default categories) before any catalog import.
+void offerWorkspaceBrandSetup(const QDir &workingDir)
+{
+    QDialog dlg;
+    dlg.setWindowTitle(QObject::tr("Workspace Brand & Default Categories"));
+    auto *root = new QVBoxLayout(&dlg);
+
+    auto *intro = new QLabel(
+        QObject::tr("Associate this working directory with one and only one Brand so imported "
+                    "products stay focused and relevant.\n"
+                    "You can also enter optional default categories (editable any time later in Settings)."),
+        &dlg);
+    intro->setWordWrap(true);
+    root->addWidget(intro);
+
+    auto *form = new QFormLayout;
+    auto *editBrand = new QLineEdit(&dlg);
+    editBrand->setPlaceholderText(QObject::tr("Single brand name, e.g. Pradize"));
+    form->addRow(QObject::tr("Brand:"), editBrand);
+
+    auto *editCategories = new QLineEdit(&dlg);
+    editCategories->setPlaceholderText(
+        QObject::tr("Optional, comma-separated (e.g. SHOES, BOOT, SANDAL) — leave empty for All"));
+    form->addRow(QObject::tr("Default categories:"), editCategories);
+    root->addLayout(form);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    if (auto *cancelBtn = buttons->button(QDialogButtonBox::Cancel))
+    {
+        cancelBtn->setText(QObject::tr("Skip for now"));
+    }
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    root->addWidget(buttons);
+
+    if (dlg.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+
+    const QString brand = editBrand->text().trimmed();
+    QStringList categories;
+    for (const QString &part : editCategories->text().split(QLatin1Char(','), Qt::SkipEmptyParts))
+    {
+        const QString clean = part.trimmed();
+        if (!clean.isEmpty() && !categories.contains(clean, Qt::CaseInsensitive))
+        {
+            categories.append(clean);
+        }
+    }
+    if (brand.isEmpty() && categories.isEmpty())
+    {
+        return;
+    }
+
+    QSettings settings(workingDir.absoluteFilePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+    settings.setValue(QStringLiteral("Workspace/Brand"), brand);
+    settings.setValue(QStringLiteral("Workspace/Categories"), categories);
+    settings.sync();
 }
 
 // Offers to seed the new working directory's A/B property catalog with real
@@ -135,6 +205,18 @@ int main(int argc, char *argv[])
         QCoreApplication app(argc, argv);
         return AutopilotCommand::run(app.arguments());
     }
+#ifdef Q_OS_LINUX
+    // Qt 6.8's FFmpeg backend enables VA-API hardware decoding by default, but
+    // QVideoWidget on X11/GLX has no EGL zero-copy path so every frame must be
+    // read back from GPU memory via vaSyncSurface(). Over repeated switches or
+    // looping on Intel Arc/iHD, vaSyncSurface() can fail (-5) and cause
+    // QVideoWindowPrivate::render() to crash on null/freed textures. Force clean
+    // software decoding unless the user explicitly configured HW device types.
+    if (!qEnvironmentVariableIsSet("QT_FFMPEG_DECODING_HW_DEVICE_TYPES"))
+    {
+        qputenv("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", ",");
+    }
+#endif
     QApplication a(argc, argv);
     WorkingDirectoryManager::instance()->installDarkOrangePalette();
 
@@ -147,6 +229,7 @@ int main(int argc, char *argv[])
 
     if (isEmptyWorkingDir(WorkingDirectoryManager::instance()->workingDir()))
     {
+        offerWorkspaceBrandSetup(WorkingDirectoryManager::instance()->workingDir());
         offerReferenceImageSetup(WorkingDirectoryManager::instance()->workingDir());
         offerPreferredHashtagsSetup(WorkingDirectoryManager::instance()->workingDir());
     }

@@ -1,4 +1,5 @@
 #include "ProductVideoIndex.h"
+#include "ResearchStore.h"
 
 #include <QDateTime>
 #include <QFile>
@@ -314,6 +315,32 @@ void ProductVideoIndex::applyProductFieldsToDna(QJsonObject &dna, const QJsonObj
     if (!asins.isEmpty())
     {
         dna.insert(QStringLiteral("productAsins"), QJsonArray::fromStringList(asins));
+    }
+    const QString customName = product.value(QStringLiteral("customName")).toString().trimmed();
+    if (!customName.isEmpty())
+    {
+        dna.insert(QStringLiteral("productCustomName"), customName);
+    }
+    const QString displayName = ResearchStore::productDisplayName(product);
+    if (!displayName.isEmpty())
+    {
+        dna.insert(QStringLiteral("productDisplayName"), displayName);
+    }
+    const QString effType = ResearchStore::productEffectiveType(product);
+    if (!effType.isEmpty())
+    {
+        dna.insert(QStringLiteral("productType"), effType);
+    }
+    QString currency;
+    const double effPrice = ResearchStore::productEffectivePrice(product, &currency);
+    if (effPrice > 0.0)
+    {
+        dna.insert(QStringLiteral("productPrice"), effPrice);
+        if (!currency.isEmpty())
+        {
+            dna.insert(QStringLiteral("productCurrency"), currency);
+        }
+        dna.insert(QStringLiteral("productFormattedPrice"), ResearchStore::productFormattedPrice(product));
     }
 }
 

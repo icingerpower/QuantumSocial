@@ -713,9 +713,11 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
                     .arg(QString::number(motionGrade.openingFreezeSec, 'f', 1));
             }
         }
-        // Inform the Vision QA critic whether the video backend received a pixel-locked
-        // Frame 0 (Google Flow Frames/Début) vs a raw product ingredient (Ingredients),
-        // so opening freezes, jump-cuts, and imageFix decisions are diagnosed accurately.
+        // Inform the Vision QA critic whether the video backend received a composed
+        // starting frame (and whether the backend strictly pixel-locks Frame 0, like
+        // Google Flow Frames/Début, vs using it as visual guidance like Gemini) or a
+        // raw product ingredient, and always pass the actual source image path so the
+        // critic can visually verify subject count, outfit, product, and room match.
         QString effectiveInputMode = request.settings.value(
             QStringLiteral("imageInputMode"), QStringLiteral("auto")).toString().trimmed().toLower();
         if (effectiveInputMode.isEmpty() || effectiveInputMode == QLatin1String("auto"))
@@ -734,26 +736,78 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
                     : QStringLiteral("ingredients");
             }
         }
+        const bool hasSourceImage = !currentImage.isEmpty() && QFileInfo::exists(currentImage);
+        const QString sourceImageRef = hasSourceImage
+            ? fileReference(currentImage, request.outputDir)
+            : QString{};
+        const bool isComposedStartFrame =
+            (effectiveInputMode == QLatin1String("frames")
+             || effectiveInputMode == QLatin1String("start_end_frames")
+             || effectiveInputMode == QLatin1String("composed_start_frame"));
+        const bool strictFirstFrameLocked =
+            isComposedStartFrame && generator->capabilities().supportsStrictFirstFrameLock;
+
         QString inputModeGuidance;
-        if (effectiveInputMode == QLatin1String("frames")
-            || effectiveInputMode == QLatin1String("start_end_frames")
-            || effectiveInputMode == QLatin1String("composed_start_frame"))
+        if (isComposedStartFrame)
         {
-            inputModeGuidance = tr(
-                "\nVideo backend input mode: PIXEL-LOCKED FIRST FRAME (Frames/Début — e.g. Google Flow). "
-                "The input image IS literally Frame 0 of the video, NOT loose inspiration. "
-                "If the clip starts frozen (openingFreeze >= 1.2s) or abruptly jump-cuts/morphs away from Frame 0, "
-                "set cause=\"prompt\" and rewrite \"improvedPrompt\" to begin immediate physical motion on frame 1 "
-                "from the exact pose and framing already shown in Frame 0 (remove any opening-cut or scene-setup phrasing). "
-                "Only set cause=\"image\" if the defect is visibly baked into Frame 0 itself.");
+            if (strictFirstFrameLocked)
+            {
+                inputModeGuidance = tr(
+                    "\nVideo backend input mode: PIXEL-LOCKED FIRST FRAME (%1). "
+                    "%2"
+                    "The input image IS literally Frame 0 of the video, NOT loose inspiration. "
+                    "Verify that frame_01 and all subsequent frames preserve the exact subject count, "
+                    "person, outfit, footwear, and environment shown in the source image without "
+                    "freezing (openingFreeze >= 1.2s) or abruptly jump-cutting/morphing away. "
+                    "If the clip starts frozen, jump-cuts, or the prompt contradicts the source image, "
+                    "set cause=\"prompt\" and rewrite \"improvedPrompt\" to begin immediate physical motion "
+                    "on frame 1 from ONLY the exact subject(s), pose, outfit, and framing already shown in the source image "
+                    "(remove any opening-cut, scene-setup, or contradictory subject/wardrobe phrasing). "
+                    "Only set cause=\"image\" if the defect is visibly baked into the source image itself.")
+                    .arg(generator->getName(),
+                         hasSourceImage
+                             ? tr("Source starting frame file: '%1' (open and inspect it side-by-side with the extracted frames). ").arg(sourceImageRef)
+                             : QString{});
+            }
+            else
+            {
+                inputModeGuidance = tr(
+                    "\nVideo backend input mode: VISUAL STARTING-FRAME REFERENCE (%1 does NOT strictly pixel-lock Frame 0, "
+                    "so it can ignore the starting image if the prompt contradicts it or drifts). "
+                    "%2"
+                    "Compare the source starting frame directly against frame_01 and all subsequent frames: "
+                    "the video MUST preserve the EXACT SAME subject count (e.g., 1 woman stays 1 woman — NEVER spawning a 2nd person), "
+                    "same person, same outfit/garments, same footwear, and same room/setting! "
+                    "If frame_01 changed the number of people, replaced the model, or swapped the outfit/setting from the source image, "
+                    "you MUST reply ok=false! "
+                    "Check whether the prompt text itself contradicted the source image (e.g. asking for 'both women' or a dress when "
+                    "the source image shows one woman in trousers): if so, set cause=\"prompt\" and rewrite \"improvedPrompt\" to animate "
+                    "ONLY the exact subject(s), outfit, and environment actually visible in the source image. "
+                    "If the prompt already matches the source image accurately and the backend simply ignored it, set cause=\"randomness\".")
+                    .arg(generator->getName(),
+                         hasSourceImage
+                             ? tr("Source starting frame file: '%1' (open and inspect it side-by-side with the extracted frames). ").arg(sourceImageRef)
+                             : QString{});
+            }
+            if (request.strictStartFrameContinuity)
+            {
+                inputModeGuidance += tr(
+                    "\nCRITICAL CONTINUITY REQUIREMENT: Earlier still beats showing this exact woman, outfit progression, "
+                    "and room will be stitched IMMEDIATELY before frame_01. Any jump in subject count, person identity, "
+                    "outfit, or room between the source starting frame and frame_01 ruins the stitched video and MUST be rejected (ok=false).");
+            }
         }
         else if (effectiveInputMode == QLatin1String("ingredients")
                  || effectiveInputMode == QLatin1String("subject_reference"))
         {
             inputModeGuidance = tr(
                 "\nVideo backend input mode: SUBJECT INGREDIENT (product reference, NOT Frame 0). "
+                "%1"
                 "Do NOT set cause=\"image\" just because the source product photo has a plain/studio backdrop — "
-                "use cause=\"prompt\" to refine the generated scene, model, outfit, lighting, or motion.");
+                "use cause=\"prompt\" to refine the generated scene, model, outfit, lighting, or motion.")
+                .arg(hasSourceImage
+                         ? tr("Reference product image file: '%1' (inspect it to verify exact product design fidelity). ").arg(sourceImageRef)
+                         : QString{});
         }
 
         QString checkPrompt = tr(
@@ -913,7 +967,7 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
             {
                 // Same as the rewrite path above: the format line is added
                 // on the final text at every use, never folded in here.
-                currentPrompt = improved;
+                currentPrompt = ensureImperativeVideoPrefix(improved);
             }
         }
     }

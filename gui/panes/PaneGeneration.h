@@ -27,6 +27,7 @@ QT_BEGIN_NAMESPACE
 namespace Ui { class PaneGeneration; }
 QT_END_NAMESPACE
 
+class QComboBox;
 class QDialog;
 class QLabel;
 class QMediaPlayer;
@@ -34,6 +35,9 @@ class QPushButton;
 class QStackedWidget;
 class QTreeWidgetItem;
 class QVideoWidget;
+class WidgetStoryStudio;
+
+namespace Storytelling { struct StoryProductionState; class StoryProductionWorkflow; }
 
 class AbstractCli;
 class QDataWidgetMapper;
@@ -48,6 +52,7 @@ class PromptLessons;
 class FavoriteHooks;
 class FavoriteVideoPrompts;
 class CreatorSearchKeywords;
+class ResearchStore;
 class SavedPrompts;
 class VideoGenerationWorkflow;
 class VideoPlanProxy;
@@ -83,7 +88,8 @@ public:
                             FavoriteVideoPrompts *favoriteVideoPrompts,
                             SavedPrompts *savedPrompts,
                             QWidget *parent = nullptr,
-                            CreatorSearchKeywords *creatorSearchKeywords = nullptr);
+                            CreatorSearchKeywords *creatorSearchKeywords = nullptr,
+                            ResearchStore *researchStore = nullptr);
     ~PaneGeneration();
 
     // Fills the prompt-suggestion CLI combo (top of the Generation page).
@@ -93,6 +99,9 @@ public:
 
     TableProjects *projectsModel() const { return m_projects; }
     TableGenerationSettings *generationSettings() const { return m_generationSettings; }
+    ResearchStore *researchStore() const { return m_researchStore; }
+    void setResearchStore(ResearchStore *store) { m_researchStore = store; }
+    void refreshCatalogProducts();
     bool createResearchProject(const QJsonObject &context, const QString &imagePath);
     bool startAutoBatch(const QJsonObject &batchSpec);
     bool isAutoBatchRunning() const { return m_autoBatchRunning; }
@@ -111,6 +120,7 @@ public:
                                const QString &imageCliOverride = QString{});
     void discardPausedAutoBatch();
     bool deleteUnpublishedCreative(const QString &shortCode, QString *outError = nullptr);
+    bool openStoryContinuationForShortCode(const QString &shortCode);
 
     struct GenerationPromptEntry
     {
@@ -186,13 +196,44 @@ private slots:
     void _generateAgain();
     void _togglePublishSelectedVideo();
     void _addMultiVideoProject();
+    void _addStoryVideoProject();
     void _resumeMultiVideoGeneration();
     void _connectMultiVideoMerge(class ProductShowcaseMultiVideoWorkflow *workflow, int row);
     void _resetStepClicked();
 
+protected:
+    void hideEvent(QHideEvent *event) override;
+
 private:
+    void _releaseMediaPlayer();
     void _applyGenerationPublishedStyle(class QTreeWidgetItem *topItem, bool published);
     void _updateResumeButtonState(int row);
+    void _openStoryStudioForRow(int row);
+    void _openStoryStudioForDir(int row, const QString &storyDir,
+                                bool jumpToPatchTab = false,
+                                const QString &existingVideoPath = {});
+    void _openSelectedGenerationStoryFixOrPart2();
+    void _refreshSourceCatalogProducts();
+    void _applySelectedSourceCatalogProduct();
+    void _editSelectedSourceCatalogProduct();
+    void _setStoryRightViewMode(bool showStudio);
+    QString _finalizeStoryGeneration(int row,
+                                     const QUuid &projectId,
+                                     const QString &assembledVideoPath,
+                                     const Storytelling::StoryProductionState &state,
+                                     const QString &deliveryPart = QStringLiteral("full"));
+    QPointer<Storytelling::StoryProductionWorkflow> m_activeStoryWorkflow;
+    QWidget *m_rightPanelContainer = nullptr;
+    QWidget *m_storyModeBar = nullptr;
+    QPushButton *m_btnModeStoryStudio = nullptr;
+    QPushButton *m_btnModeSavedGens = nullptr;
+    QPushButton *m_btnPopOutStoryStudio = nullptr;
+    QStackedWidget *m_rightModeStack = nullptr;
+    WidgetStoryStudio *m_storyStudio = nullptr;
+    QWidget *m_sourceProductBar = nullptr;
+    QComboBox *m_comboSourceProduct = nullptr;
+    QPushButton *m_btnApplySourceProduct = nullptr;
+    QPushButton *m_btnEditSourceProduct = nullptr;
     bool _prepareMultiVideoGeneration(int row, class ProductShowcaseMultiVideoWorkflow *workflow);
     void _startMultiVideoGeneration(int row, const QUuid &projectId,
                                     class ProductShowcaseMultiVideoWorkflow *workflow);
@@ -223,6 +264,7 @@ private:
     FavoriteHooks *m_favoriteHooks;
     FavoriteVideoPrompts *m_favoriteVideoPrompts;
     CreatorSearchKeywords *m_creatorSearchKeywords;
+    ResearchStore *m_researchStore = nullptr;
     SavedPrompts *m_savedPrompts;
     // The hook text currently shown in m_labelGenerationHook — kept so the
     // "Favorite this hook" button knows what to save without re-reading the
@@ -244,6 +286,7 @@ private:
     QLabel *m_labelPreviewImage;
     QVideoWidget *m_videoPreview;
     QMediaPlayer *m_mediaPlayer;
+    QString m_currentVideoPreviewPath;
     // Slideshow browsing: every image of the currently previewed generation
     // (empty/single-entry for a plain "one image" generation, in which case
     // the prev/next controls stay hidden), and which one is on screen.
@@ -313,7 +356,7 @@ private:
     // remaining jobs — independent groups already running keep going.
     struct GenerationJob
     {
-        enum Kind { Image, Slideshow, Video } kind;
+        enum Kind { Image, Slideshow, Video, StoryVideo } kind;
         QString prompt;
         QString generatorId;   // Video only: AbstractVideoGenerator id
         AbstractCli *cli = nullptr;  // Image/Slideshow only

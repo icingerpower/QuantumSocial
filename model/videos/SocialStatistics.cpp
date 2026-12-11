@@ -1438,8 +1438,11 @@ QString SocialStatistics::ReferenceExperimentSummary::plannerPromptAddendum() co
     return out;
 }
 
-QHash<QString, int> SocialStatistics::countGeneratedCreativesByStrategy(
+namespace
+{
+QHash<QString, int> countGeneratedCreativesByStrategyWithIndex(
     const TableVideos *videos,
+    const QHash<QString, QString> &genDirByCode,
     QHash<QString, QStringList> *outShortCodesByStrategy)
 {
     QHash<QString, int> counts;
@@ -1451,7 +1454,6 @@ QHash<QString, int> SocialStatistics::countGeneratedCreativesByStrategy(
     {
         return counts;
     }
-    const QHash<QString, QString> genDirByCode = indexAllGenerationDirsInWorkingDir();
     for (int r = 0; r < videos->rowCount(); ++r)
     {
         const auto *rec = videos->recordAt(r);
@@ -1499,6 +1501,23 @@ QHash<QString, int> SocialStatistics::countGeneratedCreativesByStrategy(
         }
     }
     return counts;
+}
+} // namespace
+
+QHash<QString, int> SocialStatistics::countGeneratedCreativesByStrategy(
+    const TableVideos *videos,
+    QHash<QString, QStringList> *outShortCodesByStrategy)
+{
+    if (!videos)
+    {
+        if (outShortCodesByStrategy)
+        {
+            outShortCodesByStrategy->clear();
+        }
+        return {};
+    }
+    return countGeneratedCreativesByStrategyWithIndex(
+        videos, indexAllGenerationDirsInWorkingDir(), outShortCodesByStrategy);
 }
 
 namespace
@@ -1760,7 +1779,9 @@ SocialStatistics::ReferenceExperimentSummary SocialStatistics::summarizeReferenc
     }
 
     const QHash<QString, QString> genDirByCode = indexAllGenerationDirsInWorkingDir();
-    const QHash<QString, int> generatedByStrategy = countGeneratedCreativesByStrategy(videos);
+    const QHash<QString, int> generatedByStrategy =
+        countGeneratedCreativesByStrategyWithIndex(videos, genDirByCode, nullptr);
+    summary.generatedCountByStrategy = generatedByStrategy;
     const QHash<QString, StrategyExperimentState> strategyStates = loadStrategyExperimentStates();
 
     // Load reference origins ("human" vs "ai") from research.json so older posts without

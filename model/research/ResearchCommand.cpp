@@ -85,10 +85,13 @@ int ResearchCommand::run(const QStringList &arguments)
     if (action == "import-products")
     {
         if (!parser.isSet("source")) return error("--source is required.");
-        const auto result = ProductSource::all().value("amazon-template3")->read(parser.value("source"));
+        ProductSource::ScopeFilter scope;
+        scope.brand = store.workspaceBrand();
+        scope.allowedCategories = store.workspaceCategories();
+        const auto result = ProductSource::all().value("amazon-template3")->read(parser.value("source"), scope);
         if (!result.error.isEmpty()) return error(result.error);
         if (!store.replaceProducts(result.products, QFileInfo(parser.value("source")).canonicalFilePath())) return error(store.lastError());
-        return output({{"ok", true}, {"productGroups", result.products.size()}, {"archivedRecordsExcluded", result.archivedRecords}});
+        return output({{"ok", true}, {"productGroups", result.products.size()}, {"archivedRecordsExcluded", result.archivedRecords}, {"skippedByWorkspaceScope", result.skippedByWorkspaceScope}});
     }
     const QString accountId = QUuid(parser.value("account")).toString(QUuid::WithoutBraces);
     if (accounts.rowOfId(QUuid(accountId)) < 0) return error("--account must identify an existing account (see research accounts).");

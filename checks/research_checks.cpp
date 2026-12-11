@@ -3785,13 +3785,8 @@ void checkResearch(const QDir &callerWorkingDir)
                             }
                         };
                         static OfflineStatsAccountFixture mockStatsPlatform;
-                        static bool registeredMockStats = false;
-                        if (!registeredMockStats)
-                        {
-                            AbstractSocialAccount::Recorder rec(&mockStatsPlatform);
-                            Q_UNUSED(rec);
-                            registeredMockStats = true;
-                        }
+                        static AbstractSocialAccount::Recorder rec(&mockStatsPlatform);
+                        Q_UNUSED(rec);
                         mockStatsPlatform.accountVideoFetchCalls = 0;
                         mockStatsPlatform.mockedPosts.clear();
 

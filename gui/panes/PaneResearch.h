@@ -26,6 +26,7 @@ class QTabWidget;
 class QPushButton;
 class QCheckBox;
 class QMediaPlayer;
+class QVideoWidget;
 class QScrollArea;
 class QStackedWidget;
 class QSplitter;
@@ -83,7 +84,11 @@ signals:
     void autoBatchRequested(const QJsonObject &batchSpec);
     void newlyImportedProductsChecked(const QStringList &productIds);
 
+protected:
+    void hideEvent(QHideEvent *event) override;
+
 private:
+    void _releaseMediaPlayer();
     TableAccounts *m_accounts;
     ResearchStore *m_store;
     QList<AbstractCli *> m_clis;
@@ -118,7 +123,9 @@ private:
     QPlainTextEdit *m_evidence;
     QLabel *m_referenceImage;
     QStackedWidget *m_preview;
+    QVideoWidget *m_videoWidget = nullptr;
     QMediaPlayer *m_player;
+    QString m_currentVideoPath;
     QComboBox *m_projectProductCombo = nullptr;
     QPushButton *m_createProjectBtn = nullptr;
     QCheckBox *m_nextAfterReview;
@@ -155,6 +162,7 @@ private:
     void starCurrentReferenceAuthor();
     void backfillMissingPinterestMetadata();
     void showProduct();
+    void editSelectedProduct();
     void showReference();
     void editProfile();
     void _showNewlyImportedProductsDialog(const QList<QJsonObject> &newProducts, int totalCatalogCount);

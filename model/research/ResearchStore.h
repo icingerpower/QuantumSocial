@@ -14,10 +14,41 @@ public:
     explicit ResearchStore(const QString &workspace, QObject *parent = nullptr);
     QJsonObject profile(const QString &accountId) const;
     bool setProfile(const QString &accountId, const QJsonObject &profile);
-    QJsonArray products() const { return m_data.value("products").toArray(); }
+    QString workspaceDirPath() const { return m_workspaceDir.absolutePath(); }
+    QString workspaceSettingsPath() const { return m_workspaceDir.filePath(QStringLiteral("settings.ini")); }
+    QString workspaceBrand() const { return m_workspaceBrand; }
+    QStringList workspaceCategories() const { return m_workspaceCategories; }
+    QString workspaceLanguage() const { return m_workspaceLanguage; }
+    bool hasWorkspaceScope() const { return !m_workspaceBrand.isEmpty() || !m_workspaceCategories.isEmpty(); }
+    bool setWorkspaceScope(const QString &brand, const QStringList &defaultCategories, const QString &language = {});
+    bool setWorkspaceLanguage(const QString &language);
+    bool autoInferWorkspaceScopeFromProfilesIfUnset();
+    bool matchesWorkspaceScope(const QJsonObject &product) const;
+    QJsonArray allStoredProducts() const { return m_data.value("products").toArray(); }
+    QJsonArray products() const;
+    QJsonArray manualProducts() const;
+    QJsonArray allProductsWithManual() const;
+    QJsonArray unselectedAmazonProducts() const;
+    QJsonArray selectedProducts() const;
+    QJsonArray curatedProducts() const;
+    bool hasExplicitCuration() const;
+    bool isProductCurated(const QString &id) const;
+    bool setProductCurated(const QString &id, bool curated);
+    bool setProductsCurated(const QStringList &ids, bool curated);
+    QString addManualProduct(const QString &name,
+                             const QString &category,
+                             const QString &localImagePath,
+                             const QString &productUrl = {},
+                             double price = -1.0,
+                             const QString &currency = QStringLiteral("EUR"),
+                             const QString &brand = {},
+                             const QString &sku = {});
+    bool removeManualProduct(const QString &id);
     QString lastProductDirectory() const { return m_data.value("lastProductDirectory").toString(); }
     QJsonArray references() const { return m_data.value("references").toArray(); }
     QJsonObject product(const QString &id) const;
+    QJsonObject productCustomization(const QString &id) const;
+    bool updateProductCustomization(const QString &id, const QJsonObject &fields);
     QJsonObject reference(const QString &id) const;
     bool replaceProducts(const QJsonArray &products, const QString &sourceDirectory);
     QString addReference(const QString &accountId, const QString &url, const QString &title,
@@ -55,12 +86,24 @@ public:
     static QString normalizeInfluencerHandle(const QString &handleOrUrl, const QString &platformId = {});
     static QString buildInfluencerUrl(const QString &platformId, const QString &handleOrUrl);
     static QString productRestriction(const QJsonObject &product, const QJsonObject &profile);
+    static QString productDisplayName(const QJsonObject &product);
+    static QString productEffectiveType(const QJsonObject &product);
+    static double productEffectivePrice(const QJsonObject &product, QString *outCurrency = nullptr);
+    static QString productFormattedPrice(const QJsonObject &product);
+    static QString regionForMarketplace(const QString &marketplaceId);
+    static QStringList allProductRegions();
 
 signals:
     void changed();
 
 private:
+    void loadWorkspaceScope();
+    QJsonObject resolveManualProduct(const QJsonObject &raw) const;
+    QDir m_workspaceDir;
     QDir m_dir;
+    QString m_workspaceBrand;
+    QStringList m_workspaceCategories;
+    QString m_workspaceLanguage = QStringLiteral("English (US)");
     QJsonObject m_data;
     QByteArray m_revision;
     QString m_error;

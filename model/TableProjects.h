@@ -73,7 +73,9 @@ public:
 
     // Creates a multi-video project row and folder
     int addMultiVideoProject(const QString &keyword, const QString &firstImagePath = QString{});
+    int addStoryProject(const QString &title, const QString &firstImagePath = QString{});
     bool isMultiVideoProject(int row) const;
+    bool isStoryProject(int row) const;
     QString projectType(int row) const;
     static QString formatTypeLabel(const QString &type);
 

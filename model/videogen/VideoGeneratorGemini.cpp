@@ -28,6 +28,7 @@ AbstractVideoGenerator::Capabilities VideoGeneratorGemini::capabilities() const
     Capabilities caps;
     caps.supportsSubjectReferenceImages = true;
     caps.supportsStartEndFrames = false;
+    caps.supportsStrictFirstFrameLock = false;
     caps.supportsNativeContinuation = true;
     caps.supportsTimelineExtensions = false;
     caps.minDurationSec = 8;

@@ -92,6 +92,10 @@ public:
         // Backend-agnostic image semantics & timed extension controls
         AbstractVideoGenerator::ImageInputMode imageInputMode
             = AbstractVideoGenerator::ImageInputMode::Auto;
+        // True when preceding still beats (e.g. outfit_upgrade_steps or
+        // belief_opposition_cut) will be stitched immediately before this clip,
+        // making subject/outfit/room continuity with imagePath mandatory.
+        bool strictStartFrameContinuity = false;
         int durationSec = 0; // 0 = use backend setting/default
         QList<AbstractVideoGenerator::TimelineSegment> timelineSegments;
     };
