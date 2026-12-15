@@ -5582,11 +5582,79 @@ void checkResearch(const QDir &callerWorkingDir)
 
                 const auto vidCard0 = StrategyEvolution::selectCardForSlot(r2Work, QStringLiteral("boots"), true, 0);
                 const auto vidCard2 = StrategyEvolution::selectCardForSlot(r2Work, QStringLiteral("pumps"), true, 2);
+                const auto vidCard5 = StrategyEvolution::selectCardForSlot(r2Work, QStringLiteral("pumps"), true, 5);
+                const auto vidCard8 = StrategyEvolution::selectCardForSlot(r2Work, QStringLiteral("pumps"), true, 8);
                 const auto carCard0 = StrategyEvolution::selectCardForSlot(r2Work, QStringLiteral("all"), false, 0);
+                QSet<QString> pumpTrialIds{vidCard2.id, vidCard5.id, vidCard8.id};
                 requireResearch(vidCard0.status == QLatin1String("proven_winner")
                                     && vidCard2.status == QLatin1String("active_trial")
+                                    && pumpTrialIds.size() == 3
+                                    && pumpTrialIds.contains(QStringLiteral("inspiring_outfit_quote_mia"))
                                     && carCard0.executionFormat == QLatin1String("educational_styling_carousel"),
-                                "StrategyEvolution::selectCardForSlot routes ~65% proven winners / ~35% active trials and carousel education cards");
+                                "StrategyEvolution::selectCardForSlot routes ~65% winners / ~35% trials and rotates across all 3 active pump trials without modulo starvation");
+
+                // Regression check: Simpson's Paradox in SocialStatistics::summarizeVideoTextExperiment
+                {
+                    QTemporaryDir spTmp;
+                    requireResearch(spTmp.isValid(), "spTmp valid");
+                    const QString spWork = spTmp.path();
+                    WorkingDirectoryManager::instance()->setWorkingDir(spWork);
+                    TableProjects spProjects(spWork);
+                    TableVideos spVideos(spWork);
+                    const int spRow = spProjects.addProject(spyImgPath, QString{}, QStringLiteral("pumps"), QString{});
+                    const QUuid spProjId = spProjects.projectId(spRow);
+                    const QDateTime spNow = QDateTime::currentDateTimeUtc();
+                    // 6 ancient legacy pre-experiment clean videos (60 days old, 2000 views, no tiktokVideoTextAdded key)
+                    for (int k = 0; k < 6; ++k)
+                    {
+                        const QUuid id = spVideos.addVideo({}, {}, QStringLiteral("original"), spProjId);
+                        const auto *rec = spVideos.recordFromId(id);
+                        const QDir gDir = spProjects.generationDir(spRow, rec->shortCode, true);
+                        writeResearch(gDir.filePath("clip.mp4"), "fake-mp4");
+                        const QString u = QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/%1").arg(9100 + k);
+                        spVideos.addPublication(id, QStringLiteral("tiktok"), u, spNow.addDays(-60), 400);
+                        AbstractSocialAccount::VideoStatistics st;
+                        st.views = 2000; st.likes = 120;
+                        spVideos.addSnapshot(id, u, AbstractSocialAccount::StatSource::PublicView, st);
+                    }
+                    // 5 recent WITH-text (avg 500V) vs 5 recent CLEAN (avg 250V)
+                    for (int k = 0; k < 5; ++k)
+                    {
+                        const QUuid idT = spVideos.addVideo({}, {}, QStringLiteral("original"), spProjId);
+                        const auto *recT = spVideos.recordFromId(idT);
+                        const QDir gDirT = spProjects.generationDir(spRow, recT->shortCode, true);
+                        writeResearch(gDirT.filePath("clip.mp4"), "fake-mp4");
+                        writeResearch(gDirT.filePath("creative_dna.json"),
+                                      QJsonDocument(QJsonObject{
+                                          {"tiktokVideoTextAdded", true},
+                                          {"tiktokVideoText", QStringLiteral("Hook %1").arg(k)},
+                                          {"tiktokVideoTextStyle", QStringLiteral("classic_black_pill")}
+                                      }).toJson());
+                        const QString uT = QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/%1").arg(9200 + k);
+                        spVideos.addPublication(idT, QStringLiteral("tiktok"), uT, spNow.addDays(-k - 1), 1000);
+                        AbstractSocialAccount::VideoStatistics stT;
+                        stT.views = 480 + k * 10; stT.likes = 40;
+                        spVideos.addSnapshot(idT, uT, AbstractSocialAccount::StatSource::PublicView, stT);
+
+                        const QUuid idC = spVideos.addVideo({}, {}, QStringLiteral("original"), spProjId);
+                        const auto *recC = spVideos.recordFromId(idC);
+                        const QDir gDirC = spProjects.generationDir(spRow, recC->shortCode, true);
+                        writeResearch(gDirC.filePath("clip.mp4"), "fake-mp4");
+                        writeResearch(gDirC.filePath("creative_dna.json"),
+                                      QJsonDocument(QJsonObject{{"tiktokVideoTextAdded", false}}).toJson());
+                        const QString uC = QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/%1").arg(9300 + k);
+                        spVideos.addPublication(idC, QStringLiteral("tiktok"), uC, spNow.addDays(-k - 1), 1000);
+                        AbstractSocialAccount::VideoStatistics stC;
+                        stC.views = 240 + k * 5; stC.likes = 15;
+                        spVideos.addSnapshot(idC, uC, AbstractSocialAccount::StatSource::PublicView, stC);
+                    }
+                    const auto spSum = SocialStatistics::summarizeVideoTextExperiment(&spVideos);
+                    requireResearch(spSum.withTextCount == 5
+                                        && spSum.withoutTextCount == 5
+                                        && spSum.recommendation == QLatin1String("prefer_text"),
+                                    "SocialStatistics::summarizeVideoTextExperiment excludes legacy pre-experiment era and evaluates recent concurrent window without Simpson's Paradox");
+                    WorkingDirectoryManager::instance()->setWorkingDir(r2Work);
+                }
 
                 // Verify direct per-card fast-kill after 4 male-skewed posts (<45% women)
                 TableProjects r2Projects(r2Work);
@@ -5795,13 +5863,23 @@ void checkResearch(const QDir &callerWorkingDir)
                                         QStringLiteral("Black Pointed-Toe Stiletto Ankle Boots"), QStringLiteral("boots")),
                                 "CreatorSearchKeywords restricts pointy-boots keywords to pointed/stiletto boots");
 
-                // Verify pickMatchForProduct returns strategyId + visualDirective and never forces incompatible fallback
+                // Verify pickMatchForProduct returns strategyId + visualDirective and rotates naturally
+                // across compatible keywords on women's pumps (no single-keyword monopoly!)
                 const auto workMatch = strictCsk.pickMatchForProduct(
                     QStringLiteral("Classic Black Patent Slingback Pumps 8cm"), QStringLiteral("pumps"), 0, QDate(2026, 12, 4), false);
+                QSet<QString> seenPumpKeywords;
+                for (int ks = 0; ks < 6; ++ks)
+                {
+                    const auto km = strictCsk.pickMatchForProduct(
+                        QStringLiteral("Pradize Black Women's Stiletto High-Heel Pumps 10cm"),
+                        QStringLiteral("pumps"), ks, QDate(2026, 12, 4), false);
+                    if (!km.keyword.isEmpty()) seenPumpKeywords.insert(km.keyword);
+                }
                 requireResearch(!workMatch.keyword.isEmpty()
                                     && !workMatch.strategyId.isEmpty()
-                                    && !workMatch.visualDirective.isEmpty(),
-                                "CreatorSearchKeywords::pickMatchForProduct returns dedicated strategyId and visualDirective");
+                                    && !workMatch.visualDirective.isEmpty()
+                                    && seenPumpKeywords.size() >= 2,
+                                "CreatorSearchKeywords::pickMatchForProduct returns dedicated strategyId/visualDirective and rotates across multiple compatible pump keywords");
 
                 // Non-footwear product must return empty match rather than forcing a mismatch
                 const auto handbagMatch = strictCsk.pickMatchForProduct(

@@ -847,20 +847,27 @@ CreatorSearchKeywords::KeywordMatch CreatorSearchKeywords::pickMatchForProduct(
 
         const QString kwLow = item.keyword.toLower();
         int score = 1; // Passed strict compatibility gate
+        // Ignore store-wide generic filler words ("women", "for", "with", "and", "the")
+        // so one keyword like "Work heels for women" does not artificially outscore
+        // other valid keywords on every product title containing "Women".
+        static const QSet<QString> kGenericStopTokens = {
+            QStringLiteral("women"), QStringLiteral("womens"), QStringLiteral("woman"),
+            QStringLiteral("for"), QStringLiteral("with"), QStringLiteral("and"),
+            QStringLiteral("the"), QStringLiteral("outfit")
+        };
         auto kwIt = wordRe.globalMatch(kwLow);
         while (kwIt.hasNext())
         {
             const QString tok = kwIt.next().captured(0);
-            if (prodTokens.contains(tok))
+            if (!kGenericStopTokens.contains(tok) && prodTokens.contains(tok))
             {
                 score += 2;
             }
         }
-        // Prefer more specific matches (color/height/toe/occasion) over broad generic keywords
+        // Prefer more specific matches (color/height/toe) over broad generic keywords
         if (haystack.contains(QLatin1String("boot")) && kwLow.contains(QLatin1String("boot"))) score += 3;
         if (kwLow.contains(QLatin1String("pointy")) || kwLow.contains(QLatin1String("long boot"))) score += 2;
         if (containsWholeWord(kwLow, QStringLiteral("white"))) score += 4;
-        if (compatStrats.contains(QStringLiteral("office_work_styling"))) score += 2;
 
         if (score > bestScore)
         {

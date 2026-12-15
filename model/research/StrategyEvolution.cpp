@@ -507,15 +507,25 @@ StrategyEvolution::StrategyCard StrategyEvolution::selectCardForSlot(
         }
     }
 
-    // Fallback: relax category filter if no card matched the exact category
-    if (winners.isEmpty() && trials.isEmpty())
+    // Fallback: relax category filter if no card matched the exact category,
+    // or if no proven_winner matched the category (so archiving a single-category winner
+    // never drops the 65% winner lane to 0%).
+    if (winners.isEmpty())
     {
         for (const auto &c : st.cards)
         {
-            if (c.status == QLatin1String("discarded")) continue;
+            if (c.status != QLatin1String("proven_winner")) continue;
             if (!c.preferredMediaKind.isEmpty() && c.preferredMediaKind != wantKind) continue;
-            if (c.status == QLatin1String("proven_winner")) winners.append(c);
-            else if (c.status == QLatin1String("active_trial")) trials.append(c);
+            winners.append(c);
+        }
+    }
+    if (trials.isEmpty())
+    {
+        for (const auto &c : st.cards)
+        {
+            if (c.status != QLatin1String("active_trial")) continue;
+            if (!c.preferredMediaKind.isEmpty() && c.preferredMediaKind != wantKind) continue;
+            trials.append(c);
         }
     }
 
@@ -546,13 +556,19 @@ StrategyEvolution::StrategyCard StrategyEvolution::selectCardForSlot(
         }
         return {};
     }
-    // ~65% proven winners (slots 0, 1, 3, 4...), ~35% active trials (slots 2, 5, 8...)
-    const bool pickTrial = (!trials.isEmpty()) && (winners.isEmpty() || ((qAbs(slotIndex) % 3) == 2));
+    // ~65% proven winners (slots 0, 1, 3, 4...), ~35% active trials (slots 2, 5, 8...).
+    // IMPORTANT: index trials by (slotAbs / 3) rather than (slotAbs % trials.size())!
+    // Otherwise when trials.size() == 3, (slotAbs % 3 == 2) ALWAYS maps to trials[2]
+    // and permanently starves trials[0] and trials[1].
+    const int slotAbs = qAbs(slotIndex);
+    const bool pickTrial = (!trials.isEmpty()) && (winners.isEmpty() || ((slotAbs % 3) == 2));
     if (pickTrial)
     {
-        return trials.at(qAbs(slotIndex) % trials.size());
+        const int trialOrdinal = winners.isEmpty() ? slotAbs : (slotAbs / 3);
+        return trials.at(trialOrdinal % trials.size());
     }
-    return winners.at(qAbs(slotIndex) % winners.size());
+    const int winnerOrdinal = trials.isEmpty() ? slotAbs : (slotAbs - (slotAbs / 3));
+    return winners.at(winnerOrdinal % winners.size());
 }
 
 StrategyEvolution::EvolutionResult StrategyEvolution::evaluateAndEvolve(

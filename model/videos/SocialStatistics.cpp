@@ -5,6 +5,7 @@
 #include "SocialStatistics.h"
 #include "model/research/InspirationAdaptationMethod.h"
 #include "model/research/ResearchStore.h"
+#include "model/research/StrategyEvolution.h"
 
 #include <QDateTime>
 #include <QDebug>
@@ -736,12 +737,20 @@ SocialStatistics::VideoTextExperimentSummary SocialStatistics::summarizeVideoTex
         double engSum = 0.0;
         qint64 bestViews = 0;
     };
-    QHash<QString, StyleAccum> styleAccums;
-
-    double withViewsSum = 0.0;
-    double withEngSum = 0.0;
-    double withoutViewsSum = 0.0;
-    double withoutEngSum = 0.0;
+    struct VideoTextSample
+    {
+        QString shortCode;
+        qint64 views = 0;
+        qint64 likes = 0;
+        double engPct = 0.0;
+        bool hasVideoText = false;
+        bool hasExplicitFlag = false;
+        QString overlayText;
+        QString overlayStyle;
+        QDateTime eventUtc;
+    };
+    QList<VideoTextSample> allSamples;
+    QDateTime earliestExplicitUtc;
 
     for (int r = 0; r < videos->rowCount(); ++r)
     {
@@ -756,8 +765,17 @@ SocialStatistics::VideoTextExperimentSummary SocialStatistics::summarizeVideoTex
         qint64 bestLikes = 0;
         qint64 bestComments = 0;
         qint64 bestShares = 0;
+        QDateTime latestPubUtc;
         for (const auto &pub : rec->publications)
         {
+            if (pub.publishDate.isValid())
+            {
+                const QDateTime pubUtc = pub.publishDate.toUTC();
+                if (!latestPubUtc.isValid() || pubUtc > latestPubUtc)
+                {
+                    latestPubUtc = pubUtc;
+                }
+            }
             for (const auto &snap : pub.snapshots)
             {
                 if (snap.stats.views >= 0 && snap.stats.views >= bestViews)
@@ -788,12 +806,14 @@ SocialStatistics::VideoTextExperimentSummary SocialStatistics::summarizeVideoTex
         }
 
         bool hasVideoText = false;
+        bool hasExplicitFlag = false;
         QString overlayText;
         QString overlayStyle;
         QFile dnaFile{gDir.filePath(QStringLiteral("creative_dna.json"))};
         if (dnaFile.open(QIODevice::ReadOnly))
         {
             const QJsonObject dna = QJsonDocument::fromJson(dnaFile.readAll()).object();
+            hasExplicitFlag = dna.contains(QStringLiteral("tiktokVideoTextAdded"));
             hasVideoText = dna.value(QStringLiteral("tiktokVideoTextAdded")).toBool(false);
             overlayText = dna.value(QStringLiteral("tiktokVideoText")).toString().trimmed();
             overlayStyle = dna.value(QStringLiteral("tiktokVideoTextStyle")).toString().trimmed();
@@ -806,33 +826,113 @@ SocialStatistics::VideoTextExperimentSummary SocialStatistics::summarizeVideoTex
         const double engPct = bestViews > 0
             ? (100.0 * double(bestLikes + bestComments + bestShares) / double(bestViews))
             : 0.0;
+        const QDateTime eventUtc = latestPubUtc.isValid()
+            ? latestPubUtc
+            : (rec->generatedDate.isValid() ? rec->generatedDate.toUTC() : QDateTime{});
 
-        if (hasVideoText)
+        if ((hasExplicitFlag || hasVideoText) && eventUtc.isValid())
+        {
+            if (!earliestExplicitUtc.isValid() || eventUtc < earliestExplicitUtc)
+            {
+                earliestExplicitUtc = eventUtc;
+            }
+        }
+        allSamples.append(VideoTextSample{
+            rec->shortCode,
+            bestViews,
+            bestLikes,
+            engPct,
+            hasVideoText,
+            hasExplicitFlag,
+            overlayText,
+            overlayStyle,
+            eventUtc
+        });
+    }
+
+    // Eliminate Simpson's Paradox:
+    // 1. Exclude legacy pre-experiment videos (without explicit tiktokVideoTextAdded) published
+    //    >24h before the video-text A/B experiment started (older low-follower/low-cadence era).
+    // 2. When the recent 14-day concurrent cohort has >=4 posts on BOTH sides, evaluate the A/B
+    //    test on that recent window so old regime shifts cannot flip today's recommendation.
+    QList<VideoTextSample> concurrentSamples;
+    QDateTime latestEventUtc;
+    for (const auto &s : allSamples)
+    {
+        if (earliestExplicitUtc.isValid()
+            && !s.hasExplicitFlag
+            && s.eventUtc.isValid()
+            && s.eventUtc < earliestExplicitUtc.addSecs(-24 * 3600))
+        {
+            continue;
+        }
+        concurrentSamples.append(s);
+        if (s.eventUtc.isValid() && (!latestEventUtc.isValid() || s.eventUtc > latestEventUtc))
+        {
+            latestEventUtc = s.eventUtc;
+        }
+    }
+
+    QList<VideoTextSample> activeSamples = concurrentSamples;
+    if (latestEventUtc.isValid())
+    {
+        QList<VideoTextSample> recent14d;
+        int recentWith = 0;
+        int recentWithout = 0;
+        const QDateTime cutoff14d = latestEventUtc.addDays(-14);
+        for (const auto &s : concurrentSamples)
+        {
+            if (s.eventUtc.isValid() && s.eventUtc >= cutoff14d)
+            {
+                recent14d.append(s);
+                if (s.hasVideoText) ++recentWith;
+                else ++recentWithout;
+            }
+        }
+        if (recentWith >= 4 && recentWithout >= 4)
+        {
+            activeSamples = recent14d;
+        }
+    }
+
+    QHash<QString, StyleAccum> styleAccums;
+    double withViewsSum = 0.0;
+    double withEngSum = 0.0;
+    double withoutViewsSum = 0.0;
+    double withoutEngSum = 0.0;
+    QList<double> withViewsList;
+    QList<double> withoutViewsList;
+
+    for (const auto &s : activeSamples)
+    {
+        if (s.hasVideoText)
         {
             ++summary.withTextCount;
-            withViewsSum += double(bestViews);
-            withEngSum += engPct;
-            summary.withTextBestViews = qMax(summary.withTextBestViews, bestViews);
+            withViewsSum += double(s.views);
+            withEngSum += s.engPct;
+            withViewsList.append(double(s.views));
+            summary.withTextBestViews = qMax(summary.withTextBestViews, s.views);
 
-            auto &sa = styleAccums[overlayStyle];
+            auto &sa = styleAccums[s.overlayStyle];
             ++sa.count;
-            sa.viewsSum += double(bestViews);
-            sa.engSum += engPct;
-            sa.bestViews = qMax(sa.bestViews, bestViews);
+            sa.viewsSum += double(s.views);
+            sa.engSum += s.engPct;
+            sa.bestViews = qMax(sa.bestViews, s.views);
 
-            if (!overlayText.isEmpty())
+            if (!s.overlayText.isEmpty())
             {
                 summary.winningTexts.append(WinningVideoTextEntry{
-                    rec->shortCode, overlayText, overlayStyle, bestViews, bestLikes
+                    s.shortCode, s.overlayText, s.overlayStyle, s.views, s.likes
                 });
             }
         }
         else
         {
             ++summary.withoutTextCount;
-            withoutViewsSum += double(bestViews);
-            withoutEngSum += engPct;
-            summary.withoutTextBestViews = qMax(summary.withoutTextBestViews, bestViews);
+            withoutViewsSum += double(s.views);
+            withoutEngSum += s.engPct;
+            withoutViewsList.append(double(s.views));
+            summary.withoutTextBestViews = qMax(summary.withoutTextBestViews, s.views);
         }
     }
 
@@ -884,13 +984,24 @@ SocialStatistics::VideoTextExperimentSummary SocialStatistics::summarizeVideoTex
         summary.winningTexts.resize(8);
     }
 
+    const auto computeMedian = [](QList<double> vals) -> double {
+        if (vals.isEmpty()) return 0.0;
+        std::sort(vals.begin(), vals.end());
+        const int n = vals.size();
+        return (n % 2 == 1) ? vals[n / 2] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+    };
+
     if (summary.withTextCount >= 2 && summary.withoutTextCount >= 2)
     {
-        if (summary.withTextAvgViews >= summary.withoutTextAvgViews * 1.10)
+        // Compare MEDIAN views within the concurrent window so a single viral outlier
+        // cannot invert the recommendation for typical posts.
+        const double withMed = computeMedian(withViewsList);
+        const double withoutMed = computeMedian(withoutViewsList);
+        if (withMed >= withoutMed * 1.10)
         {
             summary.recommendation = QStringLiteral("prefer_text");
         }
-        else if (summary.withoutTextAvgViews > summary.withTextAvgViews * 1.10)
+        else if (withoutMed > withMed * 1.10)
         {
             summary.recommendation = QStringLiteral("prefer_clean");
         }
@@ -3836,6 +3947,17 @@ QCoro::Task<void> SocialStatistics::retrieveFromAccounts(TableAccounts *accounts
                 .arg(autoArchivedStrats));
     }
     appendRetrieveStatsLog(refExp.humanSummary());
+
+    // Keep strategies.json synchronized after every GUI/CLI statistics retrieval (not just Autopilot),
+    // so measured per-card stats, fast-kills, and promotions never go stale.
+    {
+        const QDir wdEvo = WorkingDirectoryManager::instance()->workingDir();
+        if (wdEvo.exists() && refExp.totalMeasuredPosts > 0)
+        {
+            const auto evoRes = StrategyEvolution::evaluateAndEvolve(wdEvo.absolutePath(), refExp, true);
+            appendRetrieveStatsLog(evoRes.summaryLine);
+        }
+    }
 
     int autoDiscardedCount = 0;
     if (researchStore)

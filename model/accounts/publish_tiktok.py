@@ -635,33 +635,38 @@ def _apply_video_editor_sound_and_text(
     if not use_suggested_sound and not clean_overlay:
         return "", False, ""
 
-    target_btn_pattern = "^(sons|sounds)$" if use_suggested_sound else "^(texte|text)$"
+    target_btn_pattern = "^(son|sons|sound|sounds|musique|music|audio)$" if use_suggested_sound else "^(texte|text)$"
     clicked_entry = False
-    try:
-        clicked_entry = bool(
-            surface.evaluate(
-                """(pat) => {
-                    const re = new RegExp(pat, 'i');
-                    const candidates = Array.from(document.querySelectorAll('button.editor-entrance, button'));
-                    const btn = candidates.find(b => {
-                        const txt = (b.innerText || '').trim();
-                        const r = b.getBoundingClientRect();
-                        return re.test(txt) && r.width > 0 && r.height > 0 && r.x > 250;
-                    }) || candidates.find(b => b.classList.contains('editor-entrance') && re.test((b.innerText || '').trim()));
-                    if (!btn) return false;
-                    btn.scrollIntoView({ block: 'center' });
-                    btn.click();
-                    return true;
-                }""",
-                target_btn_pattern,
+    entry_deadline = time.monotonic() + (12.0 if not headless else 1.5)
+    while time.monotonic() < entry_deadline:
+        _dismiss_studio_popups(surface, page, logger)
+        try:
+            clicked_entry = bool(
+                surface.evaluate(
+                    """(pat) => {
+                        const re = new RegExp(pat, 'i');
+                        const candidates = Array.from(document.querySelectorAll('button.editor-entrance, button'));
+                        const btn = candidates.find(b => {
+                            const txt = (b.innerText || '').trim();
+                            const r = b.getBoundingClientRect();
+                            return re.test(txt) && !b.disabled && r.width > 0 && r.height > 0 && r.x > 250;
+                        }) || candidates.find(b => b.classList.contains('editor-entrance') && !b.disabled && re.test((b.innerText || '').trim()));
+                        if (!btn) return false;
+                        btn.scrollIntoView({ block: 'center' });
+                        btn.click();
+                        return true;
+                    }""",
+                    target_btn_pattern,
+                )
             )
-        )
-    except Exception as exc:
-        logger.emit_log("SOUND", f"Could not click TikTok Studio video editor button: {exc}")
-        return "", False, ""
+            if clicked_entry:
+                break
+        except Exception as exc:
+            logger.emit_log("SOUND", f"Waiting for TikTok Studio video editor button: {exc}")
+        page.wait_for_timeout(500 if not headless else 100)
 
     if not clicked_entry:
-        logger.emit_log("SOUND", "No 'Sons / Texte' video editor button visible on this layout; skipping editor step.")
+        logger.emit_log("SOUND-WARN", "No 'Sons / Texte' video editor button became clickable before timeout; skipping editor step.")
         return "", False, ""
 
     chosen_title = ""
@@ -1560,6 +1565,28 @@ def main() -> int:
                             logger,
                         )
                         surface = _find_upload_surface(page)
+                        if use_suggested_sound and not applied_sound_title and not headless:
+                            logger.emit_log("SOUND-WARN", "Suggested sound was not applied on first attempt — retrying TikTok Sounds picker once to avoid silent upload...")
+                            page.wait_for_timeout(2000)
+                            _dismiss_studio_popups(surface, page, logger)
+                            retry_sound, retry_text, retry_style = _apply_video_editor_sound_and_text(
+                                surface,
+                                page,
+                                mute_original_audio,
+                                True,
+                                "" if applied_video_text else video_overlay_text,
+                                video_text_style,
+                                headless,
+                                logger,
+                            )
+                            if retry_sound:
+                                applied_sound_title = retry_sound
+                            if retry_text and not applied_video_text:
+                                applied_video_text = True
+                                applied_video_text_style = retry_style
+                            surface = _find_upload_surface(page)
+                        if use_suggested_sound and not applied_sound_title:
+                            logger.emit_log("SOUND-WARN", "Could not attach a suggested TikTok sound even after retry — check Studio UI selectors.")
                     elif is_image_post and use_suggested_sound:
                         _dismiss_studio_popups(surface, page, logger)
                         applied_sound_title = _apply_suggested_photo_sound(

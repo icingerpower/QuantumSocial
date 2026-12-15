@@ -2719,6 +2719,9 @@ static void checkStartFrameContinuityAndCardSuppression(const QDir &root)
                 checkedRealDna = true;
                 require(dnaObj.value(QStringLiteral("propertyValueIds")).toArray().isEmpty(),
                         "outfit_upgrade_steps creative_dna.json does not record suppressed conflicting A/B propertyValueIds");
+                const QDir recGenDir = QFileInfo(dnaPath).dir();
+                require(!recGenDir.exists(QStringLiteral("final_video.mp4")),
+                        "outfit_upgrade_steps delivers pure frame-0 live-motion video without static pre-beat still intros");
             }
         }
         require(checkedRealDna, "found and verified creative_dna.json for QS-005N regression video");

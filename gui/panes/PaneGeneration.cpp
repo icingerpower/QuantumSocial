@@ -13,6 +13,7 @@
 #include "ui_PaneGeneration.h"
 
 #include <algorithm>
+#include <limits>
 #include <chrono>
 
 #include <QCoro/QCoroTimer>
@@ -6803,6 +6804,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         QJsonObject reference;
         QString mediaPath;
         bool isAiPicked = false;
+        bool isImageInspiration = false;
         double measuredMedian = -1.0;
         qint64 bestViews = 0;
         int successCount = 0;
@@ -6814,6 +6816,29 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         int swapCount = 0;
         int variantCount = 0;
         int originalRank = 0;
+    };
+    const auto detectImageInspiration = [](const QString &mediaPath, const QJsonObject &ref) -> bool {
+        const QString ext = QFileInfo{mediaPath}.suffix().trimmed().toLower();
+        if (ext == QLatin1String("png") || ext == QLatin1String("jpg")
+            || ext == QLatin1String("jpeg") || ext == QLatin1String("webp")
+            || ext == QLatin1String("bmp"))
+        {
+            return true;
+        }
+        if (ext == QLatin1String("mp4") || ext == QLatin1String("mov")
+            || ext == QLatin1String("webm") || ext == QLatin1String("m4v")
+            || ext == QLatin1String("mkv"))
+        {
+            return false;
+        }
+        const QString urlLow = ref.value(QStringLiteral("url")).toString().trimmed().toLower();
+        if (urlLow.contains(QLatin1String("/photo/"))
+            || urlLow.contains(QLatin1String("pinterest."))
+            || urlLow.contains(QLatin1String("/pin/")))
+        {
+            return true;
+        }
+        return false;
     };
     const bool aiPickerEnabled = batchSpec.value(QStringLiteral("aiPickerEnabled")).toBool(false);
     const QString aiShareMode = batchSpec.value(QStringLiteral("aiShareMode")).toString(QStringLiteral("auto"));
@@ -6846,6 +6871,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         rr.reference = ref;
         rr.mediaPath = item.value(QStringLiteral("mediaPath")).toString();
         rr.isAiPicked = isAi;
+        rr.isImageInspiration = detectImageInspiration(rr.mediaPath, ref);
         rr.originalRank = i;
         if (refPerfById.contains(refId))
         {
@@ -6872,6 +6898,9 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         }
         rankedRefs.append(rr);
     }
+    // Give video-from-image inspirations a 1.20x ranking boost (they outperformed
+    // video-from-video inspirations in pure-motion win rate, full watch %, and female fit).
+    constexpr double kImageInspirationRankBoost = 1.20;
     std::stable_sort(rankedRefs.begin(), rankedRefs.end(),
                      [](const RankedRef &a, const RankedRef &b) {
                          if (a.isMeasuredWinner != b.isMeasuredWinner)
@@ -6880,9 +6909,11 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                          }
                          if (a.isMeasuredWinner)
                          {
-                             if (a.measuredMedian != b.measuredMedian)
+                             const double scoreA = a.measuredMedian * (a.isImageInspiration ? kImageInspirationRankBoost : 1.0);
+                             const double scoreB = b.measuredMedian * (b.isImageInspiration ? kImageInspirationRankBoost : 1.0);
+                             if (scoreA != scoreB)
                              {
-                                 return a.measuredMedian > b.measuredMedian;
+                                 return scoreA > scoreB;
                              }
                              if (a.bestViews != b.bestViews)
                              {
@@ -6894,6 +6925,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                              // Untested high-velocity approved refs come ahead of 1-flop probation refs
                              return a.measuredMedian < 0.0;
                          }
+                         if (a.isImageInspiration != b.isImageInspiration)
+                         {
+                             return a.isImageInspiration;
+                         }
                          return a.originalRank < b.originalRank;
                      });
 
@@ -6901,10 +6936,14 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     QList<int> freshPoolIndices;
     int activeHumanRefCount = 0;
     int activeAiRefCount = 0;
+    int activeImageRefCount = 0;
+    int activeVideoRefCount = 0;
     for (int i = 0; i < rankedRefs.size(); ++i)
     {
         if (rankedRefs[i].isAiPicked) ++activeAiRefCount;
         else ++activeHumanRefCount;
+        if (rankedRefs[i].isImageInspiration) ++activeImageRefCount;
+        else ++activeVideoRefCount;
         if (rankedRefs[i].isMeasuredWinner)
         {
             winnerRefIndices.append(i);
@@ -6937,8 +6976,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     int batchVideoSlotCounter = safeStartProd * videoFormatsPerProd * generationsPerFormat;
     int batchStillSlotCounter = safeStartProd * stillFormatsPerProd * generationsPerFormat;
     QHash<QString, int> globalRefUseCounts;
-    // Build a 14-day (productId, referenceId) cooldown set from recent generations so we never
-    // clone the exact same product + inspiration reference back-to-back (e.g. QS-004H -> QS-004T).
+    QHash<QString, int> recentRefUseCounts;
+    // Build a 14-day (productId, referenceId) cooldown set + recent per-reference usage counts
+    // from recent generations so we never clone the exact same product + inspiration reference
+    // back-to-back or hammer 2-3 references while untested image inspirations sit unused.
     QSet<QString> recentProductRefPairs;
     if (m_videos && m_projects)
     {
@@ -6959,6 +7000,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 const QJsonObject dna = QJsonDocument::fromJson(df.readAll()).object();
                 const QString dPid = dna.value(QStringLiteral("productId")).toString().trimmed();
                 const QString dRid = dna.value(QStringLiteral("referenceId")).toString().trimmed();
+                if (!dRid.isEmpty())
+                {
+                    recentRefUseCounts[dRid] = recentRefUseCounts.value(dRid, 0) + 1;
+                }
                 if (!dPid.isEmpty() && !dRid.isEmpty())
                 {
                     recentProductRefPairs.insert(dPid + QLatin1Char('|') + dRid);
@@ -7070,6 +7115,12 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     {
         _logProgress(tr("📦 Archived strategy(s) skipped: %1 (use \"Put in test again\" in Statistics or Workflow to re-test on new products).")
             .arg(refExp.archivedStrategies.join(QStringLiteral(", "))));
+    }
+    if (activeImageRefCount > 0 || activeVideoRefCount > 0)
+    {
+        _logProgress(tr("🖼 Inspiration Media Weighting: %1 image inspiration(s) (~70% target weight for videos) / %2 video inspiration(s).")
+            .arg(activeImageRefCount)
+            .arg(activeVideoRefCount));
     }
     if (aiPickerEnabled)
     {
@@ -7203,8 +7254,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             {
                 const QString fmt = cardExecutionFormat();
                 return !isTwoStepMethod() && !hasDedicatedKeywordScene()
-                    && (fmt == QLatin1String("belief_opposition_cut")
-                        || (useCardExecution && creatorSearchMatch.strategyId == QLatin1String("belief_opposition_cut")));
+                    && fmt == QLatin1String("belief_opposition_cut");
             }
             bool isOutfitUpgrade() const
             {
@@ -7370,48 +7420,69 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
 
             if (hasAnyCompatRef)
             {
-                auto pickFromWinnerPoolForProduct = [&]() -> int {
-                    for (int attempt = 0; attempt < poolWinners.size(); ++attempt)
-                    {
-                        const int cand = poolWinners[(poolWinnerCursor + attempt) % poolWinners.size()];
-                        const QString candRid = rankedRefs[cand].reference.value(QStringLiteral("id")).toString();
-                        const QString pairKey = productId + QLatin1Char('|') + candRid;
-                        if (productId.isEmpty() || !recentProductRefPairs.contains(pairKey))
+                // Weight video-from-image inspirations higher (~70% image / ~30% video when both
+                // exist) and pick least-recently-used compatible candidates to prevent repeating
+                // the same 2-3 pins while untested approved image inspirations sit idle.
+                const bool preferImageRef = !isVideoSlot || ((qAbs(poolSlotIdx) % 10) < 7);
+                auto pickBestFromPool = [&](const QList<int> &pool, int &cursor, bool checkFailedProduct) -> int {
+                    const auto usageScore = [&](int candIdx) -> int {
+                        const QString candRid = rankedRefs[candIdx].reference.value(QStringLiteral("id")).toString();
+                        return globalRefUseCounts.value(candRid, 0) * 3 + recentRefUseCounts.value(candRid, 0);
+                    };
+                    auto findLowestUse = [&](bool requireMediaMatch, bool requireFreshPair, bool requireNotFailed) -> int {
+                        int bestCand = -1;
+                        int bestUse = std::numeric_limits<int>::max();
+                        int bestStep = 0;
+                        for (int attempt = 0; attempt < pool.size(); ++attempt)
                         {
-                            poolWinnerCursor += attempt + 1;
-                            return cand;
+                            const int cand = pool[(cursor + attempt) % pool.size()];
+                            if (requireMediaMatch && rankedRefs[cand].isImageInspiration != preferImageRef)
+                            {
+                                continue;
+                            }
+                            const QString candRid = rankedRefs[cand].reference.value(QStringLiteral("id")).toString();
+                            const QString pairKey = productId + QLatin1Char('|') + candRid;
+                            if (requireNotFailed && !productId.isEmpty()
+                                && rankedRefs[cand].failedProductIds.contains(productId))
+                            {
+                                continue;
+                            }
+                            if (requireFreshPair && !productId.isEmpty()
+                                && recentProductRefPairs.contains(pairKey))
+                            {
+                                continue;
+                            }
+                            const int u = usageScore(cand);
+                            if (bestCand < 0 || u < bestUse)
+                            {
+                                bestCand = cand;
+                                bestUse = u;
+                                bestStep = attempt + 1;
+                            }
                         }
+                        if (bestCand >= 0)
+                        {
+                            cursor += bestStep;
+                        }
+                        return bestCand;
+                    };
+                    int picked = findLowestUse(true, true, checkFailedProduct);
+                    if (picked < 0) picked = findLowestUse(false, true, checkFailedProduct);
+                    if (picked < 0 && checkFailedProduct) picked = findLowestUse(true, false, true);
+                    if (picked < 0 && checkFailedProduct) picked = findLowestUse(false, false, true);
+                    if (picked < 0) picked = findLowestUse(true, false, false);
+                    if (picked < 0)
+                    {
+                        picked = pool[cursor % pool.size()];
+                        ++cursor;
                     }
-                    const int fallback = poolWinners[poolWinnerCursor % poolWinners.size()];
-                    ++poolWinnerCursor;
-                    return fallback;
+                    return picked;
+                };
+                auto pickFromWinnerPoolForProduct = [&]() -> int {
+                    return pickBestFromPool(poolWinners, poolWinnerCursor, false);
                 };
                 auto pickFromFreshPoolForProduct = [&]() -> int {
-                    for (int attempt = 0; attempt < poolFresh.size(); ++attempt)
-                    {
-                        const int cand = poolFresh[(poolFreshCursor + attempt) % poolFresh.size()];
-                        const QString candRid = rankedRefs[cand].reference.value(QStringLiteral("id")).toString();
-                        const QString pairKey = productId + QLatin1Char('|') + candRid;
-                        if (!productId.isEmpty()
-                            && !rankedRefs[cand].failedProductIds.contains(productId)
-                            && !recentProductRefPairs.contains(pairKey))
-                        {
-                            poolFreshCursor += attempt + 1;
-                            return cand;
-                        }
-                    }
-                    for (int attempt = 0; attempt < poolFresh.size(); ++attempt)
-                    {
-                        const int cand = poolFresh[(poolFreshCursor + attempt) % poolFresh.size()];
-                        if (!productId.isEmpty() && !rankedRefs[cand].failedProductIds.contains(productId))
-                        {
-                            poolFreshCursor += attempt + 1;
-                            return cand;
-                        }
-                    }
-                    const int fallback = poolFresh[poolFreshCursor % poolFresh.size()];
-                    ++poolFreshCursor;
-                    return fallback;
+                    return pickBestFromPool(poolFresh, poolFreshCursor, true);
                 };
 
                 int chosenRefIdx = 0;
@@ -9149,16 +9220,12 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         req.imageInputMode = haveStartingFrame
                             ? AbstractVideoGenerator::ImageInputMode::ComposedStartFrame
                             : AbstractVideoGenerator::ImageInputMode::SubjectReference;
-                        req.strictStartFrameContinuity = !preHeroBeatImages.isEmpty();
-                        // Format-matched Google Flow duration:
+                        req.strictStartFrameContinuity = isOutfitUpgrade || isBeliefOpposition || !preHeroBeatImages.isEmpty();
+                        // Format-matched Google Flow duration (always pure live motion from frame 0,
+                        // never prepending frozen still pre-beats that caused 1.88s swipe-aways):
                         // - 5s loopable clip for Inspiring Outfit + Quote (high female completion/re-watch!)
-                        // - 4s snappy hero clip when preceded by Belief Opposition / Outfit Upgrade beat(s)
-                        // - 6s (or card target) for standard styling looks instead of sluggish 8s
-                        if (!preHeroBeatImages.isEmpty())
-                        {
-                            req.durationSec = 4;
-                        }
-                        else if (isInspiringQuote)
+                        // - 6s (or card target) for standard styling / upgrade hero clips
+                        if (isInspiringQuote)
                         {
                             req.durationSec = 5;
                         }
@@ -9215,40 +9282,12 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         if (!generatedVideoPath.isEmpty() && QFileInfo::exists(generatedVideoPath))
                         {
                             slotUsedVideoGeneratorId = currentGenId;
-                            QString finalDeliveredPath = generatedVideoPath;
                             if (!preHeroBeatImages.isEmpty())
                             {
-                                // Stitch Belief Opposition (2.2s Beat A -> 4s Hero) or Step-by-Step Upgrade
-                                // (1.5s Step 1 -> 1.5s Step 2 -> 4s Hero) cleanly into final_video.mp4!
-                                QStringList clipsToMerge;
-                                const double beatDur = isBeliefOpposition ? 2.2 : 1.5;
-                                for (int bi = 0; bi < preHeroBeatImages.size(); ++bi)
-                                {
-                                    const QString beatMp4 = slotStaging.absoluteFilePath(
-                                        QStringLiteral("pre_beat_%1.mp4").arg(bi + 1));
-                                    const auto beatRes = co_await VideoClipProcessing::createStillBeatClip(
-                                        preHeroBeatImages[bi], beatMp4, beatDur);
-                                    if (beatRes.error.isEmpty() && QFileInfo::exists(beatRes.path))
-                                    {
-                                        clipsToMerge << beatRes.path;
-                                    }
-                                }
-                                if (!clipsToMerge.isEmpty())
-                                {
-                                    clipsToMerge << generatedVideoPath;
-                                    const QString stitchedPath = slotStaging.absoluteFilePath(QStringLiteral("final_video.mp4"));
-                                    const std::function<bool()> alwaysCurrent{};
-                                    const auto mergeRes = co_await VideoClipProcessing::merge(
-                                        clipsToMerge, stitchedPath, alwaysCurrent);
-                                    if (mergeRes.error.isEmpty() && QFileInfo::exists(mergeRes.path))
-                                    {
-                                        _logProgress(tr("[%1] Stitched %2 pre-beat(s) + animated hero into %3.")
-                                            .arg(slotTag).arg(clipsToMerge.size() - 1).arg(cardExecFormat));
-                                        finalDeliveredPath = mergeRes.path;
-                                    }
-                                }
+                                _logProgress(tr("[%1] Delivering pure frame-0 live-motion hero clip for %2 (static still-image pre-beats disabled — measured 0/24 wins vs 33% pure-motion wins).")
+                                    .arg(slotTag, cardExecFormat));
                             }
-                            producedOutputs << finalDeliveredPath;
+                            producedOutputs << generatedVideoPath;
                             break;
                         }
 
