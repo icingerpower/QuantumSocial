@@ -2052,6 +2052,7 @@ SocialStatistics::ReferenceExperimentSummary SocialStatistics::summarizeReferenc
     int accountFullWatchCount = 0;
     double accountForYouSum = 0.0;
     int accountForYouCount = 0;
+    QJsonArray storyObservations;
 
     for (int r = 0; r < videos->rowCount(); ++r)
     {
@@ -2257,6 +2258,27 @@ SocialStatistics::ReferenceExperimentSummary SocialStatistics::summarizeReferenc
             ? (100.0 * double(bestLikes + bestComments + bestShares + qMax<qint64>(0, bestSaves)) / double(bestViews))
             : 0.0;
 
+        // Keep outcomes paired to the same publication, never combine a different
+        // platform's views with TikTok completion. Only share creative fields.
+        if (dna.value("strategy") == "storytelling_studio")
+        {
+            for (const auto &pub : rec->publications)
+            {
+                const auto stats = TableVideos::mergedLatestStats(pub);
+                if (stats.views <= 0 || (stats.avgWatchPercent < 0 && stats.avgWatchSeconds < 0)) continue;
+                QJsonObject sample;
+                for (auto k : {"storyPart", "cutSeconds", "hook", "proposedCuriosity", "proposedPayoff",
+                               "revealSeconds", "predictedExit", "emotionalTerritory"})
+                    if (dna.contains(QLatin1String(k))) sample.insert(QLatin1String(k), dna.value(QLatin1String(k)));
+                sample.insert("platform", pub.platformId);
+                sample.insert("views", stats.views);
+                if (stats.avgWatchPercent >= 0) sample.insert("averageWatchedPct", stats.avgWatchPercent);
+                if (stats.avgWatchSeconds >= 0) sample.insert("meanSeconds", stats.avgWatchSeconds);
+                if (stats.shares >= 0) sample.insert("sharesPerThousand", 1000.0 * stats.shares / stats.views);
+                if (stats.followsFromVideo >= 0) sample.insert("followsPerThousand", 1000.0 * stats.followsFromVideo / stats.views);
+                if (storyObservations.size() < 24) storyObservations.append(sample);
+            }
+        }
         ++summary.totalMeasuredPosts;
         allAccountScores.append(bestNormScore);
         allAccountViews.append(bestViews);
@@ -2455,6 +2477,15 @@ SocialStatistics::ReferenceExperimentSummary SocialStatistics::summarizeReferenc
         }
     }
 
+    if (!storyObservations.isEmpty())
+    {
+        QSaveFile file(WorkingDirectoryManager::instance()->workingDir().filePath("story_performance.json"));
+        if (file.open(QIODevice::WriteOnly))
+        {
+            file.write(QJsonDocument(QJsonObject{{"observations", storyObservations}}).toJson());
+            file.commit();
+        }
+    }
     if (accountFemalePctCount > 0)
     {
         summary.accountAvgFemalePercent = accountFemalePctSum / double(accountFemalePctCount);

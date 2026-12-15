@@ -23,4 +23,6 @@ target_link_libraries(generation_checks PRIVATE Qt6::Widgets Qt6::Multimedia
     Qt6::MultimediaWidgets QCoro::Core)
 enable_testing()
 add_test(NAME generation_checks COMMAND generation_checks)
-set_tests_properties(generation_checks PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+add_test(NAME wardrobe_review_handoff COMMAND generation_checks --wardrobe-review-handoff)
+add_test(NAME overnight_story COMMAND generation_checks --overnight-story)
+set_tests_properties(generation_checks wardrobe_review_handoff overnight_story PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

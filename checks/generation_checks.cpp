@@ -75,6 +75,8 @@
 #include "model/research/ProductSource.h"
 #include "model/research/ProductVideoIndex.h"
 #include "model/research/ResearchStore.h"
+#include "model/storytelling/StoryDevelopment.h"
+#include "model/storytelling/DramaDirection.h"
 #include "model/storytelling/StoryPlanner.h"
 #include "model/storytelling/StoryProductionWorkflow.h"
 #include "model/storytelling/StorySchemas.h"
@@ -2730,6 +2732,127 @@ static void checkStartFrameContinuityAndCardSuppression(const QDir &root)
     }
 }
 
+class FakeStoryCli final : public AbstractCli
+{
+public:
+    QString script;
+    QString role = "writer";
+    QString getName() const override { return role; }
+    QString getDescription() const override { return QStringLiteral("Offline storytelling check CLI"); }
+    bool canGenSvg() const override { return false; }
+    bool canGenImages() const override { return true; }
+    bool canGenVideosFromText() const override { return false; }
+    bool canGenVideoFromImages() const override { return false; }
+    QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+    QStringList promptArgs() const override { return {script, role}; }
+};
+
+static void checkWardrobeReviewHandoff(const QDir &root)
+{
+    using namespace Storytelling;
+    FakeStoryCli cli;
+    cli.script = root.filePath("wardrobe_review.py");
+    writeFile(cli.script, QByteArray(R"PY(
+import json
+from pathlib import Path
+import sys
+
+prompt = sys.stdin.read()
+stage = Path.cwd().name
+data = json.loads(Path('input.json').read_text())
+recover = 'recover_stages' in Path.cwd().parts
+if stage.startswith('writer_'):
+    out = dict(title='The letter ' + stage, story=(
+        'Julia had come to the station to say goodbye to her sister. She had kept the old letter '
+        'in her pocket for six years. At the gate she found her sister waiting on the wrong side, '
+        'with two cups of tea going cold in her hands. Julia put her own suitcase down.\n\n'
+        'The attendant asked Julia who the other ticket was for. “My sister.” Julia held the ticket '
+        'out until Anna understood. Anna handed her the tea, took the ticket and stepped through the gate. '
+        'For the first time in six years they boarded together.'))
+    out['scenes'] = [dict(turn='Turn '+str(i), seconds=30) for i in range(10)]
+    if recover and stage.startswith('writer_1'):
+        if stage.endswith('_reviewer'):
+            assert sys.argv[1]=='jury' and data['missingSeconds']==150
+        else:
+            out['scenes'] = out['scenes'][:5]
+elif stage.startswith('competition'):
+    out = dict(winner=1, reason='The sisters reconcile.', reviews=['Clear ending.', 'Similar ending.'])
+    if recover and stage=='competition': out = {}
+elif stage.startswith('polish_'):
+    out = data['original']
+    if stage=='polish_reviewer':
+        assert sys.argv[1]=='jury' and data['review']['fixes']==['Give Anna a choice.']
+        out['story'] += '\nAnna chose the train.'
+elif stage.startswith('reader_'):
+    assert 'Pradize coat' in data['premise'] and 'Pradize coat' not in data['draft']['story']
+    # Reproduce the overnight review when its instructions leave wardrobe in scope.
+    defer_wardrobe = 'Exclude missing or incomplete wardrobe integration from fixes, approval and keepMoments' in prompt
+    out = dict(approved=defer_wardrobe, experience='Julia and Anna reconcile at the gate.',
+               fixes=[] if defer_wardrobe else ['Show the requested Pradize coat and first-wear upgrade.'],
+               keepLines=['My sister.'], keepMoments={'M1': 'Julia holds out the extra ticket.'})
+    if recover and 'Anna chose' not in data['draft']['story']:
+        out.update(approved=False,fixes=['Give Anna a choice.'])
+elif stage.startswith('wardrobe'):
+    assert 'Pradize coat' in data['brief']
+    out = dict(story=data['draft']['story'] + '\n\nJulia put on the Pradize coat.',
+               title=data['draft']['title'], ending='The sisters board together.',
+               productionBible=dict(cast=[dict(characterId='heroine', name='Julia')],
+                                    locations=[dict(locationId='station')],
+                                    outfitLooks=[dict(lookId='coat', productIds=['coat_id'])]))
+    if recover:
+        if stage=='wardrobe_reviewer':
+            assert sys.argv[1]=='jury' and 'Anna chose' in data['draft']['story'] and data['validationErrors']
+        else:
+            out['productionBible'].pop('locations')
+else:
+    raise ValueError(f'Unexpected stage before the user approves the story: {stage}')
+Path('result.json').write_text(json.dumps(out))
+)PY"));
+    const auto temp = root.filePath("wardrobe_review");
+    StoryProductionState state;
+    state.templateId = "dramabox_long_microdrama";
+    state.userBrief = "Julia and Anna reconcile at the station. Add a Pradize coat with an upgrade on first wear.";
+    FeaturedProduct product;
+    product.productId = "coat_id";
+    product.displayName = "Coat";
+    product.brand = "Pradize";
+    state.bible.featuredProducts = {product};
+    state.upgradeOverlay.enabled = true;
+    bool reviewed = false;
+    const auto planned = awaitMedia(StoryPlanner::planAndScoreStory(state, &cli, temp, {}, {}, {}, &cli, {},
+        [&](const QString &, const QString &story) {
+            reviewed = story.contains("Julia put on the Pradize coat.");
+            return false;
+        }));
+    require(reviewed, "Pre-wardrobe review must let the story reach wardrobe and human review");
+    require(!planned && state.shots.isEmpty(), "Stop at human review before planning shots");
+    const QDir runs(QDir(temp).filePath("story_development"));
+    const auto folders = runs.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    require(folders.size() == 1, "One planning run was started");
+    const QDir run(runs.filePath(folders.first()));
+    require(run.exists("wardrobe/result.json") && run.exists("story.md")
+            && !run.exists("polish_2") && !run.exists("screenplay_1"),
+            "Wardrobe work reaches human review without an unnecessary rewrite or any shot planning");
+    FakeStoryCli reviewer;
+    reviewer.script = cli.script;
+    reviewer.role = "jury";
+    const auto recovery = root.filePath("recover_stages");
+    reviewed = false;
+    const auto recovered = awaitMedia(StoryPlanner::planAndScoreStory(state, &cli, recovery, {}, {}, {}, &reviewer, {},
+        [&](const QString &, const QString &story) {
+            reviewed = story.contains("Anna chose the train.") && story.contains("Pradize coat");
+            return false;
+        }));
+    require(!recovered && reviewed, "Reviewer must repair repeated writer, reader and wardrobe failures before user review");
+    const QDir attempts(QDir(recovery).filePath("story_development"));
+    const QDir cycle(attempts.filePath(attempts.entryList(QDir::Dirs | QDir::NoDotAndDotDot).first()));
+    require(cycle.exists("writer_1_expand_2/result.json") && cycle.exists("writer_1_reviewer/result.json")
+            && cycle.exists("competition_retry/result.json") && cycle.exists("polish_reviewer/result.json")
+            && cycle.exists("reader_3/result.json") && cycle.exists("wardrobe_correction/result.json")
+            && cycle.exists("wardrobe_reviewer/result.json") && !cycle.exists("screenplay_1"),
+            "Retry the affected stage, hand off to reviewer and recheck while preserving the explicit user stop");
+}
+
 static void checkPradizeStorytellingAndProducts(const QDir &root)
 {
     // 1. Product price auto-import from AmazonTemplate3 listing cache + persistent customization
@@ -2975,10 +3098,13 @@ static void checkPradizeStorytellingAndProducts(const QDir &root)
             "    Image.new('RGB', (360, 640), (70, 50, 95)).save(out_png)\n"
             "    print('done')\n"
             "    sys.exit(0)\n"
+            "if 'Inspect generated keyframe' in prompt:\n"
+            "    print(json.dumps({'ok':True}))\n"
+            "    sys.exit(0)\n"
             "if 'BLIND STORY JURY' in prompt or 'openingHook' in prompt:\n"
             "    jury = {'openingHook':9,'curiosityRetention':9,'emotionalTransformation':9,'originality':8,\n"
             "            'causality':9,'payoff':9,'productDesirability':9,'shareability':8,'productionFeasibility':9,\n"
-            "            'feedback':'Strong visual contrast and feasible shots'}\n"
+            "            'partsToRevise':[],'criticalDefects':[],'feedback':'Strong visual contrast and feasible shots'}\n"
             "    m_json = re.search(r\"'([^']+\\.json)'\", prompt)\n"
             "    if m_json:\n"
             "        with open(os.path.join(cwd, m_json.group(1)), 'w') as f: json.dump(jury, f)\n"
@@ -3036,21 +3162,477 @@ static void checkPradizeStorytellingAndProducts(const QDir &root)
             "print(json.dumps(rev))\n").toUtf8());
         Q_UNUSED(counterFile);
 
-        class FakeStoryCli final : public AbstractCli
-        {
-        public:
-            QString script;
-            QString getName() const override { return QStringLiteral("Fake Story CLI"); }
-            QString getDescription() const override { return QStringLiteral("Offline storytelling check CLI"); }
-            bool canGenSvg() const override { return false; }
-            bool canGenImages() const override { return true; }
-            bool canGenVideosFromText() const override { return false; }
-            bool canGenVideoFromImages() const override { return false; }
-            QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
-            QStringList promptArgs() const override { return {script}; }
-        };
         FakeStoryCli storyCli;
         storyCli.script = cliScript;
+
+        {
+            using namespace Storytelling;
+            FakeStoryCli studio;
+            studio.script = storyDir.filePath("studio.py");
+            writeFile(studio.script, QByteArray(R"PY(
+import json, os, sys
+prompt = sys.stdin.read()
+stage = os.path.basename(os.getcwd())
+if 'STORYBOARD SEQUENCE REVIEW' in prompt:
+    assert sys.argv[1]=='visual'
+    print(json.dumps(dict(ok=False,fixes=[],summary='Early reaction')))
+    sys.exit()
+data = json.load(open('input.json'))
+assert sys.argv[1]==('jury' if stage.startswith(('competition','reader_','editor_','jury_','shot_screenplay_repair_','draft_4_','shot_patch_4')) else 'writer')
+if stage.startswith('writer_'):
+    assert '300 seconds' in prompt and 'Google Flow' not in prompt and 'coat_id' not in prompt
+    if '_expand_' in stage:
+        assert data['missingSeconds']==150 and data['previousDraft']['title']=='writer_1'
+    else:
+        assert set(data)=={'premise','language'}
+    n = 5 if stage=='writer_1' else 11
+    out = dict(title=stage,story=stage+'\n'+('She opened a letter from home.\n'*16)+'My sister.',
+               scenes=[dict(turn='Letter '+str(i),seconds=30) for i in range(n)])
+elif stage=='competition':
+    assert len(set(x['story'] for x in data['stories'])) == 3
+    assert data['stories'][0]['title']=='writer_1_expand_2'
+    assert all(sum(x['seconds'] for x in draft['scenes']) >= 300 for draft in data['stories'])
+    out = dict(winner=2,reason='The letter',reviews=['one','two','three'])
+elif stage.startswith('polish_'):
+    assert data['original']['title']=='writer_2' and 'coat_id' not in prompt
+    out = data['original']
+elif stage.startswith('reader_'):
+    assert data['draft']['title']=='writer_2' and 'coat_id' not in prompt
+    assert 'Exclude missing or incomplete wardrobe integration from fixes, approval and keepMoments' in prompt
+    quote = 'Misquoted.' if stage=='reader_1' else 'My sister.'
+    # The reader cannot veto a story that the user approved.
+    approved = not data.get('approvedByUser', False)
+    out = dict(approved=approved,experience='A moving ending',fixes=[] if approved else ['Review again'],
+               keepLines=[quote],keepMoments={'M1':'The signature'})
+elif stage=='wardrobe':
+    assert 'coat_id' in prompt and data['draft']['title']=='writer_2'
+    out = dict(title='The letter',story=data['draft']['story']+'\nShe wore her coat.',ending='She walks away',productionBible=dict(
+        cast=[dict(characterId='heroine',name='Ana')],locations=[dict(locationId='park')],
+        outfitLooks=[dict(lookId='coat',productIds=['coat_id'])]))
+elif stage.startswith('screenplay_') or (stage=='editor_rebuild' and data['brief'].startswith('Reviewer rescue')):
+    assert data['sourceStory']['story'].endswith('her coat.') and data['eligibleUpgradeIds']==['coat_id']
+    chapters = []
+    questions = dict(main='Will she leave?')
+    for p in '123':
+        q, fact = 'q'+p, 'heroine.clue'+p
+        questions[q] = 'Who wrote letter '+p+'?'
+        a = dict(id=p+'A',event='She sees the signature',learns=[fact],opens=[q]+(['main'] if p=='1' else []))
+        b = dict(id=p+'B',event='She names the sender',emotion='decision',requires=[fact],line='My sister.',speakerId='heroine',
+                 answers=[q]+(['main'] if p=='3' else []))
+        pending = 'next'+p if p!='3' else ''
+        if pending:
+            questions[pending] = 'Will she act on clue '+p+'?'
+            b['opens'] = [pending]
+        if p!='1':
+            a['answers'] = ['next'+str(int(p)-1)]
+        if p=='1':
+            a['preserves']=['M1']
+        chapters.append(dict(day='D1',firstWearBeat='1A' if p=='1' else '',upgradeProductId='coat_id' if p=='1' else '',hook=q,description=q,
+                             cliffhanger=q,cliffhangerId=pending,beats=[a,b]))
+        short = data['brief'].startswith('Expand screenplay') and stage=='screenplay_1'
+        if data['brief'].startswith('Reviewer rescue'):
+            short = stage!='editor_rebuild'
+            if not short: assert 'Expand by at least' in str(data['fix'])
+        extra = [dict(id=p+'C'+str(i),event='Find clue '+str(i),editSec=6) for i in range(5 if short else 16)]
+        chapters[-1]['beats'][1 if p=='3' else 2:] = extra + ([b] if p=='3' else [])
+    if data['brief'].startswith('Expand screenplay') and stage=='screenplay_2':
+        assert any('Expand by at least' in item for item in data['fix'])
+    out = dict(ending='Alone',decision='Leave',questions=questions,mainQuestionId='main',chapters=chapters)
+elif stage == 'editor_repair':
+    assert data['requestedRepairs'] == ['Give the signature discovery a visible reaction in 2A.']
+    if data['brief'].startswith('Invalid screenplay repair'):
+        out = dict(repairs=[dict(id='2A', changes=dict(requires=['heroine.clue3']))])
+    else:
+        out = dict(repairs=[dict(id='2A', changes=dict(event='She gasps at her sister’s signature.'))])
+elif stage == 'editor_verify_repair':
+    old = data['previousScreenplay']['chapters'][1]['beats'][0]
+    new = data['screenplay']['chapters'][1]['beats'][0]
+    assert old['event'] != new['event'] and all(new[k] == old[k] for k in old if k != 'event')
+    out = dict(approved=True,episodes=['one','two','three'],fixes=[])
+elif stage.startswith('editor_'):
+    needs_repair = data['brief'].startswith(('Final screenplay repair', 'Invalid screenplay repair'))
+    out = dict(approved=not needs_repair, episodes=['one','two','three'],
+               fixes=['Give the signature discovery a visible reaction in 2A.'] if needs_repair else [])
+elif stage.startswith('shot_screenplay_repair_'):
+    assert data['criticalDefects'] == ['Part 2, 2A: Make the signature discovery audible.']
+    assert [s['beat'] for s in data['shotMap'] if len(s['beat'])==2] == ['1A','1B','2A','2B','3A','3B']
+    edits = [dict(id='2A', changes=dict(line='I know that signature.',speakerId='heroine'))]
+    if data['brief'].startswith('Repair missing dialogue'):
+        if stage.endswith('_correction'):
+            assert any('firstWearBeat must identify a silent action' in e for e in data['validationErrors'])
+            assert any(e['id']=='1A' for e in data['rejectedRepairs'])
+            edits[0]['before'] = dict(event='She tilts the letter.',line='Wait, look at that.',speakerId='heroine')
+            edits[0]['after'] = dict(event='She points at a letter.',line='That crooked J.',speakerId='heroine')
+        else:
+            edits.append(dict(id='1A', changes=dict(line='A coat.',speakerId='heroine')))
+    out = dict(repairs=edits)
+elif stage.startswith('draft_'):
+    p = str(data['requestedPart'])
+    routes_to_screenplay = data['brief'].startswith(('Repair missing dialogue', 'Resume unfinished direction'))
+    if data['brief'].startswith('Resume missing part'):
+        pass
+    elif data['brief'].startswith('Reviewer rescue'):
+        if stage.startswith('draft_4'): assert p=='2' and 'no shots' in data['fix']
+    elif stage.startswith('draft_2') and data['brief'].startswith('Expand screenplay'):
+        assert 'Combined edit' in data['fix'] and 'minimum 300s' in data['fix']
+    elif stage.startswith('draft_2') and not routes_to_screenplay:
+        assert p=='1' and 'repair' in data['fix'] and len(data['currentShots'])==18
+    if stage.startswith('draft_2') and data['brief'].startswith('Repair missing dialogue'):
+        assert p=='2' and len(data['currentShots'])==18
+    shots = []
+    for beat in data['screenplay']['chapters'][int(p)-1]['beats']:
+        card = beat['id']=='1A'
+        shot = dict(direction=dict(beat=beat['id'],playsLine=bool(beat.get('line')),
+                                   atStart=['heroine'],enter=[],
+                                   emotions={'heroine':'calm → curious -> alert'},cause='signature'),
+                    characterIds=['heroine'],locationId='park',outfitLookId='coat',sceneSummary=beat['event'],
+                    triggerUpgradeOverlay=card,featuredProductId='coat_id' if card else '',
+                    generationMode='frames_to_video',generationDurationSec=6,targetEditDurationSec=6,
+                    startFramePrompt='portrait',videoPrompt='read'+('x'*1100))
+        if stage.startswith('draft_1') and data['brief'].startswith('Expand screenplay'):
+            shot['targetEditDurationSec'] = 4
+        if beat.get('emotion') == 'decision':
+            shot['direction'].update(emotion='decision',listener='heroine',timing='before',trigger='signature',
+                                     change='She steels herself.',holdSec=0.1)
+        if data['brief'].startswith('Repair missing dialogue') and beat['id']=='2A' and beat.get('line'):
+            # Reproduce the failed live run: duplicate dialogue across a split beat,
+            # with a different speaker, different words and stale subtitles.
+            shot.update(speakerId='wrong_actor',spokenDialogue='Invented line.',subtitleText='Old subtitle.')
+            shots.append(dict(shot, direction=dict(shot['direction'], playsLine=False)))
+        shots.append(shot)
+    out = dict(shots=shots)
+    if data['brief'].startswith('Reviewer rescue') and p=='2' and not stage.startswith('draft_4'):
+        out = {}
+    if data['brief'].startswith('Resume missing part') and p=='2' and not os.path.exists('../../../restored'):
+        out = {}
+elif stage.startswith('shot_patch_'):
+    assert data['criticalDefects'] == ['S02 needs a readable handoff.']
+    assert data['shots'][1]['shotId']=='S02'
+    out=dict(patches=[dict(shotId='S02',changes=dict(videoPrompt='She accepts the letter.'))])
+elif stage.startswith('jury_'):
+    assert data['shots'][-1]['direction']['beat']=='3B' and 'input.json' in prompt and data['combinedEditSec'] >= 300
+    routes_to_screenplay = data['brief'].startswith(('Repair missing dialogue', 'Resume unfinished direction'))
+    if routes_to_screenplay:
+        missing = not any(shot['spokenDialogue']=='I know that signature.' for shot in data['shots'])
+        notes = ['Part 2, 2A: Make the signature discovery audible.'] if missing else []
+        # Older drafts saved only criticalDefects.
+        screenplay_notes = notes if data['brief'].startswith('Repair missing dialogue') else []
+        out = dict(openingHook=9,curiosityRetention=9,emotionalTransformation=9,originality=9,
+                   causality=4 if missing else 9,payoff=9,productDesirability=9,shareability=9,
+                   productionFeasibility=9,feedback='Read the signature aloud.',criticalDefects=notes,
+                   screenplayIssues=screenplay_notes,partsToRevise=[2] if missing else [])
+    elif data['brief'].startswith('Repair handoff'):
+        missing = data['shots'][1]['videoPrompt']!='She accepts the letter.'
+        if not missing:
+            assert data['previousDefects']==['S02 needs a readable handoff.']
+        out = dict(openingHook=9,curiosityRetention=9,emotionalTransformation=9,originality=9,causality=8,
+                   payoff=9,productDesirability=9,shareability=9,productionFeasibility=5 if missing else 9,
+                   feedback='repair',criticalDefects=['S02 needs a readable handoff.'] if missing else [],
+                   screenplayIssues=[],partsToRevise=[1] if missing else [])
+    else:
+        revise = stage=='jury_1' and not data['brief'].startswith('Resume missing part')
+        out = dict(openingHook=9,curiosityRetention=9,emotionalTransformation=9,originality=9,causality=5 if revise else 9,
+                   payoff=9,productDesirability=9,shareability=9,productionFeasibility=9,feedback='repair',
+                   criticalDefects=[],partsToRevise=[1] if revise else [])
+else:
+    raise ValueError(stage)
+json.dump(out,open('result.json','w'))
+)PY"));
+            StoryProductionState drama;
+            drama.templateId = "dramabox_long_microdrama";
+            drama.competingWriters = true;
+            drama.generatorId = fakeStoryGen.getId();
+            FeaturedProduct product;
+            product.productId = "coat_id";
+            product.brand = "Pradize";
+            product.displayName = "Coat";
+            drama.bible.featuredProducts = {product};
+            drama.upgradeOverlay.enabled = true;
+            FakeStoryCli jury, visual;
+            jury.role = "jury";
+            visual.role = "visual";
+            jury.script = visual.script = studio.script;
+            const auto temp = storyDir.filePath("studio");
+            bool reviewed = false;
+            const auto review = [&](const QString &title, const QString &story) {
+                reviewed = title == "writer_2" && story.endsWith("her coat.");
+                return reviewed;
+            };
+            require(awaitMedia(StoryPlanner::planAndScoreStory(drama, &studio, temp,
+                        [](const QString &line) { qInfo().noquote() << line; }, {}, {}, &jury, {}, review)) && reviewed,
+                    "Three-part drama repairs low causality and reviews the complete screenplay");
+            auto copy = StoryProductionState::fromJson(drama.toJson());
+            require(copy.shots.size() == 54 && copy.scriptScore.causality == 9
+                    && Development::validatePart(copy, 1).isEmpty() && Development::validateArc(copy.storyArc).isEmpty(),
+                    "Signed off drama survives reload with daily wardrobe and cast");
+            require(copy.storyArc.value("minimumDurationSec").toInt() == 300
+                    && Development::plannedSeconds(copy) == 324 && Development::runtimeIssue(copy).isEmpty()
+                    && Development::productionDir(temp, copy).exists("writer_1_expand_2/result.json"),
+                    "Expand only the short writer before comparison and approve 18 shots per part");
+            auto boundary = copy;
+            for (int i = 0; i < 12; ++i) boundary.shots[i].targetEditDurationSec = 4;
+            require(Development::runtimeIssue(boundary).isEmpty(), "A five-minute combined edit qualifies");
+            boundary.shots[0].targetEditDurationSec -= 0.1;
+            require(!Development::runtimeIssue(boundary).isEmpty(), "Reject 299.9s even with longer source footage");
+            auto delivered = copy;
+            for (const auto seconds : {299.9, 300.0})
+            {
+                const auto film = storyDir.filePath(QStringLiteral("duration_%1.mp4").arg(seconds));
+                mediaCommand("ffmpeg", {"-v", "error", "-y", "-f", "lavfi", "-i",
+                    QStringLiteral("color=black:s=16x16:r=10:d=%1").arg(seconds),
+                    "-c:v", "libx264", "-preset", "ultrafast", film});
+                const auto measured = awaitMedia(VideoClipProcessing::durationSeconds(film));
+                require(qAbs(measured - seconds) < 0.001, "Read the actual exported video duration");
+                for (auto &shot : delivered.shots)
+                {
+                    shot.state = "APPROVED";
+                    shot.videoPath = film;
+                }
+                delivered.assemblyRecords.insert("full", QJsonObject{{"path", film}, {"durationSec", measured},
+                    {"stamp", QFileInfo(film).lastModified().toMSecsSinceEpoch()},
+                    {"fingerprint", Development::fingerprint(delivered, 0)}});
+                require(Development::saveIssues(delivered, 0, film).isEmpty() == (seconds >= 300.),
+                        "A short full export stays a draft even when the approved plan exceeded five minutes");
+                require(Development::deliveryIssues(delivered, 1).isEmpty(),
+                        "A single part has no five-minute minimum");
+            }
+            require(copy.storyArc.value("prose").toString().endsWith("her coat.")
+                    && QFileInfo::exists(Development::productionDir(temp, copy).filePath("story.md")),
+                    "Selected story is available after reload and as a separate reading copy");
+            const auto declinedDir = storyDir.filePath("declined");
+            bool declined = false;
+            require(!awaitMedia(StoryPlanner::planAndScoreStory(copy, &studio, declinedDir, {}, {}, {}, &jury, {},
+                        [&](const QString &, const QString &) { declined = true; return false; }))
+                    && declined && copy.storyId == drama.storyId && copy.shots.size() == 54,
+                    "Stopping at full story review keeps the existing production intact");
+            QDir runs(QDir(declinedDir).filePath("story_development"));
+            const auto folders = runs.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+            require(folders.size() == 1 && runs.exists(folders.first() + "/story.md")
+                    && !runs.exists(folders.first() + "/screenplay_1"),
+                    "Stop before spending any calls on adaptation");
+            const auto draft = StoryPlanner::savedDramaDraft(copy, declinedDir);
+            require(draft.value("title").toString() == "writer_2", "Find the polished draft even without an approved plan");
+            auto changed = copy;
+            changed.userBrief = "Different premise";
+            require(StoryPlanner::savedDramaDraft(changed, declinedDir).isEmpty(), "Never use a draft from a different brief");
+            const auto resumedDir = storyDir.filePath("resumed");
+            auto resumed = drama;
+            require(awaitMedia(StoryPlanner::planAndScoreStory(resumed, &studio, resumedDir, {}, {}, {}, &jury,
+                        {}, review, draft)), "Plan shots from a saved story with explicit approval");
+            const auto resumedRun = Development::productionDir(resumedDir, resumed);
+            require(resumedRun.exists("wardrobe/result.json") && resumedRun.exists("screenplay_1/result.json")
+                    && !resumedRun.exists("writer_1") && !resumedRun.exists("competition") && !resumedRun.exists("polish_1")
+                    && resumed.storyArc.value("prose").toString() == drama.storyArc.value("prose").toString(),
+                    "Resume the saved story without commissioning a new draft or rewriting the prose");
+            auto expanded = drama;
+            expanded.userBrief = "Expand screenplay";
+            const auto expandedDir = storyDir.filePath("expand_screenplay");
+            require(awaitMedia(StoryPlanner::planAndScoreStory(expanded, &studio, expandedDir, {}, {}, {}, &jury,
+                        {}, review, draft)), "Expand a short adaptation without restarting the writers");
+            const auto expandedRun = Development::productionDir(expandedDir, expanded);
+            require(expandedRun.exists("screenplay_2/result.json") && !expandedRun.exists("editor_1")
+                    && expandedRun.exists("draft_2_part_3/result.json") && !expandedRun.exists("jury_1")
+                    && Development::plannedSeconds(expanded) >= 300,
+                    "Short screenplays and short edits are expanded automatically before their respective reviews");
+            auto repaired = drama;
+            auto rescue = drama;
+            rescue.userBrief = "Reviewer rescue";
+            const auto rescueDir = storyDir.filePath("reviewer_rescue");
+            require(awaitMedia(StoryPlanner::planAndScoreStory(rescue, &studio, rescueDir, {}, {}, {}, &jury,
+                        {}, review, draft)), "Reviewer supplies a corrected screenplay and directs a repeatedly empty part");
+            const auto rescuedRun = Development::productionDir(rescueDir, rescue);
+            require(rescuedRun.exists("editor_rebuild/result.json") && rescuedRun.exists("editor_4/result.json")
+                    && rescuedRun.exists("draft_4_part_2/result.json") && rescuedRun.exists("jury_4/result.json")
+                    && !rescuedRun.exists("draft_2_part_1") && !rescuedRun.exists("draft_2_part_3"),
+                    "Verify both corrected stages without restarting unaffected parts");
+            repaired.userBrief = "Final screenplay repair";
+            const auto repairedDir = storyDir.filePath("repaired");
+            require(awaitMedia(StoryPlanner::planAndScoreStory(repaired, &studio, repairedDir, {}, {}, {}, &jury,
+                        {}, review, draft)), "Story editor can patch specific beats after three failed adaptations");
+            const auto repairedRun = Development::productionDir(repairedDir, repaired);
+            require(repairedRun.exists("editor_3/result.json") && repairedRun.exists("editor_verify_repair/result.json")
+                    && !repairedRun.exists("screenplay_4") && repaired.shots[18].sceneSummary.contains("She gasps"),
+                    "The verified repair reaches the director without a fourth screenplay rewrite");
+            auto invalidRepair = drama;
+            invalidRepair.userBrief = "Invalid screenplay repair";
+            const auto invalidRepairDir = storyDir.filePath("invalid_repair");
+            QStringList repairLog;
+            require(!awaitMedia(StoryPlanner::planAndScoreStory(invalidRepair, &studio, invalidRepairDir,
+                        [&](const QString &message) { repairLog << message; }, {}, {}, &jury, {}, review, draft))
+                    && repairLog.join(" ").contains("reacts before learning heroine.clue3")
+                    && invalidRepair.storyId == drama.storyId,
+                    "Reject a last-pass repair that makes a character react before learning a fact");
+
+            auto staging = drama;
+            staging.userBrief = "Repair handoff";
+            const auto stagingDir = storyDir.filePath("repair_staging");
+            require(awaitMedia(StoryPlanner::planAndScoreStory(staging, &studio, stagingDir, {}, {}, {}, &jury,
+                        {}, review, draft)), "Jury verifies a local staging fix without redrafting whole episodes");
+            const auto stagingRun = Development::productionDir(stagingDir, staging);
+            require(stagingRun.exists("shot_patch_2/result.json") && !stagingRun.exists("draft_2_part_1")
+                    && staging.shots[1].videoPrompt == "She accepts the letter."
+                    && staging.shots[1].spokenDialogue == "My sister." && staging.shots[0].triggerUpgradeOverlay,
+                    "Local staging edits preserve other shots, spoken lines and unlocks");
+
+            auto missedLine = drama;
+            missedLine.userBrief = "Repair missing dialogue";
+            const auto fixDir = storyDir.filePath("repair_missed_line");
+            require(awaitMedia(StoryPlanner::planAndScoreStory(missedLine, &studio, fixDir, {}, {}, {}, &jury,
+                        {}, review, draft)), "Shot jury routes missing dialogue back to the screenplay automatically");
+            const auto fixRun = Development::productionDir(fixDir, missedLine);
+            require(fixRun.exists("shot_screenplay_repair_1/screenplay.json")
+                    && fixRun.exists("shot_screenplay_repair_1_correction/result.json")
+                    && !fixRun.exists("draft_2_part_1") && !fixRun.exists("draft_2_part_3") && missedLine.shots.size() == 57,
+                    "Correct the invalid first-wear repair and only redirect the affected part");
+            require(missedLine.shots[0].triggerUpgradeOverlay && missedLine.shots[0].spokenDialogue.isEmpty()
+                    && missedLine.shots[18].spokenDialogue == "Wait, look at that."
+                    && missedLine.shots[18].subtitleText == missedLine.shots[18].spokenDialogue
+                    && missedLine.shots[18].speakerId == "heroine"
+                    && missedLine.shots[19].spokenDialogue.isEmpty() && missedLine.shots[19].subtitleText.isEmpty()
+                    && missedLine.shots[20].speakerId == "heroine"
+                    && missedLine.shots[20].spokenDialogue == "I know that signature."
+                    && missedLine.shots[20].subtitleText == missedLine.shots[20].spokenDialogue
+                    && missedLine.shots[21].spokenDialogue == "That crooked J."
+                    && missedLine.shots[22].spokenDialogue == "My sister.",
+                    "Bind the screenplay once on the selected shot and keep the first wear and inserts silent");
+
+            StoryProductionState unfinished;
+            unfinished.templateId = drama.templateId;
+            unfinished.competingWriters = drama.competingWriters;
+            unfinished.bible.featuredProducts = drama.bible.featuredProducts;
+            unfinished.upgradeOverlay.enabled = true;
+            unfinished.userBrief = "Resume unfinished direction";
+            const auto unfinishedDir = storyDir.filePath("unfinished_direction");
+            const auto stopped = awaitMedia(StoryPlanner::planAndScoreStory(unfinished, &studio, unfinishedDir,
+                        [](const QString &message) { qInfo().noquote() << message; }, {}, {}, &jury));
+            require(!stopped && unfinished.shots.isEmpty(), "An older rejected shot plan stays in the archive");
+            QStringList continuationLog;
+            const auto continued = awaitMedia(StoryPlanner::planAndScoreStory(unfinished, &studio, unfinishedDir,
+                        [&](const QString &message) {
+                            continuationLog << message;
+                            qInfo().noquote() << message;
+                        }, {}, {}, &jury, {}, {}, {}, true));
+            require(continued, "Continue from the saved plan and jury notes without a human review");
+            const auto continuationRun = Development::productionDir(unfinishedDir, unfinished);
+            require(continuationLog.join(" ").contains("from its saved jury review")
+                    && continuationRun.exists("shot_screenplay_repair_1/screenplay.json")
+                    && continuationRun.exists("draft_1_part_2/result.json")
+                    && !continuationRun.exists("draft_1_part_1") && !continuationRun.exists("draft_1_part_3")
+                    && !continuationRun.exists("writer_1") && !continuationRun.exists("wardrobe")
+                    && !continuationRun.exists("screenplay_1") && unfinished.shots[18].spokenDialogue == "I know that signature.",
+                    "Continue directly from the affected shots and retain the rest of the approved story");
+
+            auto interrupted = unfinished;
+            interrupted.shots.clear();
+            interrupted.storyArc = {};
+            interrupted.userBrief = "Resume missing part";
+            const auto retryDir = storyDir.filePath("missing_part");
+            require(!awaitMedia(StoryPlanner::planAndScoreStory(interrupted, &studio, retryDir, {}, {}, {}, &jury,
+                        {}, review, draft)), "Missing part must not be approved");
+            writeFile(QDir(retryDir).filePath("restored"), QByteArray("ready"));
+            require(awaitMedia(StoryPlanner::planAndScoreStory(interrupted, &studio, retryDir, {}, {}, {}, &jury,
+                        {}, {}, {}, true)), "Resume after a missing part");
+            const auto recovered = Development::productionDir(retryDir, interrupted);
+            require(recovered.exists("draft_1_part_2") && recovered.exists("jury_1")
+                    && !recovered.exists("writer_1") && !recovered.exists("screenplay_1")
+                    && !recovered.exists("draft_1_part_1") && !recovered.exists("draft_1_part_3"),
+                    "Structural interruptions also preserve the screenplay and working parts");
+
+            copy.storyArc.insert("keepLines", QJsonArray{"Missing dialogue"});
+            require(!Development::validateArc(copy.storyArc).isEmpty(), "Reject dropped signature dialogue");
+            copy = drama;
+            copy.storyArc.insert("keepMoments", QJsonObject{{"M1","The signature"},{"M2","A silent callback"}});
+            require(!Development::validateArc(copy.storyArc).isEmpty(), "Reject dropped story action");
+            copy = drama;
+            copy.bible.featuredProducts[0].brand = "Zara";
+            require(!Development::validatePart(copy, 1).isEmpty(), "No competing brand unlock");
+            copy = drama;
+            auto chapters = copy.storyArc.value("chapters").toArray();
+            auto first = chapters.first().toObject();
+            first.insert("firstWearBeat", "1B");
+            chapters.replace(0, first);
+            copy.storyArc.insert("chapters", chapters);
+            require(!Development::validateArc(copy.storyArc).isEmpty() && !Development::validatePart(copy, 1).isEmpty(),
+                    "Card must match the silent first wear");
+            copy = drama;
+            chapters = copy.storyArc.value("chapters").toArray();
+            first = chapters.first().toObject();
+            auto beats = first.value("beats").toArray();
+            beats.prepend(beats.takeAt(1));
+            first.insert("beats", beats);
+            chapters.replace(0, first);
+            copy.storyArc.insert("chapters", chapters);
+            require(!Development::validateArc(copy.storyArc).isEmpty(), "Reject reaction before discovery");
+            // Dialogue-only beats (empty event, non-empty line) must be accepted by validateArc;
+            // only beats with BOTH event and line empty should be rejected.
+            copy = drama;
+            {
+                auto ch2 = copy.storyArc.value("chapters").toArray();
+                auto f2 = ch2.first().toObject();
+                auto b2 = f2.value("beats").toArray();
+                auto dialogueBeat = b2.at(1).toObject();
+                dialogueBeat.insert("event", QString{});
+                b2.replace(1, dialogueBeat);
+                f2.insert("beats", b2);
+                ch2.replace(0, f2);
+                copy.storyArc.insert("chapters", ch2);
+                require(Development::validateArc(copy.storyArc).isEmpty(),
+                        "Accept dialogue-only beat when line is present and event is empty");
+                dialogueBeat.insert("line", QString{});
+                b2.replace(1, dialogueBeat);
+                f2.insert("beats", b2);
+                ch2.replace(0, f2);
+                copy.storyArc.insert("chapters", ch2);
+                require(!Development::validateArc(copy.storyArc).isEmpty(),
+                        "Reject beat when both event and line are empty");
+            }
+            copy = drama;
+            require(Direction::enabled(copy) && copy.shots[1].direction.value("holdSec").toDouble() == 2.,
+                    "New drama protects decision time through the saved plan");
+            copy.shots[1].direction.insert("emotion", "ordinary");
+            require(!Development::validatePart(copy, 1).isEmpty(), "Director cannot drop the screenplay reaction");
+            copy = drama;
+            copy.shots[0].characterIds.append("unexpected");
+            require(!Development::validatePart(copy, 1).isEmpty(), "Reject unplanned character at cut");
+            copy = drama;
+            copy.shots[1].spokenDialogue = "Different words";
+            require(!Development::validatePart(copy, 1).isEmpty(), "Reject altered spoken reveal");
+            copy = drama;
+            copy.shots.removeAt(1);
+            require(!Development::validatePart(copy, 1).isEmpty(), "Reject missing spoken reveal");
+            copy = drama;
+            copy.shots[0].targetEditDurationSec = 0.55;
+            require(!Development::validatePart(copy, 1).isEmpty(), "Reject sub-second micro-cut shot");
+            copy = drama;
+            for (int extra = 0; extra < 16; ++extra)
+            {
+                auto dup = copy.shots[0];
+                dup.shotId = QStringLiteral("SX%1").arg(extra);
+                dup.triggerUpgradeOverlay = false;
+                copy.shots.insert(1, dup);
+            }
+            require(!Development::validatePart(copy, 1).isEmpty(), "Reject more than 30 shots in a single part");
+            ScriptScore invalid;
+            require(!Development::readScore({}, invalid), "No approval from missing jury scores");
+            const auto assets = QDir(temp).filePath("story_development/" + drama.storyArc.value("runId").toString() + "/story_assets");
+            QDir().mkpath(assets);
+            for (auto &shot : drama.shots)
+            {
+                shot.startFrameApproved = true;
+                shot.startFramePath = QDir(assets).filePath(shot.shotId + ".png");
+                QImage still(90, 160, QImage::Format_RGB32);
+                still.fill(Qt::darkBlue);
+                require(still.save(shot.startFramePath), "Stage storyboard image");
+            }
+            StoryProductionWorkflow board;
+            board.setState(drama);
+            TableGenerationSettings settings(storyDir.filePath("mock_settings.json"));
+            QString reason;
+            QObject::connect(&board, &StoryProductionWorkflow::paused, [&](const QString &r) { reason = r; });
+            require(!awaitMedia(board.runProduction(temp, &settings, &visual, &studio, true))
+                    && reason.contains("Early reaction") && fakeStoryGen.calls == 0,
+                    "Rejected storyboard stops before spending video credits");
+        }
 
         Storytelling::StoryProductionState st;
         st.storyId = QStringLiteral("check_story_1");
@@ -3124,6 +3706,13 @@ static void checkPradizeStorytellingAndProducts(const QDir &root)
         const QString fullOut = storyDir.filePath(QStringLiteral("full_assembled.mp4"));
         const QString fullRes = awaitMedia(wf2.assembleVideo(storyDir.absolutePath(), fullOut, false));
         require(!fullRes.isEmpty() && QFileInfo::exists(fullRes), "Stage C full assembly succeeded");
+        auto edited = wf2.state();
+        require(Storytelling::Development::saveIssues(edited, 0, fullRes).isEmpty(), "Approved assembly can be saved");
+        edited.shots[1].state = "ESCALATED";
+        require(Storytelling::Development::saveIssues(edited, 0, fullRes).contains("S02"), "Block escalated shots");
+        edited = wf2.state();
+        edited.shots[1].subtitleText += "changed";
+        require(!Storytelling::Development::saveIssues(edited, 0, fullRes).isEmpty(), "Block stale preview after edits");
         require(videoDuration(fullRes) > videoDuration(teaserRes), "full film is longer than teaser");
 
         const QJsonObject dna = wf2.state().toCreativeDna(QStringLiteral("STORY01"), QStringLiteral("acc_pradize"));
@@ -3137,6 +3726,41 @@ static void checkPradizeStorytellingAndProducts(const QDir &root)
                 "story creative DNA records upgradeOverlayEnabled");
         require(dna.value(QStringLiteral("totalCreditsUsed")).toInt() == 20,
                 "story creative DNA records accumulated Google Flow creditsUsed");
+
+        // A late visual reveal must be included even with a small sample budget.
+        {
+            const QString film = storyDir.filePath("long_cut.mp4");
+            mediaCommand("ffmpeg", {"-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x96:r=5:d=60",
+                "-vf", "drawbox=color=blue:t=fill:enable='gte(t,54)'", "-c:v", "libx264", film});
+            FakeStoryCli viewer, jury;
+            viewer.role = "visual";
+            jury.role = "jury";
+            jury.script = viewer.script = storyDir.filePath("viewer.py");
+            writeFile(viewer.script, QByteArray(R"PY(
+import json, sys, glob, os
+from PIL import Image
+prompt = sys.stdin.read()
+if 'COLD AUDIENCE viewer' in prompt:
+    assert sys.argv[1]=='visual'
+    frames = sorted(glob.glob('frames/frame_*.jpg'))
+    assert os.path.exists('film.mp4') and Image.open(frames[0]).getpixel((5,5))[0]>200
+    assert Image.open(frames[-1]).getpixel((5,5))[2]>200
+    print(json.dumps(dict(audioChecked=False,perceivedStory='late reveal',firstExit='12s')))
+else:
+    assert sys.argv[1]=='jury' and 'late reveal' in prompt
+    print(json.dumps(dict(alignmentScore=90,productClarityScore=90,brandRecallScore=80,
+                          emotionalImpactScore=90,passed=True,summary='clear')))
+)PY"));
+            Storytelling::StoryProductionState cut;
+            cut.part2VideoPath = film;
+            cut.enableSpokenDialogue = true;
+            Storytelling::StoryProductionWorkflow screening;
+            screening.setState(cut);
+            const auto review = awaitMedia(screening.runColdAudienceReview(storyDir.absolutePath(), &viewer, 2, &jury));
+            require(review.completed && review.passed && !review.suggestedEdits.isEmpty()
+                    && screening.state().audienceReviews.contains("part2"),
+                    "Review checks the final seconds of the selected part and flags unverified sound");
+        }
 
         // 4. Human-in-the-Loop (HITL) continuity gate, upgrade-effect single-clip preview & last-frame extraction
         {
@@ -3817,6 +4441,547 @@ static void checkWorkspaceBrandScopeAndPricingFilter(const QDir &root)
     std::cout << "Workspace single-brand scope, optional default categories & Pricing-style ProductFilterWidget checks passed.\n";
 }
 
+static void checkContinuousOvernightNoPause(const QDir &root)
+{
+    using namespace Storytelling;
+    const QDir workDir(root.filePath(QStringLiteral("overnight_no_pause_checks")));
+    workDir.mkpath(QStringLiteral("."));
+
+    // Mock image CLI: always writes a valid 9:16 PNG and records call counts per filename.
+    const QString imgCountLog = workDir.filePath(QStringLiteral("img_calls.log"));
+    const QString imgScript = workDir.filePath(QStringLiteral("mock_img.py"));
+    writeFile(imgScript, QStringLiteral(
+        "import os, re, sys\n"
+        "from PIL import Image\n"
+        "prompt = sys.stdin.read()\n"
+        "m = re.search(r\"as exactly '([^']+\\.png)'\", prompt)\n"
+        "if not m:\n"
+        "    sys.exit(1)\n"
+        "fname = m.group(1)\n"
+        "with open(%1, 'a', encoding='utf-8') as lf:\n"
+        "    lf.write(fname + '\\n')\n"
+        "img = Image.frombytes('RGB', (180, 320), os.urandom(180 * 320 * 3))\n"
+        "img.save(os.path.join(os.getcwd(), fname))\n"
+        "print(fname)\n").arg(QStringLiteral("'") + imgCountLog + QStringLiteral("'")).toUtf8());
+
+    // Mock Visual QA & Storyboard critic CLI:
+    // - S01: always returns minor polish note (should accept on attempt 2, NOT waste 4 attempts!)
+    // - S02: always returns critical defect (tests cast-locked simplification on attempts 2 & 3, and non-blocking fallback after attempt 4!)
+    // - S03: exits non-zero (unavailable QA response — must NOT pause Continuous Mode when PNG exists!)
+    // - Storyboard review: always returns a remaining fix on Pass 1 & Pass 2 (must NOT pause Continuous Mode!)
+    const QString simplifyLog = workDir.filePath(QStringLiteral("simplify_prompts.log"));
+    const QString qaScript = workDir.filePath(QStringLiteral("mock_qa.py"));
+    writeFile(qaScript, QStringLiteral(
+        "import json, os, re, sys\n"
+        "prompt = sys.stdin.read()\n"
+        "if 'SIMPLIFY ONLY THE VISUAL BLOCKING' in prompt:\n"
+        "    with open(%1, 'a', encoding='utf-8') as sf:\n"
+        "        sf.write(prompt + '\\n===END===\\n')\n"
+        "    print(json.dumps({'startFramePrompt': 'Clean waist-up frame with Julia, Leo mother, and Leo father in plaza.', 'videoPrompt': 'Smooth reaction beat.'}))\n"
+        "    sys.exit(0)\n"
+        "if 'STORYBOARD SEQUENCE REVIEW' in prompt:\n"
+        "    res = {'ok': False, 'fixes': [{'id': 'S01', 'type': 'motion', 'fix': 'Look up during the line'}, {'id': 'S03', 'type': 'frame', 'fix': 'Restore the navy jacket'}], 'summary': 'Minor polish'}\n"
+        "    m = re.search(r\"'(board_[^']+\\.json)'\", prompt)\n"
+        "    if m:\n"
+        "        with open(os.path.join(os.getcwd(), m.group(1)), 'w', encoding='utf-8') as f: json.dump(res, f)\n"
+        "    print(json.dumps(res))\n"
+        "    sys.exit(0)\n"
+        "if 'Inspect generated keyframe' in prompt:\n"
+        "    if \"Inspect generated keyframe 'S01_start.png'\" in prompt:\n"
+        "        print(json.dumps({'ok': False, 'severity': 'minor', 'fix': 'Give ring rectangular stone'}))\n"
+        "        sys.exit(0)\n"
+        "    if \"Inspect generated keyframe 'S02_start.png'\" in prompt:\n"
+        "        print(json.dumps({'ok': False, 'severity': 'critical', 'fix': 'Angle still cluttered'}))\n"
+        "        sys.exit(0)\n"
+        "    if \"Inspect generated keyframe 'S03_start.png'\" in prompt:\n"
+        "        sys.exit(1)\n"
+        "print(json.dumps({'status': 'APPROVED', 'productAccuracy': 95, 'characterConsistency': 95, 'motionQuality': 95, 'narrativeExecution': 95, 'defects': [], 'repairAction': 'APPROVE', 'trimToSec': 0.0, 'repairInstruction': '', 'summary': 'OK'}))\n"
+        ).arg(QStringLiteral("'") + simplifyLog + QStringLiteral("'")).toUtf8());
+
+    class ScriptCli final : public AbstractCli
+    {
+    public:
+        QString script;
+        bool imgCap = false;
+        QString getName() const override { return imgCap ? QStringLiteral("Overnight Img CLI") : QStringLiteral("Overnight QA CLI"); }
+        QString getDescription() const override { return QStringLiteral("Overnight test CLI"); }
+        bool canGenSvg() const override { return false; }
+        bool canGenImages() const override { return imgCap; }
+        bool canGenVideosFromText() const override { return false; }
+        bool canGenVideoFromImages() const override { return false; }
+        QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+        QStringList promptArgs() const override { return {script}; }
+    };
+    ScriptCli imgCli, qaCli;
+    imgCli.script = imgScript;
+    imgCli.imgCap = true;
+    qaCli.script = qaScript;
+
+    class OvernightFlowGen final : public AbstractVideoGenerator
+    {
+    public:
+        mutable int generatedCount = 0;
+        double duration = 1.2;
+        QString getId() const override { return QStringLiteral("overnight-flow-fake"); }
+        QString getName() const override { return QStringLiteral("Overnight Flow Fake"); }
+        Capabilities capabilities() const override
+        {
+            Capabilities c;
+            c.supportsSubjectReferenceImages = true;
+            c.supportsStartEndFrames = true;
+            c.supportsStrictFirstFrameLock = true;
+            return c;
+        }
+        QCoro::Task<Result> generate(const QString &, const QStringList &, const QString &outputDir, const QVariantMap &) const override
+        {
+            ++generatedCount;
+            co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+            QDir().mkpath(outputDir);
+            const QString outMp4 = QDir(outputDir).filePath(QStringLiteral("ov_%1.mp4").arg(generatedCount));
+            const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+            QProcess proc;
+            proc.start(ffmpeg, {
+                QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                QStringLiteral("-f"), QStringLiteral("lavfi"),
+                QStringLiteral("-i"), QStringLiteral("color=c=0x1e293b:s=160x288:r=15:d=%1").arg(duration),
+                QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                outMp4
+            });
+            proc.waitForFinished(10000);
+            Result r;
+            r.videoPath = outMp4;
+            r.promptSubmitted = true;
+            co_return r;
+        }
+    };
+    OvernightFlowGen ovFlow;
+    AbstractVideoGenerator::Recorder recOv(&ovFlow);
+
+    // Build a valid 3-part StoryArc drama so _reviewStoryboard also runs!
+    StoryProductionState st;
+    st.templateId = QStringLiteral("dramabox_long_microdrama");
+    st.generatorId = ovFlow.getId();
+    st.deliveryParts = 3;
+    st.upgradeOverlay.enabled = false;
+    st.bible.characterDescription = QStringLiteral("Julia");
+    st.bible.locationDescription = QStringLiteral("Plaza");
+    st.bible.beforeOutfitDescription = QStringLiteral("Casual");
+    st.bible.afterOutfitDescription = QStringLiteral("Coat");
+    st.bible.characterApproved = true;
+    st.bible.characterImagePath = workDir.filePath(QStringLiteral("bible_char.png"));
+    {
+        QImage ch(64, 64, QImage::Format_RGB32);
+        ch.fill(Qt::darkGray);
+        require(ch.save(st.bible.characterImagePath), "save mock bible_char.png");
+    }
+    auto mkActor = [&](const QString &id, const QString &name, const QString &role) {
+        StoryCharacter c;
+        c.characterId = id;
+        c.name = name;
+        c.role = role;
+        c.appearanceDescription = name;
+        c.approved = true;
+        c.referenceImagePath = st.bible.characterImagePath;
+        return c;
+    };
+    st.bible.cast = {
+        mkActor(QStringLiteral("heroine"), QStringLiteral("Julia"), QStringLiteral("protagonist")),
+        mkActor(QStringLiteral("leo_mother"), QStringLiteral("Leo Mother"), QStringLiteral("antagonist")),
+        mkActor(QStringLiteral("leo_father"), QStringLiteral("Leo Father"), QStringLiteral("antagonist")),
+    };
+    StoryLocation loc;
+    loc.locationId = QStringLiteral("loc_plaza");
+    loc.name = QStringLiteral("Plaza");
+    loc.visualDescription = QStringLiteral("Plaza");
+    loc.approved = true;
+    loc.referenceImagePath = st.bible.characterImagePath;
+    st.bible.locations = {loc};
+    StoryOutfitLook lk;
+    lk.lookId = QStringLiteral("before");
+    lk.dayLabel = QStringLiteral("Day 1");
+    lk.outfitDescription = QStringLiteral("Casual");
+    st.bible.outfitLooks = {lk};
+    st.scriptScore.openingHook = 9;
+    st.scriptScore.curiosityRetention = 9;
+    st.scriptScore.emotionalTransformation = 9;
+    st.scriptScore.originality = 8;
+    st.scriptScore.causality = 9;
+    st.scriptScore.payoff = 9;
+    st.scriptScore.productDesirability = 8;
+    st.scriptScore.shareability = 8;
+    st.scriptScore.productionFeasibility = 9;
+    st.scriptScore.recomputeWeightedTotal();
+
+    const QJsonObject b1{{QStringLiteral("id"), QStringLiteral("B1")}, {QStringLiteral("event"), QStringLiteral("Julia notices")}, {QStringLiteral("learns"), QJsonArray{QStringLiteral("heroine.clue")}}, {QStringLiteral("opens"), QJsonArray{QStringLiteral("Q_MAIN"), QStringLiteral("Q1")}}};
+    const QJsonObject b2{{QStringLiteral("id"), QStringLiteral("B2")}, {QStringLiteral("event"), QStringLiteral("Parents react")}, {QStringLiteral("requires"), QJsonArray{QStringLiteral("heroine.clue")}}, {QStringLiteral("answers"), QJsonArray{QStringLiteral("Q1")}}};
+    const QJsonObject b3{{QStringLiteral("id"), QStringLiteral("B3")}, {QStringLiteral("event"), QStringLiteral("Part 1 cliffhanger")}, {QStringLiteral("opens"), QJsonArray{QStringLiteral("Q_C1")}}};
+    const QJsonObject b4{{QStringLiteral("id"), QStringLiteral("B4")}, {QStringLiteral("event"), QStringLiteral("Part 2 answer")}, {QStringLiteral("answers"), QJsonArray{QStringLiteral("Q_C1")}}, {QStringLiteral("opens"), QJsonArray{QStringLiteral("Q_C2")}}};
+    const QJsonObject b5{{QStringLiteral("id"), QStringLiteral("B5")}, {QStringLiteral("event"), QStringLiteral("Part 3 payoff")}, {QStringLiteral("answers"), QJsonArray{QStringLiteral("Q_C2"), QStringLiteral("Q_MAIN")}}};
+    st.storyArc = QJsonObject{
+        {QStringLiteral("runId"), QStringLiteral("00000000-0000-0000-0000-000000000001")},
+        {QStringLiteral("ending"), QStringLiteral("She stands tall")},
+        {QStringLiteral("decision"), QStringLiteral("Refuses")},
+        {QStringLiteral("mainQuestionId"), QStringLiteral("Q_MAIN")},
+        {QStringLiteral("questions"), QJsonObject{
+            {QStringLiteral("Q_MAIN"), QStringLiteral("Main?")},
+            {QStringLiteral("Q1"), QStringLiteral("Local 1?")},
+            {QStringLiteral("Q_C1"), QStringLiteral("Cliff 1?")},
+            {QStringLiteral("Q_C2"), QStringLiteral("Cliff 2?")},
+        }},
+        {QStringLiteral("chapters"), QJsonArray{
+            QJsonObject{{QStringLiteral("day"), QStringLiteral("D1")}, {QStringLiteral("hook"), QStringLiteral("H1")}, {QStringLiteral("description"), QStringLiteral("D1")}, {QStringLiteral("cliffhanger"), QStringLiteral("C1")}, {QStringLiteral("cliffhangerId"), QStringLiteral("Q_C1")}, {QStringLiteral("upgradeProductId"), QString{}}, {QStringLiteral("beats"), QJsonArray{b1, b2, b3}}},
+            QJsonObject{{QStringLiteral("day"), QStringLiteral("D2")}, {QStringLiteral("hook"), QStringLiteral("H2")}, {QStringLiteral("description"), QStringLiteral("D2")}, {QStringLiteral("cliffhanger"), QStringLiteral("C2")}, {QStringLiteral("cliffhangerId"), QStringLiteral("Q_C2")}, {QStringLiteral("upgradeProductId"), QString{}}, {QStringLiteral("beats"), QJsonArray{b4}}},
+            QJsonObject{{QStringLiteral("day"), QStringLiteral("D3")}, {QStringLiteral("hook"), QStringLiteral("H3")}, {QStringLiteral("description"), QStringLiteral("D3")}, {QStringLiteral("cliffhanger"), QString{}}, {QStringLiteral("cliffhangerId"), QString{}}, {QStringLiteral("upgradeProductId"), QString{}}, {QStringLiteral("beats"), QJsonArray{b5}}},
+        }},
+    };
+
+    auto mkShot = [&](const QString &sid, int part, const QString &beatId, const QStringList &actors) {
+        ShotContract s;
+        s.shotId = sid;
+        s.partNumber = part;
+        s.locationId = QStringLiteral("loc_plaza");
+        s.outfitLookId = QStringLiteral("before");
+        s.narrativeFunction = QStringLiteral("reversal");
+        s.generationMode = QStringLiteral("frames_to_video");
+        s.generationDurationSec = 6;
+        s.targetEditDurationSec = 6.0;
+        s.sceneSummary = QStringLiteral("Scene %1").arg(sid);
+        s.startFramePrompt = QStringLiteral("Start frame for %1").arg(sid);
+        s.videoPrompt = QStringLiteral("Motion for %1").arg(sid);
+        s.characterIds = actors;
+        QJsonArray atStartArr;
+        QJsonObject emObj;
+        for (const QString &a : actors)
+        {
+            atStartArr.append(a);
+            emObj.insert(a, QStringLiteral("calm -> alert"));
+        }
+        s.direction = QJsonObject{
+            {QStringLiteral("beat"), beatId},
+            {QStringLiteral("atStart"), atStartArr},
+            {QStringLiteral("enter"), QJsonArray{}},
+            {QStringLiteral("emotions"), emObj},
+            {QStringLiteral("cause"), QStringLiteral("trigger")},
+        };
+        return s;
+    };
+    st.shots = {
+        mkShot(QStringLiteral("S01"), 1, QStringLiteral("B1"), {QStringLiteral("heroine")}),
+        mkShot(QStringLiteral("S02"), 1, QStringLiteral("B2"), {QStringLiteral("heroine"), QStringLiteral("leo_mother"), QStringLiteral("leo_father")}),
+        mkShot(QStringLiteral("S03"), 1, QStringLiteral("B3"), {QStringLiteral("heroine")}),
+    };
+    require(Development::validateArc(st.storyArc).isEmpty(), "Overnight test arc is valid");
+    require(Development::validatePart(st, 1).isEmpty(), "Overnight test Part 1 is valid");
+
+    auto tooShort = st.storyArc;
+    tooShort.insert("minimumDurationSec", 300);
+    require(!Development::validateArc(tooShort).isEmpty(),
+            "A short three-part screenplay must return for expansion before directing");
+    auto strict = st;
+    strict.storyArc.insert(QStringLiteral("directionVersion"), 1);
+    require(!Development::validatePart(strict, 1).isEmpty(),
+            "Split three people into separate angles before production");
+    strict.shots[1] = mkShot("S02", 1, "B2", {"heroine", "leo_mother"});
+    require(Development::validatePart(strict, 1).isEmpty(), "Quiet two-person exchange is filmable");
+    strict.shots[1].videoPrompt = "A crowded subway passes behind her. Leo plays on a giant monitor.";
+    require(!Development::validatePart(strict, 1).isEmpty(), "Reject busy scenery even with only two declared actors");
+
+    for (const auto text : {"Leo plays on a wall screen.", "A tram passes behind Julia.",
+                            "She hands him the ring.", "He lifts the boy into a hug.",
+                            "The studio audience rises.", "Two actors with a crowd in the window."})
+        require(!Direction::visualRisk(text).isEmpty(), "Complex staging blocked");
+    require(Direction::visualRisk("A still close-up, no screens, trains or crowd. Off-camera audience laughs.").isEmpty()
+            && Direction::visualRisk("Voice off screen. Crowd heard off camera. Screen left.").isEmpty(),
+            "Sound, directions and visual exclusions do not add visible people");
+    QJsonObject unsafeBible{{"productionBible", QJsonObject{{"locations", QJsonArray{
+        QJsonObject{{"name", "Plaza"}, {"visualDescription", "Tram, commuters and a giant LED display."}}}}}}};
+    Direction::simplifyLocations(unsafeBible);
+    const auto location = unsafeBible.value("productionBible").toObject().value("locations").toArray().first().toObject();
+    require(location.value("visualDescription").toString().contains("matte wall"), "Replace the shared plaza reference");
+    auto reveal = mkShot("S02", 1, "B2", {"heroine"});
+    reveal.spokenDialogue = "Julia, let me introduce you to Amenda, my soon to be wife.";
+    reveal.speakerMode = "off_camera";
+    reveal.direction.insert("emotion", "betrayal");
+    reveal.direction.insert("listener", "heroine");
+    reveal.direction.insert("trigger", "wife");
+    reveal.direction.insert("change", "Her smile falters.");
+    reveal.direction.insert("holdSec", 0.1);
+    require(!Direction::issues(reveal).isEmpty(), "Six seconds cuts off the betrayal reaction");
+    Direction::budget(reveal);
+    require(reveal.generationDurationSec == 8 && reveal.direction.value("holdSec").toDouble() == 2
+            && Direction::issues(reveal).isEmpty(), "Reserve two seconds after the last word");
+    auto lite = reveal;
+    lite.generationDurationSec = 7;
+    lite.targetEditDurationSec = 7;
+    lite.spokenDialogue = "My future wife.";
+    Direction::budget(lite, "Veo 3.1 - Lite [Lower Priority]");
+    require(lite.generationDurationSec == 8, "Round Lite up to a supported length");
+    lite.spokenDialogue = "Julia, this is the woman I told my mother I would marry at the hotel last Thursday.";
+    Direction::budget(lite, "Veo 3.1 - Lite");
+    require(!Direction::issues(lite).isEmpty(), "Request a reverse angle when Lite cannot fit the reaction");
+    QJsonObject perf{{"triggerSec", 4.}, {"reactionSec", 3.}, {"responseEndSec", 6.3}, {"visible", true}, {"complete", true}};
+    require(!Direction::performanceIssue(reveal, perf, 8).isEmpty(), "Reject anticipation");
+    perf.insert("reactionSec", 4.2);
+    require(!Direction::performanceIssue(reveal, perf, 4.3).isEmpty(), "Reject a cut hiding the listener");
+    reveal.direction.insert("timing", "under");
+    reveal.direction.insert("cueSec", 4.);
+    require(Direction::performanceIssue(reveal, perf, 6.5).isEmpty(), "Allow a response under the remaining speech");
+    ShotReview measured;
+    measured.performance = perf;
+    require(ShotReview::fromJson(measured.toJson()).performance == perf, "Keep measured performance after restart");
+    measured.subtitleSource = "test.mp4";
+    measured.subtitleCues = {QJsonObject{{"startSec", 0.1}, {"endSec", 5.}, {"text", "My wife."}}};
+    reveal.videoPath = "/test.mp4";
+    reveal.reviews = {measured};
+    const auto protectedCue = Development::timedSubtitles(reveal, "My wife.", 6, 0);
+    require(!protectedCue.isEmpty() && protectedCue.first().startSec == 4., "Do not subtitle wife before the trigger");
+
+    StoryProductionWorkflow wf;
+    wf.setManifestPath(workDir.filePath(QStringLiteral("story_production.json")));
+    wf.setState(st);
+    QStringList pausedReasons;
+    QObject::connect(&wf, &StoryProductionWorkflow::paused, &wf, [&](const QString &r) { pausedReasons << r; });
+
+    // 1. Continuous generateAssets must NEVER pause on minor (S01), repeated critical (S02), or unavailable QA (S03)!
+    const bool assetsOk = awaitMedia(wf.generateAssets(
+        workDir.absolutePath(), &imgCli, &qaCli, /*forceRegenerate=*/false, /*onlyShotIndex=*/-1,
+        /*onlyPartNumber=*/1, /*continueOnEscalation=*/true));
+    require(assetsOk, "Continuous generateAssets succeeds without stalling on minor/critical/unavailable QA");
+    require(pausedReasons.isEmpty(), "Continuous generateAssets emits ZERO paused signals");
+    require(wf.state().shots[0].startFrameApproved && wf.state().shots[1].startFrameApproved && wf.state().shots[2].startFrameApproved,
+            "All 3 Part 1 keyframes are ready for production");
+
+    // Verify S01 (minor) took exactly 2 attempts (not 4!), S02 (critical) took 4 attempts, S03 (QA down) took 1 attempt!
+    const QStringList imgLines = QString::fromUtf8(readFile(imgCountLog)).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    require(imgLines.count(QStringLiteral("S01_start.png")) == 2,
+            "Minor keyframe nitpick accepts on attempt 2 (does NOT waste 4 attempts)");
+    require(imgLines.count(QStringLiteral("S02_start.png")) == 4,
+            "Critical keyframe defect retries up to 4 attempts with auto-simplification");
+    require(imgLines.count(QStringLiteral("S03_start.png")) == 1,
+            "Unavailable QA keeps valid PNG in Continuous Mode without retrying or pausing");
+
+    // Verify cast-locked simplification preserved ALL atStart actors for S02!
+    const QString simpText = QString::fromUtf8(readFile(simplifyLog));
+    require(simpText.contains(QStringLiteral("MANDATORY FRAME-ZERO CAST LOCK"))
+                && simpText.contains(QStringLiteral("Julia (heroine)"))
+                && simpText.contains(QStringLiteral("Leo Mother (leo_mother)"))
+                && simpText.contains(QStringLiteral("Leo Father (leo_father)")),
+            "Auto-simplification locks every atStart cast member so it can never drop actors into a solo shot");
+
+    // 2. Continuous runPartProduction must NOT pause on Storyboard Pass 2 remaining fixes — must produce ALL 3 clips!
+    const bool part1Ok = awaitMedia(wf.runPartProduction(
+        1, workDir.absolutePath(), nullptr, &qaCli, &imgCli,
+        /*respectHumanGate=*/false, /*continueOnEscalation=*/true));
+    require(part1Ok, "Continuous runPartProduction proceeds past Storyboard Pass 2 tweaks into video generation");
+    require(pausedReasons.isEmpty(), "Continuous runPartProduction emits ZERO paused signals");
+    const auto afterBoard = QString::fromUtf8(readFile(imgCountLog)).split('\n', Qt::SkipEmptyParts);
+    require(afterBoard.count("S01_start.png") == 2 && afterBoard.count("S03_start.png") == 2,
+            "Only frame corrections trigger a storyboard image rebuild");
+    require(ovFlow.generatedCount == 3, "All 3 Part 1 video clips generated end-to-end without overnight pause");
+
+    // Simulate closing Studio after the paid clip was saved, before its review finished.
+    auto &pending = wf.state().shots[0];
+    const auto savedClip = pending.videoPath;
+    const int billedAttempts = wf.state().totalGenerationAttempts;
+    pending.state = "UNDER_REVIEW";
+    pending.maxAttempts = pending.attemptsUsed;
+    pending.reviews.clear();
+    require(awaitMedia(wf.produceSingleShot(0, workDir.absolutePath(), nullptr, &qaCli, &imgCli, false))
+            && pending.state == "APPROVED" && pending.reviews.size() == 1
+            && pending.videoPath == savedClip && ovFlow.generatedCount == 3
+            && wf.state().totalGenerationAttempts == billedAttempts,
+            "Resume review of the saved final attempt without another paid submission");
+
+    writeFile(qaScript, QByteArray(R"PY(
+import sys,json
+text=sys.stdin.read()
+bad='attempt #1 ' not in text
+print(json.dumps(dict(status='REJECTED',productAccuracy=95,characterConsistency=40 if bad else 86,
+                     motionQuality=44 if bad else 78,narrativeExecution=52 if bad else 56,
+                     defects=[dict(code='CHARACTER_DRIFT',severity='CRITICAL')]*(2 if bad else 1),
+                     repairAction='RETRY_SAME',summary='Duplicated character' if bad else 'Missed entrance cue')))
+)PY"));
+    wf.state().shots[1].maxAttempts = 2;
+    require(!awaitMedia(wf.produceSingleShot(1, workDir.absolutePath(), nullptr, &qaCli, &imgCli, true)),
+            "Rejected takes cannot be promoted to approval");
+    const auto &flagged = wf.state().shots.at(1);
+    require(flagged.state == "ESCALATED" && flagged.reviews.size() == 2
+            && flagged.effectiveClipPath().contains("attempt_1/") && QFileInfo::exists(flagged.lastFrameImagePath),
+            "Use the strongest rejected take for preview and continuity when a later repair is worse");
+
+    auto captioned = flagged;
+    captioned.reviews.first().subtitleCues = {
+        QJsonObject{{"startSec", 1.0}, {"endSec", 2.5}, {"text", "This is"}},
+        QJsonObject{{"startSec", 3.0}, {"endSec", 4.0}, {"text", "my wife."}}};
+    captioned = ShotContract::fromJson(captioned.toJson());
+    const auto cues = Development::timedSubtitles(captioned, "This is my wife.", 5, 10);
+    require(cues.size() == 2 && cues.last().text == "my wife." && cues.last().startSec == 13,
+            "Time a reveal to the selected take without displaying its ending in advance");
+    require(Development::timedSubtitles(captioned, "Different text", 5, 10).isEmpty()
+            && Development::timedSubtitles(captioned, "This is my wife.", 3, 10).isEmpty(),
+            "Do not replace an edited subtitle or reuse timing beyond a shorter cut");
+
+    // Exercise strict automation separately from the legacy overnight policy.
+    strict.storyArc.insert("runId", "00000000-0000-0000-0000-000000000002");
+    strict.shots[1] = mkShot("S02", 1, "B2", {"heroine", "leo_mother"});
+    auto chapters = strict.storyArc.value("chapters").toArray();
+    auto first = chapters.first().toObject();
+    auto beats = first.value("beats").toArray();
+    auto line = beats.first().toObject();
+    line.insert("line", "Who is that woman?");
+    line.insert("speakerId", "heroine");
+    beats.replace(0, line);
+    first.insert("beats", beats);
+    chapters.replace(0, first);
+    strict.storyArc.insert("chapters", chapters);
+    strict.shots[0].spokenDialogue = strict.shots[0].subtitleText = "Who is that woman?";
+    strict.shots[0].speakerId = "heroine";
+    strict.dialogueLanguage = "English";
+    ovFlow.duration = 4;
+    auto &reaction = strict.shots[1];
+    reaction.direction.insert("emotion", "surprise");
+    reaction.direction.insert("trigger", "the answer");
+    reaction.direction.insert("listener", "heroine");
+    reaction.direction.insert("change", "Her smile slips.");
+    reaction.targetEditDurationSec = 1.5;
+    for (auto &shot : strict.shots) Direction::budget(shot);
+    StoryProductionWorkflow guarded;
+    guarded.setState(strict);
+    guarded.setManifestPath(workDir.filePath("strict.json"));
+    const int before = ovFlow.generatedCount;
+    writeFile(qaScript, QByteArray(R"PY(
+import sys,json
+text=sys.stdin.read()
+if 'STORYBOARD SEQUENCE REVIEW' in text:
+    assert 'rough_part_1.mp4' in text
+    print(json.dumps(dict(ok=False,fixes=[dict(id='S01',type='motion',fix='Show a clean listener angle.')],summary='Unsuitable staging')))
+elif 'Inspect generated keyframe' in text:
+    if 'S03_start.png' in text: sys.exit(1)
+    print(json.dumps(dict(ok=True)))
+else:
+    print(json.dumps(dict(status='APPROVED',productAccuracy=95,characterConsistency=95,
+        motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE',
+        performance=dict(visible=True,complete=True,triggerSec=0.9,reactionSec=1.1,responseEndSec=2.4))))
+)PY"));
+    require(awaitMedia(guarded.generateAssets(workDir.absolutePath(), &imgCli, &qaCli, false, -1, 1, true))
+            && !guarded.state().shots[2].startFrameApproved, "Unavailable QA cannot approve a new drama frame");
+    require(!awaitMedia(guarded.produceSingleShot(2, workDir.absolutePath(), nullptr, &qaCli, &imgCli, false))
+            && ovFlow.generatedCount == before, "Unverified shot costs zero video submissions");
+    guarded.state().shots[1].direction.insert("emotions", QJsonObject{{"heroine","calm -> alert at a passing tram"},
+                                                                      {"leo_mother","calm -> alert"}});
+    require(!awaitMedia(guarded.produceSingleShot(1, workDir.absolutePath(), nullptr, &qaCli, &imgCli, false))
+            && ovFlow.generatedCount == before, "Check the composed prompt before any video submission");
+    guarded.state().shots[1].direction = strict.shots[1].direction;
+    require(awaitMedia(guarded.runPartProduction(1, workDir.absolutePath(), nullptr, &qaCli, &imgCli, false, true)),
+            "Continue with independent shots");
+    const auto &verified = guarded.state();
+    const auto assets = Development::productionDir(workDir.absolutePath(), verified).filePath("story_assets/");
+    const auto timeline = QJsonDocument::fromJson(readFile(assets + "rough_part_1.json")).object();
+    require(QFileInfo(assets + "rough_part_1.mp4").size() > 0 && timeline.value("duration").toDouble() == 7.5
+            && timeline.value("shots").toArray().first().toObject().value("scratchSpeechSec").toDouble() > 0,
+            "Local timed storyboard has real frames and measured temporary speech");
+    require(!verified.shots[0].startFrameApproved && verified.shots[1].state == "APPROVED"
+            && ovFlow.generatedCount == before + 1 && !Development::deliveryIssues(verified, 1).isEmpty(),
+            "Only the independent verified shot reaches motion. No incomplete delivery");
+    require(verified.shots[1].targetEditDurationSec >= 2.4 && verified.shots[1].attemptsUsed == 1,
+            "Keep a late visible reaction from the paid source without a retry");
+
+    writeFile(qaScript, QByteArray(R"PY(
+import sys,json,pathlib
+text=sys.stdin.read()
+marker=pathlib.Path('first_review_failed')
+if not marker.exists():
+    marker.touch()
+    print('incomplete')
+elif 'MOTION REPAIR EDITOR' in text:
+    print(json.dumps(dict(videoPrompt='Locked camera. Julia lowers her gaze after the answer.')))
+else:
+    ok='attempt #3 ' in text
+    print(json.dumps(dict(status='APPROVED' if ok else 'REJECTED',productAccuracy=95,characterConsistency=95,
+        motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE' if ok else 'RETRY_SAME',
+        performance=dict(visible=True,complete=True,triggerSec=0.9,reactionSec=1.1,responseEndSec=2.4))))
+)PY"));
+    guarded.state().shots[1].maxAttempts = 3;
+    require(awaitMedia(guarded.produceSingleShot(1, workDir.absolutePath(), nullptr, &qaCli, &imgCli, true))
+            && verified.shots[1].videoPrompt.contains("lowers her gaze")
+            && verified.shots[1].reviews.size() == 3 && ovFlow.generatedCount == before + 4,
+            "Retry unreadable review on the same take, then let the reviewer direct the last paid attempt");
+
+    auto ready = verified;
+    for (auto &shot : ready.shots)
+    {
+        shot.state = "APPROVED";
+        shot.startFrameApproved = true;
+        shot.videoPath = verified.shots[1].videoPath;
+    }
+    ready.shots[2].targetEditDurationSec = 4;
+    ready.musicPreset = "none";
+    const auto key = Development::deliveryKey(1);
+    ready.assemblyRecords.insert(key, QJsonObject{{"path", ready.shots.first().videoPath}});
+    guarded.setState(ready);
+    require(Development::deliveryIssues(ready, 1).isEmpty(), "Test cut ready for final review");
+    writeFile(qaScript, QByteArray(R"PY(
+import sys,json,pathlib
+text=sys.stdin.read()
+marker=pathlib.Path('edited')
+if 'COLD AUDIENCE viewer' in text:
+    print(json.dumps(dict(audioChecked=True,perceivedStory='She learns the truth.')))
+elif 'FINAL CUT REPAIR EDITOR' in text:
+    marker.touch()
+    print(json.dumps(dict(timingEdits=[dict(shotId='S03',endSec=3)])))
+else:
+    print(json.dumps(dict(alignmentScore=85,productClarityScore=86,brandRecallScore=84,
+        emotionalImpactScore=90,passed=marker.exists(),suggestedEdits=['Shorten S03.'],
+        timingEdits=[dict(shotId='S01',endSec=2),dict(shotId='S02',endSec=1.5)])))
+)PY"));
+    const auto finalReview = awaitMedia(guarded.reviewAndRepairCut(workDir.absolutePath(), &qaCli, 1, &qaCli));
+    require(finalReview.completed && finalReview.passed && verified.shots[2].targetEditDurationSec == 3
+            && verified.shots[0].targetEditDurationSec == ready.shots[0].targetEditDurationSec
+            && verified.shots[1].targetEditDurationSec == ready.shots[1].targetEditDurationSec
+            && QFileInfo(verified.part1VideoPath).size() > 0 && ovFlow.generatedCount == before + 4,
+            "Protect dialogue and measured reactions, reassemble silent edit and repeat blind review without paid takes");
+    const auto approvedPreview = verified.part1VideoPath;
+    writeFile(qaScript, QByteArray(R"PY(
+import sys,json
+text=sys.stdin.read()
+if 'COLD AUDIENCE viewer' in text:
+    print(json.dumps(dict(audioChecked=True,perceivedStory='The reveal is missing.')))
+elif 'FINAL CUT REPAIR EDITOR' in text:
+    print(json.dumps(dict(timingEdits=[],suggestedEdits=['S03 needs a visible response.'])))
+else:
+    print(json.dumps(dict(alignmentScore=55,productClarityScore=86,brandRecallScore=84,
+        emotionalImpactScore=50,passed=False,timingEdits=[dict(shotId='S03',endSec=3.5)])))
+)PY"));
+    const auto unresolved = awaitMedia(guarded.reviewAndRepairCut(workDir.absolutePath(), &qaCli, 1, &qaCli));
+    require(unresolved.completed && !unresolved.passed && verified.shots[2].targetEditDurationSec == 3
+            && verified.part1VideoPath == approvedPreview && QFileInfo(approvedPreview).size() > 0
+            && unresolved.suggestedEdits.contains("S03 needs a visible response.") && ovFlow.generatedCount == before + 4,
+            "Keep the original cut and concrete reviewer advice if re-editing does not resolve a defect");
+
+    writeFile(qaScript, QByteArray(R"PY(
+import sys,json,pathlib
+text=sys.stdin.read()
+if 'STORYBOARD SEQUENCE REVIEW' in text:
+    print(json.dumps(dict(ok=True,fixes=[])))
+else:
+    marker=pathlib.Path('delayed_review')
+    count=int(marker.read_text()) if marker.exists() else 0
+    marker.write_text(str(count+1))
+    if count<3: sys.exit(1)
+    print(json.dumps(dict(status='APPROVED',productAccuracy=95,characterConsistency=95,
+        motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE',
+        performance=dict(visible=True,complete=True,triggerSec=0.9,reactionSec=1.1,responseEndSec=2.4))))
+)PY"));
+    guarded.setState(ready);
+    guarded.state().shots[1].state = "UNDER_REVIEW";
+    guarded.state().shots[1].reviews.clear();
+    require(awaitMedia(guarded.runPartProduction(1, workDir.absolutePath(), nullptr, &qaCli, &imgCli, false, true))
+            && verified.shots[1].state == "APPROVED" && ovFlow.generatedCount == before + 4,
+            "Revisit reviews that were unavailable after processing the other shots, even on the last paid take");
+
+    std::cout << "Continuous overnight no-pause checks passed (minor fast-accept, cast-locked simplify, QA-down & storyboard resilience).\n";
+}
+
 static void checkMultiProductAndInventedProps(const QDir &root)
 {
     const QDir base(root.filePath(QStringLiteral("multi_product_story_checks")));
@@ -3936,7 +5101,7 @@ static void checkMultiProductAndInventedProps(const QDir &root)
         "if 'BLIND STORY JURY' in prompt:\n"
         "    jury = {'openingHook':9,'curiosityRetention':9,'emotionalTransformation':9,'originality':8,\n"
         "            'causality':9,'payoff':9,'productDesirability':9,'shareability':8,'productionFeasibility':9,\n"
-        "            'feedback':'Great multi-product arc!'}\n"
+        "            'partsToRevise':[],'criticalDefects':[],'feedback':'Great multi-product arc!'}\n"
         "    m = re.search(r\"'([^']+\\.json)'\", prompt)\n"
         "    if m:\n"
         "        with open(os.path.join(cwd, m.group(1)), 'w', encoding='utf-8') as f: json.dump(jury, f)\n"
@@ -4256,6 +5421,25 @@ static void checkMultiProductAndInventedProps(const QDir &root)
         TableGenerationSettings genSettings(wsDir);
         WidgetStoryStudio studio({}, &genSettings, &store);
         studio.setProjectDir(base.filePath(QStringLiteral("ui_proj")));
+        auto *readStory = studio.findChild<QPushButton *>("buttonReadFullStory");
+        require(readStory && readStory->isHidden(), "No reading copy on legacy projects");
+        const auto initial = studio.currentState();
+        auto withStory = initial;
+        withStory.storyArc = QJsonObject{{"title", "Test story"}, {"prose", "The complete beginning and ending."}};
+        studio.loadState(withStory);
+        require(!readStory->isHidden(), "Show the full story button on reload");
+        bool readFull = false;
+        QTimer::singleShot(0, &studio, [&]() {
+            if (auto *dialog = QApplication::activeModalWidget())
+            {
+                auto *editor = dialog->findChild<QPlainTextEdit *>();
+                readFull = editor && editor->isReadOnly() && editor->toPlainText() == "The complete beginning and ending.";
+                dialog->close();
+            }
+        });
+        readStory->click();
+        require(readFull, "Read the original prose from the Script tab");
+        studio.loadState(initial);
 
         auto *prodList = studio.findChild<QListWidget *>(QStringLiteral("listStoryProducts"));
         auto *searchEdit = studio.findChild<QLineEdit *>(QStringLiteral("editStoryProductSearch"));
@@ -4338,7 +5522,30 @@ static void checkMultiProductAndInventedProps(const QDir &root)
         require(comboPromptCli->count() == 2 && comboImageCli->count() == 1
                     && comboPromptCli->currentText() == QStringLiteral("Mock Multi-Product CLI")
                     && comboImageCli->currentText() == QStringLiteral("Dummy Image CLI"),
-                "setAvailableClis populates both Writer/QA CLI and Keyframe CLI combos cleanly");
+                "setAvailableClis populates Writer and Keyframe CLI combos cleanly");
+        {
+            QSettings settings;
+            settings.setValue("storyStudio/reviewer", imgCli.getName());
+            studio.setAvailableClis({&textCli, &imgCli});
+            auto *jury = studio.findChild<QComboBox *>("comboStoryJuryCli");
+            auto *visual = studio.findChild<QComboBox *>("comboStoryVisualQaCli");
+            require(jury && visual && jury->currentText() == imgCli.getName()
+                    && visual->currentText() == imgCli.getName(), "Legacy reviewer initializes both roles");
+            jury->setCurrentText(textCli.getName());
+            visual->setCurrentIndex(0);
+            auto roles = WidgetStoryStudio::savedReviewClis({&textCli, &imgCli}, &textCli);
+            require(roles.storyJury == &textCli && roles.visualQa == &textCli,
+                    "Same as writer overrides the legacy choice");
+            visual->setCurrentText(imgCli.getName());
+            studio.setAvailableClis({&imgCli, &textCli});
+            roles = WidgetStoryStudio::savedReviewClis({&imgCli, &textCli}, &imgCli);
+            require(jury->currentText() == textCli.getName() && visual->currentText() == imgCli.getName()
+                    && roles.storyJury == &textCli && roles.visualQa == &imgCli,
+                    "Studio and batch restore separate jury and visual reviewer after CLI refresh");
+            settings.remove("storyStudio/reviewer");
+            settings.remove("storyStudio/storyJuryCli");
+            settings.remove("storyStudio/visualQaCli");
+        }
 
         // Simplified 1-click continuous button + collapsible Advanced drawer + 2-Step dynamic labels
         auto *btnContinuous = studio.findChild<QPushButton *>(QStringLiteral("buttonStoryRunContinuous"));
@@ -4397,6 +5604,7 @@ static void checkMultiProductAndInventedProps(const QDir &root)
                 c.supportsStrictFirstFrameLock = true;
                 return c;
             }
+            mutable int quotaFailuresRemaining = 0;
             void stopWorker() override
             {
                 ++stopWorkerCalls;
@@ -4411,6 +5619,16 @@ static void checkMultiProductAndInventedProps(const QDir &root)
                 rec.imageInputMode = settings.value(QStringLiteral("imageInputMode")).toString();
                 calls.append(rec);
                 co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+
+                if (quotaFailuresRemaining > 0)
+                {
+                    --quotaFailuresRemaining;
+                    Result qr;
+                    qr.quotaExceeded = true;
+                    qr.retryable = false;
+                    qr.errorMessage = QStringLiteral("Google Flow: You've reached your usage limit (try again in 45 minutes).");
+                    co_return qr;
+                }
 
                 QDir().mkpath(outputDir);
                 const QString outMp4 = QDir(outputDir).filePath(
@@ -4513,7 +5731,7 @@ static void checkMultiProductAndInventedProps(const QDir &root)
             writeFile(qaContScript, QStringLiteral(
                 "import json, sys\n"
                 "prompt = sys.stdin.read()\n"
-                "if 'S02' in prompt:\n"
+                "if 'of shot S02 ' in prompt:\n"
                 "    out = {'status': 'REJECTED', 'productAccuracy': 55, 'characterConsistency': 85,\n"
                 "           'motionQuality': 80, 'narrativeExecution': 80,\n"
                 "           'defects': [{'code': 'PRODUCT_GEOMETRY_DRIFT', 'severity': 'CRITICAL', 'startSec': 0.5, 'endSec': 1.2,\n"
@@ -4577,6 +5795,8 @@ static void checkMultiProductAndInventedProps(const QDir &root)
             require(QFileInfo::exists(cWf.state().shots[1].videoPath)
                         && QFileInfo::exists(cWf.state().shots[1].lastFrameImagePath),
                     "Escalated S02 keeps playable MP4 and extracted lastFrameImagePath for S03 chaining & draft preview");
+            require(QFileInfo::exists(contWork.filePath(QStringLiteral("story_shots/S03/ref_prev_shot_last_frame.png"))),
+                    "S03 Vision QA staged S02 last_frame.png for inter-shot continuity verification");
 
             const QString draftMp4 = contWork.filePath(QStringLiteral("cont_draft_preview.mp4"));
             const QString assembled = awaitMedia(cWf.assembleVideoScope(
@@ -4711,9 +5931,39 @@ static void checkMultiProductAndInventedProps(const QDir &root)
             fakeFlow.calls.clear();
             require(awaitMedia(dWf.produceSingleShot(0, dramaDir.absolutePath(), nullptr, nullptr, nullptr, false)),
                     "DramaBox speaking shot S01 generates cleanly");
+            // Verify Google Flow quota auto-wait, clear logging, zero burned creative attempts, and auto-resume!
+            require(Storytelling::StoryProductionWorkflow::computeVideoQuotaWaitSeconds(
+                        QStringLiteral("Usage limit reached, try again in 45 minutes"), 1) == 45 * 60 + 60,
+                    "Quota parser honors explicit relative reset duration + 60s margin");
+            require(Storytelling::StoryProductionWorkflow::computeVideoQuotaWaitSeconds(
+                        QStringLiteral("Daily credit limit reached"), 1) == 30 * 60,
+                    "Daily/credit quota uses 30m probe on wait #1");
+            require(Storytelling::StoryProductionWorkflow::computeVideoQuotaWaitSeconds(
+                        QStringLiteral("Daily credit limit reached"), 2) == 60 * 60,
+                    "Daily/credit quota uses 60m probe on wait #2+");
+            require(Storytelling::StoryProductionWorkflow::computeVideoQuotaWaitSeconds(
+                        QStringLiteral("Usage limit reached"), 1) == 15 * 60,
+                    "Rolling usage limit starts at 15m backoff");
+
+            QStringList quotaLogs;
+            QObject::connect(&dWf, &Storytelling::StoryProductionWorkflow::progress,
+                             &dWf, [&quotaLogs](const QString &msg) { quotaLogs << msg; });
+            dWf.setQuotaRetryDelayMsForTesting(30);
+            fakeFlow.quotaFailuresRemaining = 1;
+            fakeFlow.stopWorkerCalls = 0;
             require(awaitMedia(dWf.produceSingleShot(1, dramaDir.absolutePath(), nullptr, nullptr, nullptr, false)),
-                    "DramaBox silent upgrade beat S08 generates cleanly");
-            require(fakeFlow.calls.size() == 2
+                    "DramaBox shot S08 pauses on Google Flow quota and auto-resumes when quota returns");
+            const QString joinedQuotaLogs = quotaLogs.join(QLatin1Char('\n'));
+            require(joinedQuotaLogs.contains(QStringLiteral("GOOGLE FLOW QUOTA REACHED"))
+                        && joinedQuotaLogs.contains(QStringLiteral("Pausing automatically until Google Flow quota returns"))
+                        && joinedQuotaLogs.contains(QStringLiteral("Google Flow quota is back! Resumed cleanly")),
+                    "Quota pause, waiting schedule, and automatic resume are all written clearly to the logs");
+            require(dWf.state().shots[1].attemptsUsed == 1,
+                    "Quota wait does not burn creative shot attempts");
+            require(fakeFlow.stopWorkerCalls >= 1,
+                    "Idle Flow browser is closed during quota wait");
+            dWf.setQuotaRetryDelayMsForTesting(-1);
+            require(fakeFlow.calls.size() == 3
                         && fakeFlow.calls[0].prompt.contains(QStringLiteral("Spoken dialogue & natural synchronized lip-sync (English (US))"))
                         && fakeFlow.calls[0].prompt.contains(dWf.state().bible.cast[1].voiceProfile)
                         && fakeFlow.calls[0].prompt.contains(dWf.state().shots[0].spokenDialogue),
@@ -4789,6 +6039,137 @@ static void checkMultiProductAndInventedProps(const QDir &root)
             require(chkVoices->isChecked() && chkSubs->isChecked()
                         && comboMusic->currentData().toString() == QLatin1String("dramabox_cinematic"),
                     "Selecting DramaBox template automatically enables Actor voices, Subtitles & DramaBox Score");
+
+            // 8. 5+ Min Multi-Part Micro-Drama: Multi-Location, Multi-Day Outfit Looks, Co-Brand (Zara + Pradize), Speakerphone & 5-Min Score
+            const int longIdx = comboTpl->findData(QStringLiteral("dramabox_long_microdrama"));
+            require(longIdx >= 0, "DramaBox 5+ Min Long Micro-Drama template is listed in Template combo");
+            comboTpl->setCurrentIndex(longIdx);
+            QApplication::processEvents();
+            auto *comboDelivery = dStudio.findChild<QComboBox *>(QStringLiteral("comboStoryDeliveryParts"));
+            auto *comboPartFilter = dStudio.findChild<QComboBox *>(QStringLiteral("comboStoryFilmstripPartFilter"));
+            auto *btnStar = dStudio.findChild<QPushButton *>(QStringLiteral("buttonStoryPickSeriesStar"));
+            require(comboDelivery && comboPartFilter && btnStar,
+                    "3-Part delivery selector, Filmstrip part filter, and Reuse Star button exist");
+            require(comboDelivery->currentData().toInt() == 3,
+                    "Selecting 5+ min Micro-Drama template automatically selects 3 Parts delivery");
+
+            Storytelling::StoryProductionState longSt;
+            longSt.templateId = QStringLiteral("dramabox_long_microdrama");
+            longSt.deliveryParts = 3;
+            longSt.teaserMode = true;
+            longSt.upgradeOverlay.enabled = true;
+            longSt.seriesStarImagePath = QStringLiteral("/tmp/fake_star.png");
+
+            Storytelling::FeaturedProduct zaraBag;
+            zaraBag.productId = QStringLiteral("zara_bag_1");
+            zaraBag.displayName = QStringLiteral("Structured Tote Bag");
+            zaraBag.productType = QStringLiteral("Bag");
+            zaraBag.brand = QStringLiteral("Zara");
+            zaraBag.priceText = QStringLiteral("59.95 €");
+            Storytelling::FeaturedProduct pradCoat;
+            pradCoat.productId = QStringLiteral("prad_coat_1");
+            pradCoat.displayName = QStringLiteral("Sofia Fur Coat");
+            pradCoat.productType = QStringLiteral("Coat");
+            pradCoat.brand = QStringLiteral("Pradize");
+            pradCoat.priceText = QStringLiteral("189.00 €");
+            Storytelling::FeaturedProduct pradHeels;
+            pradHeels.productId = QStringLiteral("prad_heels_1");
+            pradHeels.displayName = QStringLiteral("Velvet Stiletto Heels");
+            pradHeels.productType = QStringLiteral("Heels");
+            pradHeels.brand = QStringLiteral("Pradize");
+            pradHeels.priceText = QStringLiteral("79.90 €");
+            longSt.bible.featuredProducts = {zaraBag, pradCoat, pradHeels};
+            longSt.bible.locations = {
+                {QStringLiteral("loc_plaza"), QStringLiteral("Modern Downtown Plaza"), QStringLiteral("Glass towers & stone walk"), QStringLiteral("Crisp afternoon sun"), {}, false},
+                {QStringLiteral("loc_restaurant"), QStringLiteral("Michelin Fine Dining"), QStringLiteral("Candlelit marble tables"), QStringLiteral("Warm amber evening"), {}, false}
+            };
+            longSt.bible.outfitLooks = {
+                {QStringLiteral("before"), QStringLiteral("Part 1 — Before"), QStringLiteral("Plain sweater & flats"), {}},
+                {QStringLiteral("look_1"), QStringLiteral("Day 1 — Upgrade"), QStringLiteral("Zara bag + Sofia Coat + Velvet Heels"),
+                 {QStringLiteral("zara_bag_1"), QStringLiteral("prad_coat_1"), QStringLiteral("prad_heels_1")}}
+            };
+
+            Storytelling::StoryPlanner::buildFallbackPlan(longSt);
+            require(longSt.effectiveDeliveryParts() == 3, "Long micro-drama fallback sets 3 delivery parts");
+            const auto r1 = longSt.shotRangeForPart(1);
+            const auto r2 = longSt.shotRangeForPart(2);
+            const auto r3 = longSt.shotRangeForPart(3);
+            require(r1.first == 0 && r1.second == r2.first && r2.second == r3.first && r3.second == longSt.shots.size(),
+                    "3-Part shot ranges partition all shots contiguously with no gaps or overlaps");
+
+            // Test Co-Brand Upgrade Cards (ZARA first -> PRADIZE next) & speakerphone round-trip
+            Storytelling::ShotContract shZara;
+            shZara.shotId = QStringLiteral("S10");
+            shZara.partNumber = 2;
+            shZara.locationId = QStringLiteral("loc_restaurant");
+            shZara.outfitLookId = QStringLiteral("look_1");
+            shZara.speakerMode = QStringLiteral("speakerphone");
+            shZara.featuredProductId = QStringLiteral("zara_bag_1");
+            shZara.triggerUpgradeOverlay = true;
+            bool invFlag = false;
+            const auto zaraCard = Storytelling::buildUpgradeOverlayForShot(longSt, shZara, &invFlag);
+            require(!invFlag && zaraCard.enabled && zaraCard.brandName == QLatin1String("ZARA"),
+                    "Partner anchor product displays its own ZARA brand badge on Upgrade Card");
+            Storytelling::ShotContract shPrad = shZara;
+            shPrad.featuredProductId = QStringLiteral("prad_coat_1");
+            const auto pradCard = Storytelling::buildUpgradeOverlayForShot(longSt, shPrad, &invFlag);
+            require(!invFlag && pradCard.enabled && pradCard.brandName == QLatin1String("PRADIZE"),
+                    "Pradize product displays PRADIZE brand badge right alongside anchor brand");
+
+            longSt.shots.first().locationId = QStringLiteral("loc_plaza");
+            longSt.shots.first().speakerMode = QStringLiteral("speakerphone");
+            const QString longJsonPath = dramaDir.filePath(QStringLiteral("long_microdrama.json"));
+            require(longSt.saveToFile(longJsonPath), "Long micro-drama state saves cleanly");
+            Storytelling::StoryProductionState longReloaded;
+            require(Storytelling::StoryProductionState::loadFromFile(longJsonPath, &longReloaded),
+                    "Long micro-drama state reloads cleanly");
+            require(longReloaded.bible.locations.size() == 2
+                        && longReloaded.bible.outfitLooks.size() == 2
+                        && longReloaded.shots.first().locationId == QLatin1String("loc_plaza")
+                        && longReloaded.shots.first().speakerMode == QLatin1String("speakerphone")
+                        && longReloaded.seriesStarImagePath == QLatin1String("/tmp/fake_star.png"),
+                    "Locations, OutfitLooks, Speakerphone mode, and Series Star portrait survive JSON round-trip");
+
+            // Verify 5-minute (300s) background score synthesis no longer truncates at 240s!
+            const QString longScoreWav = dramaDir.filePath(QStringLiteral("long_score_300s.wav"));
+            QString longScoreErr;
+            require(UpgradeOverlayComposer::synthesizeDramaScore(
+                        QStringLiteral("dramabox_cinematic"), 300.0,
+                        {{0.0, 100.0, QStringLiteral("humiliation")},
+                         {100.0, 200.0, QStringLiteral("upgrade")},
+                         {200.0, 300.0, QStringLiteral("triumph")}},
+                        longScoreWav, &longScoreErr),
+                    "Synthesizes full 5-minute (300s) DramaBox stereo score without 240s truncation");
+            require(QFileInfo(longScoreWav).size() > 50 * 1024 * 1024,
+                    "300s 48kHz 16-bit stereo WAV has expected full 5-minute PCM length (~57.6 MB)");
+
+            // Verify AI Auto-Pick Products from Curated List (1 Zara anchor + Pradize pieces!)
+            auto *chkAutoPick = dStudio.findChild<QCheckBox *>(QStringLiteral("checkStoryAutoPickProducts"));
+            require(chkAutoPick != nullptr, "WidgetStoryStudio exposes checkStoryAutoPickProducts checkbox");
+            Storytelling::StoryProductionState autoSt;
+            autoSt.templateId = QStringLiteral("dramabox_long_microdrama");
+            autoSt.deliveryParts = 3;
+            autoSt.autoSelectProductsFromCatalog = true;
+            Storytelling::FeaturedProduct pradDress;
+            pradDress.productId = QStringLiteral("prad_dress_1");
+            pradDress.displayName = QStringLiteral("Noir Velvet Dress");
+            pradDress.productType = QStringLiteral("Dress");
+            pradDress.brand = QStringLiteral("Pradize");
+            const QList<Storytelling::FeaturedProduct> catalogPool = {pradCoat, pradHeels, zaraBag, pradDress};
+            // Fallback auto-selection puts anchor brand (Zara) FIRST + diverse Pradize categories
+            Storytelling::StoryPlanner::applyCatalogAutoSelection(autoSt, catalogPool);
+            require(autoSt.bible.featuredProducts.size() == 4
+                        && autoSt.bible.featuredProducts.first().brand == QLatin1String("Zara"),
+                    "Auto-pick prioritizes anchor brand (Zara) first followed by diverse Pradize products");
+            // Explicit AI selectedProductIds order is honored cleanly
+            Storytelling::StoryProductionState aiPickSt;
+            aiPickSt.autoSelectProductsFromCatalog = true;
+            Storytelling::StoryPlanner::applyCatalogAutoSelection(
+                aiPickSt, catalogPool, {QStringLiteral("zara_bag_1"), QStringLiteral("prad_heels_1")});
+            require(aiPickSt.bible.featuredProducts.size() == 2
+                        && aiPickSt.bible.featuredProducts[0].productId == QLatin1String("zara_bag_1")
+                        && aiPickSt.bible.featuredProducts[1].productId == QLatin1String("prad_heels_1"),
+                    "AI-chosen selectedProductIds hydrate exact real products with brand & photos");
         }
     }
 
@@ -4814,6 +6195,22 @@ int main(int argc, char **argv)
         WorkingDirectoryManager::instance()->setWorkingDir(root);
         FakeGenerator generator;
         AbstractVideoGenerator::Recorder registration(&generator);
+        if (app.arguments().contains("--wardrobe-review-handoff"))
+        {
+            checkWardrobeReviewHandoff(root);
+            return 0;
+        }
+        if (app.arguments().contains("--overnight-story"))
+        {
+            checkContinuousOvernightNoPause(root);
+            return 0;
+        }
+        if (qEnvironmentVariableIsSet("QS_STORIES_ONLY"))
+        {
+            checkPradizeStorytellingAndProducts(root);
+            checkMultiProductAndInventedProps(root);
+            return 0;
+        }
         checkResearch(root);
         if (qEnvironmentVariableIsSet("QS_RESEARCH_ONLY")) return 0;
         checkRecipes(root);
@@ -5028,6 +6425,7 @@ int main(int argc, char **argv)
         checkStartFrameContinuityAndCardSuppression(root);
         checkPradizeStorytellingAndProducts(root);
         checkWorkspaceBrandScopeAndPricingFilter(root);
+        checkContinuousOvernightNoPause(root);
         checkMultiProductAndInventedProps(root);
 
         std::cout << "Generation checks passed: counts, persistence, replay, isolation, failure, cancellation, products & storytelling.\n";

@@ -31,6 +31,9 @@ struct MotionGrade
     QString error;
 };
 
+// Probe the video stream without decoding the entire export. Zero on failure.
+QCoro::Task<double> durationSeconds(QString source);
+
 // Keep short clips unchanged; encode an accurate tail when a download is longer.
 QCoro::Task<Result> trimTail(QString source, double seconds);
 // Trim a clip down to its leading N seconds (e.g. 2.5s "Before / Belief A" beat in an A->B opposition cut).

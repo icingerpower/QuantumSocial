@@ -87,6 +87,30 @@ struct StoryCharacter
     static StoryCharacter fromJson(const QJsonObject &obj);
 };
 
+struct StoryLocation
+{
+    QString locationId;         // e.g. "plaza", "boutique", "restaurant"
+    QString name;               // e.g. "Modern Downtown Plaza"
+    QString visualDescription;  // Architecture, furniture, palette, crowd level
+    QString lightingStyle;      // Time of day, lighting tone for this setting
+    QString referenceImagePath; // Local generated location establishing reference PNG
+    bool approved = false;
+
+    QJsonObject toJson() const;
+    static StoryLocation fromJson(const QJsonObject &obj);
+};
+
+struct StoryOutfitLook
+{
+    QString lookId;            // e.g. "before", "look_1", "look_2"
+    QString dayLabel;          // e.g. "Day 1 — Before", "Day 1 — Boutique Upgrade", "Day 2 — Gala Comeback"
+    QString outfitDescription; // Full consistent wardrobe description for this day/phase
+    QStringList productIds;    // Real featured product IDs worn in this outfit look
+
+    QJsonObject toJson() const;
+    static StoryOutfitLook fromJson(const QJsonObject &obj);
+};
+
 struct ProductionBible
 {
     static QString defaultProtagonistCasting();
@@ -124,11 +148,21 @@ struct ProductionBible
     // empty for legacy single-protagonist stories)
     QList<StoryCharacter> cast;
 
+    // Multi-location visual continuity bible (e.g. Plaza, Boutique, Luxury Restaurant)
+    QList<StoryLocation> locations;
+
+    // Multi-day / multi-look wardrobe progression (e.g. Day 1: Zara bag + Pradize Look 1 -> Day 2: Fresh Pradize Look 2)
+    QList<StoryOutfitLook> outfitLooks;
+
     QList<FeaturedProduct> effectiveFeaturedProducts() const;
     QList<FeaturedProduct> allStoryProducts() const;
     FeaturedProduct findProductById(const QString &idOrName) const;
     StoryCharacter findCharacterById(const QString &idOrName) const;
+    StoryLocation findLocationById(const QString &idOrName) const;
+    StoryOutfitLook findOutfitLookById(const QString &idOrName) const;
     QString formatCastSummary() const;
+    QString formatLocationsSummary() const;
+    QString formatOutfitLooksSummary() const;
     QStringList allRealProductImagePaths() const;
     QString summaryRealProducts(const QString &separator = QStringLiteral(" + ")) const;
     QString formatInventedItemsSummary() const;
@@ -167,6 +201,9 @@ struct ShotReview
     QString repairInstruction;
     double trimToSec = 0.0;
     QString summary;
+    QJsonArray subtitleCues;
+    QString subtitleSource;
+    QJsonObject performance;
 
     bool hasCriticalDefect() const;
     int averageScore() const;
@@ -176,6 +213,7 @@ struct ShotReview
 
 struct ShotContract
 {
+    QJsonObject direction; // Beat, cast at frame zero, entrances and per-actor emotional continuity.
     QString shotId;            // e.g. "S01"
     QString narrativeFunction; // hook | desire_obstacle | social_conflict | discovery | upgrade_reveal | transformation | status_reversal | payoff | brand_cta
     QString sceneSummary;
@@ -194,10 +232,14 @@ struct ShotContract
 
     QString subtitleText;
     QString voiceOverLine;
-    // Multi-character & spoken dialogue fields (for DramaBox 60-120s voiced episodes)
+    // Multi-character & spoken dialogue fields (for DramaBox voiced episodes & multi-part micro-dramas)
+    int partNumber = 0;       // 0 = auto, or explicit chapter 1 / 2 / 3 for multi-part publishing
+    QString locationId;       // Links to ProductionBible::locations entry for multi-location continuity
+    QString outfitLookId;     // Links to ProductionBible::outfitLooks entry ("before", "look_1", "look_2", ...)
     QStringList characterIds; // Cast member IDs visible in this shot (e.g. ["heroine", "rival"])
-    QString speakerId;        // Cast member ID speaking on camera (empty if silent/action beat)
-    QString spokenDialogue;   // Spoken line in dialogueLanguage (concise 6-16 words for crisp Veo 3.1 lip-sync)
+    QString speakerId;        // Cast member ID speaking (on camera OR via speakerphone)
+    QString speakerMode = QStringLiteral("on_camera"); // "on_camera" | "speakerphone" | "off_camera"
+    QString spokenDialogue;   // Spoken line in dialogueLanguage (concise for crisp lip-sync)
     QString voiceDirection;   // Vocal emotion/delivery cue (e.g. "quiet steel, calm smirk")
     QString audioMood;        // tension | humiliation | resolve | upgrade | triumph (drives music score)
     bool triggerUpgradeOverlay = false;
@@ -271,8 +313,10 @@ struct StoryProductionState
     QString narrativeMechanism = QStringLiteral("outfit_upgrade");
 
     bool teaserMode = false;
+    int deliveryParts = 1;             // 1 = Single video, 2 = 2 Parts (Part 1 + Part 2), 3 = 3 Parts (Part 1/2/3 + Full)
     int teaserStopAfterShotIndex = -1; // -1 = auto (~30% of shots)
     bool teaserCompleted = false;
+    QString seriesStarImagePath;       // Optional recurring heroine portrait reused across episodes/days
     // "batch" (default: generate all clips unattended, then review & submit feedback per clip in one pass)
     // "per_clip" (Dev/Practice: pause after each clip)
     // "auto" (unattended, no human gate)
@@ -290,6 +334,7 @@ struct StoryProductionState
     QString flowModel; // Empty = Settings default, or "Omni 1.2 Flash" / "Veo 3.1 - Lite" / "Veo 3.1 - Lite [Lower Priority]"
     QString flowResolution = QStringLiteral("720p");
     bool competingWriters = false;
+    bool autoSelectProductsFromCatalog = false; // Let Showrunner/Writer pick best Zara + Pradize products from curated Products list
     bool enableSubtitles = false;
     bool enableSpokenDialogue = false;
     QString dialogueLanguage = QStringLiteral("English (US)");
@@ -299,6 +344,9 @@ struct StoryProductionState
     QString musicPreset = QStringLiteral("none");
     QString musicAudioPath;
 
+    QJsonObject storyArc; // Versioned screenplay, open questions, required beats and daily looks.
+    QJsonObject assemblyRecords; // Fingerprints per delivery, invalidated by edits or missing footage.
+    QJsonObject audienceReviews;
     ScriptScore scriptScore;
     ProductionBible bible;
     UpgradeOverlayComposer::UpgradeOverlaySpec upgradeOverlay;
@@ -308,9 +356,11 @@ struct StoryProductionState
     QString teaserVideoPath;
     QString part1VideoPath;
     QString part2VideoPath;
+    QString part3VideoPath;
     QString finalizedShortCode;
     QString part1ShortCode;
     QString part2ShortCode;
+    QString part3ShortCode;
     QString fullShortCode;
     ColdAudienceReview finalReview;
 
@@ -320,9 +370,17 @@ struct StoryProductionState
     int totalCreditsUsed = 0;
     QMap<QString, int> defectCounts;
 
+    int effectiveDeliveryParts() const;
     int effectiveTeaserLastShotIndex() const;
     int part1LastShotIndex() const { return effectiveTeaserLastShotIndex(); }
+    int shotPartNumber(int shotIndex) const;
+    QPair<int, int> shotRangeForPart(int partNumber) const; // [startIdx, endIdxExclusive)
+    QString partVideoPath(int partNumber) const;
+    void setPartVideoPath(int partNumber, const QString &path);
+    QString partShortCode(int partNumber) const;
+    void setPartShortCode(int partNumber, const QString &shortCode);
     double approvedDurationSeconds(bool teaserOnly = false) const;
+    double approvedDurationSecondsForPart(int partNumber) const;
     QJsonObject toCreativeDna(const QString &shortCode,
                               const QString &accountId = {},
                               const QString &deliveryPart = QStringLiteral("full")) const;

@@ -1,4 +1,10 @@
 set(STORYTELLING_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/StoryRoughCut.h
+    ${CMAKE_CURRENT_LIST_DIR}/StoryRoughCut.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/DramaDirection.h
+    ${CMAKE_CURRENT_LIST_DIR}/DramaDirection.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/StoryDevelopment.h
+    ${CMAKE_CURRENT_LIST_DIR}/StoryDevelopment.cpp
     ${CMAKE_CURRENT_LIST_DIR}/StorySchemas.h
     ${CMAKE_CURRENT_LIST_DIR}/StorySchemas.cpp
     ${CMAKE_CURRENT_LIST_DIR}/StoryPlanner.h

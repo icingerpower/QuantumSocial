@@ -40,12 +40,15 @@ public:
     void setManifestPath(const QString &manifestPath) { m_manifestPath = manifestPath; }
     QString manifestPath() const { return m_manifestPath; }
 
-    // Stage A: Generate character sheet + per-shot start/end keyframes (skips already-approved assets unless force=true)
+    // Stage A: Generate character sheet, actor portraits, location refs, card icons & per-shot keyframes
+    // (skips already-approved assets unless force=true; set onlyPartNumber=1|2|3 to generate ONLY assets needed for that part!)
     QCoro::Task<bool> generateAssets(QString projectDir,
                                      AbstractCli *imageCli,
                                      AbstractCli *decisionCli,
                                      bool forceRegenerate = false,
-                                     int onlyShotIndex = -1);
+                                     int onlyShotIndex = -1,
+                                     int onlyPartNumber = 0,
+                                     bool continueOnEscalation = false);
 
     // Stage B (single shot): Generate, review, and repair one shot up to shot.maxAttempts
     QCoro::Task<bool> produceSingleShot(int shotIndex,
@@ -59,6 +62,7 @@ public:
     {
         Part1Only,
         Part2Only,
+        Part3Only,
         FullCombined
     };
 
@@ -74,8 +78,17 @@ public:
                                     bool respectHumanGate = false,
                                     bool continueOnEscalation = false);
 
-    // 2-Step Episodic Continuation: Generates ONLY Part 2 shots (after Part 1 had good audience interactions),
-    // automatically anchoring Part 2's opening shot to Part 1's ending frame for visual continuity.
+    // Multi-Part Episodic Continuation: Generates ONLY the requested chapter/part (1, 2, or 3),
+    // automatically anchoring its opening shot to the previous part's ending frame when they share the same location.
+    QCoro::Task<bool> runPartProduction(int partNumber,
+                                        QString projectDir,
+                                        TableGenerationSettings *generationSettings,
+                                        AbstractCli *decisionCli,
+                                        AbstractCli *imageCli,
+                                        bool respectHumanGate = false,
+                                        bool continueOnEscalation = false);
+
+    // 2-Step Episodic Continuation convenience wrapper (Part 2)
     QCoro::Task<bool> runPart2Production(QString projectDir,
                                          TableGenerationSettings *generationSettings,
                                          AbstractCli *decisionCli,
@@ -104,8 +117,11 @@ public:
 
     // Stage D: Cold-audience blind reviewer watches assembled film frames without the script
     QCoro::Task<ColdAudienceReview> runColdAudienceReview(QString projectDir,
-                                                          AbstractCli *decisionCli,
-                                                          bool teaserOnly = false);
+                                                          AbstractCli *visualQa,
+                                                          int partNumber = 0,
+                                                          AbstractCli *storyJury = nullptr);
+    QCoro::Task<ColdAudienceReview> reviewAndRepairCut(QString projectDir, AbstractCli *visualQa,
+                                                      int partNumber, AbstractCli *storyJury);
 
     // Human-in-the-loop helpers (supports BOTH batch per-clip feedback AND Dev step-by-step):
     struct BatchFeedbackResult
@@ -148,6 +164,19 @@ public:
     // Helper: Manually trim an existing shot clip (e.g. from UI) and mark it APPROVED + humanApproved
     QCoro::Task<bool> trimAndApproveShot(int shotIndex, double targetDurationSec);
 
+    // Control whether Google Flow / video-provider quota hits automatically pause
+    // and wait (with periodic retries & live log heartbeats) until quota returns.
+    // Enabled by default for hands-free overnight/long drama runs.
+    void setAutoWaitOnVideoQuota(bool enabled) { m_autoWaitOnVideoQuota = enabled; }
+    bool autoWaitOnVideoQuota() const { return m_autoWaitOnVideoQuota; }
+
+    // Testing helper: override quota wait duration in milliseconds (-1 = production smart schedule).
+    void setQuotaRetryDelayMsForTesting(int delayMs) { m_quotaRetryDelayMsOverride = delayMs; }
+
+    // Parse a human-readable quota reset hint from a provider error message into
+    // wait seconds (e.g. "in 45 minutes", "at 14:30", "daily limit", or polite backoff).
+    static int computeVideoQuotaWaitSeconds(const QString &errorMsg, int waitRound);
+
 signals:
     void progress(const QString &message);
     void progressChanged(int current, int total, const QString &stageLabel);
@@ -164,11 +193,17 @@ private:
     bool m_running = false;
     bool m_cancelled = false;
     bool m_lastShotQuotaPaused = false;
+    bool m_autoWaitOnVideoQuota = true;
+    int m_quotaRetryDelayMsOverride = -1;
     int m_batchProgressBase = -1;
     int m_batchProgressTotal = 0;
     int m_videoSessionDepth = 0;
     bool m_usedVideoGeneratorInSession = false;
 
+    QCoro::Task<bool> _reviewStoryboard(QString projectDir, int part, AbstractCli *critic, AbstractCli *imageCli,
+                                        bool continueOnEscalation = false);
+    QCoro::Task<bool> _retryPendingReviews(int first, int end, QString projectDir,
+                                           TableGenerationSettings *settings, AbstractCli *critic, AbstractCli *imageCli);
     void _emitShotSubProgress(int subStep, const QString &label);
     void _closeGeneratorBrowserIfConfigured(TableGenerationSettings *generationSettings);
 
@@ -178,12 +213,15 @@ private:
                                             QString expectedFileName,
                                             AbstractCli *imageCli,
                                             bool *outQuotaExceeded = nullptr,
-                                            QString *outError = nullptr);
+                                            QString *outError = nullptr,
+                                            AbstractCli *reviewer = nullptr);
     QCoro::Task<QStringList> _extractReviewFrames(QString videoPath,
                                                   QString framesDir,
                                                   int maxFrames,
-                                                  QString *outError = nullptr);
-    QCoro::Task<ShotReview> _reviewShot(const ShotContract &shot,
+                                                  QString *outError = nullptr,
+                                                  double sampleRate = 2.0);
+    QCoro::Task<ShotReview> _reviewShot(int shotIndex,
+                                        const ShotContract &shot,
                                         int attemptNum,
                                         QString clipPath,
                                         QString shotDir,

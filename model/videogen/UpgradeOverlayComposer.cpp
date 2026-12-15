@@ -907,7 +907,7 @@ bool UpgradeOverlayComposer::synthesizeDramaScore(const QString &presetId,
     {
         return false;
     }
-    const double durSec = qBound(1.0, totalDurationSec, 240.0);
+    const double durSec = qBound(1.0, totalDurationSec, 600.0);
     constexpr int sampleRate = 48000;
     const int totalSamples = qMax(sampleRate, qRound(durSec * sampleRate));
     QList<double> left(totalSamples, 0.0);
@@ -1146,7 +1146,7 @@ QCoro::Task<UpgradeOverlayComposer::Result> UpgradeOverlayComposer::compose(Comp
         }
         const double dur = qBound(0.5, card.durationSec, maxDur);
         args << QStringLiteral("-loop") << QStringLiteral("1")
-             << QStringLiteral("-t") << QString::number(probe.duration, 'f', 3)
+             << QStringLiteral("-t") << QString::number(dur + 0.08, 'f', 3)
              << QStringLiteral("-i") << pngPath;
         visualInputs.append(OverlayInput{nextInputIdx++, st, st + dur, 0.16, 0.22});
 
@@ -1174,7 +1174,7 @@ QCoro::Task<UpgradeOverlayComposer::Result> UpgradeOverlayComposer::compose(Comp
         const double st = qBound(0.0, cue.startSec, qMax(0.0, probe.duration - 0.2));
         const double en = qBound(st + 0.25, cue.endSec, probe.duration);
         args << QStringLiteral("-loop") << QStringLiteral("1")
-             << QStringLiteral("-t") << QString::number(probe.duration, 'f', 3)
+             << QStringLiteral("-t") << QString::number(en - st + 0.08, 'f', 3)
              << QStringLiteral("-i") << pngPath;
         visualInputs.append(OverlayInput{nextInputIdx++, st, en, 0.10, 0.12});
     }
@@ -1221,7 +1221,9 @@ QCoro::Task<UpgradeOverlayComposer::Result> UpgradeOverlayComposer::compose(Comp
             const QString outLbl = (i == visualInputs.size() - 1)
                 ? QStringLiteral("vout_rgba")
                 : QStringLiteral("vstep%1").arg(i);
-            filters << QStringLiteral("[%1:v]format=rgba,"
+            // Decode each image for its visible interval, not once per frame
+            // of the entire film. Align its timestamps before applying fades.
+            filters << QStringLiteral("[%1:v]format=rgba,setpts=PTS-STARTPTS+%2/TB,"
                                       "fade=t=in:st=%2:d=%3:alpha=1,"
                                       "fade=t=out:st=%4:d=%5:alpha=1[%6]")
                 .arg(vi.inputIdx)
@@ -1230,7 +1232,7 @@ QCoro::Task<UpgradeOverlayComposer::Result> UpgradeOverlayComposer::compose(Comp
                 .arg(QString::number(fadeOutStart, 'f', 3))
                 .arg(QString::number(vi.fadeOut, 'f', 3))
                 .arg(ovLbl);
-            filters << QStringLiteral("[%1][%2]overlay=0:0:shortest=1:enable='between(t,%3,%4)'[%5]")
+            filters << QStringLiteral("[%1][%2]overlay=0:0:eof_action=pass:repeatlast=0:enable='between(t,%3,%4)'[%5]")
                 .arg(curVideoLabel, ovLbl,
                      QString::number(vi.startSec, 'f', 3),
                      QString::number(vi.endSec, 'f', 3),

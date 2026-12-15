@@ -3,11 +3,82 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import MagicMock, Mock, patch
 
 import generate_video_flow as flow
 
 
 class FlowWorkerHelpersTest(unittest.TestCase):
+    def test_unsupported_reference_stops_before_prompt_submission(self):
+        page = MagicMock(url="https://flow.google.com/project/example")
+        notice = "Flow doesn't support uploading or referencing photos of minors right now."
+        with tempfile.NamedTemporaryFile(suffix=".png") as photo, \
+                patch.object(flow, "install_video_capture"), patch.object(flow, "_ensure_direct_generation_bar"), \
+                patch.object(flow, "_configure_video_settings", return_value=(None, 24)), \
+                patch.object(flow, "_body_text", side_effect=["", "", notice] + [notice] * 100), \
+                patch.object(flow, "_find_visible_button", return_value=Mock()), \
+                patch.object(flow, "_accept_upload_consent_if_present"), patch.object(flow, "_dump_state"), \
+                patch.object(flow, "_submit_prompt_in_flow") as submit, \
+                patch.object(flow.time, "sleep"), patch.object(flow.time, "monotonic", side_effect=range(200)):
+            result = flow._run_attempt(None, page, "A portrait", [photo.name], "", {"imageInputMode": "frames"}, 90, 60)
+        self.assertIn("minors", result["error"])
+        self.assertFalse(result["retryable"])
+        self.assertFalse(result["promptSubmitted"])
+        submit.assert_not_called()
+
+    def test_existing_audio_failure_does_not_reject_next_submission(self):
+        old = "Échec de la génération de l'audio. Veuillez essayer avec un autre prompt.\nCette génération vous sera remboursée."
+        page = Mock(url="https://flow.google.com/project/example")
+        with patch.object(flow, "install_video_capture"), patch.object(flow, "_ensure_direct_generation_bar"), \
+                patch.object(flow, "_configure_video_settings", return_value=(None, 24)), \
+                patch.object(flow, "_body_text", side_effect=[old, old, "13 %\n" + old, old]), \
+                patch.object(flow, "_count_video_tiles", side_effect=[1, 1, 3]), \
+                patch.object(flow, "_submit_prompt_in_flow", return_value=(True, None)) as submit, \
+                patch.object(flow, "_open_newest_video_and_download", return_value=("clip.mp4", None, False, False)), \
+                patch.object(flow, "_dump_state"), patch.object(flow.time, "sleep"), \
+                patch.object(flow.time, "monotonic", side_effect=range(100)):
+            result = flow._run_attempt(None, page, "A portrait", [], "", {}, 90, 60)
+        self.assertEqual(result["video"], "clip.mp4")
+        self.assertEqual(result["creditsUsed"], 24)
+        submit.assert_called_once()
+
+    def test_new_failure_detected_even_with_old_failure_and_frozen_progress(self):
+        prior = "Échec de la génération de l’audio."
+        self.assertIsNotNone(flow._rejection_in(prior + "\n99 %\n" + prior, prior))
+        self.assertEqual(flow._rejection_in(prior + "\n99 %\nBlocked by safety", prior), "blocked by safety")
+
+    def test_audio_failure_retries_only_once_within_user_limit(self):
+        page = Mock(url="https://flow.google.com/project/example")
+        for retries, count in [(0, 1), (3, 2)]:
+            with tempfile.TemporaryDirectory() as output, patch.object(flow, "_enter_project_workspace", return_value=None), \
+                    patch.object(flow, "_run_attempt", side_effect=lambda *args: {
+                        "video": None, "audioFailed": True, "rejected": False, "retryable": True
+                    }) as submit, patch.object(flow.time, "sleep"):
+                result, _ = flow._generate_once(None, page, "A portrait", [], output,
+                                                {"inPageRejectionRetries": retries})
+            self.assertFalse(result["rejected"])
+            self.assertEqual(submit.call_count, count)
+
+    def test_dashboard_opens_projects_before_new_project(self):
+        page = Mock(url="https://flow.google.com/")
+        projects = Mock()
+        create = Mock()
+        create.click.side_effect = lambda **kwargs: setattr(page, "url", "https://flow.google.com/project/example")
+
+        def find(_, names):
+            if names == flow.NEW_PROJECT_NAMES:
+                return create if projects.click.called else None
+            return projects if "Projets" in names and "Projects" in names else None
+
+        with patch.object(flow, "_find_visible_button", side_effect=find), \
+                patch.object(flow, "_dismiss_popups"), patch.object(flow, "_login_in_progress", return_value=False), \
+                patch.object(flow, "_ensure_direct_generation_bar"), patch.object(flow, "_find_prompt_editor", return_value=True), \
+                patch.object(flow, "_quota_in", return_value=False), patch.object(flow, "_dump_state"), \
+                patch.object(flow.time, "sleep"), patch.object(flow.time, "monotonic", side_effect=range(100)):
+            self.assertIsNone(flow._enter_project_workspace(page, "fresh", "", flow.DEFAULT_FLOW_URL))
+        projects.click.assert_called_once()
+        create.click.assert_called_once()
+
     def test_aspect_ratio_detection(self):
         self.assertEqual(flow._detect_aspect_ratio("A sleek shot", {"videoFormatLabel": "vertical (9:16)"}), "9:16")
         self.assertEqual(flow._detect_aspect_ratio("A sleek shot", {"videoFormatLabel": "horizontal (16:9)"}), "16:9")

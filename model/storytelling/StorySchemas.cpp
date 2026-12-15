@@ -1,4 +1,5 @@
 #include "StorySchemas.h"
+#include "StoryDevelopment.h"
 
 #include "model/research/ResearchStore.h"
 
@@ -18,6 +19,20 @@ namespace Storytelling
 QList<StoryTemplateInfo> availableTemplates()
 {
     return {
+        {
+            QStringLiteral("dramabox_long_microdrama"),
+            QObject::tr("DramaBox Long Micro-Drama (5 min minimum, 3 Parts, Co-Brand & Daily Upgrades)"),
+            QObject::tr("Vertical micro-drama in three parts with flexible episode lengths. The combined film runs at least five minutes. Supports co-brand credibility upgrades (e.g. 1 Zara bag + 2 Pradize pieces) and multi-day Pradize outfit changes."),
+            QStringLiteral("recognition"),
+            QStringLiteral("humiliation_to_recognition"),
+            QStringLiteral("ordinary_to_extraordinary"),
+            QStringLiteral("dramabox_long_revenge_arc"),
+            54,
+            Development::minimumDramaSeconds,
+            true,
+            true,
+            QStringLiteral("dramabox_cinematic")
+        },
         {
             QStringLiteral("dramabox_voiced_episode"),
             QObject::tr("DramaBox Voiced Drama (60–120s, 16 shots, 1–2 Upgrades)"),
@@ -423,6 +438,58 @@ FeaturedProduct ProductionBible::findProductById(const QString &idOrName) const
     return {};
 }
 
+QJsonObject StoryLocation::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("locationId"), locationId},
+        {QStringLiteral("name"), name},
+        {QStringLiteral("visualDescription"), visualDescription},
+        {QStringLiteral("lightingStyle"), lightingStyle},
+        {QStringLiteral("referenceImagePath"), referenceImagePath},
+        {QStringLiteral("approved"), approved}
+    };
+}
+
+StoryLocation StoryLocation::fromJson(const QJsonObject &obj)
+{
+    StoryLocation loc;
+    loc.locationId = obj.value(QStringLiteral("locationId")).toString().trimmed();
+    if (loc.locationId.isEmpty()) loc.locationId = obj.value(QStringLiteral("id")).toString().trimmed();
+    loc.name = obj.value(QStringLiteral("name")).toString().trimmed();
+    loc.visualDescription = obj.value(QStringLiteral("visualDescription")).toString().trimmed();
+    if (loc.visualDescription.isEmpty()) loc.visualDescription = obj.value(QStringLiteral("description")).toString().trimmed();
+    loc.lightingStyle = obj.value(QStringLiteral("lightingStyle")).toString().trimmed();
+    loc.referenceImagePath = obj.value(QStringLiteral("referenceImagePath")).toString();
+    loc.approved = obj.value(QStringLiteral("approved")).toBool(false);
+    return loc;
+}
+
+QJsonObject StoryOutfitLook::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("lookId"), lookId},
+        {QStringLiteral("dayLabel"), dayLabel},
+        {QStringLiteral("outfitDescription"), outfitDescription},
+        {QStringLiteral("productIds"), QJsonArray::fromStringList(productIds)}
+    };
+}
+
+StoryOutfitLook StoryOutfitLook::fromJson(const QJsonObject &obj)
+{
+    StoryOutfitLook lk;
+    lk.lookId = obj.value(QStringLiteral("lookId")).toString().trimmed();
+    if (lk.lookId.isEmpty()) lk.lookId = obj.value(QStringLiteral("id")).toString().trimmed();
+    lk.dayLabel = obj.value(QStringLiteral("dayLabel")).toString().trimmed();
+    lk.outfitDescription = obj.value(QStringLiteral("outfitDescription")).toString().trimmed();
+    if (lk.outfitDescription.isEmpty()) lk.outfitDescription = obj.value(QStringLiteral("description")).toString().trimmed();
+    for (const QJsonValue &pv : obj.value(QStringLiteral("productIds")).toArray())
+    {
+        const QString pid = pv.toString().trimmed();
+        if (!pid.isEmpty() && !lk.productIds.contains(pid)) lk.productIds.append(pid);
+    }
+    return lk;
+}
+
 StoryCharacter ProductionBible::findCharacterById(const QString &idOrName) const
 {
     const QString key = idOrName.trimmed();
@@ -466,6 +533,95 @@ QString ProductionBible::formatCastSummary() const
         parts.append(label);
     }
     return parts.join(QStringLiteral(" | "));
+}
+
+StoryLocation ProductionBible::findLocationById(const QString &idOrName) const
+{
+    const QString key = idOrName.trimmed();
+    if (key.isEmpty())
+    {
+        return {};
+    }
+    for (const auto &l : locations)
+    {
+        if (!l.locationId.isEmpty() && l.locationId.compare(key, Qt::CaseInsensitive) == 0)
+        {
+            return l;
+        }
+    }
+    for (const auto &l : locations)
+    {
+        if (!l.name.isEmpty() && l.name.compare(key, Qt::CaseInsensitive) == 0)
+        {
+            return l;
+        }
+    }
+    for (const auto &l : locations)
+    {
+        if (!l.name.isEmpty() && (l.name.contains(key, Qt::CaseInsensitive) || key.contains(l.name, Qt::CaseInsensitive)))
+        {
+            return l;
+        }
+    }
+    return {};
+}
+
+StoryOutfitLook ProductionBible::findOutfitLookById(const QString &idOrName) const
+{
+    const QString key = idOrName.trimmed();
+    if (key.isEmpty())
+    {
+        return {};
+    }
+    for (const auto &lk : outfitLooks)
+    {
+        if (!lk.lookId.isEmpty() && lk.lookId.compare(key, Qt::CaseInsensitive) == 0)
+        {
+            return lk;
+        }
+    }
+    for (const auto &lk : outfitLooks)
+    {
+        if (!lk.dayLabel.isEmpty() && lk.dayLabel.compare(key, Qt::CaseInsensitive) == 0)
+        {
+            return lk;
+        }
+    }
+    return {};
+}
+
+QString ProductionBible::formatLocationsSummary() const
+{
+    QStringList parts;
+    for (const auto &l : locations)
+    {
+        if (l.locationId.isEmpty() && l.name.isEmpty()) continue;
+        QString s = QStringLiteral("[%1] %2").arg(l.locationId.isEmpty() ? l.name : l.locationId,
+                                                  l.name.isEmpty() ? l.locationId : l.name);
+        if (!l.visualDescription.isEmpty()) s += QStringLiteral(": %1").arg(l.visualDescription);
+        if (!l.lightingStyle.isEmpty()) s += QStringLiteral(" (lighting: %1)").arg(l.lightingStyle);
+        parts.append(s);
+    }
+    return parts.join(QStringLiteral("\n"));
+}
+
+QString ProductionBible::formatOutfitLooksSummary() const
+{
+    QStringList parts;
+    for (const auto &lk : outfitLooks)
+    {
+        if (lk.lookId.isEmpty() && lk.dayLabel.isEmpty()) continue;
+        QString s = QStringLiteral("[%1] %2: %3")
+            .arg(lk.lookId.isEmpty() ? QStringLiteral("look") : lk.lookId,
+                 lk.dayLabel.isEmpty() ? lk.lookId : lk.dayLabel,
+                 lk.outfitDescription);
+        if (!lk.productIds.isEmpty())
+        {
+            s += QStringLiteral(" [products: %1]").arg(lk.productIds.join(QStringLiteral(", ")));
+        }
+        parts.append(s);
+    }
+    return parts.join(QStringLiteral("\n"));
 }
 
 QStringList ProductionBible::allRealProductImagePaths() const
@@ -592,6 +748,16 @@ QJsonObject ProductionBible::toJson() const
     {
         castArr.append(c.toJson());
     }
+    QJsonArray locArr;
+    for (const auto &l : locations)
+    {
+        locArr.append(l.toJson());
+    }
+    QJsonArray lookArr;
+    for (const auto &lk : outfitLooks)
+    {
+        lookArr.append(lk.toJson());
+    }
     return QJsonObject{
         {QStringLiteral("protagonistCasting"), protagonistCasting},
         {QStringLiteral("characterDescription"), characterDescription},
@@ -613,7 +779,9 @@ QJsonObject ProductionBible::toJson() const
         {QStringLiteral("featuredProducts"), featuredArr},
         {QStringLiteral("allowInventedSupportingItems"), allowInventedSupportingItems},
         {QStringLiteral("inventedSupportingItems"), inventedArr},
-        {QStringLiteral("cast"), castArr}
+        {QStringLiteral("cast"), castArr},
+        {QStringLiteral("locations"), locArr},
+        {QStringLiteral("outfitLooks"), lookArr}
     };
 }
 
@@ -706,6 +874,36 @@ ProductionBible ProductionBible::fromJson(const QJsonObject &obj)
             }
         }
     }
+    for (const QJsonValue &lv : obj.value(QStringLiteral("locations")).toArray())
+    {
+        if (lv.isObject())
+        {
+            StoryLocation l = StoryLocation::fromJson(lv.toObject());
+            if (!l.locationId.isEmpty() || !l.name.isEmpty() || !l.visualDescription.isEmpty())
+            {
+                if (l.locationId.isEmpty())
+                {
+                    l.locationId = QStringLiteral("loc_%1").arg(b.locations.size() + 1);
+                }
+                b.locations.append(l);
+            }
+        }
+    }
+    for (const QJsonValue &kv : obj.value(QStringLiteral("outfitLooks")).toArray())
+    {
+        if (kv.isObject())
+        {
+            StoryOutfitLook lk = StoryOutfitLook::fromJson(kv.toObject());
+            if (!lk.lookId.isEmpty() || !lk.outfitDescription.isEmpty())
+            {
+                if (lk.lookId.isEmpty())
+                {
+                    lk.lookId = QStringLiteral("look_%1").arg(b.outfitLooks.size() + 1);
+                }
+                b.outfitLooks.append(lk);
+            }
+        }
+    }
     return b;
 }
 
@@ -768,6 +966,9 @@ QJsonObject ShotReview::toJson() const
         {QStringLiteral("repairAction"), repairAction},
         {QStringLiteral("repairInstruction"), repairInstruction},
         {QStringLiteral("trimToSec"), trimToSec},
+        {QStringLiteral("subtitleCues"), subtitleCues},
+        {QStringLiteral("subtitleSource"), subtitleSource},
+        {QStringLiteral("performance"), performance},
         {QStringLiteral("summary"), summary}
     };
 }
@@ -788,6 +989,9 @@ ShotReview ShotReview::fromJson(const QJsonObject &obj)
     r.repairAction = obj.value(QStringLiteral("repairAction")).toString(QStringLiteral("APPROVE")).trimmed().toUpper();
     r.repairInstruction = obj.value(QStringLiteral("repairInstruction")).toString().trimmed();
     r.trimToSec = obj.value(QStringLiteral("trimToSec")).toDouble(0.0);
+    r.subtitleCues = obj.value("subtitleCues").toArray();
+    r.subtitleSource = obj.value("subtitleSource").toString();
+    r.performance = obj.value("performance").toObject();
     r.summary = obj.value(QStringLiteral("summary")).toString().trimmed();
     return r;
 }
@@ -817,6 +1021,7 @@ QJsonObject ShotContract::toJson() const
         revArr.append(r.toJson());
     }
     return QJsonObject{
+        {QStringLiteral("direction"), direction},
         {QStringLiteral("shotId"), shotId},
         {QStringLiteral("narrativeFunction"), narrativeFunction},
         {QStringLiteral("sceneSummary"), sceneSummary},
@@ -831,8 +1036,12 @@ QJsonObject ShotContract::toJson() const
         {QStringLiteral("mustPreserve"), mustPreserve},
         {QStringLiteral("subtitleText"), subtitleText},
         {QStringLiteral("voiceOverLine"), voiceOverLine},
+        {QStringLiteral("partNumber"), partNumber},
+        {QStringLiteral("locationId"), locationId},
+        {QStringLiteral("outfitLookId"), outfitLookId},
         {QStringLiteral("characterIds"), QJsonArray::fromStringList(characterIds)},
         {QStringLiteral("speakerId"), speakerId},
+        {QStringLiteral("speakerMode"), speakerMode},
         {QStringLiteral("spokenDialogue"), spokenDialogue},
         {QStringLiteral("voiceDirection"), voiceDirection},
         {QStringLiteral("audioMood"), audioMood},
@@ -866,6 +1075,7 @@ QJsonObject ShotContract::toJson() const
 ShotContract ShotContract::fromJson(const QJsonObject &obj)
 {
     ShotContract s;
+    s.direction = obj.value(QStringLiteral("direction")).toObject();
     s.shotId = obj.value(QStringLiteral("shotId")).toString().trimmed();
     s.narrativeFunction = obj.value(QStringLiteral("narrativeFunction")).toString().trimmed();
     s.sceneSummary = obj.value(QStringLiteral("sceneSummary")).toString().trimmed();
@@ -880,12 +1090,22 @@ ShotContract ShotContract::fromJson(const QJsonObject &obj)
     s.mustPreserve = obj.value(QStringLiteral("mustPreserve")).toString();
     s.subtitleText = obj.value(QStringLiteral("subtitleText")).toString();
     s.voiceOverLine = obj.value(QStringLiteral("voiceOverLine")).toString();
+    s.partNumber = qBound(0, obj.value(QStringLiteral("partNumber")).toInt(0), 6);
+    s.locationId = obj.value(QStringLiteral("locationId")).toString().trimmed();
+    s.outfitLookId = obj.value(QStringLiteral("outfitLookId")).toString().trimmed();
     for (const QJsonValue &cid : obj.value(QStringLiteral("characterIds")).toArray())
     {
         const QString id = cid.toString().trimmed();
         if (!id.isEmpty() && !s.characterIds.contains(id)) s.characterIds.append(id);
     }
     s.speakerId = obj.value(QStringLiteral("speakerId")).toString().trimmed();
+    s.speakerMode = obj.value(QStringLiteral("speakerMode")).toString(QStringLiteral("on_camera")).trimmed().toLower();
+    if (s.speakerMode != QLatin1String("on_camera")
+        && s.speakerMode != QLatin1String("speakerphone")
+        && s.speakerMode != QLatin1String("off_camera"))
+    {
+        s.speakerMode = QStringLiteral("on_camera");
+    }
     s.spokenDialogue = obj.value(QStringLiteral("spokenDialogue")).toString().trimmed();
     s.voiceDirection = obj.value(QStringLiteral("voiceDirection")).toString().trimmed();
     s.audioMood = obj.value(QStringLiteral("audioMood")).toString().trimmed().toLower();
@@ -961,26 +1181,194 @@ ColdAudienceReview ColdAudienceReview::fromJson(const QJsonObject &obj)
     return r;
 }
 
+int StoryProductionState::effectiveDeliveryParts() const
+{
+    int maxExplicitPart = 0;
+    for (const auto &s : shots)
+    {
+        if (s.partNumber > maxExplicitPart)
+        {
+            maxExplicitPart = s.partNumber;
+        }
+    }
+    if (deliveryParts >= 3 || maxExplicitPart >= 3)
+    {
+        return 3;
+    }
+    if (deliveryParts == 2 || teaserMode || maxExplicitPart == 2)
+    {
+        return 2;
+    }
+    return 1;
+}
+
 int StoryProductionState::effectiveTeaserLastShotIndex() const
 {
     if (shots.isEmpty())
     {
         return -1;
     }
+    if (effectiveDeliveryParts() >= 3)
+    {
+        const auto r1 = shotRangeForPart(1);
+        if (r1.second > r1.first)
+        {
+            return r1.second - 1;
+        }
+    }
     if (teaserStopAfterShotIndex >= 0 && teaserStopAfterShotIndex < shots.size())
     {
         return teaserStopAfterShotIndex;
     }
-    // ~30% of shots (at least 2 shots when >= 4 shots exist, so teaser has Hook + Conflict/Cliffhanger)
+    // ~30-35% of shots (at least 2 shots when >= 4 shots exist, so teaser has Hook + Conflict/Cliffhanger)
     const int count = qBound(1, int(std::ceil(shots.size() * 0.35)), qMax(1, int(shots.size()) - 1));
     return count - 1;
 }
 
+int StoryProductionState::shotPartNumber(int shotIndex) const
+{
+    const int n = int(shots.size());
+    if (shotIndex < 0 || shotIndex >= n)
+    {
+        return 1;
+    }
+    const int parts = effectiveDeliveryParts();
+    if (parts <= 1)
+    {
+        return 1;
+    }
+    if (shots[shotIndex].partNumber >= 1 && shots[shotIndex].partNumber <= parts)
+    {
+        return shots[shotIndex].partNumber;
+    }
+    if (parts == 2)
+    {
+        const int p1End = (teaserStopAfterShotIndex >= 0 && teaserStopAfterShotIndex < n)
+            ? teaserStopAfterShotIndex
+            : qBound(0, int(std::ceil(n * 0.35)) - 1, qMax(0, n - 2));
+        return (shotIndex <= p1End) ? 1 : 2;
+    }
+    // 3 parts fallback when explicit partNumber was not set on shots
+    const int p1Count = qMax(1, int(std::round(n / 3.0)));
+    const int p2Count = qMax(1, int(std::round(n / 3.0)));
+    if (shotIndex < p1Count) return 1;
+    if (shotIndex < p1Count + p2Count) return 2;
+    return 3;
+}
+
+QPair<int, int> StoryProductionState::shotRangeForPart(int partNumber) const
+{
+    const int n = int(shots.size());
+    if (n == 0)
+    {
+        return {0, 0};
+    }
+    const int clampedPart = qBound(1, partNumber, 3);
+    // Respect explicit multi-part queries (e.g. Preview Part 1 / Part 2 / Part 3 even when deliveryParts == 1)
+    const int parts = qMax(effectiveDeliveryParts(), (clampedPart >= 2 || teaserStopAfterShotIndex >= 0) ? qMax(2, clampedPart) : 1);
+    if (parts <= 1)
+    {
+        return {0, n};
+    }
+    // Check if shots carry explicit partNumber tags
+    int firstMatch = -1;
+    int lastMatch = -1;
+    bool hasAnyExplicit = false;
+    for (int i = 0; i < n; ++i)
+    {
+        if (shots[i].partNumber > 0) hasAnyExplicit = true;
+        if (shots[i].partNumber == clampedPart)
+        {
+            if (firstMatch < 0) firstMatch = i;
+            lastMatch = i;
+        }
+    }
+    if (hasAnyExplicit && firstMatch >= 0)
+    {
+        return {firstMatch, lastMatch + 1};
+    }
+    if (parts == 2)
+    {
+        const int p1End = (teaserStopAfterShotIndex >= 0 && teaserStopAfterShotIndex < n)
+            ? teaserStopAfterShotIndex
+            : qBound(0, int(std::ceil(n * 0.35)) - 1, qMax(0, n - 2));
+        return (clampedPart == 1) ? qMakePair(0, qMin(p1End + 1, n))
+                                  : qMakePair(qMin(p1End + 1, n), n);
+    }
+    const int p1End = qBound(1, int(std::round(n / 3.0)), qMax(1, n - 2));
+    const int p2End = qBound(p1End + 1, int(std::round((n * 2.0) / 3.0)), qMax(p1End + 1, n - 1));
+    if (clampedPart == 1) return {0, p1End};
+    if (clampedPart == 2) return {p1End, p2End};
+    return {p2End, n};
+}
+
+QString StoryProductionState::partVideoPath(int partNumber) const
+{
+    if (partNumber == 1) return !part1VideoPath.isEmpty() ? part1VideoPath : teaserVideoPath;
+    if (partNumber == 2) return part2VideoPath;
+    if (partNumber == 3) return part3VideoPath;
+    return assembledVideoPath;
+}
+
+void StoryProductionState::setPartVideoPath(int partNumber, const QString &path)
+{
+    if (partNumber == 1)
+    {
+        part1VideoPath = path;
+        teaserVideoPath = path;
+    }
+    else if (partNumber == 2)
+    {
+        part2VideoPath = path;
+    }
+    else if (partNumber == 3)
+    {
+        part3VideoPath = path;
+    }
+    else
+    {
+        assembledVideoPath = path;
+    }
+}
+
+QString StoryProductionState::partShortCode(int partNumber) const
+{
+    if (partNumber == 1) return part1ShortCode;
+    if (partNumber == 2) return part2ShortCode;
+    if (partNumber == 3) return part3ShortCode;
+    return fullShortCode;
+}
+
+void StoryProductionState::setPartShortCode(int partNumber, const QString &shortCode)
+{
+    if (partNumber == 1) part1ShortCode = shortCode;
+    else if (partNumber == 2) part2ShortCode = shortCode;
+    else if (partNumber == 3) part3ShortCode = shortCode;
+    else fullShortCode = shortCode;
+}
+
 double StoryProductionState::approvedDurationSeconds(bool teaserOnly) const
 {
+    if (teaserOnly)
+    {
+        return approvedDurationSecondsForPart(1);
+    }
     double total = 0.0;
-    const int limit = teaserOnly ? (effectiveTeaserLastShotIndex() + 1) : int(shots.size());
-    for (int i = 0; i < qMin<int>(limit, shots.size()); ++i)
+    for (int i = 0; i < shots.size(); ++i)
+    {
+        if (shots[i].state == QLatin1String("APPROVED"))
+        {
+            total += shots[i].targetEditDurationSec;
+        }
+    }
+    return total;
+}
+
+double StoryProductionState::approvedDurationSecondsForPart(int partNumber) const
+{
+    const auto range = shotRangeForPart(partNumber);
+    double total = 0.0;
+    for (int i = range.first; i < qMin<int>(range.second, shots.size()); ++i)
     {
         if (shots[i].state == QLatin1String("APPROVED"))
         {
@@ -1115,6 +1503,34 @@ QJsonObject StoryProductionState::toCreativeDna(const QString &shortCode,
         dna.insert(QStringLiteral("coldAudienceAlignmentScore"), finalReview.alignmentScore);
     }
     if (!hookText.isEmpty()) dna.insert(QStringLiteral("hook"), hookText);
+    if (!storyArc.isEmpty())
+    {
+        const int part = Development::deliveryNumber(cleanPart);
+        if (part) dna.insert("hook", Development::chapter(*this, part).value("hook"));
+        dna.insert("proposedCuriosity", scriptScore.curiosityRetention);
+        dna.insert("proposedPayoff", scriptScore.payoff);
+        dna.insert("storyWriter", storyArc.value("writer"));
+        dna.insert("storyReviewer", storyArc.value("critic"));
+        const auto timeline = assemblyRecords.value(cleanPart).toObject().value("timeline").toArray();
+        dna.insert("shotCount", timeline.size());
+        if (!timeline.isEmpty()) dna.insert("cutSeconds", timeline.last().toObject().value("end"));
+        QJsonArray reveals;
+        for (const auto &v : timeline)
+        {
+            const auto shot = v.toObject();
+            if (shot.value("upgrade").toBool()) reveals.append(shot.value("start"));
+        }
+        dna.insert("revealSeconds", reveals);
+        dna.remove("coldAudiencePassed");
+        dna.remove("coldAudienceAlignmentScore");
+        const auto review = audienceReviews.value(cleanPart).toObject();
+        if (review.value("completed").toBool())
+        {
+            dna.insert("coldAudiencePassed", review.value("passed"));
+            dna.insert("coldAudienceAlignmentScore", review.value("alignmentScore"));
+            dna.insert("predictedExit", review.value("blind").toObject().value("firstExit"));
+        }
+    }
     return dna;
 }
 
@@ -1146,8 +1562,10 @@ QJsonObject StoryProductionState::toJson() const
         {QStringLiteral("secondaryTransformation"), secondaryTransformation},
         {QStringLiteral("narrativeMechanism"), narrativeMechanism},
         {QStringLiteral("teaserMode"), teaserMode},
+        {QStringLiteral("deliveryParts"), deliveryParts},
         {QStringLiteral("teaserStopAfterShotIndex"), teaserStopAfterShotIndex},
         {QStringLiteral("teaserCompleted"), teaserCompleted},
+        {QStringLiteral("seriesStarImagePath"), seriesStarImagePath},
         {QStringLiteral("humanReviewMode"), humanReviewMode},
         {QStringLiteral("humanInTheLoop"), humanInTheLoop},
         {QStringLiteral("humanConfirmedAssets"), humanConfirmedAssets},
@@ -1160,6 +1578,7 @@ QJsonObject StoryProductionState::toJson() const
         {QStringLiteral("flowModel"), flowModel},
         {QStringLiteral("flowResolution"), flowResolution},
         {QStringLiteral("competingWriters"), competingWriters},
+        {QStringLiteral("autoSelectProductsFromCatalog"), autoSelectProductsFromCatalog},
         {QStringLiteral("enableSubtitles"), enableSubtitles},
         {QStringLiteral("enableSpokenDialogue"), enableSpokenDialogue},
         {QStringLiteral("dialogueLanguage"), dialogueLanguage},
@@ -1167,6 +1586,9 @@ QJsonObject StoryProductionState::toJson() const
         {QStringLiteral("voiceOverAudioPath"), voiceOverAudioPath},
         {QStringLiteral("musicPreset"), musicPreset},
         {QStringLiteral("musicAudioPath"), musicAudioPath},
+        {QStringLiteral("storyArc"), storyArc},
+        {QStringLiteral("assemblyRecords"), assemblyRecords},
+        {QStringLiteral("audienceReviews"), audienceReviews},
         {QStringLiteral("scriptScore"), scriptScore.toJson()},
         {QStringLiteral("bible"), bible.toJson()},
         {QStringLiteral("upgradeOverlay"), upgradeOverlay.toJson()},
@@ -1175,9 +1597,11 @@ QJsonObject StoryProductionState::toJson() const
         {QStringLiteral("teaserVideoPath"), teaserVideoPath},
         {QStringLiteral("part1VideoPath"), part1VideoPath},
         {QStringLiteral("part2VideoPath"), part2VideoPath},
+        {QStringLiteral("part3VideoPath"), part3VideoPath},
         {QStringLiteral("finalizedShortCode"), finalizedShortCode},
         {QStringLiteral("part1ShortCode"), part1ShortCode},
         {QStringLiteral("part2ShortCode"), part2ShortCode},
+        {QStringLiteral("part3ShortCode"), part3ShortCode},
         {QStringLiteral("fullShortCode"), fullShortCode},
         {QStringLiteral("finalReview"), finalReview.toJson()},
         {QStringLiteral("totalGenerationAttempts"), totalGenerationAttempts},
@@ -1201,8 +1625,18 @@ StoryProductionState StoryProductionState::fromJson(const QJsonObject &obj)
     st.secondaryTransformation = obj.value(QStringLiteral("secondaryTransformation")).toString(QStringLiteral("insecurity_to_confidence"));
     st.narrativeMechanism = obj.value(QStringLiteral("narrativeMechanism")).toString(QStringLiteral("outfit_upgrade"));
     st.teaserMode = obj.value(QStringLiteral("teaserMode")).toBool(false);
+    if (obj.contains(QStringLiteral("deliveryParts")))
+    {
+        st.deliveryParts = qBound(1, obj.value(QStringLiteral("deliveryParts")).toInt(1), 3);
+        if (st.deliveryParts >= 2) st.teaserMode = true;
+    }
+    else
+    {
+        st.deliveryParts = st.teaserMode ? 2 : 1;
+    }
     st.teaserStopAfterShotIndex = obj.value(QStringLiteral("teaserStopAfterShotIndex")).toInt(-1);
     st.teaserCompleted = obj.value(QStringLiteral("teaserCompleted")).toBool(false);
+    st.seriesStarImagePath = obj.value(QStringLiteral("seriesStarImagePath")).toString();
     if (obj.contains(QStringLiteral("humanReviewMode")))
     {
         st.humanReviewMode = obj.value(QStringLiteral("humanReviewMode")).toString(QStringLiteral("batch")).trimmed().toLower();
@@ -1240,6 +1674,7 @@ StoryProductionState StoryProductionState::fromJson(const QJsonObject &obj)
     st.flowModel = obj.value(QStringLiteral("flowModel")).toString();
     st.flowResolution = obj.value(QStringLiteral("flowResolution")).toString(QStringLiteral("720p"));
     st.competingWriters = obj.value(QStringLiteral("competingWriters")).toBool(false);
+    st.autoSelectProductsFromCatalog = obj.value(QStringLiteral("autoSelectProductsFromCatalog")).toBool(false);
     st.enableSubtitles = obj.value(QStringLiteral("enableSubtitles")).toBool(false);
     st.enableSpokenDialogue = obj.value(QStringLiteral("enableSpokenDialogue")).toBool(false);
     st.dialogueLanguage = obj.value(QStringLiteral("dialogueLanguage")).toString(QStringLiteral("English (US)")).trimmed();
@@ -1249,6 +1684,9 @@ StoryProductionState StoryProductionState::fromJson(const QJsonObject &obj)
     st.musicPreset = obj.value(QStringLiteral("musicPreset")).toString(QStringLiteral("none")).trimmed().toLower();
     if (st.musicPreset.isEmpty()) st.musicPreset = QStringLiteral("none");
     st.musicAudioPath = obj.value(QStringLiteral("musicAudioPath")).toString();
+    st.storyArc = obj.value(QStringLiteral("storyArc")).toObject();
+    st.assemblyRecords = obj.value(QStringLiteral("assemblyRecords")).toObject();
+    st.audienceReviews = obj.value(QStringLiteral("audienceReviews")).toObject();
     st.scriptScore = ScriptScore::fromJson(obj.value(QStringLiteral("scriptScore")).toObject());
     st.bible = ProductionBible::fromJson(obj.value(QStringLiteral("bible")).toObject());
     st.upgradeOverlay = UpgradeOverlayComposer::UpgradeOverlaySpec::fromJson(
@@ -1261,9 +1699,11 @@ StoryProductionState StoryProductionState::fromJson(const QJsonObject &obj)
     st.teaserVideoPath = obj.value(QStringLiteral("teaserVideoPath")).toString();
     st.part1VideoPath = obj.value(QStringLiteral("part1VideoPath")).toString();
     st.part2VideoPath = obj.value(QStringLiteral("part2VideoPath")).toString();
+    st.part3VideoPath = obj.value(QStringLiteral("part3VideoPath")).toString();
     st.finalizedShortCode = obj.value(QStringLiteral("finalizedShortCode")).toString();
     st.part1ShortCode = obj.value(QStringLiteral("part1ShortCode")).toString();
     st.part2ShortCode = obj.value(QStringLiteral("part2ShortCode")).toString();
+    st.part3ShortCode = obj.value(QStringLiteral("part3ShortCode")).toString();
     st.fullShortCode = obj.value(QStringLiteral("fullShortCode")).toString();
     st.finalReview = ColdAudienceReview::fromJson(obj.value(QStringLiteral("finalReview")).toObject());
     st.totalGenerationAttempts = obj.value(QStringLiteral("totalGenerationAttempts")).toInt(0);

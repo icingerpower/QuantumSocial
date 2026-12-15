@@ -114,7 +114,21 @@ CAPACITY_MARKERS = (
     "temporairement indisponible",
 )
 
-REJECTION_MARKERS = (
+UNSUPPORTED_REFERENCE = "Google Flow does not support reference photos of minors."
+REFERENCE_FAILURE_MARKERS = (
+    "doesn't support uploading or referencing photos of minors",
+    "does not support uploading or referencing photos of minors",
+    "ne permet pas d'importer ni de référencer des photos de mineurs",
+)
+
+AUDIO_FAILURE_MARKERS = (
+    "audio generation failed",
+    "failed to generate audio",
+    "échec de la génération de l'audio",
+    "échec de la génération de l’audio",
+)
+
+REJECTION_MARKERS = AUDIO_FAILURE_MARKERS + (
     "violates",
     "might violate",
     "may violate",
@@ -363,10 +377,11 @@ def _capacity_in(text):
     return None
 
 
-def _rejection_in(text):
+def _rejection_in(text, prior_text=""):
     low = (text or "").lower()
+    prior = (prior_text or "").lower()
     for marker in REJECTION_MARKERS:
-        if marker in low:
+        if marker in low and low.count(marker) > prior.count(marker):
             return marker
     return None
 
@@ -598,6 +613,7 @@ def _enter_project_workspace(page, chat_mode, conversation_url, flow_url):
     login_deadline = None
     clicked_create_about = False
     clicked_new_project = False
+    opened_projects = False
 
     while time.monotonic() < deadline or (login_deadline and time.monotonic() < login_deadline):
         _dismiss_popups(page)
@@ -635,6 +651,19 @@ def _enter_project_workspace(page, chat_mode, conversation_url, flow_url):
                     continue
                 except Exception as exc:
                     _log(f"New project click warning: {exc}")
+            elif not opened_projects and "/about" not in url:
+                # Flow can land on Quick Flows. Its generic prompt box lacks
+                # frame controls, and New project lives on the Projects tab.
+                projects = _find_visible_button(page, ("Projets", "Projects"))
+                if projects is not None:
+                    try:
+                        projects.click(timeout=4000)
+                        opened_projects = True
+                        _log("opened Projects on the Flow dashboard")
+                        time.sleep(0.8)
+                        continue
+                    except Exception as exc:
+                        _log(f"Projects tab click warning: {exc}")
 
         if "/edit/" in url:
             _dismiss_popups(page)
@@ -882,6 +911,7 @@ def _attach_single_image_via_picker(page, img_path, open_picker_fn):
         _dump_state(page, "no_upload_btn")
         return False, "Could not find upload button inside Google Flow media picker."
 
+    prior = _body_text(page).lower().replace("’", "'")
     try:
         with page.expect_file_chooser(timeout=8000) as fc_info:
             upload_btn.click(timeout=4000)
@@ -899,6 +929,9 @@ def _attach_single_image_via_picker(page, img_path, open_picker_fn):
     selected_target_item = False
     while time.monotonic() < upload_deadline:
         _accept_upload_consent_if_present(page)
+        current = _body_text(page).lower().replace("’", "'")
+        if any(current.count(marker) > prior.count(marker) for marker in REFERENCE_FAILURE_MARKERS):
+            return False, UNSUPPORTED_REFERENCE
 
         has_overlay = False
         try:
@@ -1372,13 +1405,16 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
                 "video": None,
                 "error": attach_err,
                 "rejected": False,
-                "retryable": True,
+                "retryable": attach_err != UNSUPPORTED_REFERENCE,
                 "quotaExceeded": False,
                 "conversationUrl": page.url,
                 "promptSubmitted": False,
             }
 
     prior_tile_count = _count_video_tiles(page)
+    # Failed cards stay on the grid across retries. A previous failure must
+    # never trigger a second paid submission while the new card is rendering.
+    prior_body = _body_text(page)
     _log(f"video tiles before submit: {prior_tile_count}")
 
     ok, submit_err = _submit_prompt_in_flow(page, prompt)
@@ -1401,13 +1437,16 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
         time.sleep(2.5)
 
         body = _body_text(page)
-        rej = _rejection_in(body)
+        rej = _rejection_in(body, prior_body)
         if rej:
             _dump_state(page, "rejected")
+            audio_failed = rej in AUDIO_FAILURE_MARKERS
             return {
                 "video": None,
-                "error": f"Google Flow refused the prompt ({rej}).",
-                "rejected": True,
+                "error": ("Google Flow audio generation failed." if audio_failed
+                          else f"Google Flow refused the prompt ({rej})."),
+                "audioFailed": audio_failed,
+                "rejected": not audio_failed,
                 "retryable": True,
                 "quotaExceeded": False,
                 "conversationUrl": page.url,
@@ -1575,8 +1614,13 @@ def _generate_once(context, page, prompt, image_paths, output_dir, settings,
             context, page, variant, image_paths, output_dir, settings,
             deadline, stall_timeout_s,
         )
+        audio_failed = res.pop("audioFailed", False)
         if res.get("video") or res.get("quotaExceeded") or not res.get("retryable", True):
             return res, page
+        if audio_failed and attempt == 0 and in_page_retries:
+            _log("Flow audio generation failed, retrying once")
+            time.sleep(1.5)
+            continue
         if res.pop("capacity", False):
             capacity_hits += 1
             if capacity_hits >= 3:

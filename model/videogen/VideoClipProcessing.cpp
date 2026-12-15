@@ -191,6 +191,12 @@ QCoro::Task<double> measurePrefixPsnrDb(QString previousClip, QString candidateC
 }
 }
 
+QCoro::Task<double> VideoClipProcessing::durationSeconds(QString source)
+{
+    const auto info = co_await inspect(source);
+    co_return info.error.isEmpty() ? info.duration : 0.;
+}
+
 QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::trimTail(QString source, double seconds)
 {
     if (!std::isfinite(seconds) || seconds <= 0) co_return Result{source, {}};

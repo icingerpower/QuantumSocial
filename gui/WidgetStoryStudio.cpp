@@ -8,6 +8,8 @@
 #include "DialogEditProductDetails.h"
 #include "model/research/ResearchStore.h"
 #include "model/storytelling/StoryPlanner.h"
+#include "model/storytelling/StoryDevelopment.h"
+#include "model/storytelling/DramaDirection.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
 #include "model/videogen/UpgradeOverlayComposer.h"
@@ -246,7 +248,9 @@ WidgetStoryStudio::WidgetStoryStudio(const QList<AbstractCli *> &availableClis,
             this, &WidgetStoryStudio::_appendLog);
     connect(m_workflow, &Storytelling::StoryProductionWorkflow::progressChanged,
             this, [this](int current, int total, const QString &stageLabel) {
-        _setProgressState(current, total, stageLabel, false);
+        const bool isQuotaWait = stageLabel.contains(QLatin1String("quota"), Qt::CaseInsensitive)
+            || stageLabel.contains(QLatin1String("⏳"));
+        _setProgressState(current, total, stageLabel, isQuotaWait);
     });
     connect(m_workflow, &Storytelling::StoryProductionWorkflow::stateUpdated,
             this, [this]() {
@@ -278,9 +282,10 @@ WidgetStoryStudio::WidgetStoryStudio(const QList<AbstractCli *> &availableClis,
             {
                 _loadVideoIntoPlayer(
                     shot.effectiveClipPath(),
-                    tr("⏳ HUMAN CHECK — %1 (%2) — verify visual style & continuity against previous clip")
+                    tr("⏳ HUMAN CHECK — %1 (%2) — click ▶ Play to inspect visual style & continuity")
                         .arg(shot.shotId, shot.narrativeFunction),
-                    /*autoPlay=*/true);
+                    /*autoPlay=*/false,
+                    shot.startFramePath);
             }
         }
         _refreshProductionTelemetry();
@@ -397,6 +402,7 @@ WidgetStoryStudio::WidgetStoryStudio(const QList<AbstractCli *> &availableClis,
     m_btnStop = new QPushButton(tr("■ Stop"), logBox);
     m_btnStop->setEnabled(false);
     connect(m_btnStop, &QPushButton::clicked, this, [this]() {
+        m_stopRequested = true;
         m_workflow->cancel();
         _setProgressState(m_progressBar ? m_progressBar->value() : 0,
                           (m_progressBar && m_progressBar->maximum() > 0) ? m_progressBar->maximum() : 100,
@@ -526,10 +532,26 @@ Storytelling::StoryProductionState WidgetStoryStudio::currentState() const
     return m_workflow->state();
 }
 
+WidgetStoryStudio::ReviewClis WidgetStoryStudio::savedReviewClis(const QList<AbstractCli *> &clis,
+                                                                  AbstractCli *writer)
+{
+    const QSettings settings;
+    const auto legacy = settings.value("storyStudio/reviewer");
+    const auto resolve = [&](const QString &key) {
+        const auto name = settings.value(key, legacy).toString().trimmed();
+        for (auto *cli : clis)
+        {
+            if (cli && cli->getName() == name) return cli;
+        }
+        return writer;
+    };
+    return {resolve("storyStudio/storyJuryCli"), resolve("storyStudio/visualQaCli")};
+}
+
 void WidgetStoryStudio::setAvailableClis(const QList<AbstractCli *> &clis)
 {
     m_clis = clis;
-    if (!m_comboPromptCli || !m_comboImageCli)
+    if (!m_comboPromptCli || !m_comboImageCli || !m_comboStoryJuryCli || !m_comboVisualQaCli)
     {
         return;
     }
@@ -543,6 +565,20 @@ void WidgetStoryStudio::setAvailableClis(const QList<AbstractCli *> &clis)
     const QString savedImage = settings.value(QStringLiteral("storyStudio/imageCli"),
                                               settings.value(QStringLiteral("imageCli"))).toString().trimmed();
 
+    const auto reviewers = savedReviewClis(m_clis, nullptr);
+    const auto populateReviewer = [this](QComboBox *combo, AbstractCli *selected) {
+        const QSignalBlocker blocker(combo);
+        combo->clear();
+        combo->addItem(tr("Same as writer"));
+        for (auto *cli : m_clis)
+        {
+            if (!cli) continue;
+            combo->addItem(cli->getName(), QVariant::fromValue(cli));
+            if (cli == selected) combo->setCurrentIndex(combo->count() - 1);
+        }
+    };
+    populateReviewer(m_comboStoryJuryCli, reviewers.storyJury);
+    populateReviewer(m_comboVisualQaCli, reviewers.visualQa);
     const QSignalBlocker b1(m_comboPromptCli);
     const QSignalBlocker b2(m_comboImageCli);
     m_comboPromptCli->clear();
@@ -558,7 +594,7 @@ void WidgetStoryStudio::setAvailableClis(const QList<AbstractCli *> &clis)
         }
     }
 
-    // Select Writer/QA CLI: preserve current -> restore saved -> prefer fast text CLI -> first available
+    // Select Writer / Director: preserve current -> restore saved -> prefer fast text CLI -> first available
     int promptIdx = prevPromptName.isEmpty() ? -1 : m_comboPromptCli->findText(prevPromptName);
     if (promptIdx < 0 && !savedPrompt.isEmpty())
     {
@@ -643,6 +679,13 @@ void WidgetStoryStudio::openProductionPatchTab(const QString &existingVideoPath)
     if (!target.isEmpty() && QFileInfo::exists(target))
     {
         m_pendingAssembledPath = target;
+        const auto &state = m_workflow->state();
+        for (int p = 1; p <= 3; ++p)
+        {
+            if (target == state.partVideoPath(p) || QFileInfo(target).fileName() == QStringLiteral("story_part%1.mp4").arg(p))
+                m_pendingDeliveryPart = Storytelling::Development::deliveryKey(p);
+        }
+        if (QFileInfo(target).fileName() == "story_video.mp4") m_pendingDeliveryPart = "full";
         _loadVideoIntoPlayer(
             target,
             tr("🎬 FINISHED VIDEO LOADED — spot any failed second, click that shot in the Filmstrip above, and click 🔧 Fix / Patch Shot!"),
@@ -686,7 +729,24 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
     m_labelCuratedHint = new QLabel(prodBox);
     m_labelCuratedHint->setObjectName(QStringLiteral("labelStoryCuratedHint"));
     m_labelCuratedHint->setStyleSheet(QStringLiteral("color: #93c5fd; font-size: 11px;"));
-    prodLeft->addWidget(m_labelCuratedHint);
+    auto *hintAutoRow = new QHBoxLayout;
+    hintAutoRow->setSpacing(8);
+    m_chkAutoPickProducts = new QCheckBox(
+        tr("★ Auto-pick products from my list (e.g. 1 Zara + 2–4 Pradize)"), prodBox);
+    m_chkAutoPickProducts->setObjectName(QStringLiteral("checkStoryAutoPickProducts"));
+    m_chkAutoPickProducts->setStyleSheet(QStringLiteral("font-weight: 600; color: #fde68a;"));
+    m_chkAutoPickProducts->setToolTip(
+        tr("When checked, you don't need to hand-pick every product: the AI Showrunner sees your full curated Products list "
+           "(keeping any items you checked as must-include) and automatically chooses the best Zara/anchor + Pradize products "
+           "to match your story's scenes and daily outfits!"));
+    connect(m_chkAutoPickProducts, &QCheckBox::toggled, this, [this](bool checked) {
+        if (m_updatingUi || !m_workflow) return;
+        m_workflow->state().autoSelectProductsFromCatalog = checked;
+        saveManifestNow();
+    });
+    hintAutoRow->addWidget(m_labelCuratedHint, 1);
+    hintAutoRow->addWidget(m_chkAutoPickProducts);
+    prodLeft->addLayout(hintAutoRow);
 
     m_listProducts = new QListWidget(prodBox);
     m_listProducts->setObjectName(QStringLiteral("listStoryProducts"));
@@ -765,24 +825,51 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
         const auto tpl = Storytelling::templateById(m_comboTemplate->currentData().toString());
         m_labelTemplateDesc->setText(tpl.description);
         if (m_updatingUi) return;
-        if (m_chkSpokenDialogue) m_chkSpokenDialogue->setChecked(tpl.suggestSpokenDialogue);
-        if (tpl.suggestSpokenDialogue && m_chkSubtitles)
         {
-            m_chkSubtitles->setChecked(true);
+            const QSignalBlocker bSpoken(m_chkSpokenDialogue);
+            const QSignalBlocker bSub(m_chkSubtitles);
+            const QSignalBlocker bMusic(m_comboMusicPreset);
+            const QSignalBlocker bDel(m_comboDeliveryParts);
+            if (m_chkSpokenDialogue) m_chkSpokenDialogue->setChecked(tpl.suggestSpokenDialogue);
+            if (tpl.suggestSpokenDialogue && m_chkSubtitles)
+            {
+                m_chkSubtitles->setChecked(true);
+            }
+            if (m_comboMusicPreset)
+            {
+                const int mIdx = m_comboMusicPreset->findData(tpl.defaultMusicPreset);
+                if (mIdx >= 0) m_comboMusicPreset->setCurrentIndex(mIdx);
+            }
+            if (tpl.id == QLatin1String("dramabox_long_microdrama") && m_comboDeliveryParts)
+            {
+                const int dIdx = m_comboDeliveryParts->findData(3);
+                if (dIdx >= 0) m_comboDeliveryParts->setCurrentIndex(dIdx);
+            }
         }
-        if (m_comboMusicPreset)
+        if (m_comboDeliveryParts)
         {
-            const int mIdx = m_comboMusicPreset->findData(tpl.defaultMusicPreset);
-            if (mIdx >= 0) m_comboMusicPreset->setCurrentIndex(mIdx);
+            const int parts = qBound(1, m_comboDeliveryParts->currentData().toInt(), 3);
+            if (m_btnRunContinuous)
+            {
+                m_btnRunContinuous->setText(
+                    parts >= 2 ? tr("▶ Generate Part 1 (All Steps → Review)")
+                               : tr("▶ Generate Story Video (All Steps → Review)"));
+            }
         }
+        saveManifestNow();
+        _updateQuickNextPartButton();
     });
 
     m_editBrief = new QPlainTextEdit(storyBox);
     m_editBrief->setObjectName(QStringLiteral("editStoryBrief"));
-    m_editBrief->setMaximumHeight(40);
+    m_editBrief->setMinimumHeight(56);
+    m_editBrief->setMaximumHeight(82);
     m_editBrief->setPlaceholderText(
-        tr("Optional extra direction (e.g. 'Parisian boutique evening look, confident stride, luxury hybrid upgrade card')…"));
-    storyForm->addRow(tr("Creative notes:"), m_editBrief);
+        tr("Paste your story idea, half-story (AI expands missing scenes & polishes dialogue), or a viral Part 1 hook to continue…"));
+    connect(m_editBrief, &QPlainTextEdit::textChanged, this, [this]() {
+        if (!m_updatingUi) saveManifestNow();
+    });
+    storyForm->addRow(tr("Story / Seed:"), m_editBrief);
 
     m_comboUpgradeStyle = new QComboBox(storyBox);
     m_comboUpgradeStyle->setObjectName(QStringLiteral("comboStoryUpgradeStyle"));
@@ -809,18 +896,26 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
 
     auto *twoStepRow = new QHBoxLayout;
     twoStepRow->setSpacing(6);
-    m_chkTeaserMode = new QCheckBox(tr("2-Step (Part 1 → Part 2 later)"), storyBox);
+    m_comboDeliveryParts = new QComboBox(storyBox);
+    m_comboDeliveryParts->setObjectName(QStringLiteral("comboStoryDeliveryParts"));
+    makeCompactCombo(m_comboDeliveryParts, 14);
+    m_comboDeliveryParts->addItem(tr("Single Video (1 Part)"), 1);
+    m_comboDeliveryParts->addItem(tr("2 Parts (Part 1 → Part 2)"), 2);
+    m_comboDeliveryParts->addItem(tr("3 Parts (5 min minimum combined)"), 3);
+    m_comboDeliveryParts->setToolTip(
+        tr("Choose whether to generate one full video, 2 parts (Part 1 cliffhanger -> Part 2 payoff), "
+           "or 3 standalone parts of flexible length with a combined runtime of at least five minutes."));
+    // Kept hidden/synced for backward compatibility with existing checks & code paths
+    m_chkTeaserMode = new QCheckBox(tr("Multi-part"), storyBox);
     m_chkTeaserMode->setObjectName(QStringLiteral("checkStoryTeaserMode"));
-    m_chkTeaserMode->setToolTip(
-        tr("Step 1 generates & uploads Part 1 (opening + cliffhanger) first. If audience interactions are good, open the project to generate & upload standalone Part 2 (or complete video) later!"));
+    m_chkTeaserMode->setVisible(false);
     m_spinPart1SplitShot = new QSpinBox(storyBox);
-    m_spinPart1SplitShot->setRange(0, 24);
-    m_spinPart1SplitShot->setSpecialValueText(tr("Split: Auto (~40%)"));
+    m_spinPart1SplitShot->setRange(0, 36);
+    m_spinPart1SplitShot->setSpecialValueText(tr("Split: Auto"));
     m_spinPart1SplitShot->setPrefix(tr("P1 end #"));
-    twoStepRow->addWidget(m_chkTeaserMode);
+    twoStepRow->addWidget(m_comboDeliveryParts, 1);
     twoStepRow->addWidget(m_spinPart1SplitShot);
-    twoStepRow->addStretch(1);
-    storyForm->addRow(tr("2-Step:"), twoStepRow);
+    storyForm->addRow(tr("Delivery:"), twoStepRow);
 
     auto *audioFlagsRow = new QHBoxLayout;
     audioFlagsRow->setSpacing(6);
@@ -831,7 +926,7 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
     m_chkSubtitles = new QCheckBox(tr("Subtitles"), storyBox);
     m_chkSubtitles->setObjectName(QStringLiteral("checkStorySubtitles"));
     m_chkCompetingWriters = new QCheckBox(tr("Competing"), storyBox);
-    m_chkCompetingWriters->setToolTip(tr("Competing Writers: internally draft 3 rival story concepts and pick the strongest."));
+    m_chkCompetingWriters->setToolTip(tr("Compare three independently written full stories instead of two for three-part dramas. Short stories compare three ideas in one call."));
     m_chkVoiceOver = new QCheckBox(tr("VO"), storyBox);
     m_chkVoiceOver->setToolTip(tr("Optional off-screen narrator voice-over track"));
     audioFlagsRow->addWidget(m_chkSpokenDialogue);
@@ -889,7 +984,39 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
             ws.sync();
         }
     });
-    storyForm->addRow(tr("Model look:"), m_comboProtagonistLook);
+    auto *lookRow = new QHBoxLayout;
+    lookRow->setSpacing(4);
+    lookRow->addWidget(m_comboProtagonistLook, 1);
+    m_btnPickSeriesStar = new QPushButton(tr("Reuse Star…"), storyBox);
+    m_btnPickSeriesStar->setObjectName(QStringLiteral("buttonStoryPickSeriesStar"));
+    m_btnPickSeriesStar->setToolTip(
+        tr("Optional: pick an existing heroine portrait (e.g. bible_character.png from an earlier video) to keep the exact same recurring actress wearing a new Pradize outfit each day/episode."));
+    connect(m_btnPickSeriesStar, &QPushButton::clicked, this, [this]() {
+        const QString startDir = !m_workflow->state().seriesStarImagePath.isEmpty()
+            ? QFileInfo(m_workflow->state().seriesStarImagePath).absolutePath()
+            : m_projectDir;
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Choose Recurring Heroine Portrait (Cancel to Clear)"), startDir,
+            tr("Images (*.png *.jpg *.jpeg *.webp)"));
+        auto &st = m_workflow->state();
+        if (path.isEmpty())
+        {
+            if (!st.seriesStarImagePath.isEmpty()
+                && QMessageBox::question(this, tr("Clear Recurring Star?"),
+                       tr("Clear the saved recurring star portrait and generate a fresh actress for this story?")) == QMessageBox::Yes)
+            {
+                st.seriesStarImagePath.clear();
+                m_btnPickSeriesStar->setText(tr("Reuse Star…"));
+                saveManifestNow();
+            }
+            return;
+        }
+        st.seriesStarImagePath = path;
+        m_btnPickSeriesStar->setText(tr("★ %1").arg(QFileInfo(path).baseName().left(14)));
+        saveManifestNow();
+    });
+    lookRow->addWidget(m_btnPickSeriesStar);
+    storyForm->addRow(tr("Model look:"), lookRow);
     midRow->addWidget(storyBox, 3);
 
     auto *engBox = new QGroupBox(tr("Human Review Mode && Google Flow Engine"), page);
@@ -944,6 +1071,20 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
     m_comboFlowRes->addItem(tr("360p (Fast Draft)"), QStringLiteral("360p"));
     engForm->addRow(tr("Resolution:"), m_comboFlowRes);
 
+    const auto makeReviewer = [this, engBox](const QString &name, const QString &key, const QString &hint) {
+        auto *combo = new QComboBox(engBox);
+        combo->setObjectName(name);
+        combo->setToolTip(hint);
+        makeCompactCombo(combo, 10);
+        connect(combo, &QComboBox::currentIndexChanged, this, [combo, key](int i) {
+            if (i >= 0) QSettings().setValue(key, i > 0 ? combo->currentText() : QString{});
+        });
+        return combo;
+    };
+    m_comboStoryJuryCli = makeReviewer("comboStoryJuryCli", "storyStudio/storyJuryCli",
+        tr("Compares stories, checks reader reactions and the adaptation, and scores the script."));
+    m_comboVisualQaCli = makeReviewer("comboStoryVisualQaCli", "storyStudio/visualQaCli",
+        tr("Choose a model that can inspect images. Reviews keyframes, storyboards, clips, repairs and the finished video."));
     m_comboPromptCli = new QComboBox(engBox);
     m_comboPromptCli->setObjectName(QStringLiteral("comboStoryPromptCli"));
     m_comboImageCli = new QComboBox(engBox);
@@ -967,7 +1108,9 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
             QSettings().setValue(QStringLiteral("storyStudio/imageCli"), name);
         }
     });
-    engForm->addRow(tr("Writer/QA CLI:"), m_comboPromptCli);
+    engForm->addRow(tr("Writer / Director"), m_comboPromptCli);
+    engForm->addRow(tr("Story Jury"), m_comboStoryJuryCli);
+    engForm->addRow(tr("Visual QA"), m_comboVisualQaCli);
     engForm->addRow(tr("Keyframe CLI:"), m_comboImageCli);
 
     auto *musicRow = new QHBoxLayout;
@@ -1016,7 +1159,31 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
     m_btnQuickTemplate->setToolTip(tr("Load an offline editable template into Tab 2 without calling AI"));
     m_btnPlanAi = new QPushButton(tr("Step-by-step: Plan Script Only"), page);
     m_btnPlanAi->setObjectName(QStringLiteral("buttonStoryPlanAi"));
-    m_btnPlanAi->setToolTip(tr("Advanced: run ONLY Stage 1 (Script + Blind Jury) and pause in Tab 2 so you can edit every prompt manually before generating images/clips."));
+    m_btnPlanAi->setToolTip(tr("Review the complete three-part drama before adapting it into shots. Planning stops in the Script tab before image or video generation."));
+    m_btnReviewDraft = new QPushButton(tr("Review saved draft"), page);
+    m_btnReviewDraft->setObjectName("buttonReviewSavedDraft");
+    m_btnReviewDraft->setToolTip(tr("Read the latest draft in this project and use it to plan shots."));
+    m_btnReviewDraft->hide();
+    connect(m_btnReviewDraft, &QPushButton::clicked, this, [this]() {
+        if (m_busy) return;
+        _syncStateFromBriefTab();
+        const auto draft = Storytelling::StoryPlanner::savedDramaDraft(m_workflow->state(), m_projectDir);
+        if (draft.isEmpty())
+        {
+            QMessageBox::information(this, tr("No matching draft"),
+                                     tr("The current brief and language must match the saved draft."));
+            return;
+        }
+        if (!_showStory(draft.value("title").toString(), draft.value("story").toString(),
+                        tr("Use this story"))) return;
+        if (!_selectedPromptCli())
+        {
+            QMessageBox::information(this, tr("No AI CLI"), tr("Select a Writer / Director first."));
+            return;
+        }
+        saveManifestNow();
+        m_activeTask = std::make_unique<QCoro::Task<void>>(_taskPlanWithAi(draft));
+    });
     m_btnRunContinuous = new QPushButton(tr("▶ Generate Story Video (All Steps → Review)"), page);
     m_btnRunContinuous->setObjectName(QStringLiteral("buttonStoryRunContinuous"));
     m_btnRunContinuous->setMinimumHeight(34);
@@ -1027,27 +1194,105 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
            "with zero manual stops (or Part 1 only if 2-Step is checked). You then review everything at once and give one round of feedback."));
     actRow->addWidget(m_btnQuickTemplate);
     actRow->addWidget(m_btnPlanAi);
+    actRow->addWidget(m_btnReviewDraft);
+    m_btnReplan = new QPushButton(tr("Replan && Generate"), page);
+    m_btnReplan->setObjectName("buttonStoryReplan");
+    m_btnReplan->setToolTip(tr("Write and adapt a fresh story automatically and generate the opening part. Keep the previous manifest and footage."));
+    actRow->addWidget(m_btnReplan);
+    connect(m_btnReplan, &QPushButton::clicked, this, [this]() {
+        if (m_busy) return;
+        _syncStateFromBriefTab();
+        m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunContinuousPipeline(0, true));
+    });
     actRow->addStretch();
     actRow->addWidget(m_btnRunContinuous);
     lay->addLayout(actRow);
 
-    connect(m_chkTeaserMode, &QCheckBox::toggled, this, [this](bool twoStep) {
+    connect(m_comboDeliveryParts, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        const int parts = m_comboDeliveryParts ? qBound(1, m_comboDeliveryParts->currentData().toInt(), 3) : 1;
+        if (m_chkTeaserMode)
+        {
+            const QSignalBlocker b(m_chkTeaserMode);
+            m_chkTeaserMode->setChecked(parts >= 2);
+        }
+        if (m_workflow && !m_updatingUi)
+        {
+            m_workflow->state().deliveryParts = parts;
+            m_workflow->state().teaserMode = (parts >= 2);
+            saveManifestNow();
+        }
         if (m_btnRunContinuous)
         {
             m_btnRunContinuous->setText(
-                twoStep ? tr("▶ Generate Part 1 (All Steps → Review)")
-                        : tr("▶ Generate Story Video (All Steps → Review)"));
+                parts >= 2 ? tr("▶ Generate Part 1 (All Steps → Review)")
+                           : tr("▶ Generate Story Video (All Steps → Review)"));
         }
-        if (m_btnQuickPart2)
+        _updateQuickNextPartButton();
+    });
+    auto autoSaveBriefControl = [this]() {
+        if (!m_updatingUi) saveManifestNow();
+    };
+    connect(m_comboUpgradeStyle, QOverload<int>::of(&QComboBox::currentIndexChanged), this, autoSaveBriefControl);
+    connect(m_chkShowPrice, &QCheckBox::toggled, this, autoSaveBriefControl);
+    connect(m_comboSfx, QOverload<int>::of(&QComboBox::currentIndexChanged), this, autoSaveBriefControl);
+    connect(m_spinPart1SplitShot, QOverload<int>::of(&QSpinBox::valueChanged), this, autoSaveBriefControl);
+    connect(m_chkSpokenDialogue, &QCheckBox::toggled, this, autoSaveBriefControl);
+    connect(m_chkSubtitles, &QCheckBox::toggled, this, autoSaveBriefControl);
+    connect(m_chkCompetingWriters, &QCheckBox::toggled, this, autoSaveBriefControl);
+    connect(m_chkVoiceOver, &QCheckBox::toggled, this, autoSaveBriefControl);
+    connect(m_comboMusicPreset, QOverload<int>::of(&QComboBox::currentIndexChanged), this, autoSaveBriefControl);
+    connect(m_comboFlowModel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, autoSaveBriefControl);
+    connect(m_comboFlowRes, QOverload<int>::of(&QComboBox::currentIndexChanged), this, autoSaveBriefControl);
+    connect(m_chkTeaserMode, &QCheckBox::toggled, this, [this](bool multiPart) {
+        if (m_comboDeliveryParts)
         {
-            m_btnQuickPart2->setVisible(twoStep);
+            const int curParts = m_comboDeliveryParts->currentData().toInt();
+            if (multiPart && curParts < 2)
+            {
+                const int idx = m_comboDeliveryParts->findData(2);
+                if (idx >= 0) m_comboDeliveryParts->setCurrentIndex(idx);
+            }
+            else if (!multiPart && curParts >= 2)
+            {
+                const int idx = m_comboDeliveryParts->findData(1);
+                if (idx >= 0) m_comboDeliveryParts->setCurrentIndex(idx);
+            }
         }
+        if (m_btnRunContinuous)
+        {
+            m_btnRunContinuous->setText(
+                multiPart ? tr("▶ Generate Part 1 (All Steps → Review)")
+                          : tr("▶ Generate Story Video (All Steps → Review)"));
+        }
+        _updateQuickNextPartButton();
     });
     connect(m_btnQuickTemplate, &QPushButton::clicked, this, &WidgetStoryStudio::_onLoadQuickTemplate);
     connect(m_btnPlanAi, &QPushButton::clicked, this, &WidgetStoryStudio::_onPlanWithAi);
-    connect(m_btnRunContinuous, &QPushButton::clicked, this, [this]() { _onRunContinuousPipeline(false); });
+    connect(m_btnRunContinuous, &QPushButton::clicked, this, [this]() { _onRunContinuousPipeline(0); });
 
     return page;
+}
+
+bool WidgetStoryStudio::_showStory(const QString &title, const QString &story, const QString &approveAction)
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(title);
+    dialog.resize(720, 780);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *text = new QPlainTextEdit(&dialog);
+    text->setReadOnly(true);
+    text->setPlainText(story);
+    layout->addWidget(text);
+    const bool approve = !approveAction.isEmpty();
+    auto *buttons = new QDialogButtonBox(approve ? QDialogButtonBox::Cancel : QDialogButtonBox::Close, &dialog);
+    if (approve)
+    {
+        buttons->addButton(approveAction, QDialogButtonBox::AcceptRole);
+    }
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    return dialog.exec() == QDialog::Accepted;
 }
 
 QWidget *WidgetStoryStudio::_buildScriptTab()
@@ -1061,7 +1306,16 @@ QWidget *WidgetStoryStudio::_buildScriptTab()
     m_labelJuryScore->setStyleSheet(QStringLiteral(
         "background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.35); "
         "border-radius: 6px; padding: 6px 8px; font-weight: 600;"));
-    lay->addWidget(m_labelJuryScore);
+    auto *header = new QHBoxLayout;
+    header->addWidget(m_labelJuryScore, 1);
+    m_btnReadStory = new QPushButton(tr("Read full story"), page);
+    m_btnReadStory->setObjectName("buttonReadFullStory");
+    connect(m_btnReadStory, &QPushButton::clicked, this, [this]() {
+        const auto arc = m_workflow->state().storyArc;
+        _showStory(arc.value("title").toString(), arc.value("prose").toString());
+    });
+    header->addWidget(m_btnReadStory);
+    lay->addLayout(header);
 
     auto *metaGrid = new QGridLayout;
     m_editHook = new QLineEdit(page);
@@ -1358,6 +1612,17 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     m_labelProdTelemetry->setStyleSheet(QStringLiteral(
         "background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.35); "
         "border-radius: 6px; padding: 5px 8px; font-weight: 600;"));
+    m_comboFilmstripPartFilter = new QComboBox(page);
+    m_comboFilmstripPartFilter->setObjectName(QStringLiteral("comboStoryFilmstripPartFilter"));
+    makeCompactCombo(m_comboFilmstripPartFilter, 7);
+    m_comboFilmstripPartFilter->addItem(tr("All Parts"), 0);
+    m_comboFilmstripPartFilter->addItem(tr("Part 1"), 1);
+    m_comboFilmstripPartFilter->addItem(tr("Part 2"), 2);
+    m_comboFilmstripPartFilter->addItem(tr("Part 3"), 3);
+    m_comboFilmstripPartFilter->setToolTip(tr("Filter the clip filmstrip by part (Part 1 / Part 2 / Part 3) for easy review of longer stories."));
+    connect(m_comboFilmstripPartFilter, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        if (!m_updatingUi) _refreshShotFilmstrip();
+    });
     m_btnWatchAssembledPreview = new QPushButton(tr("🎬 Watch Full Preview"), page);
     m_btnWatchAssembledPreview->setObjectName(QStringLiteral("buttonStoryWatchPreview"));
     m_btnWatchAssembledPreview->setToolTip(tr("Load and play the assembled draft video (or assemble it now if not built yet)"));
@@ -1369,6 +1634,7 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     m_btnToggleAdvanced->setChecked(false);
     m_btnToggleAdvanced->setToolTip(tr("Show or hide per-clip developer controls, shot table, individual render buttons, and Cold-Audience check"));
     topTelemetryRow->addWidget(m_labelProdTelemetry, 1);
+    topTelemetryRow->addWidget(m_comboFilmstripPartFilter);
     topTelemetryRow->addWidget(m_btnWatchAssembledPreview);
     topTelemetryRow->addWidget(m_btnToggleAdvanced);
     lay->addLayout(topTelemetryRow);
@@ -1442,7 +1708,7 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     m_audioOutput->setVolume(0.9f);
     m_mediaPlayer->setAudioOutput(m_audioOutput);
     m_mediaPlayer->setVideoSink(m_videoSink);
-    m_mediaPlayer->setLoops(QMediaPlayer::Infinite);
+    m_mediaPlayer->setLoops(1);
     auto *mediaDevices = new QMediaDevices(this);
     connect(mediaDevices, &QMediaDevices::audioOutputsChanged, this, [this]() {
         if (m_audioOutput)
@@ -1468,7 +1734,7 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     transportRow->setSpacing(4);
     m_btnPlayPause = new QPushButton(tr("▶ Play"), playerBox);
     m_chkLoopPlayer = new QCheckBox(tr("Loop"), playerBox);
-    m_chkLoopPlayer->setChecked(true);
+    m_chkLoopPlayer->setChecked(false);
     m_btnMutePlayer = new QPushButton(tr("🔊"), playerBox);
     m_btnMutePlayer->setFixedWidth(30);
     m_sliderPlayer = new QSlider(Qt::Horizontal, playerBox);
@@ -1734,11 +2000,14 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     m_btnRunPart1->setObjectName(QStringLiteral("buttonStoryRunPart1"));
     m_btnRunPart2 = new QPushButton(tr("▶ Part 2 Only"), m_advancedProdDrawer);
     m_btnRunPart2->setObjectName(QStringLiteral("buttonStoryRunPart2"));
+    m_btnRunPart3 = new QPushButton(tr("▶ Part 3 Only"), m_advancedProdDrawer);
+    m_btnRunPart3->setObjectName(QStringLiteral("buttonStoryRunPart3"));
     m_btnRunAllShots = new QPushButton(tr("▶ Produce All Pending"), m_advancedProdDrawer);
     m_btnRunAllShots->setObjectName(QStringLiteral("buttonStoryRunAllShots"));
     runRow->addWidget(m_btnRunSelectedShot);
     runRow->addWidget(m_btnRunPart1);
     runRow->addWidget(m_btnRunPart2);
+    runRow->addWidget(m_btnRunPart3);
     runRow->addWidget(m_btnRunAllShots);
     runRow->addStretch(1);
     advLay->addLayout(runRow);
@@ -1767,11 +2036,14 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     m_btnAssemblePart1->setObjectName(QStringLiteral("buttonStoryAssemblePart1"));
     m_btnAssemblePart2 = new QPushButton(tr("🎬 Preview Part 2"), m_advancedProdDrawer);
     m_btnAssemblePart2->setObjectName(QStringLiteral("buttonStoryAssemblePart2"));
+    m_btnAssemblePart3 = new QPushButton(tr("🎬 Preview Part 3"), m_advancedProdDrawer);
+    m_btnAssemblePart3->setObjectName(QStringLiteral("buttonStoryAssemblePart3"));
     m_btnAssembleFull = new QPushButton(tr("🎬 Preview Full"), m_advancedProdDrawer);
     m_btnAssembleFull->setObjectName(QStringLiteral("buttonStoryAssembleFull"));
     m_btnColdReview = new QPushButton(tr("👁 Cold Check"), m_advancedProdDrawer);
     asmRow->addWidget(m_btnAssemblePart1);
     asmRow->addWidget(m_btnAssemblePart2);
+    asmRow->addWidget(m_btnAssemblePart3);
     asmRow->addWidget(m_btnAssembleFull);
     asmRow->addWidget(m_btnColdReview);
     asmRow->addStretch(1);
@@ -1812,7 +2084,21 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
                                ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part1Only
                                : Storytelling::StoryProductionWorkflow::AssemblyScope::FullCombined);
     });
-    connect(m_btnQuickPart2, &QPushButton::clicked, this, [this]() { _onRunContinuousPipeline(true); });
+    connect(m_btnQuickPart2, &QPushButton::clicked, this, [this]() {
+        const int targetPart = m_btnQuickPart2->property("nextPartNumber").toInt();
+        if (targetPart == 2 || targetPart == 3)
+        {
+            _onRunContinuousPipeline(targetPart);
+        }
+        else if (targetPart == 99)
+        {
+            _onAssemblePreview(Storytelling::StoryProductionWorkflow::AssemblyScope::FullCombined);
+        }
+        else
+        {
+            _onRunContinuousPipeline(2);
+        }
+    });
     // (m_textColdReview is already inside m_advancedProdDrawer)
 
     // Wire video player signals
@@ -1837,6 +2123,14 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
         }
         if (m_mediaPlayer->source().isEmpty())
         {
+            if (m_audioOutput && m_audioOutput->device().isNull())
+            {
+                m_audioOutput->setDevice(QMediaDevices::defaultAudioOutput());
+            }
+            if (m_chkLoopPlayer)
+            {
+                m_mediaPlayer->setLoops(m_chkLoopPlayer->isChecked() ? QMediaPlayer::Infinite : 1);
+            }
             m_pendingAutoPlay = true;
             m_mediaPlayer->setSource(QUrl::fromLocalFile(m_loadedVideoPath));
         }
@@ -1867,6 +2161,13 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
                 m_mediaPlayer->setActiveAudioTrack(0);
             }
             m_mediaPlayer->play();
+        }
+        else if (st == QMediaPlayer::EndOfMedia && (!m_chkLoopPlayer || !m_chkLoopPlayer->isChecked()))
+        {
+            // Release FFmpeg decoder & PipeWire audio buffers once a non-looped clip finishes
+            m_pendingAutoPlay = false;
+            m_mediaPlayer->stop();
+            m_mediaPlayer->setSource(QUrl{});
         }
     });
     connect(m_mediaPlayer, &QMediaPlayer::errorOccurred, this, [this](QMediaPlayer::Error, const QString &errStr) {
@@ -2014,37 +2315,50 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
         _refreshContinuityInspector(row, /*autoPlay=*/true);
         _loadClipFeedbackEditor(row);
     };
-    connect(m_listShotFilmstrip, &QListWidget::currentRowChanged, this, [this, selectAndPlayFilmstripRow](int row) {
-        if (m_updatingUi) return;
+    connect(m_listShotFilmstrip, &QListWidget::currentRowChanged, this, [this, selectAndPlayFilmstripRow](int listRow) {
+        if (m_updatingUi || listRow < 0) return;
+        QListWidgetItem *it = m_listShotFilmstrip->item(listRow);
+        const int shotRow = (it && it->data(Qt::UserRole).isValid()) ? it->data(Qt::UserRole).toInt() : listRow;
         m_lastFilmstripRowChangedMs = QDateTime::currentMSecsSinceEpoch();
-        m_lastFilmstripRowChangedIdx = row;
-        selectAndPlayFilmstripRow(row);
+        m_lastFilmstripRowChangedIdx = shotRow;
+        selectAndPlayFilmstripRow(shotRow);
     });
     connect(m_listShotFilmstrip, &QListWidget::itemClicked, this, [this, selectAndPlayFilmstripRow](QListWidgetItem *item) {
         if (!item || m_updatingUi) return;
-        const int row = m_listShotFilmstrip->row(item);
-        if (row == m_lastFilmstripRowChangedIdx
+        const int shotRow = item->data(Qt::UserRole).isValid()
+            ? item->data(Qt::UserRole).toInt()
+            : m_listShotFilmstrip->row(item);
+        if (shotRow == m_lastFilmstripRowChangedIdx
             && (QDateTime::currentMSecsSinceEpoch() - m_lastFilmstripRowChangedMs) < 150)
         {
             return;
         }
-        selectAndPlayFilmstripRow(row);
+        selectAndPlayFilmstripRow(shotRow);
     });
     connect(m_tableProdShots, &QTableWidget::currentCellChanged, this, [this](int curRow, int, int, int) {
         if (m_updatingUi) return;
         m_reviewShotRow = curRow;
-        if (m_listShotFilmstrip && curRow >= 0 && curRow < m_listShotFilmstrip->count())
+        if (m_listShotFilmstrip)
         {
             const QSignalBlocker b(m_listShotFilmstrip);
-            m_listShotFilmstrip->setCurrentRow(curRow);
+            for (int r = 0; r < m_listShotFilmstrip->count(); ++r)
+            {
+                QListWidgetItem *it = m_listShotFilmstrip->item(r);
+                if (it && it->data(Qt::UserRole).toInt() == curRow)
+                {
+                    m_listShotFilmstrip->setCurrentRow(r);
+                    break;
+                }
+            }
         }
         _refreshContinuityInspector(curRow, /*autoPlay=*/true);
         _loadClipFeedbackEditor(curRow);
     });
     connect(m_btnTestUpgradeOnClip, &QPushButton::clicked, this, &WidgetStoryStudio::_onPreviewUpgradeEffectOnShot);
     connect(m_btnRunSelectedShot, &QPushButton::clicked, this, &WidgetStoryStudio::_onRunSingleShot);
-    connect(m_btnRunPart1, &QPushButton::clicked, this, [this]() { _onRunProduction(true); });
-    connect(m_btnRunPart2, &QPushButton::clicked, this, &WidgetStoryStudio::_onRunPart2Production);
+    connect(m_btnRunPart1, &QPushButton::clicked, this, [this]() { _onRunPartProduction(1); });
+    connect(m_btnRunPart2, &QPushButton::clicked, this, [this]() { _onRunPartProduction(2); });
+    connect(m_btnRunPart3, &QPushButton::clicked, this, [this]() { _onRunPartProduction(3); });
     connect(m_btnRunAllShots, &QPushButton::clicked, this, [this]() { _onRunProduction(false); });
     connect(m_btnPatchShot, &QPushButton::clicked, this, &WidgetStoryStudio::_onPatchFailedShot);
     connect(m_btnHumanConfirmContinue, &QPushButton::clicked, this, &WidgetStoryStudio::_onHumanConfirmAndContinue);
@@ -2056,6 +2370,9 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     });
     connect(m_btnAssemblePart2, &QPushButton::clicked, this, [this]() {
         _onAssemblePreview(Storytelling::StoryProductionWorkflow::AssemblyScope::Part2Only);
+    });
+    connect(m_btnAssemblePart3, &QPushButton::clicked, this, [this]() {
+        _onAssemblePreview(Storytelling::StoryProductionWorkflow::AssemblyScope::Part3Only);
     });
     connect(m_btnAssembleFull, &QPushButton::clicked, this, [this]() {
         _onAssemblePreview(Storytelling::StoryProductionWorkflow::AssemblyScope::FullCombined);
@@ -2138,7 +2455,7 @@ void WidgetStoryStudio::_populateProductList(const QString &selectProductId)
             sub << (isManual ? tr("★ Manual") : tr("Amazon"));
             if (!type.isEmpty()) sub << type;
             if (!sku.isEmpty()) sub << sku;
-            if (!brand.isEmpty() && m_researchStore->workspaceBrand().isEmpty()) sub << brand;
+            if (!brand.isEmpty()) sub << brand.toUpper();
             if (!sub.isEmpty())
             {
                 label += QStringLiteral("\n") + sub.join(QStringLiteral(" · "));
@@ -2416,17 +2733,31 @@ void WidgetStoryStudio::_syncUiFromState()
         if (pmIdx >= 0) m_comboProdReviewMode->setCurrentIndex(pmIdx);
     }
     m_chkCompetingWriters->setChecked(st.competingWriters);
-    m_chkTeaserMode->setChecked(st.teaserMode);
+    if (m_chkAutoPickProducts)
+    {
+        m_chkAutoPickProducts->setChecked(st.autoSelectProductsFromCatalog);
+    }
+    const int effParts = st.effectiveDeliveryParts();
+    if (m_comboDeliveryParts)
+    {
+        const int dIdx = m_comboDeliveryParts->findData(effParts);
+        if (dIdx >= 0) m_comboDeliveryParts->setCurrentIndex(dIdx);
+    }
+    if (m_chkTeaserMode) m_chkTeaserMode->setChecked(effParts >= 2);
+    if (m_btnPickSeriesStar)
+    {
+        m_btnPickSeriesStar->setText(
+            (!st.seriesStarImagePath.isEmpty() && QFileInfo::exists(st.seriesStarImagePath))
+                ? tr("★ %1").arg(QFileInfo(st.seriesStarImagePath).baseName().left(14))
+                : tr("Reuse Star…"));
+    }
     if (m_btnRunContinuous)
     {
         m_btnRunContinuous->setText(
-            st.teaserMode ? tr("▶ Generate Part 1 (All Steps → Review)")
+            effParts >= 2 ? tr("▶ Generate Part 1 (All Steps → Review)")
                           : tr("▶ Generate Story Video (All Steps → Review)"));
     }
-    if (m_btnQuickPart2)
-    {
-        m_btnQuickPart2->setVisible(st.teaserMode);
-    }
+    _updateQuickNextPartButton();
     if (m_spinPart1SplitShot)
     {
         m_spinPart1SplitShot->setValue(st.teaserStopAfterShotIndex >= 0 ? (st.teaserStopAfterShotIndex + 1) : 0);
@@ -2521,7 +2852,24 @@ void WidgetStoryStudio::_syncUiFromState()
                 .arg(st.scriptScore.productionFeasibility)
                 .arg(st.scriptScore.feedback));
     }
+    else
+    {
+        m_labelJuryScore->setText(tr("No reviewed script for this project. Plan a script or open a saved draft."));
+    }
 
+    m_btnReviewDraft->setVisible(st.shots.isEmpty() && !Storytelling::StoryPlanner::savedDramaDraft(st, m_projectDir).isEmpty());
+    m_btnReplan->setVisible(!st.shots.isEmpty());
+    m_btnReadStory->setVisible(!st.storyArc.value("prose").toString().isEmpty());
+    if (!st.storyArc.isEmpty())
+    {
+        QStringList questions;
+        const auto list = st.storyArc.value("questions").toObject();
+        for (auto it = list.begin(); it != list.end(); ++it)
+            questions << it.key() + "  " + it.value().toString();
+        m_labelJuryScore->setToolTip(questions.join("\n") + "\n" + st.storyArc.value("decision").toString());
+    }
+    else m_labelJuryScore->setToolTip({});
+    m_textColdReview->clear();
     if (st.finalReview.completed)
     {
         m_textColdReview->setPlainText(
@@ -2568,12 +2916,25 @@ void WidgetStoryStudio::_syncUiFromState()
     }
     if (m_pendingAssembledPath.isEmpty())
     {
-        if (!st.assembledVideoPath.isEmpty() && QFileInfo::exists(st.assembledVideoPath))
+        qint64 latest = -1;
+        for (auto it = st.assemblyRecords.constBegin(); it != st.assemblyRecords.constEnd(); ++it)
+        {
+            const auto record = it.value().toObject();
+            const auto stamp = record.value("stamp").toInteger();
+            const auto path = record.value("path").toString();
+            if (stamp > latest && QFileInfo(path).isFile())
+            {
+                latest = stamp;
+                m_pendingAssembledPath = path;
+                m_pendingDeliveryPart = it.key();
+            }
+        }
+        if (latest < 0 && !st.assembledVideoPath.isEmpty() && QFileInfo::exists(st.assembledVideoPath))
         {
             m_pendingAssembledPath = st.assembledVideoPath;
-            m_pendingDeliveryPart = QStringLiteral("full");
+            m_pendingDeliveryPart = st.assembledVideoPath == st.part1VideoPath ? "part1" : "full";
         }
-        else if (!st.part1VideoPath.isEmpty() && QFileInfo::exists(st.part1VideoPath))
+        else if (latest < 0 && !st.part1VideoPath.isEmpty() && QFileInfo::exists(st.part1VideoPath))
         {
             m_pendingAssembledPath = st.part1VideoPath;
             m_pendingDeliveryPart = QStringLiteral("part1");
@@ -2630,6 +2991,10 @@ void WidgetStoryStudio::_syncStateFromBriefTab()
         if (idx >= 0) m_comboProdReviewMode->setCurrentIndex(idx);
     }
     st.competingWriters = m_chkCompetingWriters->isChecked();
+    if (m_chkAutoPickProducts)
+    {
+        st.autoSelectProductsFromCatalog = m_chkAutoPickProducts->isChecked();
+    }
     if (m_chkAllowInventedProps)
     {
         st.bible.allowInventedSupportingItems = m_chkAllowInventedProps->isChecked();
@@ -2645,7 +3010,16 @@ void WidgetStoryStudio::_syncStateFromBriefTab()
             ? Storytelling::ProductionBible::defaultProtagonistCasting()
             : cast;
     }
-    st.teaserMode = m_chkTeaserMode->isChecked();
+    if (m_comboDeliveryParts)
+    {
+        st.deliveryParts = qBound(1, m_comboDeliveryParts->currentData().toInt(), 3);
+        st.teaserMode = (st.deliveryParts >= 2);
+    }
+    else
+    {
+        st.teaserMode = m_chkTeaserMode->isChecked();
+        st.deliveryParts = st.teaserMode ? qMax(2, st.deliveryParts) : 1;
+    }
     if (m_spinPart1SplitShot)
     {
         const int v = m_spinPart1SplitShot->value();
@@ -2768,11 +3142,22 @@ void WidgetStoryStudio::_loadSelectedShotIntoEditors(int shotIndex)
 {
     const auto &st = m_workflow->state();
     m_editingShotRow = (shotIndex >= 0 && shotIndex < st.shots.size()) ? shotIndex : -1;
+    m_updatingUi = true;
     if (m_editingShotRow < 0)
     {
+        m_editShotStartPrompt->clear();
+        m_editShotEndPrompt->clear();
+        m_editShotVideoPrompt->clear();
+        if (m_editShotDialogue) m_editShotDialogue->clear();
+        m_editShotSubtitle->clear();
+        m_comboShotProduct->setCurrentIndex(0);
+        m_comboShotMode->setCurrentIndex(0);
+        m_spinShotGenDur->setValue(6);
+        m_spinShotEditDur->setValue(6);
+        m_chkShotUpgradeTrigger->setChecked(false);
+        m_updatingUi = false;
         return;
     }
-    m_updatingUi = true;
     const auto &s = st.shots[m_editingShotRow];
     if (m_comboShotProduct)
     {
@@ -2924,10 +3309,7 @@ void WidgetStoryStudio::_refreshShotTables()
     }
     m_updatingUi = false;
     _refreshShotFilmstrip();
-    if (!st.shots.isEmpty())
-    {
-        _loadSelectedShotIntoEditors(m_tableShots->currentRow());
-    }
+    _loadSelectedShotIntoEditors(m_tableShots->currentRow());
 }
 
 void WidgetStoryStudio::_refreshShotFilmstrip()
@@ -2936,13 +3318,24 @@ void WidgetStoryStudio::_refreshShotFilmstrip()
     const QSignalBlocker b(m_listShotFilmstrip);
     m_listShotFilmstrip->clear();
     const auto &st = m_workflow->state();
-    const int part1End = st.part1LastShotIndex();
+    const int filterPart = m_comboFilmstripPartFilter ? m_comboFilmstripPartFilter->currentData().toInt() : 0;
+    const int totalParts = st.effectiveDeliveryParts();
+    if (m_comboFilmstripPartFilter)
+    {
+        m_comboFilmstripPartFilter->setVisible(totalParts >= 2);
+    }
     double tCursor = 0.0;
+    int selectedListRow = -1;
     for (int i = 0; i < st.shots.size(); ++i)
     {
         const auto &s = st.shots[i];
+        const int partNum = st.shotPartNumber(i);
+        if (filterPart > 0 && partNum != filterPart)
+        {
+            continue;
+        }
         const double dur = qMax(0.8, s.targetEditDurationSec);
-        const QString partTag = (i <= part1End) ? QStringLiteral("P1") : QStringLiteral("P2");
+        const QString partTag = QStringLiteral("P%1").arg(partNum);
         const QString badge = (s.humanFeedbackAction == QLatin1String("regenerate"))
             ? QStringLiteral("🔧")
             : (s.humanFeedbackAction == QLatin1String("trim")
@@ -2958,6 +3351,7 @@ void WidgetStoryStudio::_refreshShotFilmstrip()
         tCursor += dur;
 
         auto *item = new QListWidgetItem(caption, m_listShotFilmstrip);
+        item->setData(Qt::UserRole, i);
         QString thumbPath = s.lastFrameImagePath;
         if (thumbPath.isEmpty() || !QFileInfo::exists(thumbPath)) thumbPath = s.startFramePath;
         if (!thumbPath.isEmpty() && QFileInfo::exists(thumbPath))
@@ -2965,12 +3359,17 @@ void WidgetStoryStudio::_refreshShotFilmstrip()
             const QPixmap pm = loadScaledThumb(thumbPath, 56, 78);
             if (!pm.isNull()) item->setIcon(QIcon(pm));
         }
-        item->setToolTip(tr("%1 (%2 · %3)\nClick to watch this clip and leave feedback below (✓ OK / ✂ Trim / 🔧 Queue Fix).")
-                             .arg(s.shotId, s.narrativeFunction, s.state));
+        const QString locInfo = s.locationId.isEmpty() ? QString{} : QStringLiteral(" · %1").arg(s.locationId);
+        item->setToolTip(tr("%1 (%2 · %3%4 · %5)\nClick to watch this clip and leave feedback below.")
+                             .arg(s.shotId, partTag, s.narrativeFunction, locInfo, s.state));
+        if (i == m_reviewShotRow)
+        {
+            selectedListRow = m_listShotFilmstrip->count() - 1;
+        }
     }
-    if (m_reviewShotRow >= 0 && m_reviewShotRow < m_listShotFilmstrip->count())
+    if (selectedListRow >= 0 && selectedListRow < m_listShotFilmstrip->count())
     {
-        m_listShotFilmstrip->setCurrentRow(m_reviewShotRow);
+        m_listShotFilmstrip->setCurrentRow(selectedListRow);
     }
 }
 
@@ -3202,6 +3601,25 @@ void WidgetStoryStudio::_loadVideoIntoPlayer(const QString &videoPath,
     {
         m_labelPlayerCaption->setText(captionLabel);
     }
+    // Lazy-load mode: when autoPlay is false (e.g. after generation/assembly finishes),
+    // release the FFmpeg decoder & PipeWire audio stream immediately so zero media memory
+    // stays pinned idle; pressing ▶ Play or clicking the video opens it fresh on demand!
+    if (!autoPlay)
+    {
+        m_pendingAutoPlay = false;
+        m_mediaPlayer->stop();
+        m_mediaPlayer->setSource(QUrl{});
+        if (m_sliderPlayer)
+        {
+            m_sliderPlayer->setRange(0, 0);
+            m_sliderPlayer->setValue(0);
+        }
+        if (m_labelPlayerTime)
+        {
+            m_labelPlayerTime->setText(QStringLiteral("00:00.0 / 00:00.0"));
+        }
+        return;
+    }
     // Keep audio device fresh on Linux PipeWire/PulseAudio without an extra
     // setSource(QUrl{}) teardown/reopen race that can drop the first audio start.
     if (m_audioOutput && m_audioOutput->device().isNull())
@@ -3287,6 +3705,7 @@ void WidgetStoryStudio::_refreshProductionTelemetry()
             .arg(QString::number(st.approvedDurationSeconds(false), 'f', 1)));
 
     _updateBatchFeedbackButton();
+    _updateQuickNextPartButton();
 
     if (m_btnConfirmFinalSave)
     {
@@ -3396,6 +3815,17 @@ void WidgetStoryStudio::_setBusy(bool busy)
     m_busy = busy;
     if (busy)
     {
+        // Free FFmpeg decoder & PipeWire audio buffers before running background generation
+        if (m_mediaPlayer)
+        {
+            m_pendingAutoPlay = false;
+            m_mediaPlayer->stop();
+            m_mediaPlayer->setSource(QUrl{});
+        }
+        if (m_videoSurface)
+        {
+            m_videoSurface->clearFrame();
+        }
         m_progressPausedOrWarn = false;
         m_pendingQuotaCliName.clear();
         m_pendingQuotaErrorDetail.clear();
@@ -3435,6 +3865,18 @@ void WidgetStoryStudio::_setBusy(bool busy)
     if (m_btnQuickPart2) m_btnQuickPart2->setEnabled(!busy);
     if (m_btnWatchAssembledPreview) m_btnWatchAssembledPreview->setEnabled(!busy);
     m_btnPlanAi->setEnabled(!busy);
+    m_btnReviewDraft->setEnabled(!busy);
+    if (!busy)
+    {
+        const auto &state = m_workflow->state();
+        m_btnReviewDraft->setVisible(state.shots.isEmpty()
+            && !Storytelling::StoryPlanner::savedDramaDraft(state, m_projectDir).isEmpty());
+    }
+    m_btnReplan->setEnabled(!busy);
+    m_comboPromptCli->setEnabled(!busy);
+    m_comboStoryJuryCli->setEnabled(!busy);
+    m_comboVisualQaCli->setEnabled(!busy);
+    m_comboImageCli->setEnabled(!busy);
     m_btnQuickTemplate->setEnabled(!busy);
     m_btnGoToAssets->setEnabled(!busy);
     m_btnGenAllAssets->setEnabled(!busy);
@@ -3442,6 +3884,7 @@ void WidgetStoryStudio::_setBusy(bool busy)
     m_btnRunSelectedShot->setEnabled(!busy);
     m_btnRunPart1->setEnabled(!busy);
     m_btnRunPart2->setEnabled(!busy);
+    if (m_btnRunPart3) m_btnRunPart3->setEnabled(!busy);
     m_btnRunAllShots->setEnabled(!busy);
     m_btnPatchShot->setEnabled(!busy);
     m_btnHumanConfirmContinue->setEnabled(!busy);
@@ -3452,8 +3895,10 @@ void WidgetStoryStudio::_setBusy(bool busy)
     if (m_btnApproveAllUnreviewed) m_btnApproveAllUnreviewed->setEnabled(!busy);
     _loadClipFeedbackEditor(m_reviewShotRow);
     _updateBatchFeedbackButton();
+    _updateQuickNextPartButton();
     m_btnAssemblePart1->setEnabled(!busy);
     m_btnAssemblePart2->setEnabled(!busy);
+    if (m_btnAssemblePart3) m_btnAssemblePart3->setEnabled(!busy);
     m_btnAssembleFull->setEnabled(!busy);
     m_btnColdReview->setEnabled(!busy);
     const bool hasAssembled = !m_pendingAssembledPath.isEmpty() && QFileInfo::exists(m_pendingAssembledPath);
@@ -3638,9 +4083,73 @@ AbstractCli *WidgetStoryStudio::_selectedPromptCli() const
     return m_comboPromptCli ? m_comboPromptCli->currentData().value<AbstractCli *>() : nullptr;
 }
 
+AbstractCli *WidgetStoryStudio::_selectedStoryJuryCli() const
+{
+    auto *jury = m_comboStoryJuryCli->currentData().value<AbstractCli *>();
+    return jury ? jury : _selectedPromptCli();
+}
+
+AbstractCli *WidgetStoryStudio::_selectedVisualQaCli() const
+{
+    auto *visual = m_comboVisualQaCli->currentData().value<AbstractCli *>();
+    return visual ? visual : _selectedPromptCli();
+}
+
+bool WidgetStoryStudio::_installPlan(const Storytelling::StoryProductionState &state)
+{
+    if (m_stopRequested) return false;
+    if (!m_workflow->state().shots.isEmpty() && QFileInfo::exists(m_manifestPath))
+    {
+        const QDir backups(QDir(m_projectDir).filePath("previous_plans"));
+        if (!backups.mkpath(".") || !QFile::copy(m_manifestPath, backups.filePath(
+                QString::number(QDateTime::currentMSecsSinceEpoch()) + ".json")))
+        {
+            _appendLog(tr("Could not archive the previous plan. Existing production preserved."));
+            return false;
+        }
+    }
+    QString error;
+    if (!state.saveToFile(m_manifestPath, &error))
+    {
+        _appendLog(error);
+        return false;
+    }
+    m_pendingAssembledPath.clear();
+    m_pendingDeliveryPart = "full";
+    m_editingShotRow = -1;
+    m_reviewShotRow = -1;
+    m_workflow->setState(state);
+    _populateProductList();
+    _syncUiFromState();
+    emit storyMetadataChanged(state.title, state.hookText,
+                             state.bible.productImagePaths.isEmpty() ? QString{} : state.bible.productImagePaths.first());
+    return true;
+}
+
 AbstractCli *WidgetStoryStudio::_selectedImageCli() const
 {
     return m_comboImageCli ? m_comboImageCli->currentData().value<AbstractCli *>() : nullptr;
+}
+
+QList<Storytelling::FeaturedProduct> WidgetStoryStudio::_curatedCatalogCandidates() const
+{
+    QList<Storytelling::FeaturedProduct> out;
+    if (!m_researchStore)
+    {
+        return out;
+    }
+    const QJsonArray selected = m_researchStore->selectedProducts();
+    for (const QJsonValue &v : selected)
+    {
+        const QJsonObject p = v.toObject();
+        if (p.isEmpty()) continue;
+        Storytelling::FeaturedProduct fp = Storytelling::FeaturedProduct::fromCatalogProduct(p);
+        if (!fp.productId.isEmpty() || !fp.displayName.isEmpty())
+        {
+            out.append(fp);
+        }
+    }
+    return out;
 }
 
 void WidgetStoryStudio::_onEditSelectedProduct()
@@ -3700,8 +4209,14 @@ void WidgetStoryStudio::_onLoadQuickTemplate()
 {
     if (m_busy) return;
     _syncStateFromBriefTab();
-    Storytelling::StoryPlanner::buildFallbackPlan(m_workflow->state());
-    m_workflow->state().saveToFile(m_manifestPath);
+    auto &st = m_workflow->state();
+    if (st.autoSelectProductsFromCatalog)
+    {
+        Storytelling::StoryPlanner::applyCatalogAutoSelection(st, _curatedCatalogCandidates());
+    }
+    Storytelling::StoryPlanner::buildFallbackPlan(st);
+    st.saveToFile(m_manifestPath);
+    _populateProductList();
     _syncUiFromState();
     _setProgressState(1, 1, tr("Gate 1 ready (%1 shots) — review script & click Confirm Script →")
                                 .arg(m_workflow->state().shots.size()), false);
@@ -3710,62 +4225,120 @@ void WidgetStoryStudio::_onLoadQuickTemplate()
     m_tabs->setCurrentIndex(1);
 }
 
-void WidgetStoryStudio::_onRunContinuousPipeline(bool part2Only)
+void WidgetStoryStudio::_updateQuickNextPartButton()
+{
+    if (!m_btnQuickPart2 || !m_workflow) return;
+    const auto &st = m_workflow->state();
+    const int parts = st.effectiveDeliveryParts();
+    if (m_btnRunPart3) m_btnRunPart3->setVisible(parts >= 3);
+    if (m_btnAssemblePart3) m_btnAssemblePart3->setVisible(parts >= 3);
+    if (parts < 2)
+    {
+        m_btnQuickPart2->setVisible(false);
+        return;
+    }
+    auto partHasPending = [&](int pNum) -> bool {
+        const auto r = st.shotRangeForPart(pNum);
+        if (r.second <= r.first) return false;
+        for (int i = r.first; i < r.second && i < st.shots.size(); ++i)
+        {
+            const bool hasClip = !st.shots[i].effectiveClipPath().isEmpty()
+                && QFileInfo::exists(st.shots[i].effectiveClipPath());
+            if (!hasClip) return true;
+        }
+        return false;
+    };
+    m_btnQuickPart2->setVisible(true);
+    if (parts >= 3)
+    {
+        if (!partHasPending(2) && partHasPending(3))
+        {
+            m_btnQuickPart2->setProperty("nextPartNumber", 3);
+            m_btnQuickPart2->setText(tr("▶ Generate Part 3 (Finale)"));
+            m_btnQuickPart2->setToolTip(tr("Generate all Part 3 assets & clips continuously and auto-assemble story_part3_preview.mp4."));
+        }
+        else if (!partHasPending(1) && !partHasPending(2) && !partHasPending(3) && !st.shots.isEmpty())
+        {
+            m_btnQuickPart2->setProperty("nextPartNumber", 99);
+            m_btnQuickPart2->setText(tr("🎬 Assemble Full Video"));
+            m_btnQuickPart2->setToolTip(tr("All 3 parts are generated — click to combine Parts 1 + 2 + 3 into one Full Video!"));
+        }
+        else
+        {
+            m_btnQuickPart2->setProperty("nextPartNumber", 2);
+            m_btnQuickPart2->setText(tr("▶ Generate Part 2 (Continuation)"));
+            m_btnQuickPart2->setToolTip(tr("Generate all Part 2 assets & clips continuously and auto-assemble story_part2_preview.mp4."));
+        }
+    }
+    else
+    {
+        m_btnQuickPart2->setProperty("nextPartNumber", 2);
+        m_btnQuickPart2->setText(tr("▶ Generate Part 2 (Continuation)"));
+        m_btnQuickPart2->setToolTip(tr("Generate all remaining Part 2 clips continuously and auto-assemble story_part2_preview.mp4."));
+    }
+}
+
+void WidgetStoryStudio::_onRunContinuousPipeline(int targetPartNumber)
 {
     if (m_busy) return;
     _syncStateFromBriefTab();
     _syncSelectedShotEditorsToState();
-    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunContinuousPipeline(part2Only));
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunContinuousPipeline(targetPartNumber));
 }
 
-QCoro::Task<void> WidgetStoryStudio::_taskRunContinuousPipeline(bool part2Only)
+QCoro::Task<void> WidgetStoryStudio::_taskRunContinuousPipeline(int targetPartNumber, bool replan)
 {
+    m_stopRequested = false;
+    saveManifestNow();
     _setBusy(true);
     auto &wfState = m_workflow->state();
-    const bool twoStepPart1 = (!part2Only && wfState.teaserMode);
-    m_activeRunScope = part2Only
-        ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part2Only
-        : (twoStepPart1
-               ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part1Only
-               : Storytelling::StoryProductionWorkflow::AssemblyScope::FullCombined);
+    const int totalParts = wfState.templateId == "dramabox_long_microdrama" ? 3 : wfState.effectiveDeliveryParts();
+    // targetPartNumber: 0 = auto (Part 1 if multi-part, else Full), 1 = Part 1, 2 = Part 2, 3 = Part 3
+    const int effPart = (targetPartNumber >= 1 && targetPartNumber <= 3)
+        ? qMin(targetPartNumber, qMax(1, totalParts))
+        : (totalParts >= 2 ? 1 : 0);
+
+    if (effPart == 1) m_activeRunScope = Storytelling::StoryProductionWorkflow::AssemblyScope::Part1Only;
+    else if (effPart == 2) m_activeRunScope = Storytelling::StoryProductionWorkflow::AssemblyScope::Part2Only;
+    else if (effPart == 3) m_activeRunScope = Storytelling::StoryProductionWorkflow::AssemblyScope::Part3Only;
+    else m_activeRunScope = Storytelling::StoryProductionWorkflow::AssemblyScope::FullCombined;
 
     // Phase 1: Script & Shots (skipped automatically if already planned)
-    if (m_workflow->state().shots.isEmpty())
+    if (replan || m_workflow->state().shots.isEmpty())
     {
         _appendLog(tr("▶ Continuous Pipeline [1/4] — Planning story script & shot contracts..."));
         Storytelling::StoryProductionState st = m_workflow->state();
+        const QList<Storytelling::FeaturedProduct> candidates = _curatedCatalogCandidates();
         const bool planned = co_await Storytelling::StoryPlanner::planAndScoreStory(
             st, _selectedPromptCli(), m_projectDir,
             [this](const QString &msg) { _appendLog(msg); },
             [this](int cur, int tot, const QString &label) {
                 _setProgressState(cur, qMax(1, tot) * 4, tr("[1/4 Script] %1").arg(label), false);
-            });
-        if (!planned || st.shots.isEmpty())
+            },
+            candidates, _selectedStoryJuryCli(), [this]() { return m_stopRequested; }, {}, {}, !replan);
+        if (!planned || st.shots.isEmpty() || !_installPlan(st))
         {
             _setBusy(false);
             co_return;
         }
-        st.saveToFile(m_manifestPath);
-        m_workflow->setState(st);
-        _syncUiFromState();
-        emit storyMetadataChanged(st.title, st.hookText,
-                                  st.bible.productImagePaths.isEmpty() ? QString{} : st.bible.productImagePaths.first());
     }
 
-    // Phase 2: Style Bible, Styled Upgrade Card Icons & Keyframes (generates only missing assets)
+    // Phase 2: On-demand Style Bible, Cast, Locations, Styled Card Icons & Keyframes (scoped to effPart!)
     if (_selectedImageCli())
     {
-        _appendLog(tr("▶ Continuous Pipeline [2/4] — Generating Style Bible, styled Upgrade Card icons & missing keyframes..."));
+        _appendLog(effPart >= 1
+                       ? tr("▶ Continuous Pipeline [2/4] — Generating Part %1 Cast, Locations, Card Icons & Keyframes...").arg(effPart)
+                       : tr("▶ Continuous Pipeline [2/4] — Generating Style Bible, styled Upgrade Card icons & missing keyframes..."));
         const bool assetsOk = co_await m_workflow->generateAssets(
-            m_projectDir, _selectedImageCli(), _selectedPromptCli(), false, -1);
+            m_projectDir, _selectedImageCli(), _selectedVisualQaCli(), false, -1, effPart, /*continueOnEscalation=*/true);
         _refreshShotTables();
         _refreshAssetPreviews();
         if (!assetsOk)
         {
             _refreshProductionTelemetry();
             _setBusy(false);
-            _promptImageCliQuotaRecoveryIfPending([this, part2Only]() {
-                _onRunContinuousPipeline(part2Only);
+            _promptImageCliQuotaRecoveryIfPending([this, targetPartNumber]() {
+                _onRunContinuousPipeline(targetPartNumber);
             });
             co_return;
         }
@@ -3776,43 +4349,92 @@ QCoro::Task<void> WidgetStoryStudio::_taskRunContinuousPipeline(bool part2Only)
 
     // Switch straight to Tab 4 (Review, Feedback & Save) so user watches clips arrive live
     m_tabs->setCurrentIndex(3);
+    if (m_comboFilmstripPartFilter && effPart >= 1 && effPart <= 3)
+    {
+        const int fIdx = m_comboFilmstripPartFilter->findData(effPart);
+        if (fIdx >= 0) m_comboFilmstripPartFilter->setCurrentIndex(fIdx);
+    }
 
     // Phase 3: Generate ALL video clips in scope continuously without stopping on individual QA flags
-    _appendLog(tr("▶ Continuous Pipeline [3/4] — Generating %1 video clips continuously...")
-                   .arg(part2Only ? tr("Part 2") : (twoStepPart1 ? tr("Part 1") : tr("all story"))));
-    const bool clipsOk = part2Only
-        ? co_await m_workflow->runPart2Production(
-              m_projectDir, m_generationSettings, _selectedPromptCli(), _selectedImageCli(),
+    _appendLog(effPart >= 1
+                   ? tr("▶ Continuous Pipeline [3/4] — Generating Part %1 video clips continuously...").arg(effPart)
+                   : tr("▶ Continuous Pipeline [3/4] — Generating all story video clips continuously..."));
+    const bool clipsOk = (effPart >= 1)
+        ? co_await m_workflow->runPartProduction(
+              effPart, m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli(),
               /*respectHumanGate=*/false, /*continueOnEscalation=*/true)
         : co_await m_workflow->runProduction(
-              m_projectDir, m_generationSettings, _selectedPromptCli(), _selectedImageCli(),
-              twoStepPart1, /*respectHumanGate=*/false, /*continueOnEscalation=*/true);
+              m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli(),
+              false, /*respectHumanGate=*/false, /*continueOnEscalation=*/true);
     _refreshShotTables();
     _refreshProductionTelemetry();
     if (!clipsOk)
     {
         // Only happens if user clicked Stop or video/image quota paused the run
         _setBusy(false);
-        _promptImageCliQuotaRecoveryIfPending([this, part2Only]() {
-            _onRunContinuousPipeline(part2Only);
+        _promptImageCliQuotaRecoveryIfPending([this, targetPartNumber]() {
+            _onRunContinuousPipeline(targetPartNumber);
         });
         co_return;
     }
 
     // Phase 4: Auto-Assemble Draft Preview and load straight into the player for ONE-PASS review!
     _appendLog(tr("▶ Continuous Pipeline [4/4] — Assembling draft preview with Upgrade Cards & audio..."));
-    const QString outFile = part2Only
-        ? QStringLiteral("story_part2_preview.mp4")
-        : (twoStepPart1 ? QStringLiteral("story_part1_preview.mp4") : QStringLiteral("story_full_preview.mp4"));
-    const QString outPath = QDir(m_projectDir).absoluteFilePath(outFile);
-    const QString assembled = co_await m_workflow->assembleVideoScope(m_projectDir, outPath, m_activeRunScope);
+    const QString outFile = (effPart == 1)
+        ? QStringLiteral("story_part1_preview.mp4")
+        : (effPart == 2
+               ? QStringLiteral("story_part2_preview.mp4")
+               : (effPart == 3 ? QStringLiteral("story_part3_preview.mp4") : QStringLiteral("story_full_preview.mp4")));
+    const auto outPath = Storytelling::Development::productionDir(m_projectDir, wfState).absoluteFilePath(outFile);
+    QString assembled = co_await m_workflow->assembleVideoScope(m_projectDir, outPath, m_activeRunScope);
+    if (assembled.isEmpty() && !m_stopRequested && Storytelling::Direction::enabled(wfState)
+        && Storytelling::Development::deliveryIssues(wfState, effPart).isEmpty())
+    {
+        _appendLog(tr("Retrying local assembly from the verified clips."));
+        assembled = co_await m_workflow->assembleVideoScope(m_projectDir, outPath, m_activeRunScope);
+    }
 
+    if (assembled.isEmpty())
+    {
+        m_pendingAssembledPath.clear();
+        _setProgressState(0, 1, tr("Assembly failed. Check the Studio log before rebuilding."), false);
+        _setBusy(false);
+        co_return;
+    }
+    QString reviewWarning;
+    if (!wfState.storyArc.isEmpty() && !m_stopRequested
+        && Storytelling::Development::deliveryIssues(wfState, effPart).isEmpty())
+    {
+        const auto review = co_await m_workflow->reviewAndRepairCut(m_projectDir, _selectedVisualQaCli(), effPart, _selectedStoryJuryCli());
+        assembled = wfState.assemblyRecords.value(Storytelling::Development::deliveryKey(effPart))
+                        .toObject().value("path").toString(assembled);
+        const auto text = review.summary + "\n" + review.suggestedEdits.join("\n");
+        _appendLog(text);
+        m_textColdReview->setPlainText(text);
+        if (!review.completed || !review.passed)
+            reviewWarning = tr("Draft needs human review. %1").arg(review.summary);
+        else if (wfState.enableSpokenDialogue && !wfState.audienceReviews.value(
+                     Storytelling::Development::deliveryKey(effPart)).toObject().value("blind").toObject().value("audioChecked").toBool())
+            reviewWarning = tr("Sound unverified. Listen to the dialogue before saving.");
+    }
     int flaggedCount = 0;
     int firstFlagged = -1;
+    int missingCount = 0;
+    int firstMissing = -1;
+    QStringList missingIds;
     const auto &finalSt = m_workflow->state();
-    for (int i = 0; i < finalSt.shots.size(); ++i)
+    const auto checkRange = (effPart >= 1) ? finalSt.shotRangeForPart(effPart) : qMakePair(0, int(finalSt.shots.size()));
+    for (int i = checkRange.first; i < checkRange.second && i < finalSt.shots.size(); ++i)
     {
-        if (finalSt.shots[i].state == QLatin1String("ESCALATED"))
+        const auto &sh = finalSt.shots[i];
+        const QString clip = sh.effectiveClipPath();
+        if (clip.isEmpty() || !QFileInfo::exists(clip))
+        {
+            ++missingCount;
+            missingIds << sh.shotId;
+            if (firstMissing < 0) firstMissing = i;
+        }
+        if (sh.state != QLatin1String("APPROVED") || sh.humanFeedbackAction == "regenerate" || sh.humanFeedbackAction == "trim")
         {
             ++flaggedCount;
             if (firstFlagged < 0) firstFlagged = i;
@@ -3822,50 +4444,75 @@ QCoro::Task<void> WidgetStoryStudio::_taskRunContinuousPipeline(bool part2Only)
     if (!assembled.isEmpty() && QFileInfo::exists(assembled))
     {
         m_pendingAssembledPath = assembled;
-        m_pendingDeliveryPart = part2Only
-            ? QStringLiteral("part2")
-            : (twoStepPart1 ? QStringLiteral("part1") : QStringLiteral("full"));
+        m_pendingDeliveryPart = (effPart >= 1) ? QStringLiteral("part%1").arg(effPart) : QStringLiteral("full");
         if (m_audioOutput) m_audioOutput->setMuted(false);
         if (m_btnMutePlayer) m_btnMutePlayer->setText(tr("🔊"));
         if (m_btnConfirmFinalSave)
         {
             m_btnConfirmFinalSave->setText(
-                part2Only ? tr("✓ Confirm && Save Part 2")
-                          : (twoStepPart1 ? tr("✓ Confirm && Save Part 1")
-                                          : tr("✓ Confirm && Save Video")));
+                effPart >= 1 ? tr("✓ Confirm && Save Part %1").arg(effPart)
+                             : tr("✓ Confirm && Save Video"));
         }
-        _loadVideoIntoPlayer(
-            assembled,
-            flaggedCount > 0
-                ? tr("🎬 DRAFT READY (%1 clip(s) flagged ⚠) — watch video, queue fixes for any clip below, then click ⚡ Apply All Feedback")
-                      .arg(flaggedCount)
-                : tr("🎬 VIDEO READY — watch preview! Queue any clip feedback below, or click ✓ Confirm & Save Video."),
-            /*autoPlay=*/true);
+        QString banner;
+        if (missingCount > 0)
+        {
+            banner = tr("⚠ INCOMPLETE DRAFT — %1 shot(s) MISSING (%2)! Fix/regenerate missing clips below before publishing.")
+                         .arg(missingCount)
+                         .arg(missingIds.join(QStringLiteral(", ")));
+        }
+        else if (flaggedCount > 0)
+        {
+            banner = tr("🎬 DRAFT READY (%1 clip(s) flagged ⚠) — click ▶ Play to watch, queue fixes below, then click ⚡ Apply All Feedback")
+                         .arg(flaggedCount);
+        }
+        else if (!reviewWarning.isEmpty())
+        {
+            banner = reviewWarning;
+        }
+        else
+        {
+            banner = tr("🎬 VIDEO READY — click ▶ Play to watch! Queue any clip feedback below, or click ✓ Confirm & Save Video.");
+        }
+        _loadVideoIntoPlayer(assembled, banner, /*autoPlay=*/false);
     }
 
     _refreshShotTables();
-    if (firstFlagged >= 0 && firstFlagged < finalSt.shots.size())
+    const int focusRow = (firstMissing >= 0) ? firstMissing : firstFlagged;
+    if (focusRow >= 0 && focusRow < finalSt.shots.size())
     {
-        m_reviewShotRow = firstFlagged;
-        if (m_listShotFilmstrip && firstFlagged < m_listShotFilmstrip->count())
+        m_reviewShotRow = focusRow;
+        if (m_listShotFilmstrip && focusRow < m_listShotFilmstrip->count())
         {
             const QSignalBlocker b(m_listShotFilmstrip);
-            m_listShotFilmstrip->setCurrentRow(firstFlagged);
+            m_listShotFilmstrip->setCurrentRow(focusRow);
         }
-        if (m_tableProdShots && firstFlagged < m_tableProdShots->rowCount())
+        if (m_tableProdShots && focusRow < m_tableProdShots->rowCount())
         {
             const QSignalBlocker b(m_tableProdShots);
-            m_tableProdShots->selectRow(firstFlagged);
+            m_tableProdShots->selectRow(focusRow);
         }
-        _loadClipFeedbackEditor(firstFlagged);
+        _loadClipFeedbackEditor(focusRow);
     }
     _refreshProductionTelemetry();
-    if (flaggedCount > 0)
+    if (missingCount > 0)
+    {
+        _setProgressState(1, 1, tr("⚠ Incomplete draft: %1 shot(s) MISSING (%2) — fix/regenerate below before publishing")
+                                    .arg(missingCount)
+                                    .arg(missingIds.join(QStringLiteral(", "))), false);
+        _appendLog(tr("⚠ DONE WITH MISSING SHOTS — %1 shot(s) failed with NO clip (%2) and were omitted from the preview. Select each missing shot above, review its prompt/note, and click '⚡ Apply All Feedback & Rebuild Video'.")
+                       .arg(missingCount)
+                       .arg(missingIds.join(QStringLiteral(", "))));
+    }
+    else if (flaggedCount > 0)
     {
         _setProgressState(1, 1, tr("Draft ready (%1 clip(s) flagged ⚠) — give feedback once below, then Apply All Feedback")
                                     .arg(flaggedCount), false);
-        _appendLog(tr("✓ DONE — Draft assembled (%1 clip(s) flagged ⚠ by QA). Review clips above, queue fixes in one pass, then click '⚡ Apply All Feedback & Rebuild Video' — or click '✓ Confirm & Save Video' if happy.")
+        _appendLog(tr("✓ DONE — Draft assembled (%1 clip(s) flagged ⚠ by QA). Review clips above, queue fixes in one pass, then click '⚡ Apply All Feedback & Rebuild Video' before saving.")
                        .arg(flaggedCount));
+    }
+    else if (!reviewWarning.isEmpty())
+    {
+        _setProgressState(1, 1, reviewWarning, false);
     }
     else
     {
@@ -3878,30 +4525,31 @@ QCoro::Task<void> WidgetStoryStudio::_taskRunContinuousPipeline(bool part2Only)
 void WidgetStoryStudio::_onPlanWithAi()
 {
     if (m_busy) return;
-    _syncStateFromBriefTab();
+    saveManifestNow();
     if (!_selectedPromptCli())
     {
-        QMessageBox::information(this, tr("No AI CLI"), tr("Select a Writer/QA CLI first, or click Load Editable Template."));
+        QMessageBox::information(this, tr("No AI CLI"), tr("Select a Writer / Director first, or click Load Editable Template."));
         return;
     }
     m_activeTask = std::make_unique<QCoro::Task<void>>(_taskPlanWithAi());
 }
 
-QCoro::Task<void> WidgetStoryStudio::_taskPlanWithAi()
+QCoro::Task<void> WidgetStoryStudio::_taskPlanWithAi(QJsonObject approvedDraft)
 {
+    m_stopRequested = false;
     _setBusy(true);
     Storytelling::StoryProductionState st = m_workflow->state();
+    const QList<Storytelling::FeaturedProduct> candidates = _curatedCatalogCandidates();
     const bool ok = co_await Storytelling::StoryPlanner::planAndScoreStory(
         st, _selectedPromptCli(), m_projectDir,
         [this](const QString &msg) { _appendLog(msg); },
-        [this](int cur, int tot, const QString &label) { _setProgressState(cur, tot, label, false); });
-    if (ok)
+        [this](int cur, int tot, const QString &label) { _setProgressState(cur, tot, label, false); },
+        candidates, _selectedStoryJuryCli(), [this]() { return m_stopRequested; },
+        [this](const QString &title, const QString &story) {
+            return _showStory(title, story, tr("Approve and plan shots"));
+        }, approvedDraft);
+    if (ok && _installPlan(st))
     {
-        st.saveToFile(m_manifestPath);
-        m_workflow->setState(st);
-        _syncUiFromState();
-        emit storyMetadataChanged(st.title, st.hookText,
-                                  st.bible.productImagePaths.isEmpty() ? QString{} : st.bible.productImagePaths.first());
         m_tabs->setCurrentIndex(1);
         _setProgressState(1, 1, tr("Gate 1 ready (%1 shots, Jury %2/100) — review script & click Confirm Script →")
                                     .arg(st.shots.size()).arg(st.scriptScore.totalScore), false);
@@ -3926,7 +4574,7 @@ void WidgetStoryStudio::_onGenerateAssets(bool forceRegenerate, int onlyShotIdx)
 QCoro::Task<void> WidgetStoryStudio::_taskGenerateAssets(bool forceRegenerate, int onlyShotIdx)
 {
     _setBusy(true);
-    const bool ok = co_await m_workflow->generateAssets(m_projectDir, _selectedImageCli(), _selectedPromptCli(),
+    const bool ok = co_await m_workflow->generateAssets(m_projectDir, _selectedImageCli(), _selectedVisualQaCli(),
                                                         forceRegenerate, onlyShotIdx);
     _refreshShotTables();
     _refreshAssetPreviews();
@@ -3958,7 +4606,7 @@ QCoro::Task<void> WidgetStoryStudio::_taskRunSingleShot(int shotIdx, bool resetE
 {
     _setBusy(true);
     const bool ok = co_await m_workflow->produceSingleShot(
-        shotIdx, m_projectDir, m_generationSettings, _selectedPromptCli(), _selectedImageCli(), resetExisting);
+        shotIdx, m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli(), resetExisting);
     _refreshShotTables();
     _refreshProductionTelemetry();
     if (ok && shotIdx >= 0 && shotIdx < m_workflow->state().shots.size())
@@ -3971,9 +4619,10 @@ QCoro::Task<void> WidgetStoryStudio::_taskRunSingleShot(int shotIdx, bool resetE
         {
             _loadVideoIntoPlayer(
                 shot.effectiveClipPath(),
-                tr("⏳ HUMAN CHECK — %1 (%2) — watch clip & compare against previous frame")
+                tr("⏳ HUMAN CHECK — %1 (%2) — click ▶ Play to watch clip & compare against previous frame")
                     .arg(shot.shotId, shot.narrativeFunction),
-                /*autoPlay=*/true);
+                /*autoPlay=*/false,
+                shot.startFramePath);
         }
     }
     _setBusy(false);
@@ -3998,7 +4647,7 @@ QCoro::Task<void> WidgetStoryStudio::_taskRunProduction(bool part1Only)
     _setBusy(true);
     const bool continueOnEsc = !m_workflow->state().humanInTheLoop;
     const bool ok = co_await m_workflow->runProduction(
-        m_projectDir, m_generationSettings, _selectedPromptCli(), _selectedImageCli(),
+        m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli(),
         part1Only, /*respectHumanGate=*/true, continueOnEsc);
     _refreshShotTables();
     _refreshProductionTelemetry();
@@ -4014,32 +4663,47 @@ QCoro::Task<void> WidgetStoryStudio::_taskRunProduction(bool part1Only)
     });
 }
 
-void WidgetStoryStudio::_onRunPart2Production()
+void WidgetStoryStudio::_onRunPartProduction(int partNumber)
 {
     if (m_busy) return;
     _syncStateFromBriefTab();
     _syncSelectedShotEditorsToState();
-    m_activeRunScope = Storytelling::StoryProductionWorkflow::AssemblyScope::Part2Only;
-    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunPart2Production());
+    const int p = qBound(1, partNumber, 3);
+    m_activeRunScope = (p == 1)
+        ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part1Only
+        : (p == 2
+               ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part2Only
+               : Storytelling::StoryProductionWorkflow::AssemblyScope::Part3Only);
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunPartProduction(p));
 }
 
-QCoro::Task<void> WidgetStoryStudio::_taskRunPart2Production()
+QCoro::Task<void> WidgetStoryStudio::_taskRunPartProduction(int partNumber)
 {
     _setBusy(true);
     const bool continueOnEsc = !m_workflow->state().humanInTheLoop;
-    const bool ok = co_await m_workflow->runPart2Production(
-        m_projectDir, m_generationSettings, _selectedPromptCli(), _selectedImageCli(),
+    const bool ok = co_await m_workflow->runPartProduction(
+        partNumber, m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli(),
         /*respectHumanGate=*/true, continueOnEsc);
     _refreshShotTables();
     _refreshProductionTelemetry();
     if (ok)
     {
-        _appendLog(tr("✓ All Part 2 continuation shots ready! Click 'Preview Standalone Part 2 (Upload Later)' or 'Preview Complete Video (Part 1+2)'."));
+        _appendLog(tr("✓ All Part %1 shots ready! Click 'Preview Part %1' or 'Preview Full'.").arg(partNumber));
     }
     _setBusy(false);
-    _promptImageCliQuotaRecoveryIfPending([this]() {
-        _onRunPart2Production();
+    _promptImageCliQuotaRecoveryIfPending([this, partNumber]() {
+        _onRunPartProduction(partNumber);
     });
+}
+
+void WidgetStoryStudio::_onRunPart2Production()
+{
+    _onRunPartProduction(2);
+}
+
+QCoro::Task<void> WidgetStoryStudio::_taskRunPart2Production()
+{
+    co_await _taskRunPartProduction(2);
 }
 
 void WidgetStoryStudio::_onPatchFailedShot()
@@ -4097,7 +4761,7 @@ QCoro::Task<void> WidgetStoryStudio::_taskPatchFailedShot(int shotIdx, QString f
 {
     _setBusy(true);
     const bool ok = co_await m_workflow->patchFailedShot(
-        shotIdx, m_projectDir, m_generationSettings, _selectedPromptCli(), _selectedImageCli(),
+        shotIdx, m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli(),
         fixInstruction, rebuildStartFrame);
     _refreshShotTables();
     _refreshProductionTelemetry();
@@ -4110,17 +4774,19 @@ QCoro::Task<void> WidgetStoryStudio::_taskPatchFailedShot(int shotIdx, QString f
                 ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part1Only
                 : (m_pendingDeliveryPart == QLatin1String("part2")
                        ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part2Only
+                       : m_pendingDeliveryPart == "part3" ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part3Only
                        : Storytelling::StoryProductionWorkflow::AssemblyScope::FullCombined);
-            const QString outPath = QDir(m_projectDir).absoluteFilePath(QStringLiteral("story_patched_preview.mp4"));
+            const QString outPath = Storytelling::Development::productionDir(m_projectDir, m_workflow->state())
+                .absoluteFilePath(QStringLiteral("story_%1_patched_preview.mp4").arg(m_pendingDeliveryPart));
             const QString produced = co_await m_workflow->assembleVideoScope(m_projectDir, outPath, scope);
             if (!produced.isEmpty() && QFileInfo::exists(produced))
             {
                 m_pendingAssembledPath = produced;
                 _loadVideoIntoPlayer(
                     produced,
-                    tr("🔧 PATCHED VIDEO PREVIEW (%1 fixed!) — verify the fix, then click ✓ Confirm & Save Video!")
+                    tr("🔧 PATCHED VIDEO PREVIEW (%1 fixed!) — click ▶ Play to verify, then click ✓ Confirm & Save Video!")
                         .arg(m_workflow->state().shots[shotIdx].shotId),
-                    /*autoPlay=*/true);
+                    /*autoPlay=*/false);
             }
         }
     }
@@ -4254,7 +4920,7 @@ QCoro::Task<void> WidgetStoryStudio::_taskApplyAllClipFeedback()
 {
     _setBusy(true);
     const auto res = co_await m_workflow->applyAllClipFeedback(
-        m_projectDir, m_generationSettings, _selectedPromptCli(), _selectedImageCli());
+        m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli());
     _refreshShotTables();
     _refreshProductionTelemetry();
     _loadClipFeedbackEditor(m_reviewShotRow);
@@ -4265,17 +4931,20 @@ QCoro::Task<void> WidgetStoryStudio::_taskApplyAllClipFeedback()
             ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part1Only
             : (m_pendingDeliveryPart == QLatin1String("part2")
                    ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part2Only
-                   : m_activeRunScope);
-        const QString outPath = QDir(m_projectDir).absoluteFilePath(QStringLiteral("story_feedback_preview.mp4"));
+                   : (m_pendingDeliveryPart == QLatin1String("part3")
+                          ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part3Only
+                          : Storytelling::StoryProductionWorkflow::AssemblyScope::FullCombined));
+        const QString outPath = Storytelling::Development::productionDir(m_projectDir, m_workflow->state())
+                .absoluteFilePath(QStringLiteral("story_%1_feedback_preview.mp4").arg(m_pendingDeliveryPart));
         const QString produced = co_await m_workflow->assembleVideoScope(m_projectDir, outPath, scope);
         if (!produced.isEmpty() && QFileInfo::exists(produced))
         {
             m_pendingAssembledPath = produced;
             _loadVideoIntoPlayer(
                 produced,
-                tr("✓ BATCH FEEDBACK APPLIED (%1 trim · %2 fixed) — review updated film, then click ✓ Confirm & Save Video!")
+                tr("✓ BATCH FEEDBACK APPLIED (%1 trim · %2 fixed) — click ▶ Play to review, then click ✓ Confirm & Save Video!")
                     .arg(res.trimmedCount).arg(res.regeneratedCount),
-                /*autoPlay=*/true);
+                /*autoPlay=*/false);
         }
     }
     _refreshProductionTelemetry();
@@ -4457,11 +5126,12 @@ QCoro::Task<void> WidgetStoryStudio::_taskPreviewUpgradeEffect(int shotIdx)
         m_btnMutePlayer->setText(tr("🔊"));
         _loadVideoIntoPlayer(
             outPath,
-            tr("🎮 UPGRADE EFFECT PREVIEW — %1 (%2 · SFX: %3) — check card look, timing & sound!")
+            tr("🎮 UPGRADE EFFECT PREVIEW — %1 (%2 · SFX: %3) — click ▶ Play to check card look, timing & sound!")
                 .arg(shot.shotId,
                      m_workflow->state().upgradeOverlay.visualStyle,
                      m_workflow->state().upgradeOverlay.soundEffectId),
-            /*autoPlay=*/true);
+            /*autoPlay=*/false,
+            shot.startFramePath);
     }
     _setBusy(false);
 }
@@ -4479,7 +5149,7 @@ QCoro::Task<void> WidgetStoryStudio::_taskAssemblePreview(Storytelling::StoryPro
     _setBusy(true);
     QString fileName = QStringLiteral("story_full_preview.mp4");
     QString partKey = QStringLiteral("full");
-    QString partLabel = tr("Complete Story (Part 1 + Part 2)");
+    QString partLabel = tr("Complete Story (Full Video)");
     if (scope == Storytelling::StoryProductionWorkflow::AssemblyScope::Part1Only)
     {
         fileName = QStringLiteral("story_part1_preview.mp4");
@@ -4490,9 +5160,15 @@ QCoro::Task<void> WidgetStoryStudio::_taskAssemblePreview(Storytelling::StoryPro
     {
         fileName = QStringLiteral("story_part2_preview.mp4");
         partKey = QStringLiteral("part2");
-        partLabel = tr("Standalone Part 2 (Upload Later)");
+        partLabel = tr("Part 2 (Continuation)");
     }
-    const QString outPath = QDir(m_projectDir).absoluteFilePath(fileName);
+    else if (scope == Storytelling::StoryProductionWorkflow::AssemblyScope::Part3Only)
+    {
+        fileName = QStringLiteral("story_part3_preview.mp4");
+        partKey = QStringLiteral("part3");
+        partLabel = tr("Part 3 (Finale)");
+    }
+    const auto outPath = Storytelling::Development::productionDir(m_projectDir, m_workflow->state()).absoluteFilePath(fileName);
     const QString produced = co_await m_workflow->assembleVideoScope(m_projectDir, outPath, scope);
     if (!produced.isEmpty() && QFileInfo::exists(produced))
     {
@@ -4502,8 +5178,8 @@ QCoro::Task<void> WidgetStoryStudio::_taskAssemblePreview(Storytelling::StoryPro
         m_btnMutePlayer->setText(tr("🔊"));
         _loadVideoIntoPlayer(
             produced,
-            tr("🎬 GATE 4 PREVIEW (%1) — watch cut & upgrade effect, then click ✓ Confirm & Save Video!").arg(partLabel),
-            /*autoPlay=*/true);
+            tr("🎬 GATE 4 PREVIEW (%1) — click ▶ Play to watch, then click ✓ Confirm & Save Video!").arg(partLabel),
+            /*autoPlay=*/false);
         m_btnConfirmFinalSave->setText(tr("✓ Confirm & Save %1").arg(partLabel));
         _appendLog(tr("Assembled %1 preview (%2). Watch in player, patch any failed shot if needed, then click Confirm & Save.")
                        .arg(partLabel, QFileInfo(produced).fileName()));
@@ -4523,6 +5199,14 @@ void WidgetStoryStudio::_onConfirmAndSaveFinalVideo()
     }
     _syncStateFromBriefTab();
     _syncSelectedShotEditorsToState();
+    const int part = Storytelling::Development::deliveryNumber(m_pendingDeliveryPart);
+    const auto issues = Storytelling::Development::saveIssues(m_workflow->state(), part, m_pendingAssembledPath);
+    if (!issues.isEmpty())
+    {
+        QMessageBox::warning(this, tr("Draft needs repair"),
+            tr("Resolve missing or unapproved shots and rebuild this cut.\n%1").arg(issues.join(", ")));
+        return;
+    }
     m_workflow->state().humanConfirmedFinalVideo = true;
     m_workflow->state().saveToFile(m_manifestPath);
     emit assembledVideoReady(m_pendingAssembledPath, m_workflow->state(), m_pendingDeliveryPart);
@@ -4532,19 +5216,20 @@ void WidgetStoryStudio::_onConfirmAndSaveFinalVideo()
 void WidgetStoryStudio::_onColdAudienceReview()
 {
     if (m_busy) return;
-    if (!_selectedPromptCli())
+    if (!_selectedVisualQaCli() || !_selectedStoryJuryCli())
     {
-        QMessageBox::information(this, tr("No AI CLI"), tr("Select a Writer/QA CLI first."));
+        QMessageBox::information(this, tr("No AI CLI"), tr("Select models for Visual QA and Story Jury first."));
         return;
     }
     m_activeTask = std::make_unique<QCoro::Task<void>>(
-        _taskColdAudienceReview(m_pendingDeliveryPart == QLatin1String("part1")));
+        _taskColdAudienceReview(Storytelling::Development::deliveryNumber(m_pendingDeliveryPart)));
 }
 
-QCoro::Task<void> WidgetStoryStudio::_taskColdAudienceReview(bool part1Only)
+QCoro::Task<void> WidgetStoryStudio::_taskColdAudienceReview(int part)
 {
     _setBusy(true);
-    co_await m_workflow->runColdAudienceReview(m_projectDir, _selectedPromptCli(), part1Only);
+    const auto review = co_await m_workflow->runColdAudienceReview(m_projectDir, _selectedVisualQaCli(), part, _selectedStoryJuryCli());
+    _appendLog(review.summary);
     _syncUiFromState();
     _setBusy(false);
 }

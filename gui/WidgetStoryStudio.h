@@ -63,6 +63,13 @@ public:
     void setAvailableClis(const QList<AbstractCli *> &clis);
     void setSelectedPromptCli(const QString &cliName);
 
+    struct ReviewClis
+    {
+        AbstractCli *storyJury;
+        AbstractCli *visualQa;
+    };
+    static ReviewClis savedReviewClis(const QList<AbstractCli *> &clis, AbstractCli *writer);
+
     void loadState(const Storytelling::StoryProductionState &state);
     Storytelling::StoryProductionState currentState() const;
     void saveManifestNow();
@@ -82,6 +89,7 @@ protected:
 private:
     QWidget *_buildBriefTab();
     QWidget *_buildScriptTab();
+    bool _showStory(const QString &title, const QString &story, const QString &approveAction = {});
     QWidget *_buildAssetsTab();
     QWidget *_buildProductionTab();
 
@@ -112,18 +120,24 @@ private:
     void _promptImageCliQuotaRecoveryIfPending(std::function<void()> retryAction);
     void _appendLog(const QString &line);
 
+    AbstractCli *_selectedStoryJuryCli() const;
+    AbstractCli *_selectedVisualQaCli() const;
+    bool _installPlan(const Storytelling::StoryProductionState &state);
     AbstractCli *_selectedPromptCli() const;
     AbstractCli *_selectedImageCli() const;
+    QList<Storytelling::FeaturedProduct> _curatedCatalogCandidates() const;
 
     void _onEditSelectedProduct();
     void _onBrowseLocalProductImage();
-    void _onRunContinuousPipeline(bool part2Only = false);
+    void _onRunContinuousPipeline(int targetPartNumber = 0);
     void _onPlanWithAi();
     void _onLoadQuickTemplate();
     void _onGenerateAssets(bool forceRegenerate, int onlyShotIdx = -1);
     void _onRunSingleShot();
     void _onRunProduction(bool part1Only);
+    void _onRunPartProduction(int partNumber);
     void _onRunPart2Production();
+    void _updateQuickNextPartButton();
     void _onPatchFailedShot();
     void _onHumanConfirmAndContinue();
     void _onHumanRejectWithNote();
@@ -141,11 +155,12 @@ private:
     void _onConfirmAndSaveFinalVideo();
     void _onColdAudienceReview();
 
-    QCoro::Task<void> _taskRunContinuousPipeline(bool part2Only);
-    QCoro::Task<void> _taskPlanWithAi();
+    QCoro::Task<void> _taskRunContinuousPipeline(int targetPartNumber, bool replan = false);
+    QCoro::Task<void> _taskPlanWithAi(QJsonObject approvedDraft = {});
     QCoro::Task<void> _taskGenerateAssets(bool forceRegenerate, int onlyShotIdx);
     QCoro::Task<void> _taskRunSingleShot(int shotIdx, bool resetExisting);
     QCoro::Task<void> _taskRunProduction(bool part1Only);
+    QCoro::Task<void> _taskRunPartProduction(int partNumber);
     QCoro::Task<void> _taskRunPart2Production();
     QCoro::Task<void> _taskPatchFailedShot(int shotIdx, QString fixInstruction,
                                            bool rebuildStartFrame, bool autoReassemble);
@@ -153,7 +168,7 @@ private:
     QCoro::Task<void> _taskTrimShot(int shotIdx, double targetSec);
     QCoro::Task<void> _taskPreviewUpgradeEffect(int shotIdx);
     QCoro::Task<void> _taskAssemblePreview(Storytelling::StoryProductionWorkflow::AssemblyScope scope);
-    QCoro::Task<void> _taskColdAudienceReview(bool part1Only);
+    QCoro::Task<void> _taskColdAudienceReview(int part);
 
     QString m_projectDir;
     QString m_manifestPath;
@@ -186,6 +201,7 @@ private:
 
     // Tab 1: Curated Product Selection (approved Amazon + manual products), Brief, Upgrade Effect & Review Mode
     QLineEdit *m_editProductSearch = nullptr;
+    QCheckBox *m_chkAutoPickProducts = nullptr;
     QLabel *m_labelCuratedHint = nullptr;
     QListWidget *m_listProducts = nullptr;
     QPushButton *m_btnEditProduct = nullptr;
@@ -200,6 +216,8 @@ private:
     QCheckBox *m_chkCompetingWriters = nullptr;
     QCheckBox *m_chkAllowInventedProps = nullptr;
     QComboBox *m_comboProtagonistLook = nullptr;
+    QPushButton *m_btnPickSeriesStar = nullptr;
+    QComboBox *m_comboDeliveryParts = nullptr;
     QCheckBox *m_chkTeaserMode = nullptr;
     QSpinBox *m_spinPart1SplitShot = nullptr;
     QCheckBox *m_chkSubtitles = nullptr;
@@ -213,10 +231,16 @@ private:
     QComboBox *m_comboGenerator = nullptr;
     QComboBox *m_comboFlowModel = nullptr;
     QComboBox *m_comboFlowRes = nullptr;
+    QComboBox *m_comboStoryJuryCli = nullptr;
+    QComboBox *m_comboVisualQaCli = nullptr;
+    QPushButton *m_btnReplan = nullptr;
+    bool m_stopRequested = false;
     QComboBox *m_comboPromptCli = nullptr;
     QComboBox *m_comboImageCli = nullptr;
     QPushButton *m_btnQuickTemplate = nullptr;
     QPushButton *m_btnPlanAi = nullptr;
+    QPushButton *m_btnReadStory = nullptr;
+    QPushButton *m_btnReviewDraft = nullptr;
     QPushButton *m_btnRunContinuous = nullptr;
 
     // Tab 2 (Gate 1): Script & Shot Contracts
@@ -257,6 +281,7 @@ private:
 
     // Tab 4: Simple Review, Single-Pass Feedback & Save (Advanced / Dev controls tucked inside collapsible drawer)
     QLabel *m_labelProdTelemetry = nullptr;
+    QComboBox *m_comboFilmstripPartFilter = nullptr;
     QPushButton *m_btnWatchAssembledPreview = nullptr;
     QPushButton *m_btnToggleAdvanced = nullptr;
     QWidget *m_advancedProdDrawer = nullptr;
@@ -314,6 +339,7 @@ private:
     QPushButton *m_btnRunSelectedShot = nullptr;
     QPushButton *m_btnRunPart1 = nullptr;
     QPushButton *m_btnRunPart2 = nullptr;
+    QPushButton *m_btnRunPart3 = nullptr;
     QPushButton *m_btnRunAllShots = nullptr;
     QPushButton *m_btnPatchShot = nullptr;
     QPushButton *m_btnHumanConfirmContinue = nullptr;
@@ -322,6 +348,7 @@ private:
     QPushButton *m_btnResetShot = nullptr;
     QPushButton *m_btnAssemblePart1 = nullptr;
     QPushButton *m_btnAssemblePart2 = nullptr;
+    QPushButton *m_btnAssemblePart3 = nullptr;
     QPushButton *m_btnAssembleFull = nullptr;
     QPushButton *m_btnConfirmFinalSave = nullptr;
     QPushButton *m_btnColdReview = nullptr;

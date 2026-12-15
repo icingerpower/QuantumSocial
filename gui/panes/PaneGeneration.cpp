@@ -84,6 +84,7 @@
 #include "../WidgetStoryStudio.h"
 #include "model/research/ResearchStore.h"
 #include "model/storytelling/StoryPlanner.h"
+#include "model/storytelling/StoryDevelopment.h"
 #include "model/storytelling/StoryProductionWorkflow.h"
 #include "model/storytelling/StorySchemas.h"
 #include "model/CreatorSearchKeywords.h"
@@ -1485,6 +1486,13 @@ QString PaneGeneration::_finalizeStoryGeneration(int row,
     const QString cleanPart = deliveryPart.trimmed().toLower().isEmpty()
         ? QStringLiteral("full")
         : deliveryPart.trimmed().toLower();
+    const int part = Storytelling::Development::deliveryNumber(cleanPart);
+    const auto issues = Storytelling::Development::saveIssues(state, part, assembledVideoPath);
+    if (!issues.isEmpty())
+    {
+        _logProgress(tr("Story draft cannot be finalized. %1").arg(issues.join(", ")));
+        return {};
+    }
     const QDir staging(m_projects->stagingDir(row).absoluteFilePath(
         QStringLiteral("story_%1").arg(QDateTime::currentMSecsSinceEpoch())));
     staging.mkpath(QStringLiteral("."));
@@ -1493,7 +1501,9 @@ QString PaneGeneration::_finalizeStoryGeneration(int row,
         ? QStringLiteral("story_part1.mp4")
         : (cleanPart == QLatin1String("part2")
                ? QStringLiteral("story_part2.mp4")
-               : QStringLiteral("story_video.mp4"));
+               : (cleanPart == QLatin1String("part3")
+                      ? QStringLiteral("story_part3.mp4")
+                      : QStringLiteral("story_video.mp4")));
     const QString stagedVideo = staging.absoluteFilePath(destName);
     QFile::remove(stagedVideo);
     if (!QFile::copy(assembledVideoPath, stagedVideo))
@@ -1510,6 +1520,7 @@ QString PaneGeneration::_finalizeStoryGeneration(int row,
     savedState.finalizedShortCode = shortCode;
     if (cleanPart == QLatin1String("part1")) savedState.part1ShortCode = shortCode;
     else if (cleanPart == QLatin1String("part2")) savedState.part2ShortCode = shortCode;
+    else if (cleanPart == QLatin1String("part3")) savedState.part3ShortCode = shortCode;
     else savedState.fullShortCode = shortCode;
     savedState.saveToFile(genDir.absoluteFilePath(QStringLiteral("story_production.json")));
     savedState.saveToFile(m_projects->projectDir(row).absoluteFilePath(QStringLiteral("story_production.json")));
@@ -1525,12 +1536,24 @@ QString PaneGeneration::_finalizeStoryGeneration(int row,
 
     // Save hook/description & suggested hooks pool
     const QString baseHook = !state.hookText.trimmed().isEmpty() ? state.hookText.trimmed() : state.title;
-    const QString hook = (cleanPart == QLatin1String("part2") && !baseHook.contains(QLatin1String("Part 2"), Qt::CaseInsensitive))
-        ? QStringLiteral("Part 2: %1").arg(baseHook)
-        : baseHook;
-    const QString desc = !state.postDescription.trimmed().isEmpty()
+    QString hook = baseHook;
+    if (cleanPart == QLatin1String("part2") && !baseHook.contains(QLatin1String("Part 2"), Qt::CaseInsensitive))
+    {
+        hook = QStringLiteral("Part 2: %1").arg(baseHook);
+    }
+    else if (cleanPart == QLatin1String("part3") && !baseHook.contains(QLatin1String("Part 3"), Qt::CaseInsensitive))
+    {
+        hook = QStringLiteral("Part 3: %1").arg(baseHook);
+    }
+    QString desc = !state.postDescription.trimmed().isEmpty()
         ? state.postDescription.trimmed()
         : QStringLiteral("#pradize #highheels #outfitupgrade #fashionstory");
+    if (part > 0 && !state.storyArc.isEmpty())
+    {
+        const auto chapter = Storytelling::Development::chapter(state, part);
+        hook = chapter.value("hook").toString(hook);
+        desc = chapter.value("description").toString(desc);
+    }
     QList<QPair<QString, QString>> hooksList = state.suggestedHooks;
     if (hooksList.isEmpty())
     {
@@ -8240,6 +8263,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     }
                 }
 
+                const auto reviewers = WidgetStoryStudio::savedReviewClis(m_availableClis, promptCli);
                 Storytelling::StoryProductionState storyState;
                 const bool resumedStory = QFileInfo::exists(storyManifestPath)
                     && Storytelling::StoryProductionState::loadFromFile(storyManifestPath, &storyState);
@@ -8324,14 +8348,28 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         }
                     }
 
-                    storyState.userBrief = QStringLiteral(
-                        "Create a compelling Pradize %1 vertical short story featuring \"%2\" (%3%4). "
-                        "Keep shoe sizes completely out of the story. Focus on female aspiration, visual contrast, "
-                        "and authentic product showcase.")
-                        .arg(tplInfo.name,
-                             storyState.bible.productDisplayName,
-                             storyState.bible.productType,
-                             priceText.isEmpty() ? QString{} : QStringLiteral(", %1").arg(priceText));
+                    if (storyState.templateId == QLatin1String("dramabox_long_microdrama"))
+                    {
+                        // The legacy single-product fields omit the brand needed by the wardrobe editor.
+                        auto featured = storyState.bible.effectiveFeaturedProducts();
+                        if (!featured.isEmpty())
+                            featured.first().brand = product.value(QStringLiteral("brand")).toString().trimmed();
+                        storyState.bible.featuredProducts = featured;
+                        storyState.userBrief = QStringLiteral(
+                            "Write an original short drama about a woman who has been underestimated. "
+                            "Give her a surprising way to turn the tables and a satisfying ending.");
+                    }
+                    else
+                    {
+                        storyState.userBrief = QStringLiteral(
+                            "Create a compelling Pradize %1 vertical short story featuring \"%2\" (%3%4). "
+                            "Keep shoe sizes completely out of the story. Focus on female aspiration, visual contrast, "
+                            "and authentic product showcase.")
+                            .arg(tplInfo.name,
+                                 storyState.bible.productDisplayName,
+                                 storyState.bible.productType,
+                                 priceText.isEmpty() ? QString{} : QStringLiteral(", %1").arg(priceText));
+                    }
 
                     _logProgress(tr("[%1] Planning %2 story (%3, overlay=%4)...")
                         .arg(slotTag, tplInfo.name,
@@ -8342,10 +8380,11 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         storyState, promptCli, storyWorkDir,
                         [this, slotTag](const QString &m) {
                             _logProgress(QStringLiteral("[%1] %2").arg(slotTag, m));
-                        });
+                        }, {}, {}, reviewers.storyJury, [this]() { return m_batchCancelled; });
                     if (!plannedOk || storyState.shots.isEmpty())
                     {
-                        Storytelling::StoryPlanner::buildFallbackPlan(storyState);
+                        _logProgress(tr("[%1] Unapproved screenplay. Skipping production.").arg(slotTag));
+                        continue;
                     }
                     storyState.saveToFile(storyManifestPath);
                 }
@@ -8375,7 +8414,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         });
 
                 const bool assetsOk = co_await storyWf.generateAssets(
-                    storyWorkDir, imgCli, promptCli, /*forceRegenerate=*/false);
+                    storyWorkDir, imgCli, reviewers.visualQa, /*forceRegenerate=*/false);
                 if (m_batchCancelled)
                 {
                     m_activeStoryWorkflow.clear();
@@ -8402,8 +8441,13 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     continue;
                 }
 
+                if (!assetsOk)
+                {
+                    m_activeStoryWorkflow.clear();
+                    continue;
+                }
                 const bool prodOk = co_await storyWf.runProduction(
-                    storyWorkDir, m_generationSettings, promptCli, imgCli, storyTeaserMode);
+                    storyWorkDir, m_generationSettings, reviewers.visualQa, imgCli, storyTeaserMode);
                 if (m_batchCancelled)
                 {
                     m_activeStoryWorkflow.clear();
@@ -8431,9 +8475,25 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         .arg(slotTag, storyPauseReason));
                 }
 
+                if (!prodOk)
+                {
+                    m_activeStoryWorkflow.clear();
+                    continue;
+                }
                 const QString outFile = QDir(storyWorkDir).absoluteFilePath(
                     storyTeaserMode ? QStringLiteral("assembled_teaser.mp4") : QStringLiteral("assembled_story.mp4"));
                 const QString assembledPath = co_await storyWf.assembleVideo(storyWorkDir, outFile, storyTeaserMode);
+                if (!assembledPath.isEmpty() && !storyWf.state().storyArc.isEmpty())
+                {
+                    const auto review = co_await storyWf.runColdAudienceReview(
+                        storyWorkDir, reviewers.visualQa, storyTeaserMode ? 1 : 0, reviewers.storyJury);
+                    if (!review.completed || !review.passed || m_batchCancelled)
+                    {
+                        _logProgress(tr("[%1] Story needs human review. %2").arg(slotTag, review.summary));
+                        m_activeStoryWorkflow.clear();
+                        continue;
+                    }
+                }
                 const Storytelling::StoryProductionState finalStoryState = storyWf.state();
                 m_activeStoryWorkflow.clear();
 
