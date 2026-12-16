@@ -21,6 +21,7 @@ Choose isolated spaces against matte walls, fixed light, consistent geography. N
 moving scenery, mirrors, revolving doors, screens, playback images, UI or effects. Public pressure through off-camera sound
 and one listener. Play memories or recordings as audio over a face. Imply transfers by cutting between prop states.
 Cut to an embrace already settled. Add wardrobe graphics only in editing and leave first wears silent.
+Use ordinary for first wear. If the same beat calls for a reaction, show it in a second angle after the card clears.
 Budget enough story beats for each part and leave room for reaction shots. Keep speech under 10 seconds at 2.5 words/s.
 On each turn name the cue, who perceives it and what observable change or choice follows. No anticipation.
 Hold an ordinary change about 0.5s, surprise 1–1.5s, humiliation or romantic tension 1.5–3s, betrayal 2–4s,
@@ -40,6 +41,8 @@ QString visualRisk(QString staging)
         R"(\b(?:no|without|exclude|zero|avoid)\s+(?:(?:moving|visible|extra|busy|background|other|additional)\s+)*(?:trains?|trams?|people|extras|crowds?|passengers?|audience|vehicles?|mirrors?|screens?|monitors?|displays?|traffic|faces?|reflections?|text|transit|logos?|ui|subway|camera movement)(?:\s*(?:,\s*(?:and |or )?|and |or )(?:trains?|trams?|people|extras|crowds?|passengers?|audience|vehicles?|mirrors?|screens?|monitors?|displays?|traffic|faces?|reflections?|text|transit|logos?|ui|subway))*(?=[,.;\n]|$))");
     static const QRegularExpression sound(
         R"(\bon[- ]screen\b|\b(?:off[- ]?(?:screen|camera)|out of frame|unseen|distant sound of|sound of|audio only)\b[ :,-]*(?:an? |the )?(?:studio )?(?:audience|crowd|train|tram|traffic|subway|applause)?\b|\b(?:audience|crowd|train|tram|traffic|subway)\s+(?:(?:heard|cheers?|laughs?|applauds?|is|remains)\s+)*(?:off[- ]?(?:screen|camera)|audio only|unseen|out of frame)\b)");
+    static const QRegularExpression hiddenDisplay(
+        R"(\b(?:phone (?:display|screen)|screen) (?:is |stays |remains )?(?:hidden|out of view|face down)\b|\b(?:no|without|avoid|exclude) (?:an? )?[\w-]+,\s*screens?(?= (?:or|and)\b))");
     static const QRegularExpression unsafe(QStringLiteral(
         R"(\b(?:crowds?|crowded|commuters?|passengers?|passers[- ]?by|pedestrians?|extras|audience|background (?:people|faces|actors)|)"
         R"(busy (?:street|plaza|station)|traffic|subway|trams?|trains?|metro|moving (?:cars?|vehicles?|background)|)"
@@ -47,9 +50,9 @@ QString visualRisk(QString staging)
         R"(recording plays overhead|recorded \w+ speaks directly to the lens|video[- ]in[- ]video|monitors?|televisions?|tv(?![- ]drama)|(?:giant |video |led |digital |wall |phone )displays?|)"
         R"(screens?(?![- ](?:left|right|direction|edge|center|centre))|billboards?|video wall|projection|)"
         R"(whip[- ]?pan|orbit|crane shot|tracking shot|handheld shake|time[- ]?lapse|montage|split[- ]screen|rapid cuts?|)"
-        R"(group hug|(?:lifts?|spins?) (?:him|her|the boy|the child)|(?:passes|hands|gives|slips|places|transfers) )"
+        R"(group hug|(?:lifts?|spins?) (?:him|her(?! (?:eyes|eyeline|gaze|chin|head|eyebrows?|brows?|eyelids?|hand|finger|arm)\b)|the boy|the child)|(?:passes|hands|gives|slips|places|transfers) )"
         R"((?:him |her |\w+ )?(?:the |a |her |his )?ring|ring (?:handoff|exchange|transfer))\b)"));
-    staging = staging.toLower().replace(lists, " ").replace(exclusions, " ").replace(sound, " ");
+    staging = staging.toLower().replace(hiddenDisplay, " ").replace(lists, " ").replace(exclusions, " ").replace(sound, " ");
     const auto match = unsafe.match(staging);
     return match.hasMatch() ? match.captured() : QString{};
 }
@@ -126,9 +129,10 @@ void budget(ShotContract &shot, const QString &model)
     if (!d.contains("timing")) d.insert("timing", "after");
     d.insert("holdSec", qMax(minimumHold(d), d.value("holdSec").toDouble()));
     const auto needed = minimumDuration(shot);
-    const double floor = shot.triggerUpgradeOverlay ? 3. : (shot.spokenDialogue.isEmpty() ? 1.5 : 6.);
+    const double floor = shot.triggerUpgradeOverlay || !shot.spokenDialogue.isEmpty() ? 3. : 1.5;
     shot.targetEditDurationSec = qBound(floor, qMax(needed, shot.targetEditDurationSec), 10.);
-    shot.generationDurationSec = qBound(4, qMax(shot.generationDurationSec, int(std::ceil(shot.targetEditDurationSec))), 10);
+    shot.generationDurationSec = qBound(shot.spokenDialogue.isEmpty() ? 4 : 6,
+        qMax(shot.generationDurationSec, int(std::ceil(shot.targetEditDurationSec))), 10);
     if (lite(model))
     {
         // Flow maps odd requests down. Round up here and let validation
@@ -136,7 +140,6 @@ void budget(ShotContract &shot, const QString &model)
         shot.generationDurationSec = qMin(8, shot.generationDurationSec + shot.generationDurationSec % 2);
         shot.targetEditDurationSec = qMin(shot.targetEditDurationSec, double(shot.generationDurationSec));
     }
-    if (!shot.spokenDialogue.isEmpty()) shot.targetEditDurationSec = shot.generationDurationSec;
 }
 
 QStringList issues(const ShotContract &shot)
@@ -164,7 +167,8 @@ QStringList issues(const ShotContract &shot)
         d.value("propStart").toString(), d.value("propEnd").toString()}.join('\n'));
     if (!risk.isEmpty()) errors << "simplify visible staging (" + risk + "), use a quiet reverse angle";
     if (shot.generationDurationSec > 10 || shot.generationDurationSec < (shot.spokenDialogue.isEmpty() ? 4 : 6)
-        || shot.targetEditDurationSec > shot.generationDurationSec || shot.targetEditDurationSec < (shot.triggerUpgradeOverlay ? 3. : 1.5)
+        || shot.targetEditDurationSec > shot.generationDurationSec
+        || shot.targetEditDurationSec < (shot.triggerUpgradeOverlay || !shot.spokenDialogue.isEmpty() ? 3. : 1.5)
         || shot.targetEditDurationSec + 0.001 < minimumDuration(shot))
         errors << "reserve speech and reaction time, split off a silent reverse if necessary";
     if (!shot.spokenDialogue.isEmpty() && (shot.speakerMode == "off_camera" || shot.speakerMode == "speakerphone")

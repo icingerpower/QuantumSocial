@@ -375,6 +375,25 @@ void applyPlanJsonToState(StoryProductionState &state, const QJsonObject &obj)
     if (!shotsArr.isEmpty())
     {
         state.shots.clear();
+        // A whole beat's estimate belongs to a single angle only. For split
+        // beats the director distributes that time across the individual cuts.
+        QHash<QString, double> beatSeconds;
+        if (Direction::enabled(state))
+        {
+            for (const auto &chapter : state.storyArc.value("chapters").toArray())
+                for (const auto &v : chapter.toObject().value("beats").toArray())
+                {
+                    const auto beat = v.toObject();
+                    beatSeconds.insert(beat.value("id").toString(), beat.value("editSec").toDouble());
+                }
+            QSet<QString> seen;
+            for (const auto &v : shotsArr)
+            {
+                const auto id = v.toObject().value("direction").toObject().value("beat").toString();
+                if (seen.contains(id)) beatSeconds.remove(id);
+                seen.insert(id);
+            }
+        }
         int idx = 0;
         int dramaUpgradeCount = 0;
         const bool isShortDramaBox = (state.templateId == QLatin1String("dramabox_voiced_episode"));
@@ -455,7 +474,11 @@ void applyPlanJsonToState(StoryProductionState &state, const QJsonObject &obj)
             }
             if (state.enableSpokenDialogue && !shot.spokenDialogue.trimmed().isEmpty())
             {
-                // Keep full generated duration on spoken dialogue shots so final words are never cropped
+                // Older plans forced all dialogue edits to the source duration.
+                // Restore the screenplay baseline without replacing shorter director edits.
+                const double estimate = beatSeconds.value(shot.direction.value("beat").toString());
+                if (estimate > 0 && shot.targetEditDurationSec >= shot.generationDurationSec)
+                    shot.targetEditDurationSec = qMin(estimate, shot.targetEditDurationSec);
                 const int wordCount = shot.spokenDialogue.trimmed().split(QStringLiteral(" "), Qt::SkipEmptyParts).size();
                 if (wordCount >= 16 && shot.generationDurationSec < 8)
                 {
@@ -465,7 +488,7 @@ void applyPlanJsonToState(StoryProductionState &state, const QJsonObject &obj)
                 {
                     shot.generationDurationSec = 6;
                 }
-                if (shot.targetEditDurationSec < double(shot.generationDurationSec))
+                if (!Direction::enabled(state) && shot.targetEditDurationSec < double(shot.generationDurationSec))
                 {
                     shot.targetEditDurationSec = double(shot.generationDurationSec);
                 }
@@ -1221,8 +1244,8 @@ QCoro::Task<QJsonObject> studioCall(AbstractCli *cli, QDir root, QString stage,
             "Longer is welcome when earned. Parts may differ in length. Leave a margin for trimming. "
             "Earn time with new choices, obstacles, consequences, intimate exchanges and payoffs. "
             "Reject padding, repeated insults, artificial pauses or inflated estimates. Preserve the opening hook, "
-            "cliffhangers and ending. Allow up to %2 shots per part including reactions.\n")
-            .arg(Development::minimumDramaSeconds).arg(Development::dramaShotLimit);
+            "cliffhangers and ending. %2\n")
+            .arg(Development::minimumDramaSeconds).arg(Development::shotBudget());
     if (input.value("maxTakeSec").toInt() == 8)
         instruction += "The selected engine supports only 4, 6 or 8 seconds. Override longer durations. "
             "Use at most 17 words per line, fewer to leave a reaction. Put long reactions in a silent reverse angle.\n";
@@ -1492,6 +1515,67 @@ static QStringList bindScreenplayDialogue(QJsonArray &shots, const QJsonObject &
     return errors;
 }
 
+// A director may put a card and a required reaction on the same silent take.
+// Establish the outfit in the starting pose, then play the authored action once.
+static bool separateFirstWear(QJsonArray &shots, const QJsonObject &chapter)
+{
+    const auto emotion = Development::firstWearReaction(chapter);
+    if (emotion.isEmpty()) return false;
+    const auto beat = chapter.value("firstWearBeat").toString();
+    int index = -1;
+    for (int i = 0; i < shots.size(); ++i)
+    {
+        if (shots.at(i).toObject().value("direction").toObject().value("beat") != beat) continue;
+        if (index >= 0) return false; // Already covered by multiple angles.
+        index = i;
+    }
+    if (index < 0) return false;
+    auto action = shots.at(index).toObject();
+    const auto d = action.value("direction").toObject();
+    const auto cast = d.value("atStart").toArray();
+    if (!action.value("triggerUpgradeOverlay").toBool() || d.value("emotion") != emotion
+        || !cast.contains("heroine") || !d.value("enter").toArray().isEmpty()
+        || !action.value("spokenDialogue").toString().isEmpty() || d.value("playsLine").toBool()
+        || action.value("featuredProductId") != chapter.value("upgradeProductId")) return false;
+
+    QJsonObject expressions;
+    for (const auto &actor : cast)
+    {
+        const auto initial = d.value("emotions").toObject().value(actor.toString()).toString()
+                                 .replace(QChar(0x2192), "->").section("->", 0, 0).trimmed();
+        if (initial.isEmpty()) return false;
+        expressions.insert(actor.toString(), initial + " -> " + initial + ", breathing naturally");
+    }
+    const QString still = "Hold the opening pose and gaze through one easy breath. Keep hands and props in their initial positions.";
+    QJsonObject intro{{"direction", QJsonObject{{"beat", beat}, {"playsLine", false}, {"emotion", "ordinary"},
+        {"atStart", cast}, {"enter", QJsonArray{}}, {"emotions", expressions}, {"backgroundMotion", false},
+        {"action", still}, {"cause", "First view of the outfit before the next action."},
+        {"propStart", d.value("propStart")}, {"propEnd", d.value("propStart")}}},
+        {"narrativeFunction", "first wear"}, {"sceneSummary", "Show the new outfit before the emotional cue."},
+        {"generationMode", "frames_to_video"}, {"generationDurationSec", 4}, {"targetEditDurationSec", 3.0},
+        {"cameraMotion", "static"}, {"triggerUpgradeOverlay", true}, {"videoPrompt", still},
+        {"mustPreserve", "Keep the garment visible and the expression unchanged. Leave clear space beside her."}};
+    for (const auto key : {"locationId", "outfitLookId", "featuredProductId", "characterIds", "startFramePrompt"})
+        intro.insert(key, action.value(key));
+
+    action.insert("triggerUpgradeOverlay", false);
+    action.insert("narrativeFunction", "reaction");
+    action.insert("audioMood", "Quiet room tone.");
+    // Keep prop and performance constraints, but remove any obsolete card timing.
+    const auto overlayNote = [](const QString &text) {
+        return text.contains("card", Qt::CaseInsensitive) || text.contains("overlay", Qt::CaseInsensitive);
+    };
+    if (overlayNote(action.value("mustPreserve").toString()))
+        action.insert("mustPreserve", QStringLiteral("Continue from the same pose. Start: %1 End: %2")
+            .arg(d.value("propStart").toString(), d.value("propEnd").toString()));
+    if (overlayNote(action.value("videoPrompt").toString()))
+        action.insert("videoPrompt", QStringLiteral("Hold on the listener. %1 Cue: %2 Response: %3")
+            .arg(d.value("action").toString(), d.value("trigger").toString(), d.value("change").toString()));
+    shots.replace(index, action);
+    shots.insert(index, intro);
+    return true;
+}
+
 // Patch an already validated cut. Replacing entire episodes can lose fixes on
 // unrelated shots; never let a staging correction change the screenplay.
 static QJsonArray patchDirection(QJsonArray shots, const QJsonArray &patches)
@@ -1588,10 +1672,13 @@ Preserve every marked beat emotion in one angle of that beat. Include at least o
 Other beats use ordinary. Specify listener (visible actor ID), trigger (specific word or gesture), change (playable
 expression or decision), holdSec and timing: after (after cue/line), before (cue from previous shot, wait before reply)
 or under (react during speech, supply cueSec from clip start). Protect reaction time with a separate reverse angle if necessary.
-Use exact IDs from the bible. Use 4–10s clips (silent reverse edits may be as short as 1.5s; 6–10s for complete voiced lines so no word is ever clipped).
+Use exact IDs from the bible. Generate 4–10s takes, at least 6s for speech. Edit spoken takes to the performed beat
+starting from editSec, as short as 3s when the full line and reaction fit. Silent reverse edits can be 1.5s.
 Stage all preserves actions. For the chapter's upgradeProductId trigger exactly one silent card on firstWearBeat,
 with heroine visible, the same featuredProductId and a look containing it. Never show her wearing that piece earlier.
 If empty trigger none. Never combine a card with an emotional revelation. Subtitles must match speech. No baked text.
+When firstWearBeat requires an emotion, give it TWO consecutive silent shots sharing that beat ID, even in a full chapter.
+First show the outfit in its starting pose with emotion ordinary and the card. Then play the cue and reaction with no card.
 Where currentShots exist, retain shots unaffected by the repairs. Return the complete part and keep its established continuity.
 Fix the listed defects. Set playsLine correctly even when retaining a shot from currentShots. Keep silent beats silent.
 Return {"shots":[{"direction":{"beat":"B1","playsLine":true,"atStart":["heroine"],"enter":[],"emotions":{"heroine":"hopeful -> curious"},"cause":"...",
@@ -1673,7 +1760,16 @@ Return {"repairs":[]} if every issue can be fixed in direction.
         if (reviewerTurn)
             report(5, QObject::tr("Shot-plan reviewer — correcting the remaining shots directly"));
         QJsonArray patchedShots;
-        if (stagingOnly)
+        if (pass == 1 && stagingOnly && checkpoint.contains("savedTimingPatch"))
+        {
+            patchedShots = patchDirection(bestSaved.value("shots").toArray(), checkpoint.value("savedTimingPatch").toArray());
+            if (!patchedShots.isEmpty())
+            {
+                report(5, QObject::tr("Restoring the director's saved cut timings for independent review"));
+                pendingJury = {};
+            }
+        }
+        if (stagingOnly && patchedShots.isEmpty())
         {
             report(5, QObject::tr("Director — repairing only the shots flagged by the jury"));
             auto input = material;
@@ -1804,7 +1900,11 @@ in time. For a memory or recording, use off_camera voice over the listener, with
                 dialogueErrors[p] << QStringLiteral("Part %1 returned no shots. Supply its complete shots array.").arg(p);
                 continue;
             }
-            dialogueErrors.insert(p, bindScreenplayDialogue(shots, chapter(base, p)));
+            const auto part = chapter(base, p);
+            dialogueErrors.insert(p, bindScreenplayDialogue(shots, part));
+            if (separateFirstWear(shots, part) && log)
+                log(QObject::tr("Part %1 — separated the outfit reveal from the %2 reaction in %3.")
+                        .arg(p).arg(firstWearReaction(part), part.value("firstWearBeat").toString()));
             parts.replace(p-1, shots);
         }
         StoryProductionState candidate = base;
@@ -1944,6 +2044,48 @@ in time. For a memory or recording, use off_camera voice over the listener, with
     co_return stop("No approved shot plan after director retries and reviewer repair. " + detail);
 }
 
+// Older interrupted runs can contain a complete performance in a rejected
+// director draft. Only recover it when the same screenplay required the split.
+static void recoverFirstWear(const QDir &run, StoryProductionState base,
+                             const QJsonObject &material, QJsonObject &checkpoint)
+{
+    using namespace Development;
+    base.storyArc = checkpoint.value("storyArc").toObject();
+    auto pending = checkpoint.value("pendingParts").toArray();
+    auto retained = checkpoint.value("shots").toArray();
+    for (int j = pending.size() - 1; j >= 0; --j)
+    {
+        const int p = pending.at(j).toInt();
+        if (p < 1 || p > 3) continue;
+        const auto ch = chapter(base, p);
+        if (firstWearReaction(ch).isEmpty()) continue;
+        for (int pass = 4; pass >= 1; --pass)
+        {
+            const QDir stage(run.filePath(QStringLiteral("draft_%1_part_%2").arg(pass).arg(p)));
+            auto input = readJsonFileOrReply(stage.filePath("input.json"), {});
+            if (input.take("requestedPart").toInt() != p) continue;
+            for (const auto key : {"fix", "currentShots", "precedingShot"}) input.remove(key);
+            if (input != material) continue;
+            auto shots = readJsonFileOrReply(stage.filePath("result.json"), {}).value("shots").toArray();
+            if (!bindScreenplayDialogue(shots, ch).isEmpty() || !separateFirstWear(shots, ch)) continue;
+            for (int i = 0; i < shots.size(); ++i)
+            {
+                auto shot = shots.at(i).toObject();
+                shot.insert("partNumber", p);
+                shots.replace(i, shot);
+            }
+            auto trial = base;
+            applyPlanJsonToState(trial, QJsonObject{{"shots", shots}});
+            if (!validatePart(trial, p).isEmpty()) continue;
+            for (const auto &shot : shots) retained.append(shot);
+            pending.removeAt(j);
+            break;
+        }
+    }
+    checkpoint.insert("pendingParts", pending);
+    checkpoint.insert("shots", retained);
+}
+
 // A jury input records exactly which draft was reviewed and the brief and products used for it.
 static QJsonObject savedShotDraft(const StoryProductionState &state, const QDir &dir, const QString &brief,
                                  const QList<FeaturedProduct> &catalog)
@@ -1987,6 +2129,7 @@ static QJsonObject savedShotDraft(const StoryProductionState &state, const QDir 
         if (interrupted)
         {
             if (!matches(input) || !best.value("pendingParts").isArray()) continue;
+            recoverFirstWear(run, base, input, best);
             latest = QJsonObject{{"checkpoint", best}, {"material", input}};
             newest = file.lastModified();
             continue;
@@ -2005,6 +2148,22 @@ static QJsonObject savedShotDraft(const StoryProductionState &state, const QDir 
             if (!runtimeIssue(base).isEmpty() || !validatePart(base, 1).isEmpty() || !validatePart(base, 2).isEmpty() || !validatePart(base, 3).isEmpty())
                 break;
             input.remove("shots");
+            // A previous app version could discard a director's timing edits
+            // before review. Only replay a timing-only patch to this exact cut.
+            if (!approved && Direction::enabled(base))
+            {
+                const QDir last(run.filePath("shot_patch_4"));
+                const auto source = readJsonFileOrReply(last.filePath("input.json"), {});
+                if (matches(source) && source.value("shots").toArray() == shots)
+                {
+                    const auto changes = readJsonFileOrReply(last.filePath("result.json"), {}).value("patches").toArray();
+                    if (!changes.isEmpty() && std::all_of(changes.begin(), changes.end(), [](const QJsonValue &v) {
+                            const auto fields = v.toObject().value("changes").toObject();
+                            return fields.size() == 1 && fields.contains("targetEditDurationSec");
+                        }))
+                        best.insert("savedTimingPatch", changes);
+                }
+            }
             // A newer approved plan supersedes earlier failures for the same brief.
             latest = approved ? QJsonObject{} : QJsonObject{{"checkpoint", best}, {"material", input}};
             newest = file.lastModified();
@@ -2308,6 +2467,7 @@ give 324 seconds. Use more or fewer as the story warrants. Supply editSec for ea
 When asked to expand, add consequential beats to previousDraft and keep its strongest scenes. Give every beat a short visual action in event, a story purpose and optional spoken line. Budget 2.5 words/s plus acting time.
 Mark the beat that shows each important reaction with emotion (surprise, betrayal, decision, humiliation, romance or breakdown).
 Allocate silent reverses for long protected lines. Give every chapter at least one visible emotional turn.
+Make the silent firstWearBeat ordinary. Put any important choice or emotional response in its own following beat.
 Label each chapter with the day of its reveal or main action. Make any passage of time clear. firstWearBeat is a beat ID.
 Return {"ending":"...","decision":"...","questions":{"Q1":"...","Q2":"..."},"mainQuestionId":"Q1",
 "chapters":[{"day":"D1","hook":"...","description":"post caption","cliffhanger":"...","cliffhangerId":"Q3","upgradeProductId":"","firstWearBeat":"",

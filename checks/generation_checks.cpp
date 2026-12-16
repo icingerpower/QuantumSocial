@@ -3234,6 +3234,9 @@ elif stage.startswith('screenplay_') or (stage=='editor_rebuild' and data['brief
             short = stage!='editor_rebuild'
             if not short: assert 'Expand by at least' in str(data['fix'])
         extra = [dict(id=p+'C'+str(i),event='Find clue '+str(i),editSec=6) for i in range(5 if short else 16)]
+        if p=='1' and data['brief'].startswith('Decision on first wear'):
+            a['emotion']='decision'
+            extra += [dict(id=p+'D'+str(i),event='Discover consequence '+str(i),editSec=5) for i in range(12)]
         chapters[-1]['beats'][1 if p=='3' else 2:] = extra + ([b] if p=='3' else [])
     if data['brief'].startswith('Expand screenplay') and stage=='screenplay_2':
         assert any('Expand by at least' in item for item in data['fix'])
@@ -3308,7 +3311,7 @@ elif stage.startswith('draft_'):
 elif stage.startswith('shot_patch_'):
     assert data['criticalDefects'] == ['S02 needs a readable handoff.']
     assert data['shots'][1]['shotId']=='S02'
-    out=dict(patches=[dict(shotId='S02',changes=dict(videoPrompt='She accepts the letter.'))])
+    out=dict(patches=[dict(shotId='S02',changes=dict(videoPrompt='She accepts the letter.',targetEditDurationSec=4.0))])
 elif stage.startswith('jury_'):
     assert data['shots'][-1]['direction']['beat']=='3B' and 'input.json' in prompt and data['combinedEditSec'] >= 300
     routes_to_screenplay = data['brief'].startswith(('Repair missing dialogue', 'Resume unfinished direction'))
@@ -3325,12 +3328,13 @@ elif stage.startswith('jury_'):
         missing = data['shots'][1]['videoPrompt']!='She accepts the letter.'
         if not missing:
             assert data['previousDefects']==['S02 needs a readable handoff.']
+            assert data['shots'][1]['generationDurationSec']==6 and data['shots'][1]['targetEditDurationSec']==4
         out = dict(openingHook=9,curiosityRetention=9,emotionalTransformation=9,originality=9,causality=8,
                    payoff=9,productDesirability=9,shareability=9,productionFeasibility=5 if missing else 9,
                    feedback='repair',criticalDefects=['S02 needs a readable handoff.'] if missing else [],
                    screenplayIssues=[],partsToRevise=[1] if missing else [])
     else:
-        revise = stage=='jury_1' and not data['brief'].startswith('Resume missing part')
+        revise = stage=='jury_1' and not data['brief'].startswith(('Resume missing part','Decision on first wear'))
         out = dict(openingHook=9,curiosityRetention=9,emotionalTransformation=9,originality=9,causality=5 if revise else 9,
                    payoff=9,productDesirability=9,shareability=9,productionFeasibility=9,feedback='repair',
                    criticalDefects=[],partsToRevise=[1] if revise else [])
@@ -3445,6 +3449,49 @@ json.dump(out,open('result.json','w'))
                     && rescuedRun.exists("draft_4_part_2/result.json") && rescuedRun.exists("jury_4/result.json")
                     && !rescuedRun.exists("draft_2_part_1") && !rescuedRun.exists("draft_2_part_3"),
                     "Verify both corrected stages without restarting unaffected parts");
+            auto conflict = drama;
+            conflict.userBrief = "Decision on first wear";
+            const auto conflictDir = storyDir.filePath("first_wear_decision");
+            require(awaitMedia(StoryPlanner::planAndScoreStory(conflict, &studio, conflictDir, {}, {}, {}, &jury,
+                        {}, review, draft)), "Separate the first wear and decision even when all 30 shot slots are occupied");
+            const auto conflictRun = Development::productionDir(conflictDir, conflict);
+            const auto &wear = conflict.shots.at(0);
+            const auto &choice = conflict.shots.at(1);
+            require(conflict.shotRangeForPart(1).second == 31 && conflictRun.exists("jury_1/result.json")
+                    && !conflictRun.exists("draft_2_part_1") && wear.triggerUpgradeOverlay && !choice.triggerUpgradeOverlay
+                    && wear.direction.value("beat") == "1A" && choice.direction.value("beat") == "1A"
+                    && wear.direction.value("emotion") == "ordinary" && choice.direction.value("emotion") == "decision"
+                    && choice.direction.value("holdSec").toDouble() >= 2 && choice.direction.value("trigger") == "signature"
+                    && wear.spokenDialogue.isEmpty() && choice.spokenDialogue.isEmpty()
+                    && Development::validatePart(StoryProductionState::fromJson(conflict.toJson()), 1).isEmpty(),
+                    "One silent outfit shot followed by a measured decision, preserved through reload and jury review");
+            conflict.shots.removeAt(1);
+            require(!Development::validatePart(conflict, 1).isEmpty(), "The outfit cannot substitute for the decision");
+
+            // Recreate an old interruption. Only the unaffected parts survived in the checkpoint.
+            auto oldMaterial = QJsonDocument::fromJson(readFile(conflictRun.filePath("draft_1_part_1/input.json"))).object();
+            for (const auto key : {"fix", "currentShots", "requestedPart"}) oldMaterial.remove(key);
+            const auto priorPlan = QJsonDocument::fromJson(readFile(conflictRun.filePath("best.json"))).object();
+            QJsonArray retained;
+            for (const auto &v : priorPlan.value("shots").toArray())
+                if (v.toObject().value("partNumber").toInt() != 1) retained.append(v);
+            const auto legacyProject = storyDir.filePath("interrupted_first_wear");
+            const QDir archived(QDir(legacyProject).filePath("story_development/old"));
+            require(archived.mkpath("draft_1_part_1") && Development::writeObject(archived.filePath("pending_direction.json"),
+                    {{"storyArc", priorPlan.value("storyArc")}, {"pendingParts", QJsonArray{1}}, {"shots", retained},
+                     {"material", oldMaterial}}), "Save an interrupted first-wear plan");
+            for (const auto &file : {QString("draft_1_part_1/input.json"), QString("draft_1_part_1/result.json")})
+                require(QFile::copy(conflictRun.filePath(file), archived.filePath(file)), "Archive the merged shot");
+            auto retryWear = drama;
+            retryWear.shots.clear();
+            retryWear.storyArc = {};
+            retryWear.userBrief = conflict.userBrief;
+            require(awaitMedia(StoryPlanner::planAndScoreStory(retryWear, &studio, legacyProject, {}, {}, {}, &jury,
+                        {}, {}, {}, true)), "Recover a previously rejected combined first wear from the matching screenplay");
+            const auto retryRun = Development::productionDir(legacyProject, retryWear);
+            require(retryRun.exists("jury_1/result.json") && !retryRun.exists("draft_1_part_1")
+                    && !retryRun.exists("writer_1") && retryWear.shots.size() == 67,
+                    "Only the independent jury should run after the local repair");
             repaired.userBrief = "Final screenplay repair";
             const auto repairedDir = storyDir.filePath("repaired");
             require(awaitMedia(StoryPlanner::planAndScoreStory(repaired, &studio, repairedDir, {}, {}, {}, &jury,
@@ -4693,12 +4740,61 @@ static void checkContinuousOvernightNoPause(const QDir &root)
     require(Direction::visualRisk("A still close-up, no screens, trains or crowd. Off-camera audience laughs.").isEmpty()
             && Direction::visualRisk("Voice off screen. Crowd heard off camera. Screen left.").isEmpty(),
             "Sound, directions and visual exclusions do not add visible people");
+    require(Direction::visualRisk("Julia lifts her eyes and holds his gaze. She lifts her chin a fraction.").isEmpty()
+            && Direction::visualRisk("Then lift her eyeline slightly to Leo's eyes.").isEmpty()
+            && Direction::visualRisk("Keep the phone display hidden. Cut without a reply, screen or button gesture.").isEmpty()
+            && !Direction::visualRisk("He lifts her off the ground.").isEmpty()
+            && !Direction::visualRisk("She lifts her eyes to a giant screen.").isEmpty()
+            && !Direction::visualRisk("Phone display hidden, then a live screen appears.").isEmpty(),
+            "Distinguish ordinary facial movements and hidden displays from actual lifts and visible screens");
     QJsonObject unsafeBible{{"productionBible", QJsonObject{{"locations", QJsonArray{
         QJsonObject{{"name", "Plaza"}, {"visualDescription", "Tram, commuters and a giant LED display."}}}}}}};
     Direction::simplifyLocations(unsafeBible);
     const auto location = unsafeBible.value("productionBible").toObject().value("locations").toArray().first().toObject();
     require(location.value("visualDescription").toString().contains("matte wall"), "Replace the shared plaza reference");
     auto reveal = mkShot("S02", 1, "B2", {"heroine"});
+    auto question = reveal;
+    question.spokenDialogue = "Who’s that woman?";
+    question.targetEditDurationSec = 4;
+    Direction::budget(question);
+    require(question.targetEditDurationSec == 4 && question.generationDurationSec == 6,
+            "Keep a four-second spoken edit when the generator requires a six-second take");
+    question.videoPath = "/tmp/question.mp4";
+    question.state = "APPROVED";
+    question.attemptsUsed = 1;
+    ShotReview speech;
+    speech.attempt = 1;
+    speech.status = "APPROVED";
+    speech.subtitleSource = "question.mp4";
+    speech.subtitleCues = {QJsonObject{{"startSec", 1.0}, {"endSec", 3.7}, {"text", question.spokenDialogue}}};
+    question.reviews = {speech};
+    require(Development::verifiedSpokenCut(question) == 0., "Keep the original if speech is unverified");
+    question.reviews.last().performance = {{"audioChecked", true}, {"actionEndSec", 3.5}};
+    require(Development::verifiedSpokenCut(question) == 4., "Trim only the idle tail after the verified ending");
+    auto repair = question;
+    repair.state = "UNDER_REVIEW";
+    auto &request = repair.reviews.last();
+    request.status = "REJECTED";
+    request.repairAction = "TRIM_END";
+    request.trimToSec = 4;
+    request.performance.insert("actionEndSec", 4);
+    request.performance.insert("complete", true);
+    request.defects.append(ShotDefect{"FREEZE_FRAME", "MAJOR", 4, 6});
+    require(Development::canTrimSpokenTake(repair), "Use the requested four-second cut before buying another take");
+    request.defects.first().startSec = 3.9;
+    require(!Development::canTrimSpokenTake(repair), "Do not leave a major defect in the cut");
+    request.defects.first().startSec = 4;
+    request.performance.insert("audioChecked", false);
+    require(!Development::canTrimSpokenTake(repair), "Require verified audio even with an explicit trim request");
+    request.performance.insert("audioChecked", true);
+    request.subtitleCues = {QJsonObject{{"startSec", 1.0}, {"endSec", 3.95}, {"text", question.spokenDialogue}}};
+    require(!Development::canTrimSpokenTake(repair), "Leave room after the last word");
+    question.reviews.last().performance.insert("actionEndSec", 4.8);
+    require(Development::verifiedSpokenCut(question) >= 4.9, "Wait for a late action");
+    question.reviews.last().subtitleCues = {QJsonObject{{"startSec", 1.0}, {"endSec", 5.2}, {"text", question.spokenDialogue}}};
+    require(Development::verifiedSpokenCut(question) >= 5.39, "Include a late final word with a safety margin");
+    question.attemptsUsed = 2;
+    require(Development::verifiedSpokenCut(question) == 0., "Never trim using the previous take's measurements");
     reveal.spokenDialogue = "Julia, let me introduce you to Amenda, my soon to be wife.";
     reveal.speakerMode = "off_camera";
     reveal.direction.insert("emotion", "betrayal");
@@ -4886,6 +4982,12 @@ else:
     require(verified.shots[1].targetEditDurationSec >= 2.4 && verified.shots[1].attemptsUsed == 1,
             "Keep a late visible reaction from the paid source without a retry");
 
+    guarded.state().enableSpokenDialogue = true;
+    guarded.state().shots[0].startFrameApproved = true;
+    guarded.state().shots[0].voiceDirection = "Fluent in front of an audience of one.";
+    require(awaitMedia(guarded.produceSingleShot(0, workDir.absolutePath(), nullptr, &qaCli, &imgCli, true)),
+            "Do not interpret voice delivery notes as visible staging");
+
     writeFile(qaScript, QByteArray(R"PY(
 import sys,json,pathlib
 text=sys.stdin.read()
@@ -4901,10 +5003,11 @@ else:
         motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE' if ok else 'RETRY_SAME',
         performance=dict(visible=True,complete=True,triggerSec=0.9,reactionSec=1.1,responseEndSec=2.4))))
 )PY"));
+    const int beforeRetry = ovFlow.generatedCount;
     guarded.state().shots[1].maxAttempts = 3;
     require(awaitMedia(guarded.produceSingleShot(1, workDir.absolutePath(), nullptr, &qaCli, &imgCli, true))
             && verified.shots[1].videoPrompt.contains("lowers her gaze")
-            && verified.shots[1].reviews.size() == 3 && ovFlow.generatedCount == before + 4,
+            && verified.shots[1].reviews.size() == 3 && ovFlow.generatedCount == beforeRetry + 3,
             "Retry unreadable review on the same take, then let the reviewer direct the last paid attempt");
 
     auto ready = verified;
@@ -4938,7 +5041,7 @@ else:
     require(finalReview.completed && finalReview.passed && verified.shots[2].targetEditDurationSec == 3
             && verified.shots[0].targetEditDurationSec == ready.shots[0].targetEditDurationSec
             && verified.shots[1].targetEditDurationSec == ready.shots[1].targetEditDurationSec
-            && QFileInfo(verified.part1VideoPath).size() > 0 && ovFlow.generatedCount == before + 4,
+            && QFileInfo(verified.part1VideoPath).size() > 0 && ovFlow.generatedCount == beforeRetry + 3,
             "Protect dialogue and measured reactions, reassemble silent edit and repeat blind review without paid takes");
     const auto approvedPreview = verified.part1VideoPath;
     writeFile(qaScript, QByteArray(R"PY(
@@ -4955,7 +5058,7 @@ else:
     const auto unresolved = awaitMedia(guarded.reviewAndRepairCut(workDir.absolutePath(), &qaCli, 1, &qaCli));
     require(unresolved.completed && !unresolved.passed && verified.shots[2].targetEditDurationSec == 3
             && verified.part1VideoPath == approvedPreview && QFileInfo(approvedPreview).size() > 0
-            && unresolved.suggestedEdits.contains("S03 needs a visible response.") && ovFlow.generatedCount == before + 4,
+            && unresolved.suggestedEdits.contains("S03 needs a visible response.") && ovFlow.generatedCount == beforeRetry + 3,
             "Keep the original cut and concrete reviewer advice if re-editing does not resolve a defect");
 
     writeFile(qaScript, QByteArray(R"PY(
@@ -4976,7 +5079,7 @@ else:
     guarded.state().shots[1].state = "UNDER_REVIEW";
     guarded.state().shots[1].reviews.clear();
     require(awaitMedia(guarded.runPartProduction(1, workDir.absolutePath(), nullptr, &qaCli, &imgCli, false, true))
-            && verified.shots[1].state == "APPROVED" && ovFlow.generatedCount == before + 4,
+            && verified.shots[1].state == "APPROVED" && ovFlow.generatedCount == beforeRetry + 3,
             "Revisit reviews that were unavailable after processing the other shots, even on the last paid take");
 
     std::cout << "Continuous overnight no-pause checks passed (minor fast-accept, cast-locked simplify, QA-down & storyboard resilience).\n";

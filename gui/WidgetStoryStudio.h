@@ -274,6 +274,7 @@ private:
     QLabel *m_labelStartFramePreview = nullptr;
     QLabel *m_labelEndFramePreview = nullptr;
     QLabel *m_labelOverlayPreview = nullptr;
+    QJsonObject m_overlayPreviewInputs;
     QPushButton *m_btnGenAllAssets = nullptr;
     QPushButton *m_btnRegenSelectedAsset = nullptr;
     QPushButton *m_btnRefreshOverlay = nullptr;

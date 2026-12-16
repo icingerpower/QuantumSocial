@@ -9,8 +9,13 @@ QDir productionDir(const QString &project, const StoryProductionState &state);
 QString principles();
 inline constexpr int minimumDramaSeconds = 300;
 inline constexpr int dramaShotLimit = 30;
+QString firstWearReaction(const QJsonObject &chapter);
+QString shotBudget();
 QString directing(bool longDrama = true);
 double plannedSeconds(const StoryProductionState &state);
+// Zero keeps the whole take when the final word or acting is unverified.
+double verifiedSpokenCut(const ShotContract &shot);
+bool canTrimSpokenTake(const ShotContract &shot);
 QString runtimeIssue(const StoryProductionState &state);
 QString compact(const QJsonObject &obj);
 bool writeObject(const QString &path, const QJsonObject &obj);

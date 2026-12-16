@@ -9,6 +9,43 @@ import generate_video_flow as flow
 
 
 class FlowWorkerHelpersTest(unittest.TestCase):
+    def test_chat_download_uses_last_reply_without_grid_or_edit_view(self):
+        context, page = MagicMock(), MagicMock(url="https://flow.google.com/project/example/chat/reply")
+        player = page.locator.return_value.last.locator.return_value
+        player.evaluate.return_value = "https://flow.google.com/media/new"
+        response = context.request.get.return_value
+        response.ok = True
+        response.body.return_value = b"\0\0\0 ftypisom" + bytes(1024)
+        with tempfile.TemporaryDirectory() as output:
+            path, error, _, _ = flow._open_newest_video_and_download(context, page, {}, output, 0)
+            self.assertIsNone(error)
+            with open(path, "rb") as video:
+                self.assertEqual(video.read(), response.body.return_value)
+        page.mouse.click.assert_not_called()
+        context.request.get.assert_called_once_with(player.evaluate.return_value, timeout=60000)
+
+    def test_chat_uses_direct_commands_before_opening_settings(self):
+        for mode, command in (("frames_to_video", "/animate"), ("start_end_frames", "/animate"),
+                              ("ingredients_to_video", "/video"), ("text_to_video", "/video")):
+            page = MagicMock(url="https://flow.google.com/project/example/chat/new")
+            page.locator.return_value.first.is_visible.return_value = False
+            with patch.object(flow, "_find_prompt_editor", return_value=Mock()):
+                self.assertTrue(flow._select_direct_command(page, mode))
+            page.keyboard.type.assert_called_once_with("/")
+            self.assertTrue(any(command in c.args[0] for c in page.locator.call_args_list))
+
+    def test_missing_direct_command_never_submits_to_chat(self):
+        page = MagicMock(url="https://flow.google.com/project/example/chat/new")
+        page.locator.return_value.first.is_visible.return_value = False
+        page.locator.return_value.first.click.side_effect = TimeoutError()
+        with patch.object(flow, "install_video_capture"), patch.object(flow, "_ensure_direct_generation_bar"), \
+                patch.object(flow, "_body_text", return_value=""), patch.object(flow, "_find_prompt_editor", return_value=Mock()), \
+                patch.object(flow, "_configure_video_settings", return_value=(False, None)), \
+                patch.object(flow, "_submit_prompt_in_flow", return_value=(False, "No submit")) as submit:
+            result = flow._run_attempt(None, page, "A portrait", [], "", {}, 90, 60)
+        submit.assert_not_called()
+        self.assertFalse(result["promptSubmitted"])
+
     def test_unsupported_reference_stops_before_prompt_submission(self):
         page = MagicMock(url="https://flow.google.com/project/example")
         notice = "Flow doesn't support uploading or referencing photos of minors right now."

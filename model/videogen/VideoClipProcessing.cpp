@@ -409,7 +409,8 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::merge(
         const auto info = co_await inspect(source);
         if (!info.error.isEmpty()) co_return Result{{}, info.error};
         infos.append(info);
-        args << QStringLiteral("-i") << source;
+        // A chapter can open twelve decoders at once. Avoid a full thread pool per input.
+        args << QStringLiteral("-threads:v") << QStringLiteral("1") << QStringLiteral("-i") << source;
     }
     // Match the first clip's canvas, with even dimensions for H.264.
     const int width = (infos.first().width + 1) / 2 * 2;
@@ -437,6 +438,7 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::merge(
          << QStringLiteral("-filter_complex") << filters.join(QLatin1Char(';'))
          << QStringLiteral("-map") << QStringLiteral("[v]") << QStringLiteral("-map") << QStringLiteral("[a]")
          << QStringLiteral("-c:v") << QStringLiteral("libx264")
+         << QStringLiteral("-threads:v") << QStringLiteral("2")
          << QStringLiteral("-preset") << QStringLiteral("fast") << QStringLiteral("-crf") << QStringLiteral("18")
          << QStringLiteral("-c:a") << QStringLiteral("aac")
          << QStringLiteral("-movflags") << QStringLiteral("+faststart") << output;

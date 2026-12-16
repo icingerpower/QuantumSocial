@@ -1980,7 +1980,7 @@ QCoro::Task<ShotReview> StoryProductionWorkflow::_reviewShot(int shotIndex,
     {
         refFilesNote << "Direction contract " + Development::compact(shot.direction);
         refFilesNote << "Inspect " + sDir.relativeFilePath(clipPath)
-            + " including sound if supported. Check the speaker and the final words. Never trim dialogue automatically.";
+            + " including sound if supported. Check the speaker and the final words. Never cut into speech.";
         if (shotIndex > 0)
         {
             const auto &prev = m_state.shots.at(shotIndex - 1);
@@ -2073,6 +2073,12 @@ QCoro::Task<ShotReview> StoryProductionWorkflow::_reviewShot(int shotIndex,
             "with numeric triggerSec (0 for a cue from the previous shot), reactionSec (first visible response), "
             "responseEndSec (last visible instant of the developed response), boolean visible and complete. All times local. "
             "Use what you see and hear, never the planned times. Acting contract: " + Development::compact(shot.direction);
+        if (!shot.spokenDialogue.isEmpty())
+            reviewPrompt += "\nThe planned edit is " + QString::number(shot.targetEditDurationSec)
+                + " seconds. Inspect the WHOLE take. For every spoken shot including ordinary ones, include in performance "
+                  "audioChecked (true only if you verified the actual spoken line) and actionEndSec (last needed action, "
+                  "reaction or intentional silence, -1 if unsure). Provide complete verbatim subtitleCues timed through the "
+                  "final consonant. Report late endings accurately so the editor can extend the cut without reshooting.";
     }
     const bool strict = Direction::enabled(m_state);
     const auto obj = co_await mediaReview(decisionCli, sDir.absolutePath(), reviewPrompt, reviewFile,
@@ -2482,6 +2488,23 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
                         .arg(d.value("listener").toString()).arg(d.value("holdSec").toDouble()).arg(timing, d.value("trigger").toString());
                 }
             }
+            // Validate what the camera must show before adding voice profiles,
+            // spoken words and delivery notes such as "an audience of one".
+            if (strict)
+            {
+                QString staging = composedVideoPrompt;
+                if (!shot.spokenDialogue.trimmed().isEmpty())
+                    staging.replace("\"" + shot.spokenDialogue.trimmed() + "\"", "");
+                const auto risk = Direction::visualRisk(staging);
+                if (!risk.isEmpty() || !shot.startFrameApproved || !Direction::issues(shot).isEmpty())
+                {
+                    shot.state = "ESCALATED";
+                    shot.lastError = tr("Final staging needs a verified simple angle. %1").arg(risk);
+                    _saveManifest();
+                    m_running = false;
+                    co_return false;
+                }
+            }
             if (m_state.enableSpokenDialogue)
             {
                 const QString spoken = shot.spokenDialogue.trimmed();
@@ -2490,6 +2513,9 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
                     : m_state.dialogueLanguage;
                 if (!spoken.isEmpty())
                 {
+                    if (strict && shot.targetEditDurationSec < shot.generationDurationSec)
+                        composedVideoPrompt += QString(" Finish the full line and required action naturally by %1s. "
+                            "Keep the remaining tail quiet with no new business.").arg(shot.targetEditDurationSec);
                     const StoryCharacter speaker = m_state.bible.findCharacterById(shot.speakerId);
                     const QString speakerLabel = !speaker.name.isEmpty()
                         ? speaker.name
@@ -2531,21 +2557,6 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
                 }
             }
             const QString promptToSend = ensureVideoPrompt(composedVideoPrompt, m_state.videoFormatLabel);
-            if (strict)
-            {
-                QString staging = promptToSend;
-                if (!shot.spokenDialogue.trimmed().isEmpty())
-                    staging.replace("\"" + shot.spokenDialogue.trimmed() + "\"", "");
-                const auto risk = Direction::visualRisk(staging);
-                if (!risk.isEmpty() || !shot.startFrameApproved || !Direction::issues(shot).isEmpty())
-                {
-                    shot.state = "ESCALATED";
-                    shot.lastError = tr("Final staging needs a verified simple angle. %1").arg(risk);
-                    _saveManifest();
-                    m_running = false;
-                    co_return false;
-                }
-            }
             m_usedVideoGeneratorInSession = true;
             AbstractVideoGenerator::Result genRes;
             genRes = co_await generator->generate(promptToSend, inputImages, attemptDir.absolutePath(), settings);
@@ -2810,7 +2821,8 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
         };
         if (review.repairAction == QLatin1String("TRIM_END") && review.trimToSec >= 1.8
             && canTrim()
-            && shot.spokenDialogue.isEmpty() && !review.hasCriticalDefect() && review.narrativeExecution >= 70)
+            && (shot.spokenDialogue.isEmpty() || (strict && Development::canTrimSpokenTake(shot)))
+            && !review.hasCriticalDefect() && review.narrativeExecution >= 70)
         {
             const QString trimmedCopy = shotDir.absoluteFilePath(QStringLiteral("%1_trimmed_a%2.mp4").arg(shot.shotId).arg(attemptNum));
             QFile::remove(trimmedCopy);
@@ -2820,6 +2832,8 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
                 if (trimRes.error.isEmpty() && QFileInfo::exists(trimRes.path))
                 {
                     shot.trimmedVideoPath = trimRes.path;
+                    if (!shot.spokenDialogue.isEmpty())
+                        shot.reviews.last().subtitleSource = QFileInfo(trimRes.path).fileName();
                     shot.targetEditDurationSec = qMin(shot.targetEditDurationSec, review.trimToSec);
                     shot.state = QStringLiteral("APPROVED");
                     shot.humanApproved = false;
@@ -3718,19 +3732,18 @@ QCoro::Task<QString> StoryProductionWorkflow::assembleVideoScope(QString project
         }
         const bool hasSpokenDialogue = !shot.spokenDialogue.trimmed().isEmpty();
         const bool alreadyExplicitlyTrimmed = !shot.trimmedVideoPath.isEmpty() && QFileInfo::exists(shot.trimmedVideoPath);
+        const double cut = !hasSpokenDialogue ? shot.targetEditDurationSec
+            : Direction::enabled(m_state) ? Development::verifiedSpokenCut(shot) : 0.;
         QString editClip = asmDir.absoluteFilePath(QStringLiteral("%1_edit.mp4").arg(shot.shotId));
         QFile::remove(editClip);
         if (!QFile::copy(src, editClip))
         {
             editClip = src;
         }
-        else if (!hasSpokenDialogue && !alreadyExplicitlyTrimmed && shot.targetEditDurationSec >= 0.8)
+        else if (!alreadyExplicitlyTrimmed && cut >= 0.8)
         {
-            // Silent / visual-only beats may be tightened to targetEditDurationSec.
-            // Spoken-dialogue clips MUST keep their full natural 6s audio ending so
-            // the final word is never cut off (explicit human/QA trims already live
-            // in shot.trimmedVideoPath via effectiveClipPath()).
-            const auto trimRes = co_await VideoClipProcessing::trimHead(editClip, shot.targetEditDurationSec);
+            // Trim a copy only, preserving late words and measured acting.
+            const auto trimRes = co_await VideoClipProcessing::trimHead(editClip, cut);
             if (trimRes.error.isEmpty() && QFileInfo::exists(trimRes.path))
             {
                 editClip = trimRes.path;

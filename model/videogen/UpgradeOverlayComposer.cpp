@@ -1101,6 +1101,7 @@ QCoro::Task<UpgradeOverlayComposer::Result> UpgradeOverlayComposer::compose(Comp
     }
 
     QStringList args{QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                     QStringLiteral("-threads:v"), QStringLiteral("1"),
                      QStringLiteral("-i"), request.inputVideoPath};
     int nextInputIdx = 1;
 
@@ -1322,6 +1323,7 @@ QCoro::Task<UpgradeOverlayComposer::Result> UpgradeOverlayComposer::compose(Comp
     {
         args << QStringLiteral("-map") << QStringLiteral("[%1]").arg(curVideoLabel)
              << QStringLiteral("-c:v") << QStringLiteral("libx264")
+             << QStringLiteral("-threads:v") << QStringLiteral("2")
              << QStringLiteral("-preset") << QStringLiteral("fast")
              << QStringLiteral("-crf") << QStringLiteral("18")
              << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p");

@@ -41,10 +41,31 @@ Apply these 10 storytelling principles in every format. Respect the user's premi
 )RULES");
 }
 
+QString firstWearReaction(const QJsonObject &chapter)
+{
+    const auto wear = chapter.value("firstWearBeat").toString().trimmed();
+    if (wear.isEmpty() || chapter.value("upgradeProductId").toString().trimmed().isEmpty()) return {};
+    for (const auto &v : chapter.value("beats").toArray())
+    {
+        const auto beat = v.toObject();
+        if (beat.value("id").toString().trimmed() != wear) continue;
+        const auto emotion = beat.value("emotion").toString().trimmed().toLower();
+        return emotion == "ordinary" ? QString{} : emotion;
+    }
+    return {};
+}
+
+QString shotBudget()
+{
+    return QStringLiteral("Up to %1 beats and %1 shots per part. Leave room for reverse angles. "
+                          "Only when firstWearBeat requires a non-ordinary emotion, allow one extra shot "
+                          "to separate the silent outfit reveal from its required reaction.").arg(dramaShotLimit);
+}
+
 QString directing(bool longDrama)
 {
     const QString budget = longDrama
-        ? QStringLiteral("Use the shots needed for the story. Reserve room for reverse angles. At most %1 shots per part.").arg(dramaShotLimit)
+        ? shotBudget()
         : QStringLiteral("Direct 10–15 filmable shots per part. Never exceed 16 shots per part.");
     return QStringLiteral(R"RULES(
 Vertical director: prefer one or two faces in focus. Use motivated eyeline cuts and reverse angles, at most two visible characters including entrances.
@@ -354,7 +375,8 @@ QStringList validatePart(const StoryProductionState &state, int part)
             if (!emotion.isEmpty() && emotion != "ordinary")
             {
                 hasTurn = true;
-                if (reactions.value(beat) == emotion) reactions.remove(beat);
+                if (reactions.value(beat) == emotion && (beat != str(ch, "firstWearBeat") || upgrades == 1))
+                    reactions.remove(beat);
             }
         }
         else if (s.targetEditDurationSec > 0.0 && s.targetEditDurationSec < 2.5)
@@ -372,10 +394,19 @@ QStringList validatePart(const StoryProductionState &state, int part)
         }
     }
     for (auto it = reactions.cbegin(); it != reactions.cend(); ++it)
-        errors << it.key() + " needs a visible " + it.value() + " reaction with a listener, trigger and change.";
+    {
+        if (it.key() == str(ch, "firstWearBeat"))
+            errors << QStringLiteral("Use two consecutive silent shots for %1. First use ordinary with the upgrade. "
+                                     "Then show the %2 reaction on the same beat with no upgrade.")
+                          .arg(it.key(), it.value());
+        else
+            errors << it.key() + " needs a visible " + it.value() + " reaction with a listener, trigger and change.";
+    }
     if (Direction::enabled(state) && storyFirst && !hasTurn)
         errors << "Identify the main emotional turn with direction.emotion, listener, trigger and change.";
-    const int limit = state.storyArc.value("minimumDurationSec").toInt() > 0 ? dramaShotLimit : 16;
+    const bool separateWear = Direction::enabled(state) && !firstWearReaction(ch).isEmpty();
+    const int limit = state.storyArc.value("minimumDurationSec").toInt() > 0
+        ? dramaShotLimit + (separateWear ? 1 : 0) : 16;
     if (partShotCount > limit)
         errors << QStringLiteral("Part %1 has %2 shots. Use at most %3 and preserve the important reactions.")
                       .arg(part).arg(partShotCount).arg(limit);
@@ -484,6 +515,48 @@ QList<UpgradeOverlayComposer::TextCue> timedSubtitles(const ShotContract &shot, 
     // falls back to the full screenplay caption.
     if (words.join(' ').simplified() != caption.simplified()) return {};
     return cues;
+}
+
+bool canTrimSpokenTake(const ShotContract &shot)
+{
+    if (shot.reviews.isEmpty() || shot.spokenDialogue.isEmpty() || shot.videoPath.isEmpty()
+        || !shot.trimmedVideoPath.isEmpty() || shot.humanApproved || shot.triggerUpgradeOverlay) return false;
+    const auto &review = shot.reviews.last();
+    const auto &p = review.performance;
+    const double cut = review.trimToSec;
+    const double actionEnd = p.value("actionEndSec").toDouble(-1);
+    if (review.repairAction != "TRIM_END" || review.attempt != shot.attemptsUsed
+        || review.subtitleSource != QFileInfo(shot.videoPath).fileName()
+        || !p.value("audioChecked").toBool() || !p.value("complete").toBool()
+        || cut < 1.8 || cut >= shot.generationDurationSec || actionEnd < 0 || actionEnd > cut
+        || p.value("responseEndSec").toDouble() > cut || review.hasCriticalDefect()) return false;
+    for (const auto &defect : review.defects)
+        if (defect.severity != "MINOR" && defect.startSec < cut) return false;
+    const auto cues = timedSubtitles(shot, shot.spokenDialogue, shot.generationDurationSec, 0.);
+    if (cues.isEmpty()) return false;
+    const double margin = shot.direction.value("timing") == "after" && shot.direction.value("emotion") != "ordinary"
+        ? qMax(0.2, shot.direction.value("holdSec").toDouble()) : 0.2;
+    return cues.last().endSec + margin <= cut && Direction::performanceIssue(shot, p, cut).isEmpty();
+}
+
+double verifiedSpokenCut(const ShotContract &shot)
+{
+    if (shot.state != "APPROVED" || shot.humanApproved || shot.spokenDialogue.isEmpty()
+        || !shot.trimmedVideoPath.isEmpty() || shot.reviews.isEmpty() || shot.videoPath.isEmpty()) return 0.;
+    const auto &review = shot.reviews.last();
+    const auto &p = review.performance;
+    if (review.status != "APPROVED" || review.attempt != shot.attemptsUsed
+        || review.subtitleSource != QFileInfo(shot.videoPath).fileName() || !p.value("audioChecked").toBool()) return 0.;
+    const auto cues = timedSubtitles(shot, shot.spokenDialogue, shot.generationDurationSec, 0.);
+    const double actionEnd = p.value("actionEndSec").toDouble(-1);
+    if (cues.isEmpty() || actionEnd < 0) return 0.;
+    const double wordEnd = cues.last().endSec;
+    const double responseEnd = p.value("responseEndSec").toDouble();
+    double cut = qMax(shot.targetEditDurationSec, qMax(wordEnd + 0.2, qMax(actionEnd, responseEnd) + 0.15));
+    if (shot.direction.value("timing") == "after" && shot.direction.value("emotion") != "ordinary")
+        cut = qMax(cut, wordEnd + shot.direction.value("holdSec").toDouble());
+    if (cut >= shot.generationDurationSec || !Direction::performanceIssue(shot, p, cut).isEmpty()) return 0.;
+    return cut;
 }
 
 QString fingerprint(const StoryProductionState &state, int part)

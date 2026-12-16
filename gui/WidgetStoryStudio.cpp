@@ -40,6 +40,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QPixmapCache>
 #include <QMediaDevices>
 #include <QMediaMetaData>
 #include <QMediaPlayer>
@@ -167,9 +168,19 @@ namespace {
 
 QPixmap loadScaledThumb(const QString &path, int w, int h)
 {
-    if (path.isEmpty() || !QFileInfo::exists(path))
+    const QFileInfo file(path);
+    if (path.isEmpty() || !file.isFile())
     {
         return {};
+    }
+    // Shot updates refresh the whole filmstrip. Reuse the scaled result until a
+    // new take or keyframe replaces the file, including at the same path.
+    const QString key = QStringLiteral("StoryStudio:%1x%2:%3:%4:%5")
+        .arg(w).arg(h).arg(file.lastModified().toMSecsSinceEpoch()).arg(file.size()).arg(file.absoluteFilePath());
+    QPixmap thumb;
+    if (QPixmapCache::find(key, &thumb))
+    {
+        return thumb;
     }
     QImageReader r(path);
     r.setAutoTransform(true);
@@ -183,7 +194,9 @@ QPixmap loadScaledThumb(const QString &path, int w, int h)
     {
         return {};
     }
-    return QPixmap::fromImage(img.scaled(w, h, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    thumb = QPixmap::fromImage(img.scaled(w, h, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    QPixmapCache::insert(key, thumb);
+    return thumb;
 }
 
 void setPreviewPixmap(QLabel *lbl, const QString &path, const QString &emptyText, int w, int h)
@@ -1885,7 +1898,9 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
         const int clamped = qBound(3, sec, 15);
         const bool changed = (shot.generationDurationSec != clamped);
         shot.generationDurationSec = clamped;
-        if (shot.targetEditDurationSec < double(shot.generationDurationSec))
+        if (Storytelling::Direction::enabled(m_workflow->state()))
+            shot.targetEditDurationSec = qMin(shot.targetEditDurationSec, double(shot.generationDurationSec));
+        else if (shot.targetEditDurationSec < double(shot.generationDurationSec))
         {
             shot.targetEditDurationSec = double(shot.generationDurationSec);
         }
@@ -3196,6 +3211,8 @@ void WidgetStoryStudio::_loadSelectedShotIntoEditors(int shotIndex)
 void WidgetStoryStudio::_refreshShotTables()
 {
     m_updatingUi = true;
+    // Avoid rendering an overlay for the temporary empty and first selections.
+    const QSignalBlocker assetSignals(m_comboAssetShot);
     const auto &st = m_workflow->state();
     const int prevScriptRow = m_tableShots->currentRow();
     const int prevProdRow = m_tableProdShots->currentRow();
@@ -3475,8 +3492,19 @@ void WidgetStoryStudio::_refreshOverlayPreview()
     {
         ov.thumbnailPath = activeProd.styledCardThumbPath;
     }
-    if (UpgradeOverlayComposer::renderOverlayPreview(baseFrame, ov, outPreview))
+    // The full-size PNG is expensive to compose. Changes to other shots and
+    // progress updates do not change the selected frame or the card.
+    const auto revision = [](const QString &path) {
+        const QFileInfo file(path);
+        return QStringLiteral("%1:%2:%3").arg(file.lastModified().toMSecsSinceEpoch())
+            .arg(file.size()).arg(path);
+    };
+    const QJsonObject inputs{{"frame", revision(baseFrame)}, {"icon", revision(ov.thumbnailPath)},
+                             {"card", ov.toJson()}, {"output", outPreview}};
+    if ((m_overlayPreviewInputs == inputs && QFileInfo::exists(outPreview))
+        || UpgradeOverlayComposer::renderOverlayPreview(baseFrame, ov, outPreview))
     {
+        m_overlayPreviewInputs = inputs;
         setPreviewPixmap(m_labelOverlayPreview, outPreview, tr("Preview failed"), 220, 340);
     }
 }
@@ -4872,7 +4900,9 @@ void WidgetStoryStudio::_onClipFeedbackQueueFix()
     {
         auto &shot = m_workflow->state().shots[row];
         shot.generationDurationSec = qBound(3, m_spinClipGenDur->value(), 15);
-        if (shot.targetEditDurationSec < double(shot.generationDurationSec))
+        if (Storytelling::Direction::enabled(m_workflow->state()))
+            shot.targetEditDurationSec = qMin(shot.targetEditDurationSec, double(shot.generationDurationSec));
+        else if (shot.targetEditDurationSec < double(shot.generationDurationSec))
         {
             shot.targetEditDurationSec = double(shot.generationDurationSec);
         }

@@ -53,6 +53,7 @@ import os
 import re
 import sys
 import time
+import uuid
 
 from gemini_downloads import install_video_capture
 
@@ -689,6 +690,36 @@ def _enter_project_workspace(page, chat_mode, conversation_url, flow_url):
     return "Google Flow prompt editor did not appear (UI may have changed or account may not have Flow access)."
 
 
+def _select_direct_command(page, mode):
+    """Flow's full-page chat starts in Agent mode. Choose a direct job for this prompt only."""
+    if "/chat/" not in page.url:
+        return True
+    command = "/animate" if mode in ("frames_to_video", "start_end_frames") else "/video"
+    try:
+        # A retry may leave the previous command and attachments in the composer.
+        remove = page.locator(
+            'button[aria-label="Supprimer la commande"], button[aria-label="Remove command" i]'
+        ).first
+        if remove.is_visible():
+            remove.click(timeout=3000)
+        editor = _find_prompt_editor(page)
+        if editor is None:
+            return False
+        editor.click(timeout=3000)
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        page.keyboard.type("/")
+        page.locator(f'button:has-text("{command}")').first.click(timeout=5000)
+        page.locator(
+            'button[aria-label="Déclencheur des paramètres"], button[aria-label*="Settings trigger" i]'
+        ).first.wait_for(state="visible", timeout=5000)
+        _log(f"selected Flow direct command {command}")
+        return True
+    except Exception as exc:
+        _log(f"Flow direct command {command} unavailable: {exc}")
+        return False
+
+
 def _open_settings_popover(page):
     triggers = (
         'button[aria-label="Déclencheur des paramètres"]',
@@ -1066,6 +1097,8 @@ def _attach_images_in_flow(page, image_paths, mode):
 def _count_video_tiles(page):
     """Count completed video cards (identified by 'play_circle' icon) on the project grid."""
     try:
+        if "/chat/" in page.url:
+            return page.locator("flow-chat-media-gallery flow-video-tile").count()
         return int(page.evaluate(
             """() => Array.from(document.querySelectorAll('*'))
                 .filter(el => el.childNodes.length === 1 && el.textContent.trim() === 'play_circle'
@@ -1342,6 +1375,35 @@ def _open_newest_video_and_download(context, page, capture_state, output_dir, de
                                     timeline_segments=None, default_ext_dur=6):
     """Click the newest play_circle card on the grid, wait until ready, apply any
     extra timed Prolonger segments, and download the final combined 720p MP4."""
+    if "/chat/" in page.url and not timeline_segments:
+        # Chat appends replies, plays them inline, and never opens the grid's edit view.
+        try:
+            tile = page.locator("flow-chat-media-gallery flow-video-tile").last
+            if not tile.locator("video").count():
+                tile.click(timeout=5000)
+            player = tile.locator("video")
+            player.wait_for(state="attached", timeout=15000)
+            src = player.evaluate("""async v => {
+                if (!v.currentSrc) await Promise.race([
+                    new Promise(resolve => v.addEventListener('loadedmetadata', resolve, {once:true})),
+                    new Promise(resolve => setTimeout(resolve, 5000))
+                ]);
+                return v.currentSrc || v.src;
+            }""")
+            if src and src.startswith(("http://", "https://")):
+                response = context.request.get(src, timeout=60000)
+                data = response.body() if response.ok else b""
+                if _is_valid_video_bytes(data):
+                    # The editor associates subtitle timings with each take's filename.
+                    target = os.path.abspath(os.path.join(output_dir, f"flow_{uuid.uuid4().hex}.mp4"))
+                    with open(target, "wb") as handle:
+                        handle.write(data)
+                    _log(f"downloaded Flow chat video ({len(data)} bytes)")
+                    return target, None, False, False
+        except Exception as exc:
+            _log(f"Flow inline video download failed: {exc}")
+        return None, "Could not download the inline Google Flow video.", False, False
+
     try:
         play_icon = page.locator(':text-is("play_circle")').first
         box = play_icon.bounding_box()
@@ -1396,7 +1458,15 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
     mode = _desired_generation_mode(image_paths, settings)
     aspect_ratio = _detect_aspect_ratio(prompt, settings)
     _log(f"Flow generation plan: mode={mode}, aspect={aspect_ratio}, duration={settings.get('durationSec', 8)}s")
-    _, credits_cost = _configure_video_settings(page, mode, aspect_ratio, settings, has_images=bool(image_paths))
+    configured, credits_cost = False, None
+    if _select_direct_command(page, mode):
+        configured, credits_cost = _configure_video_settings(page, mode, aspect_ratio, settings, has_images=bool(image_paths))
+    if configured is False:
+        return {
+            "video": None, "error": "Could not open Google Flow direct video settings.",
+            "rejected": False, "retryable": False, "quotaExceeded": False,
+            "conversationUrl": page.url, "promptSubmitted": False,
+        }
 
     if image_paths:
         ok, attach_err = _attach_images_in_flow(page, image_paths, mode)
