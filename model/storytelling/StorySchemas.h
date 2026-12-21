@@ -269,8 +269,11 @@ struct ShotContract
     double humanTrimToSec = 0.0;
     bool humanRebuildStartFrame = false;
     bool humanRechainNextClip = false;
+    int humanReplacementCount = 1; // 0 lets the director choose between one and three clips.
+    QString splitOrigin; // Original shot ID shared by consecutive user-requested angles.
     QString conversationUrl;
     QString lastError;
+    QJsonObject flowRecovery; // Bounded fallback stages and pending local mix, separate from creative direction.
     QList<ShotReview> reviews;
 
     bool isExecutableVideoMode() const;

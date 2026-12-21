@@ -63,7 +63,8 @@ PROFILE_DIR = os.path.expanduser("~/.cache/quantumsocial/gemini-profile")
 SYSTEM_CHROME_PROFILE = os.path.expanduser("~/.config/google-chrome")
 DEFAULT_FLOW_URL = "https://flow.google.com/"
 
-LOGGED_OUT_MARKERS = ("Sign in", "Sign in with Google", "Connexion", "Se connecter")
+LOGGED_OUT_MARKERS = ("Sign in", "Sign in with Google", "Log in", "Connexion", "Se connecter",
+                      "Se connecter avec Google", "Connexion avec Google")
 LOGIN_WAIT_TIMEOUT_S = 300
 LOGIN_POLL_INTERVAL_S = 2
 
@@ -115,11 +116,16 @@ CAPACITY_MARKERS = (
     "temporairement indisponible",
 )
 
+VERIFY_RESET = "Reopen the composer after verification."
 UNSUPPORTED_REFERENCE = "Google Flow does not support reference photos of minors."
 REFERENCE_FAILURE_MARKERS = (
     "doesn't support uploading or referencing photos of minors",
     "does not support uploading or referencing photos of minors",
     "ne permet pas d'importer ni de référencer des photos de mineurs",
+    "ne prend pas en charge l'importation de photos de mineurs",
+    "ne permet pas d'importer des photos de mineurs",
+    "can't upload photos of minors",
+    "doesn't support photos of minors",
 )
 
 AUDIO_FAILURE_MARKERS = (
@@ -232,7 +238,7 @@ def _log(message):
 
 def _dump_state(page, tag):
     """Best-effort forensic dump next to the log: screenshot + page text."""
-    base = LOG_PATH[:-4] + "_" + tag
+    base = LOG_PATH[:-4] + "_" + tag + "_" + uuid.uuid4().hex[:8]
     try:
         _log(f"dump[{tag}]: url={page.url}")
     except Exception:
@@ -563,14 +569,112 @@ def _login_in_progress(page):
         url = (page.url or "").lower()
     except Exception:
         url = ""
-    if any(host in url for host in ("accounts.google.com", "myaccount.google.com")):
+    if url.startswith(("https://accounts.google.com/", "https://myaccount.google.com/")):
         return True
-    text = _body_text(page)
-    has_sign_in = any(m.lower() in text.lower() for m in LOGGED_OUT_MARKERS)
-    if (has_sign_in and not _find_prompt_editor(page)
-            and not _find_visible_button(page, NEW_PROJECT_NAMES)):
-        return True
+    try:
+        labels = re.compile(r"^(" + "|".join(map(re.escape, LOGGED_OUT_MARKERS)) + r")$", re.I)
+        for role in ("button", "link"):
+            if page.get_by_role(role, name=labels).first.is_visible() is True:
+                return not _find_visible_button(page, NEW_PROJECT_NAMES)
+    except Exception:
+        pass
     return False
+
+
+class _FlowStop(Exception):
+    """Stop a single request without consuming another creative attempt."""
+
+
+class _FlowRequest:
+    """One synchronous worker request. Only an opted-in caller receives events."""
+
+    def __init__(self, control_dir=None):
+        self.control_dir = control_dir
+        self.paused = 0.0
+        self.upload_round = 1
+        self.submitted = False
+        self.pending_path = None
+
+    def before_submit(self):
+        self.check_stop()
+        if self.pending_path and not self.submitted:
+            # Persist the handoff before the click. A crash or uncertain click
+            # must not turn a resumed attempt into a second purchase.
+            with open(self.pending_path, "x", encoding="utf-8") as handle:
+                handle.write("Check the existing Flow project before retrying.\n")
+        self.submitted = True
+
+    def confirmed(self):
+        self.submitted = False
+        if self.pending_path and os.path.isfile(self.pending_path):
+            os.remove(self.pending_path)
+
+    def event(self, kind, message=""):
+        if message:
+            _log(message)
+        if self.control_dir:
+            _respond({"workerEvent": kind, "message": message})
+
+    def check_stop(self):
+        if self.control_dir and not os.path.isdir(self.control_dir):
+            raise _FlowStop("Stopped by user.")
+
+
+# The worker handles one line at a time. Reset all request state between lines.
+_run = _FlowRequest()
+
+
+def _active_time():
+    return time.monotonic() - _run.paused
+
+
+def _challenge(page):
+    # Exclude invisible badges. Never interact with or solve a challenge.
+    try:
+        visible = page.locator(
+            'iframe[src*="recaptcha"][src*="bframe"]:visible, '
+            'iframe[src*="recaptcha"][src*="anchor"][width="304"]:visible, '
+            'iframe[src*="hcaptcha"]:visible, #captcha-form:visible, '
+            'input[name="captcha"]:visible, [role="dialog"]:visible:has-text("verify you are human"), '
+            '[role="dialog"]:visible:has-text("confirmez que vous êtes un humain"), '
+            'iframe[title*="recaptcha" i][src*="challenge"]:visible'
+        ).count()
+        if isinstance(visible, int) and visible > 0:
+            return "CAPTCHA"
+    except Exception:
+        pass
+    if _login_in_progress(page):
+        return "login"
+    return ""
+
+
+def _wait_for_verification(page):
+    _run.check_stop()
+    reason = _challenge(page)
+    if not reason:
+        return False
+    started = time.monotonic()
+    previous = None
+    while reason:
+        _run.check_stop()
+        if not _run.control_dir and time.monotonic() - started >= LOGIN_WAIT_TIMEOUT_S:
+            raise _FlowStop("Timed out waiting for Google Flow verification.")
+        message = ""
+        if reason != previous:
+            message = (f"Google Flow paused for {reason}. Complete verification in the browser. "
+                       "This step will resume automatically.")
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+        _run.event("waiting", message)
+        previous = reason
+        time.sleep(LOGIN_POLL_INTERVAL_S)
+        reason = _challenge(page)
+    _run.check_stop()
+    _run.paused += time.monotonic() - started
+    _run.event("resumed", "Google Flow verification cleared. Resuming the current step.")
+    return True
 
 
 def _ensure_direct_generation_bar(page):
@@ -610,13 +714,15 @@ def _enter_project_workspace(page, chat_mode, conversation_url, flow_url):
     except Exception as exc:
         return f"Could not open Google Flow ({target_url}): {exc}"
 
-    deadline = time.monotonic() + 35
-    login_deadline = None
+    deadline = _active_time() + 35
     clicked_create_about = False
     clicked_new_project = False
     opened_projects = False
 
-    while time.monotonic() < deadline or (login_deadline and time.monotonic() < login_deadline):
+    while _active_time() < deadline:
+        if _wait_for_verification(page):
+            clicked_new_project = opened_projects = clicked_create_about = False
+            continue
         _dismiss_popups(page)
         url = (page.url or "").lower()
 
@@ -632,13 +738,6 @@ def _enter_project_workspace(page, chat_mode, conversation_url, flow_url):
                     continue
                 except Exception as exc:
                     _log(f"Create with Google Flow click warning: {exc}")
-
-        if _login_in_progress(page):
-            if login_deadline is None:
-                login_deadline = time.monotonic() + LOGIN_WAIT_TIMEOUT_S
-                _log("login required on Google Flow — waiting up to 300s for user sign-in")
-            time.sleep(LOGIN_POLL_INTERVAL_S)
-            continue
 
         # If on dashboard (not yet inside /project/<id>), click "Nouveau projet" / "New project"
         if "/project/" not in url and not clicked_new_project:
@@ -682,8 +781,6 @@ def _enter_project_workspace(page, chat_mode, conversation_url, flow_url):
 
         time.sleep(0.8)
 
-    if login_deadline is not None:
-        return "Timed out waiting for Google Flow login."
     if _quota_in(_body_text(page)):
         return None
     _dump_state(page, "no_editor")
@@ -951,18 +1048,28 @@ def _attach_single_image_via_picker(page, img_path, open_picker_fn):
         _dump_state(page, "file_chooser_failed")
         return False, f"Could not choose image file in Google Flow: {exc}"
 
-    # Wait up to 45s for consent dialog + upload completion + attachment!
+    # Allow more time only while a retry is making measurable progress.
     # IMPORTANT: When the project already has earlier uploaded images in the
     # picker, "Ajouter au prompt" may already be visible for an OLD image while
     # our new file is still uploading! Wait until img_name itself appears in
     # the picker and is selected before clicking "Ajouter au prompt".
-    upload_deadline = time.monotonic() + 45.0
+    started = _active_time()
+    upload_deadline = started + 45.0
+    last_progress = None
     selected_target_item = False
-    while time.monotonic() < upload_deadline:
+    while _active_time() < upload_deadline:
+        if _wait_for_verification(page):
+            return False, VERIFY_RESET
         _accept_upload_consent_if_present(page)
         current = _body_text(page).lower().replace("’", "'")
         if any(current.count(marker) > prior.count(marker) for marker in REFERENCE_FAILURE_MARKERS):
+            _dump_state(page, "unsupported_reference")
             return False, UNSUPPORTED_REFERENCE
+
+        progress = PERCENT_RE.search(current)
+        if _run.upload_round > 1 and progress and progress.group() != last_progress:
+            last_progress = progress.group()
+            upload_deadline = min(started + 90, max(upload_deadline, _active_time() + 45))
 
         has_overlay = False
         try:
@@ -994,9 +1101,8 @@ def _attach_single_image_via_picker(page, img_path, open_picker_fn):
                 except Exception:
                     pass
 
-        # Click "Ajouter au prompt" ONLY once our target image is selected (or
-        # if upload has waited >12s and Flow renamed the asset internally).
-        if selected_target_item or (time.monotonic() > upload_deadline - 33.0 and has_overlay):
+        # Elapsed time is never evidence that a different thumbnail is ours.
+        if selected_target_item and has_overlay:
             add_prompt_btn = _find_visible_button(page, ADD_TO_PROMPT_NAMES)
             if add_prompt_btn is not None:
                 try:
@@ -1031,17 +1137,21 @@ def _attach_single_image_via_picker(page, img_path, open_picker_fn):
 
         time.sleep(0.8)
 
-    # Close any lingering overlay before returning error
+    # Capture notices before Escape dismisses them. Preserve each attempt.
+    if _wait_for_verification(page):
+        return False, VERIFY_RESET
+    _dump_state(page, "attach_timeout")
     try:
         page.keyboard.press("Escape")
     except Exception:
         pass
-    _dump_state(page, "attach_timeout")
     return False, f"Timed out attaching image {img_name} in Google Flow."
 
 
 def _attach_images_in_flow(page, image_paths, mode):
     valid = [p for p in (image_paths or []) if p and os.path.isfile(p)]
+    if len(valid) != len(image_paths or []):
+        return False, "Required Flow image file is missing."
     if not valid:
         return True, None
 
@@ -1110,6 +1220,8 @@ def _count_video_tiles(page):
 
 
 def _submit_prompt_in_flow(page, prompt):
+    if _wait_for_verification(page):
+        return False, VERIFY_RESET
     # Ensure no leftover modal/popover blocks the prompt bar
     try:
         if page.locator('.cdk-overlay-backdrop-showing').count() > 0:
@@ -1159,18 +1271,26 @@ def _submit_prompt_in_flow(page, prompt):
     except Exception:
         pass
 
+    if _wait_for_verification(page):
+        return False, VERIFY_RESET
     try:
         if submit.count() > 0 and submit.is_visible(timeout=2000):
             if submit.is_disabled():
                 _dump_state(page, "submit_disabled")
                 return False, "Google Flow Generate button remained disabled after filling prompt and images."
+            _run.before_submit()
             submit.click(timeout=5000)
             _log("submitted Flow prompt via submit button")
             return True, None
+    except _FlowStop:
+        raise
     except Exception as exc:
+        if _run.submitted:
+            return False, f"Google Flow submission uncertain. Check the existing project. {exc}"
         _log(f"submit button click warning: {exc}")
 
     try:
+        _run.before_submit()
         editor.press("Enter")
         _log("submitted Flow prompt via Enter key")
         return True, None
@@ -1188,7 +1308,8 @@ def _wait_edit_view_ready(page, deadline, min_duration_sec=None):
         'button:has-text("download")'
     ).first
 
-    while time.monotonic() < deadline:
+    while _active_time() < deadline:
+        _wait_for_verification(page)
         body = _body_text(page)
         q = _quota_in(body)
         if q:
@@ -1248,8 +1369,9 @@ def _download_from_edit_view(context, page, capture_state, output_dir):
     else:
         _log("no quality submenu found; waiting for direct blob capture")
 
-    dl_deadline = time.monotonic() + 60.0
-    while time.monotonic() < dl_deadline:
+    dl_deadline = _active_time() + 60.0
+    while _active_time() < dl_deadline:
+        _wait_for_verification(page)
         if capture_state.get("video") and os.path.isfile(capture_state["video"]):
             return capture_state["video"], None, False, False
         if capture_state.get("error"):
@@ -1375,6 +1497,7 @@ def _open_newest_video_and_download(context, page, capture_state, output_dir, de
                                     timeline_segments=None, default_ext_dur=6):
     """Click the newest play_circle card on the grid, wait until ready, apply any
     extra timed Prolonger segments, and download the final combined 720p MP4."""
+    _wait_for_verification(page)
     if "/chat/" in page.url and not timeline_segments:
         # Chat appends replies, plays them inline, and never opens the grid's edit view.
         try:
@@ -1454,6 +1577,9 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
             "promptSubmitted": False,
         }
 
+    if _wait_for_verification(page):
+        return {"video": None, "retryable": True, "failureKind": "verification_reset",
+                "promptSubmitted": False, "error": VERIFY_RESET}
     _ensure_direct_generation_bar(page)
     mode = _desired_generation_mode(image_paths, settings)
     aspect_ratio = _detect_aspect_ratio(prompt, settings)
@@ -1462,6 +1588,9 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
     if _select_direct_command(page, mode):
         configured, credits_cost = _configure_video_settings(page, mode, aspect_ratio, settings, has_images=bool(image_paths))
     if configured is False:
+        if _wait_for_verification(page):
+            return {"video": None, "retryable": True, "failureKind": "verification_reset",
+                    "promptSubmitted": False, "error": VERIFY_RESET}
         return {
             "video": None, "error": "Could not open Google Flow direct video settings.",
             "rejected": False, "retryable": False, "quotaExceeded": False,
@@ -1471,9 +1600,13 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
     if image_paths:
         ok, attach_err = _attach_images_in_flow(page, image_paths, mode)
         if not ok:
+            if attach_err == VERIFY_RESET:
+                return {"video": None, "retryable": True, "failureKind": "verification_reset",
+                        "promptSubmitted": False, "error": attach_err}
             return {
                 "video": None,
                 "error": attach_err,
+                "failureKind": "unsupported_reference" if attach_err == UNSUPPORTED_REFERENCE else "attachment",
                 "rejected": False,
                 "retryable": attach_err != UNSUPPORTED_REFERENCE,
                 "quotaExceeded": False,
@@ -1481,6 +1614,9 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
                 "promptSubmitted": False,
             }
 
+        _run.event("progress", f"Flow attached {len(image_paths)} reference image(s).")
+
+    project_url = page.url
     prior_tile_count = _count_video_tiles(page)
     # Failed cards stay on the grid across retries. A previous failure must
     # never trigger a second paid submission while the new card is rendering.
@@ -1489,23 +1625,36 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
 
     ok, submit_err = _submit_prompt_in_flow(page, prompt)
     if not ok:
+        if not _run.submitted and any(marker in submit_err.lower().replace("’", "'") for marker in REFERENCE_FAILURE_MARKERS):
+            return {"video": None, "retryable": False, "failureKind": "unsupported_reference",
+                    "promptSubmitted": False, "error": UNSUPPORTED_REFERENCE}
+        if not _run.submitted and (_wait_for_verification(page) or submit_err == VERIFY_RESET):
+            return {"video": None, "retryable": True, "failureKind": "verification_reset",
+                    "promptSubmitted": False, "error": submit_err}
         return {
             "video": None,
             "error": submit_err,
             "rejected": False,
-            "retryable": True,
+            "retryable": not _run.submitted,
             "quotaExceeded": False,
             "conversationUrl": page.url,
-            "promptSubmitted": False,
+            "promptSubmitted": _run.submitted,
         }
 
+    _run.event("progress", "Submitted to Flow. Waiting for the video.")
     # Poll for a new generated video tile ("play_circle") on the grid that is done rendering.
     # Brief settle wait lets Flow paint the initial "%"-progress badge on the newly queued tile.
     time.sleep(5.0)
-    last_activity = time.monotonic()
-    while time.monotonic() < deadline:
+    last_activity = _active_time()
+    while _active_time() < deadline:
         time.sleep(2.5)
-
+        if _wait_for_verification(page) and "/project/" not in page.url and "/project/" in project_url:
+            # Sign-in sometimes returns to the dashboard. Only revisit the
+            # existing project. Never click Generate again from this loop.
+            page.goto(project_url, wait_until="domcontentloaded", timeout=45000)
+            continue
+        if "/project/" in page.url:
+            project_url = page.url
         body = _body_text(page)
         rej = _rejection_in(body, prior_body)
         if rej:
@@ -1581,8 +1730,8 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
             }
 
         if in_progress:
-            last_activity = time.monotonic()
-        elif time.monotonic() - last_activity > stall_timeout_s:
+            last_activity = _active_time()
+        elif _active_time() - last_activity > stall_timeout_s:
             _dump_state(page, "stalled")
             return {
                 "video": None,
@@ -1615,7 +1764,7 @@ def _generate_once(context, page, prompt, image_paths, output_dir, settings,
     flow_url = _normalize_flow_url(settings.get("flowUrl"))
 
     clean_prompt = _clean_prompt_for_flow(prompt)
-    deadline = time.monotonic() + timeout_s
+    deadline = _active_time() + timeout_s
 
     os.makedirs(output_dir, exist_ok=True)
     enter_err = _enter_project_workspace(page, chat_mode, conversation_url, flow_url)
@@ -1665,7 +1814,7 @@ def _generate_once(context, page, prompt, image_paths, output_dir, settings,
     project_url = page.url if page else ""
     capacity_hits = 0
     for attempt in range(in_page_retries + 1):
-        if time.monotonic() >= deadline:
+        if _active_time() >= deadline:
             break
         # If a previous attempt navigated into /edit/<id>, return to the project workspace first
         if attempt > 0 and page is not None and "/edit/" in (page.url or ""):
@@ -1685,10 +1834,26 @@ def _generate_once(context, page, prompt, image_paths, output_dir, settings,
             deadline, stall_timeout_s,
         )
         audio_failed = res.pop("audioFailed", False)
+        if res.get("video") or res.get("rejected") or audio_failed or res.get("quotaExceeded") or res.get("capacity"):
+            _run.confirmed()
+        elif _run.submitted or res.get("promptSubmitted"):
+            res.update(retryable=False, failureKind="submission_uncertain", promptSubmitted=True)
+            return res, page
+        if audio_failed:
+            _run.event("progress", "Flow reported an audio generation failure.")
+            if _run.control_dir:
+                # The story workflow owns the spoken line and the recovery stage.
+                res.update(failureKind="audio", retryable=False, promptSubmitted=True)
+                return res, page
+        elif res.get("rejected"):
+            _run.event("progress", "Flow declined this generation.")
+        elif res.get("capacity"):
+            _run.event("progress", "Flow reported a capacity limit.")
         if res.get("video") or res.get("quotaExceeded") or not res.get("retryable", True):
             return res, page
         if audio_failed and attempt == 0 and in_page_retries:
-            _log("Flow audio generation failed, retrying once")
+            clean_prompt += " Use only the requested speech and quiet room tone. No music or added sound effects."
+            _log("Flow audio generation failed, retrying once with simpler sound")
             time.sleep(1.5)
             continue
         if res.pop("capacity", False):
@@ -1697,7 +1862,7 @@ def _generate_once(context, page, prompt, image_paths, output_dir, settings,
                 res["quotaExceeded"] = True
                 res["retryable"] = False
                 return res, page
-            wait_s = min(capacity_cooldown * capacity_hits, max(1, int(deadline - time.monotonic())))
+            wait_s = min(capacity_cooldown * capacity_hits, max(1, int(deadline - _active_time())))
             _log(f"Flow capacity notice (#{capacity_hits}), sleeping {wait_s}s before retry")
             time.sleep(wait_s)
             continue
@@ -1735,7 +1900,94 @@ def _read_request(request):
     return prompt, output_dir, images, settings
 
 
+def _generate_with_recovery(browser, prompt, images, output_dir, settings, chat_mode, conversation_url):
+    if _run.control_dir:
+        _run.pending_path = os.path.join(output_dir, ".flow-submission-pending")
+        if os.path.isfile(_run.pending_path):
+            return {"video": None, "retryable": False, "promptSubmitted": True,
+                    "failureKind": "submission_uncertain",
+                    "error": "A previous submission is unconfirmed. Check the existing Flow project."}
+    resets = 0
+    attempt = 1
+    while attempt <= 3:
+        _run.upload_round = attempt
+        page = browser.ready(settings)
+        result, browser.page = _generate_once(
+            browser.context, page, prompt, images, output_dir, settings,
+            chat_mode=chat_mode, conversation_url=conversation_url,
+        )
+        if result.get("video"):
+            _run.event("progress", "Flow video downloaded.")
+        elif result.get("quotaExceeded"):
+            _run.event("progress", "Flow reported a quota or credit limit.")
+        if _run.submitted and (result.get("video") or result.get("rejected") or result.get("quotaExceeded")):
+            _run.confirmed()
+        if _run.submitted:
+            result.update(retryable=False, failureKind="submission_uncertain", promptSubmitted=True)
+        if result.get("failureKind") == "verification_reset" and not result.get("promptSubmitted"):
+            resets += 1
+            if resets > 2:
+                result["retryable"] = False
+                return result
+            continue
+        if (result.get("failureKind") != "attachment" or result.get("promptSubmitted")
+                or _run.submitted or result.get("video") or not result.get("retryable")):
+            return result
+        if _wait_for_verification(browser.page):
+            if resets >= 2:
+                return {"video": None, "retryable": False, "failureKind": "verification_reset",
+                        "promptSubmitted": False, "error": VERIFY_RESET}
+            resets += 1
+            continue
+        if attempt == 3:
+            result["retryable"] = False
+            return result
+        if attempt == 1:
+            _run.event("retry", "Flow attachment failed. Retrying in 30 seconds with the same image.")
+            for _ in range(30):
+                _run.check_stop()
+                time.sleep(1)
+        else:
+            _run.event("retry", "Flow attachment failed twice. Restarting the browser for the final upload.")
+            browser.close()
+        attempt += 1
+
+
+class _FlowBrowser:
+    def __init__(self, playwright):
+        self.playwright = playwright
+        self.context = None
+        self.page = None
+
+    def ready(self, settings):
+        if self.context is None:
+            self.context, note, error = _launch_context(
+                self.playwright, bool(settings.get("useSystemChromeProfile", True))
+            )
+            if self.context is None:
+                raise RuntimeError(f"Could not launch Chrome for Google Flow. {error}")
+            _log(f"flow worker: browser ready ({note})")
+            _run.event("progress", "Launched the browser for Google Flow.")
+        else:
+            _run.event("progress", "Reusing the open Google Flow browser.")
+        if self.page is None or self.page.is_closed():
+            self.page = _recover_page(self.context)
+        if self.page is None:
+            raise RuntimeError("browser context has no openable page")
+        return self.page
+
+    def close(self):
+        try:
+            if self.context is not None:
+                self.context.close()
+        except Exception:
+            pass
+        self.context = None
+        self.page = None
+
+
 def _worker_main():
+    global _run
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -1748,14 +2000,13 @@ def _worker_main():
         return 1
 
     _log("flow worker: started, waiting for requests on stdin")
-    context = None
-    page = None
     try:
         playwright = sync_playwright().start()
     except Exception as exc:  # noqa: BLE001
         _respond({"video": None, "rejected": False, "error": f"Could not start Playwright: {exc}"})
         return 1
 
+    browser = _FlowBrowser(playwright)
     try:
         for line in sys.stdin:
             line = line.strip()
@@ -1780,63 +2031,29 @@ def _worker_main():
             chat_mode = request.get("chatMode") or settings.get("chatMode", "fresh")
             conversation_url = request.get("conversationUrl") or settings.get("conversationUrl")
 
+            _run = _FlowRequest(request.get("controlDir"))
             try:
-                if context is None:
-                    context, launch_note, launch_error = _launch_context(
-                        playwright, bool(settings.get("useSystemChromeProfile", True))
-                    )
-                    if context is None:
-                        _respond({
-                            "video": None,
-                            "rejected": False,
-                            "error": "Could not launch a browser for Google Flow. If Chrome "
-                                     "is currently open with your default profile, close it first. "
-                                     f"Details: {launch_error}",
-                        })
-                        continue
-                    _log(f"flow worker: browser ready ({launch_note})")
-
-                if page is None or page.is_closed():
-                    page = _recover_page(context)
-                if page is None:
-                    raise RuntimeError("browser context has no openable page")
-
-                result, page = _generate_once(
-                    context, page, prompt, images, output_dir, settings,
-                    chat_mode=chat_mode, conversation_url=conversation_url,
-                )
+                result = _generate_with_recovery(browser, prompt, images, output_dir, settings,
+                                                 chat_mode, conversation_url)
                 if result.get("browserLost"):
-                    try:
-                        context.close()
-                    except Exception:
-                        pass
-                    context = None
-                    page = None
+                    browser.close()
                 _respond(result)
             except Exception as exc:  # noqa: BLE001
                 _log(f"flow worker exception: {exc}")
                 browser_lost = _is_target_closed_error(exc)
                 if browser_lost:
-                    try:
-                        if context is not None:
-                            context.close()
-                    except Exception:
-                        pass
-                    context = None
-                    page = None
+                    browser.close()
                 _respond({
                     "video": None,
                     "rejected": False,
-                    "retryable": True,
+                    "promptSubmitted": _run.submitted,
+                    "retryable": not _run.submitted and not isinstance(exc, _FlowStop),
+                    "failureKind": "submission_uncertain" if _run.submitted else "interrupted",
                     "browserLost": browser_lost,
                     "error": f"Google Flow worker error: {exc}",
                 })
     finally:
-        try:
-            if context is not None:
-                context.close()
-        except Exception:
-            pass
+        browser.close()
         try:
             playwright.stop()
         except Exception:

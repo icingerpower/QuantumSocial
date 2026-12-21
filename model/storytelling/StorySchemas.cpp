@@ -1020,7 +1020,7 @@ QJsonObject ShotContract::toJson() const
     {
         revArr.append(r.toJson());
     }
-    return QJsonObject{
+    QJsonObject out{
         {QStringLiteral("direction"), direction},
         {QStringLiteral("shotId"), shotId},
         {QStringLiteral("narrativeFunction"), narrativeFunction},
@@ -1066,16 +1066,22 @@ QJsonObject ShotContract::toJson() const
         {QStringLiteral("humanTrimToSec"), humanTrimToSec},
         {QStringLiteral("humanRebuildStartFrame"), humanRebuildStartFrame},
         {QStringLiteral("humanRechainNextClip"), humanRechainNextClip},
+        {QStringLiteral("humanReplacementCount"), humanReplacementCount},
+        {QStringLiteral("splitOrigin"), splitOrigin},
         {QStringLiteral("conversationUrl"), conversationUrl},
         {QStringLiteral("lastError"), lastError},
         {QStringLiteral("reviews"), revArr}
     };
+    // Empty recovery state must not change existing replacement signatures.
+    if (!flowRecovery.isEmpty()) out.insert("flowRecovery", flowRecovery);
+    return out;
 }
 
 ShotContract ShotContract::fromJson(const QJsonObject &obj)
 {
     ShotContract s;
     s.direction = obj.value(QStringLiteral("direction")).toObject();
+    s.flowRecovery = obj.value("flowRecovery").toObject();
     s.shotId = obj.value(QStringLiteral("shotId")).toString().trimmed();
     s.narrativeFunction = obj.value(QStringLiteral("narrativeFunction")).toString().trimmed();
     s.sceneSummary = obj.value(QStringLiteral("sceneSummary")).toString().trimmed();
@@ -1130,6 +1136,10 @@ ShotContract ShotContract::fromJson(const QJsonObject &obj)
     s.humanTrimToSec = obj.value(QStringLiteral("humanTrimToSec")).toDouble(0.0);
     s.humanRebuildStartFrame = obj.value(QStringLiteral("humanRebuildStartFrame")).toBool(false);
     s.humanRechainNextClip = obj.value(QStringLiteral("humanRechainNextClip")).toBool(false);
+    const int count = obj.value("humanReplacementCount").toInt(1);
+    if (s.humanFeedbackAction == "regenerate" && count >= 0 && count <= 3)
+        s.humanReplacementCount = count;
+    s.splitOrigin = obj.value("splitOrigin").toString();
     s.conversationUrl = obj.value(QStringLiteral("conversationUrl")).toString();
     s.lastError = obj.value(QStringLiteral("lastError")).toString();
     for (const QJsonValue &rv : obj.value(QStringLiteral("reviews")).toArray())

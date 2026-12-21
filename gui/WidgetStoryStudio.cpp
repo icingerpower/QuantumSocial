@@ -51,6 +51,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScreen>
 #include <QScrollArea>
 #include <QSet>
 #include <QSettings>
@@ -247,6 +248,55 @@ QScrollArea *wrapInScrollArea(QWidget *page, QWidget *parent)
 
 } // namespace
 
+class StoryFramePreview final : public QPushButton
+{
+public:
+    explicit StoryFramePreview(QWidget *parent) : QPushButton(parent)
+    {
+        setMinimumSize(104, 110);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+        setStyleSheet(QStringLiteral(
+            "QPushButton { background: #141821; border: 1px solid #2b3245; border-radius: 6px; color: #9ca3af; padding: 0; }"
+            "QPushButton:enabled:hover, QPushButton:focus { border-color: #93c5fd; }"));
+        connect(this, &QPushButton::clicked, this, [this]() {
+            const QSize bounds = screen()->availableGeometry().size() * 0.85;
+            const auto image = loadScaledThumb(m_path, bounds.width(), bounds.height());
+            if (image.isNull()) return;
+            auto *dialog = new QDialog(this);
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->setWindowTitle(accessibleName());
+            auto *layout = new QVBoxLayout(dialog);
+            layout->setSizeConstraint(QLayout::SetFixedSize);
+            auto *label = new QLabel(dialog);
+            label->setPixmap(image);
+            layout->addWidget(label);
+            dialog->open();
+        });
+    }
+
+    void setFrame(const QString &path, const QString &caption, const QString &placeholder)
+    {
+        const auto image = loadScaledThumb(path, 480, 640);
+        m_path = path;
+        setAccessibleName(caption);
+        setEnabled(!image.isNull());
+        setCursor(image.isNull() ? Qt::ArrowCursor : Qt::PointingHandCursor);
+        setToolTip(image.isNull() ? QString{} : tr("Click to enlarge"));
+        setText(image.isNull() ? placeholder : QString{});
+        setIcon(image.isNull() ? QIcon{} : QIcon(image));
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QPushButton::resizeEvent(event);
+        setIconSize(size() - QSize(8, 8));
+    }
+
+private:
+    QString m_path;
+};
+
 WidgetStoryStudio::WidgetStoryStudio(const QList<AbstractCli *> &availableClis,
                                      TableGenerationSettings *generationSettings,
                                      ResearchStore *researchStore,
@@ -261,9 +311,10 @@ WidgetStoryStudio::WidgetStoryStudio(const QList<AbstractCli *> &availableClis,
             this, &WidgetStoryStudio::_appendLog);
     connect(m_workflow, &Storytelling::StoryProductionWorkflow::progressChanged,
             this, [this](int current, int total, const QString &stageLabel) {
-        const bool isQuotaWait = stageLabel.contains(QLatin1String("quota"), Qt::CaseInsensitive)
+        const bool isPaused = stageLabel.contains(QLatin1String("Flow paused for"))
+            || stageLabel.contains(QLatin1String("quota"), Qt::CaseInsensitive)
             || stageLabel.contains(QLatin1String("⏳"));
-        _setProgressState(current, total, stageLabel, isQuotaWait);
+        _setProgressState(current, total, stageLabel, isPaused);
     });
     connect(m_workflow, &Storytelling::StoryProductionWorkflow::stateUpdated,
             this, [this]() {
@@ -923,7 +974,7 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
     m_chkTeaserMode->setObjectName(QStringLiteral("checkStoryTeaserMode"));
     m_chkTeaserMode->setVisible(false);
     m_spinPart1SplitShot = new QSpinBox(storyBox);
-    m_spinPart1SplitShot->setRange(0, 36);
+    m_spinPart1SplitShot->setRange(0, 999);
     m_spinPart1SplitShot->setSpecialValueText(tr("Split: Auto"));
     m_spinPart1SplitShot->setPrefix(tr("P1 end #"));
     twoStepRow->addWidget(m_comboDeliveryParts, 1);
@@ -1673,20 +1724,25 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     // Middle: Side-by-Side Visual Continuity Deck + Embedded Live Video Player & Upgrade-Effect Tester
     auto *reviewDeck = new QSplitter(Qt::Horizontal, page);
 
-    // Left: Previous Clip Last Frame + Character Bible & Product mini references
-    auto *contBox = new QGroupBox(tr("Continuity Reference (Style && Lighting)"), reviewDeck);
+    auto *contBox = new QGroupBox(tr("Continuity references"), reviewDeck);
     auto *contLay = new QVBoxLayout(contBox);
     contLay->setContentsMargins(4, 4, 4, 4);
     contLay->setSpacing(4);
-    m_labelPrevClipCaption = new QLabel(tr("Previous Clip Ending Frame:"), contBox);
+    auto *frames = new QGridLayout;
+    m_labelPrevClipCaption = new QLabel(contBox);
     m_labelPrevClipCaption->setStyleSheet(QStringLiteral("font-weight: 600; color: #93c5fd; font-size: 11px;"));
-    m_labelPrevClipFrame = new QLabel(tr("No previous clip yet\n(Shot 1)"), contBox);
-    m_labelPrevClipFrame->setAlignment(Qt::AlignCenter);
-    m_labelPrevClipFrame->setMinimumSize(110, 110);
-    m_labelPrevClipFrame->setStyleSheet(QStringLiteral(
-        "QLabel { background: #141821; border: 1px solid #2b3245; border-radius: 6px; color: #9ca3af; }"));
-    contLay->addWidget(m_labelPrevClipCaption);
-    contLay->addWidget(m_labelPrevClipFrame, 1);
+    m_prevClipFrame = new StoryFramePreview(contBox);
+    m_prevClipFrame->setObjectName("storyPreviousEndFrame");
+    m_labelCurrentStartCaption = new QLabel(contBox);
+    m_labelCurrentStartCaption->setStyleSheet(QStringLiteral("font-weight: 600; color: #fde68a; font-size: 11px;"));
+    m_currentStartFrame = new StoryFramePreview(contBox);
+    m_currentStartFrame->setObjectName("storyCurrentStartFrame");
+    frames->addWidget(m_labelPrevClipCaption, 0, 0);
+    frames->addWidget(m_prevClipFrame, 1, 0);
+    frames->addWidget(m_labelCurrentStartCaption, 0, 1);
+    frames->addWidget(m_currentStartFrame, 1, 1);
+    frames->setRowStretch(1, 1);
+    contLay->addLayout(frames, 1);
 
     auto *miniRow = new QHBoxLayout;
     m_labelRefBibleMini = new QLabel(tr("Character"), contBox);
@@ -1811,7 +1867,7 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     playerLay->addLayout(fxRow);
 
     reviewDeck->addWidget(playerBox);
-    reviewDeck->setSizes({180, 560});
+    reviewDeck->setSizes({300, 640});
     lay->addWidget(reviewDeck, 1);
 
     // Unified Single-Pass Feedback Box (review every clip in one pass, queue fixes for anything wrong, then apply once!)
@@ -1847,9 +1903,11 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     m_btnClipQueueFix->setObjectName(QStringLiteral("buttonStoryClipQueueFix"));
     m_btnClipQueueFix->setStyleSheet(QStringLiteral(
         "QPushButton { background: #d97706; color: white; font-weight: 600; padding: 3px 8px; border-radius: 4px; }"));
-    m_btnClipClearFeedback = new QPushButton(tr("↺"), fbBox);
-    m_btnClipClearFeedback->setToolTip(tr("Clear queued feedback for this clip"));
-    m_btnClipClearFeedback->setMaximumWidth(30);
+    m_btnClipClearFeedback = new QPushButton(tr("Cancel fix"), fbBox);
+    m_btnClipClearFeedback->setObjectName(QStringLiteral("buttonStoryClipClearFeedback"));
+    m_btnClipClearFeedback->setToolTip(tr(
+        "Clear the queued action and note for this clip only. "
+        "Your current video and queued fixes for other clips stay unchanged."));
     fbTopRow->addWidget(m_labelFeedbackClipTitle);
     fbTopRow->addWidget(m_btnPrevClip);
     fbTopRow->addWidget(m_btnNextClip);
@@ -1880,6 +1938,14 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
         "QLineEdit:focus { border: 2px solid #f59e0b; background: #111827; }"));
     m_editClipFeedback->setPlaceholderText(
         tr("Type what went wrong in this clip (auto-queues Fix & saves immediately — e.g. 'Fix boot zipper', 'Speak faster')…"));
+    m_comboClipReplacement = new QComboBox(fbBox);
+    m_comboClipReplacement->setObjectName("comboStoryClipReplacement");
+    m_comboClipReplacement->addItem(tr("1 clip"), 1);
+    m_comboClipReplacement->addItem(tr("2 clips"), 2);
+    m_comboClipReplacement->addItem(tr("3 clips"), 3);
+    m_comboClipReplacement->addItem(tr("AI decides (1–3)"), 0);
+    m_comboClipReplacement->setToolTip(tr("Queues a fix. Each new clip uses generation credits. "
+        "The director sets the length of each angle and keeps the original dialogue."));
     m_spinClipGenDur = new QSpinBox(fbBox);
     m_spinClipGenDur->setObjectName(QStringLiteral("spinStoryClipGenDur"));
     m_spinClipGenDur->setRange(3, 15);
@@ -1917,7 +1983,8 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
             const QString note = m_editClipFeedback ? m_editClipFeedback->text().trimmed() : shot.humanNote;
             const bool rebuildKf = m_chkClipRebuildKf && m_chkClipRebuildKf->isChecked();
             const bool rechain = m_chkClipRechainNext && m_chkClipRechainNext->isChecked();
-            m_workflow->setClipHumanFeedback(row, QStringLiteral("regenerate"), note, 0.0, rebuildKf, rechain);
+            m_workflow->setClipHumanFeedback(row, QStringLiteral("regenerate"), note, 0.0, rebuildKf, rechain,
+                                             m_comboClipReplacement->currentData().toInt());
             _refreshShotTables();
             _refreshProductionTelemetry();
             _loadClipFeedbackEditor(row);
@@ -1928,16 +1995,22 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
         }
     });
     m_chkClipRebuildKf = new QCheckBox(tr("Rebuild start frame"), fbBox);
+    m_chkClipRebuildKf->setToolTip(tr("Check this if the defect is already visible in the selected clip’s start frame."));
     m_chkClipRebuildKf->setObjectName(QStringLiteral("checkStoryClipRebuildKf"));
     m_chkClipRechainNext = new QCheckBox(tr("Re-chain next"), fbBox);
     m_chkClipRechainNext->setObjectName(QStringLiteral("checkStoryClipRechainNext"));
     m_chkClipRechainNext->setToolTip(
         tr("After this clip is fixed or trimmed, update the following clip's opening frame to this clip's new last frame and re-sync it."));
     fbNoteRow->addWidget(m_editClipFeedback, 1);
-    fbNoteRow->addWidget(m_spinClipGenDur);
-    fbNoteRow->addWidget(m_chkClipRebuildKf);
-    fbNoteRow->addWidget(m_chkClipRechainNext);
     fbLay->addLayout(fbNoteRow);
+    auto *replacementRow = new QHBoxLayout;
+    replacementRow->addWidget(new QLabel(tr("Replace with"), fbBox));
+    replacementRow->addWidget(m_comboClipReplacement);
+    replacementRow->addWidget(m_spinClipGenDur);
+    replacementRow->addWidget(m_chkClipRebuildKf);
+    replacementRow->addWidget(m_chkClipRechainNext);
+    replacementRow->addStretch();
+    fbLay->addLayout(replacementRow);
     lay->addWidget(fbBox);
 
     // Clean 3-Button Main Action Bar (the ONLY buttons needed for normal single-pass review!)
@@ -2272,7 +2345,8 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
         const bool rechain = m_chkClipRechainNext && m_chkClipRechainNext->isChecked();
 
         QString nextAction = cur.humanFeedbackAction;
-        if (!note.isEmpty() || rebuildKf)
+        const int count = m_comboClipReplacement->currentData().toInt();
+        if (!note.isEmpty() || rebuildKf || count != 1)
         {
             if (nextAction.isEmpty() || nextAction == QLatin1String("approve"))
             {
@@ -2288,7 +2362,7 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
         const double trimSec = (nextAction == QLatin1String("trim") && m_spinClipTrimSec)
             ? m_spinClipTrimSec->value()
             : cur.humanTrimToSec;
-        m_workflow->setClipHumanFeedback(row, nextAction, note, trimSec, rebuildKf, rechain);
+        m_workflow->setClipHumanFeedback(row, nextAction, note, trimSec, rebuildKf, rechain, count);
         if (actionChanged)
         {
             _refreshShotFilmstrip();
@@ -2308,6 +2382,9 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
                     .arg(updated.shotId, updated.narrativeFunction, statusBadge));
         }
     };
+    connect(m_comboClipReplacement, &QComboBox::currentIndexChanged, this, [this](int) {
+        if (!m_busy && !m_updatingUi) _onClipFeedbackQueueFix();
+    });
     connect(m_editClipFeedback, &QLineEdit::textEdited, this, [autoSyncClipFeedback](const QString &) {
         autoSyncClipFeedback(true);
     });
@@ -3326,6 +3403,7 @@ void WidgetStoryStudio::_refreshShotTables()
     }
     m_updatingUi = false;
     _refreshShotFilmstrip();
+    _refreshReviewFrames(m_reviewShotRow);
     _loadSelectedShotIntoEditors(m_tableShots->currentRow());
 }
 
@@ -3354,7 +3432,8 @@ void WidgetStoryStudio::_refreshShotFilmstrip()
         const double dur = qMax(0.8, s.targetEditDurationSec);
         const QString partTag = QStringLiteral("P%1").arg(partNum);
         const QString badge = (s.humanFeedbackAction == QLatin1String("regenerate"))
-            ? QStringLiteral("🔧")
+            ? (s.humanReplacementCount == 0 ? tr("🔧 AI")
+               : s.humanReplacementCount > 1 ? tr("🔧×%1").arg(s.humanReplacementCount) : QStringLiteral("🔧"))
             : (s.humanFeedbackAction == QLatin1String("trim")
                    ? QStringLiteral("✂")
                    : (s.humanApproved
@@ -3509,7 +3588,7 @@ void WidgetStoryStudio::_refreshOverlayPreview()
     }
 }
 
-void WidgetStoryStudio::_refreshContinuityInspector(int shotIndex, bool autoPlay)
+void WidgetStoryStudio::_refreshReviewFrames(int shotIndex)
 {
     const auto &st = m_workflow->state();
     setPreviewPixmap(m_labelRefBibleMini, st.bible.characterImagePath, tr("Bible"), 78, 78);
@@ -3527,33 +3606,33 @@ void WidgetStoryStudio::_refreshContinuityInspector(int shotIndex, bool autoPlay
     }
     setPreviewPixmap(m_labelRefProdMini, prodImg, tr("Product"), 78, 78);
 
-    if (shotIndex < 0 || shotIndex >= st.shots.size())
+    const bool selected = shotIndex >= 0 && shotIndex < st.shots.size();
+    const bool hasPrevious = selected && shotIndex > 0;
+    m_labelPrevClipCaption->setVisible(hasPrevious);
+    m_prevClipFrame->setVisible(hasPrevious);
+    if (hasPrevious)
     {
-        setPreviewPixmap(m_labelPrevClipFrame, {}, tr("Select a shot"), 180, 220);
-        return;
+        const auto &previous = st.shots.at(shotIndex - 1);
+        const bool hasEnd = QFileInfo(previous.lastFrameImagePath).isFile();
+        const bool plannedEnd = !hasEnd && QFileInfo(previous.endFramePath).isFile();
+        const auto caption = (plannedEnd ? tr("%1 · End keyframe") : tr("%1 · End frame")).arg(previous.shotId);
+        m_labelPrevClipCaption->setText(caption);
+        m_prevClipFrame->setFrame(hasEnd ? previous.lastFrameImagePath : previous.endFramePath,
+                                  caption, tr("No end frame"));
     }
 
-    // Show the PREVIOUS clip's ending frame (or start keyframe for Shot 1) for visual style continuity comparison
-    if (shotIndex > 0)
-    {
-        const auto &prevShot = st.shots[shotIndex - 1];
-        QString prevImg = prevShot.lastFrameImagePath;
-        if (prevImg.isEmpty() || !QFileInfo::exists(prevImg))
-        {
-            prevImg = prevShot.endFramePath;
-        }
-        if (prevImg.isEmpty() || !QFileInfo::exists(prevImg))
-        {
-            prevImg = prevShot.startFramePath;
-        }
-        m_labelPrevClipCaption->setText(tr("Previous Clip (%1) Ending Frame:").arg(prevShot.shotId));
-        setPreviewPixmap(m_labelPrevClipFrame, prevImg, tr("%1 not generated yet").arg(prevShot.shotId), 200, 250);
-    }
-    else
-    {
-        m_labelPrevClipCaption->setText(tr("Shot 1 Opening Keyframe Reference:"));
-        setPreviewPixmap(m_labelPrevClipFrame, st.shots[0].startFramePath, tr("No opening keyframe yet"), 200, 250);
-    }
+    // Always use the selected shot's source image, independent of the player's
+    // position or the last take the reviewer accepted.
+    const auto caption = selected ? tr("%1 · Start frame").arg(st.shots.at(shotIndex).shotId) : tr("Start frame");
+    m_labelCurrentStartCaption->setText(caption);
+    m_currentStartFrame->setFrame(selected ? st.shots.at(shotIndex).startFramePath : QString{},
+                                  caption, selected ? tr("No start frame") : tr("Select a clip"));
+}
+
+void WidgetStoryStudio::_refreshContinuityInspector(int shotIndex, bool autoPlay)
+{
+    const auto &st = m_workflow->state();
+    if (shotIndex < 0 || shotIndex >= st.shots.size()) return;
 
     const auto &curShot = st.shots[shotIndex];
     const QString clip = curShot.effectiveClipPath();
@@ -3592,6 +3671,11 @@ void WidgetStoryStudio::_refreshContinuityInspector(int shotIndex, bool autoPlay
     }
     else
     {
+        // A clip with only a starting image must not keep playing the previous shot.
+        m_pendingAutoPlay = false;
+        m_loadedVideoPath.clear();
+        m_mediaPlayer->stop();
+        m_mediaPlayer->setSource(QUrl{});
         if (m_videoSurface)
         {
             m_videoSurface->clearFrame();
@@ -3744,6 +3828,7 @@ void WidgetStoryStudio::_refreshProductionTelemetry()
 
 void WidgetStoryStudio::_loadClipFeedbackEditor(int shotIndex)
 {
+    _refreshReviewFrames(shotIndex);
     if (!m_labelFeedbackClipTitle || !m_editClipFeedback)
     {
         return;
@@ -3751,6 +3836,7 @@ void WidgetStoryStudio::_loadClipFeedbackEditor(int shotIndex)
     const auto &st = m_workflow->state();
     if (shotIndex < 0 || shotIndex >= st.shots.size())
     {
+        m_comboClipReplacement->setEnabled(false);
         m_labelFeedbackClipTitle->setText(tr("No clip selected"));
         if (m_labelFeedbackClipIssue) m_labelFeedbackClipIssue->hide();
         m_editClipFeedback->clear();
@@ -3790,6 +3876,10 @@ void WidgetStoryStudio::_loadClipFeedbackEditor(int shotIndex)
         const QSignalBlocker b2(m_spinClipTrimSec);
         const QSignalBlocker b3(m_chkClipRebuildKf);
         const QSignalBlocker b4(m_chkClipRechainNext);
+        const QSignalBlocker replacementSignals(m_comboClipReplacement);
+        m_comboClipReplacement->setCurrentIndex(m_comboClipReplacement->findData(s.humanReplacementCount));
+        m_comboClipReplacement->setEnabled(!m_busy);
+        m_spinClipGenDur->setEnabled(!m_busy && s.humanReplacementCount == 1);
         m_editClipFeedback->setText(s.humanNote);
         m_spinClipTrimSec->setValue(qBound(0.8, s.humanTrimToSec > 0.0 ? s.humanTrimToSec : s.targetEditDurationSec, 15.0));
         if (m_spinClipGenDur)
@@ -3817,16 +3907,26 @@ void WidgetStoryStudio::_updateBatchFeedbackButton()
     const auto &st = m_workflow->state();
     int trims = 0;
     int fixes = 0;
+    int minClips = 0;
+    int maxClips = 0;
     for (const auto &s : st.shots)
     {
         if (s.humanFeedbackAction == QLatin1String("trim")) ++trims;
-        else if (s.humanFeedbackAction == QLatin1String("regenerate")) ++fixes;
+        else if (s.humanFeedbackAction == QLatin1String("regenerate"))
+        {
+            ++fixes;
+            minClips += s.humanReplacementCount ? s.humanReplacementCount : 1;
+            maxClips += s.humanReplacementCount ? s.humanReplacementCount : 3;
+        }
     }
     if (trims > 0 || fixes > 0)
     {
         QStringList parts;
         if (trims > 0) parts << tr("%1 trim").arg(trims);
         if (fixes > 0) parts << tr("%1 fix").arg(fixes);
+        if (maxClips > fixes)
+            parts << (minClips == maxClips ? tr("%1 new clips").arg(maxClips)
+                                           : tr("%1–%2 new clips").arg(minClips).arg(maxClips));
         m_btnApplyAllFeedback->setText(
             tr("⚡ Apply All Feedback (%1) && Re-assemble").arg(parts.join(QStringLiteral(", "))));
         m_btnApplyAllFeedback->setEnabled(!m_busy);
@@ -4896,7 +4996,7 @@ void WidgetStoryStudio::_onClipFeedbackQueueFix()
         ? m_reviewShotRow
         : (m_tableProdShots ? m_tableProdShots->currentRow() : -1);
     if (row < 0 || row >= m_workflow->state().shots.size()) return;
-    if (m_spinClipGenDur)
+    if (m_spinClipGenDur && m_comboClipReplacement->currentData().toInt() == 1)
     {
         auto &shot = m_workflow->state().shots[row];
         shot.generationDurationSec = qBound(3, m_spinClipGenDur->value(), 15);
@@ -4910,7 +5010,8 @@ void WidgetStoryStudio::_onClipFeedbackQueueFix()
     const QString note = m_editClipFeedback ? m_editClipFeedback->text().trimmed() : QString{};
     const bool rebuildKf = m_chkClipRebuildKf && m_chkClipRebuildKf->isChecked();
     const bool rechain = m_chkClipRechainNext && m_chkClipRechainNext->isChecked();
-    m_workflow->setClipHumanFeedback(row, QStringLiteral("regenerate"), note, 0.0, rebuildKf, rechain);
+    m_workflow->setClipHumanFeedback(row, QStringLiteral("regenerate"), note, 0.0, rebuildKf, rechain,
+                                     m_comboClipReplacement->currentData().toInt());
     _refreshShotTables();
     _refreshProductionTelemetry();
     _loadClipFeedbackEditor(row);
@@ -4948,14 +5049,21 @@ void WidgetStoryStudio::_onApplyAllClipFeedback()
 
 QCoro::Task<void> WidgetStoryStudio::_taskApplyAllClipFeedback()
 {
+    m_stopRequested = false;
     _setBusy(true);
     const auto res = co_await m_workflow->applyAllClipFeedback(
-        m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli());
+        m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli(), 0, -1, _selectedPromptCli());
+    for (const auto &error : res.errors) _appendLog(error);
+    if (m_spinPart1SplitShot)
+    {
+        const QSignalBlocker blocker(m_spinPart1SplitShot);
+        m_spinPart1SplitShot->setValue(m_workflow->state().teaserStopAfterShotIndex + 1);
+    }
     _refreshShotTables();
     _refreshProductionTelemetry();
     _loadClipFeedbackEditor(m_reviewShotRow);
 
-    if (res.trimmedCount > 0 || res.regeneratedCount > 0)
+    if (!m_stopRequested && (res.trimmedCount > 0 || res.regeneratedCount > 0))
     {
         const auto scope = (m_pendingDeliveryPart == QLatin1String("part1"))
             ? Storytelling::StoryProductionWorkflow::AssemblyScope::Part1Only
@@ -4972,11 +5080,13 @@ QCoro::Task<void> WidgetStoryStudio::_taskApplyAllClipFeedback()
             m_pendingAssembledPath = produced;
             _loadVideoIntoPlayer(
                 produced,
-                tr("✓ BATCH FEEDBACK APPLIED (%1 trim · %2 fixed) — click ▶ Play to review, then click ✓ Confirm & Save Video!")
+                (res.ok ? tr("Feedback applied (%1 trim · %2 fixed). Play the preview to review.")
+                        : tr("Partial preview (%1 trim · %2 fixed). Some fixes failed. See Studio Log."))
                     .arg(res.trimmedCount).arg(res.regeneratedCount),
                 /*autoPlay=*/false);
         }
     }
+    if (!res.ok) _setProgressState(0, 1, tr("Some fixes remain queued. See Studio Log."), true);
     _refreshProductionTelemetry();
     _setBusy(false);
     _promptImageCliQuotaRecoveryIfPending([this]() {

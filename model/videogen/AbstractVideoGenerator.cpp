@@ -17,6 +17,7 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 
 #ifndef VIDEO_GEN_SCRIPT_DIR
 #define VIDEO_GEN_SCRIPT_DIR ""
@@ -394,7 +395,9 @@ QCoro::Task<AbstractVideoGenerator::Result> AbstractVideoGenerator::runGenerator
     promptFile.write(prompt.toUtf8());
     promptFile.close();
 
-    const VideoGenerationRecipe recipe{getId(), prompt, imagePaths, settings};
+    auto workerSettings = settings;
+    const auto observer = workerSettings.take("_workerObserver").value<WorkerObserver>();
+    const VideoGenerationRecipe recipe{getId(), prompt, imagePaths, workerSettings};
     if (!recipe.save(QDir(outputDir), &result.errorMessage))
     {
         result.retryable = false;
@@ -423,7 +426,12 @@ QCoro::Task<AbstractVideoGenerator::Result> AbstractVideoGenerator::runGenerator
     QJsonObject request;
     request.insert(QStringLiteral("promptFile"), promptPath);
     request.insert(QStringLiteral("outputDir"), outputDir);
-    request.insert(QStringLiteral("settings"), QJsonObject::fromVariantMap(settings));
+    request.insert(QStringLiteral("settings"), QJsonObject::fromVariantMap(workerSettings));
+    // Flow can wait for interactive verification. The temporary directory is a
+    // cancellation token, never part of a saved recipe or a browser profile.
+    QTemporaryDir control;
+    const bool interactive = observer && control.isValid();
+    if (interactive) request.insert("controlDir", control.path());
     request.insert(QStringLiteral("images"), QJsonArray::fromStringList(imagePaths));
     if (settings.contains(QStringLiteral("chatMode")))
     {
@@ -461,8 +469,16 @@ QCoro::Task<AbstractVideoGenerator::Result> AbstractVideoGenerator::runGenerator
     timer.start();
     QByteArray line;
     QJsonDocument doc;
-    while (timer.elapsed() < timeoutMs)
+    qint64 pausedAt = -1;
+    qint64 allowance = timeoutMs;
+    bool stopping = false;
+    while (timer.elapsed() < allowance)
     {
+        if (interactive && !stopping && !observer({}))
+        {
+            stopping = true;
+            control.remove();
+        }
         if (m_worker->canReadLine())
         {
             line = m_worker->readLine().trimmed();
@@ -474,6 +490,24 @@ QCoro::Task<AbstractVideoGenerator::Result> AbstractVideoGenerator::runGenerator
             doc = QJsonDocument::fromJson(line, &parseError);
             if (parseError.error == QJsonParseError::NoError && doc.isObject())
             {
+                const auto event = doc.object();
+                if (interactive && event.contains("workerEvent"))
+                {
+                    if (event.value("workerEvent") == "waiting")
+                    {
+                        // Heartbeats extend the wait only while the worker is alive.
+                        if (pausedAt >= 0) allowance += timer.elapsed() - pausedAt;
+                        pausedAt = timer.elapsed();
+                    }
+                    else if (pausedAt >= 0)
+                    {
+                        allowance += timer.elapsed() - pausedAt;
+                        pausedAt = -1;
+                    }
+                    if (!stopping) observer(event.value("message").toString());
+                    doc = {};
+                    continue;
+                }
                 break;
             }
             // Stray non-JSON output (a Python warning that reached stdout,
@@ -497,6 +531,12 @@ QCoro::Task<AbstractVideoGenerator::Result> AbstractVideoGenerator::runGenerator
     {
         const QByteArray stderrOutput = m_worker->readAllStandardError().trimmed();
         result.browserLost = m_worker->state() == QProcess::NotRunning;
+        if (interactive)
+        {
+            result.retryable = false;
+            result.promptSubmitted = QDir(outputDir).exists(".flow-submission-pending");
+            result.failureKind = result.promptSubmitted ? "submission_uncertain" : "interrupted";
+        }
         result.errorMessage = m_worker->state() == QProcess::NotRunning
             ? QObject::tr("The video generator worker stopped unexpectedly%1")
                 .arg(stderrOutput.isEmpty() ? QString{}
@@ -512,6 +552,7 @@ QCoro::Task<AbstractVideoGenerator::Result> AbstractVideoGenerator::runGenerator
 
     const QJsonObject obj = doc.object();
     result.videoPath = obj.value(QStringLiteral("video")).toString();
+    result.failureKind = obj.value("failureKind").toString();
     result.errorMessage = obj.value(QStringLiteral("error")).toString();
     result.rejected = obj.value(QStringLiteral("rejected")).toBool();
     result.retryable = obj.value(QStringLiteral("retryable")).toBool(true);

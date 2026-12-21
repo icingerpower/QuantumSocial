@@ -34,6 +34,7 @@ class QTabWidget;
 class QTableWidget;
 class QTimer;
 class QVideoSink;
+class StoryFramePreview;
 class StoryVideoSurface;
 class ResearchStore;
 class TableGenerationSettings;
@@ -44,8 +45,8 @@ class TableGenerationSettings;
 //          Story Template, Optional Upgrade Overlay & SFX, Google Flow controls, HITL toggle
 //   Tab 2 (Gate 1): Script, Blind Story Jury Score, Production Bible & Editable Shot Contracts
 //   Tab 3 (Gate 2): Production Bible & Keyframe Visual Previews + Live Upgrade Card Preview
-//   Tab 4 (Gates 3 & 4): Clip-by-Clip Human Continuity Review (Previous Clip Last Frame side-by-side
-//          with embedded QMediaPlayer/QVideoWidget), One-Click Upgrade-Effect + Sound Live Clip Test,
+//   Tab 4 (Gates 3 & 4): Compare the previous ending, current start frame and video,
+//          One-Click Upgrade-Effect + Sound Live Clip Test,
 //          Confirm & Continue / Trim / Reject-with-Style-Note, Assemble Preview, and Final Human Confirmation Gate
 class WidgetStoryStudio : public QWidget
 {
@@ -107,6 +108,7 @@ private:
     void _refreshOverlayPreview();
     void _refreshProductionTelemetry();
     void _refreshContinuityInspector(int shotIndex, bool autoPlay = false);
+    void _refreshReviewFrames(int shotIndex);
     void _loadClipFeedbackEditor(int shotIndex);
     void _updateBatchFeedbackButton();
     void _setReviewMode(const QString &mode);
@@ -289,8 +291,10 @@ private:
     QComboBox *m_comboProdReviewMode = nullptr;
     QListWidget *m_listShotFilmstrip = nullptr;
     QTableWidget *m_tableProdShots = nullptr;
-    QLabel *m_labelPrevClipFrame = nullptr;
+    StoryFramePreview *m_prevClipFrame = nullptr;
     QLabel *m_labelPrevClipCaption = nullptr;
+    StoryFramePreview *m_currentStartFrame = nullptr;
+    QLabel *m_labelCurrentStartCaption = nullptr;
     QLabel *m_labelRefBibleMini = nullptr;
     QLabel *m_labelRefProdMini = nullptr;
     QLabel *m_labelPlayerCaption = nullptr;
@@ -329,6 +333,7 @@ private:
     QPushButton *m_btnClipQueueFix = nullptr;
     QPushButton *m_btnClipClearFeedback = nullptr;
     QLineEdit *m_editClipFeedback = nullptr;
+    QComboBox *m_comboClipReplacement = nullptr;
     QSpinBox *m_spinClipGenDur = nullptr;
     QCheckBox *m_chkClipRebuildKf = nullptr;
     QCheckBox *m_chkClipRechainNext = nullptr;

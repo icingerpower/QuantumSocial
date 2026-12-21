@@ -1,6 +1,7 @@
 #ifndef ABSTRACTVIDEOGENERATOR_H
 #define ABSTRACTVIDEOGENERATOR_H
 
+#include <functional>
 #include <memory>
 
 #include <QList>
@@ -47,7 +48,12 @@ public:
         bool quotaExceeded = false;
         // Credits reported by the backend for this generation (-1 = unknown).
         int creditsUsed = -1;
+        // Distinguish failures before Generate from an uncertain paid submission.
+        QString failureKind;
     };
+
+    // Per-call observer passed only in memory. An empty message polls for Stop.
+    using WorkerObserver = std::function<bool(const QString &)>;
 
     // Describes how input images should be interpreted by a video backend.
     enum class ImageInputMode

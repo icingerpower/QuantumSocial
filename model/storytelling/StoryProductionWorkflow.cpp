@@ -18,6 +18,8 @@
 #include "model/videogen/VideoGenerationWorkflow.h"
 
 #include <QCoro/QCoroTimer>
+#include <QCryptographicHash>
+#include <QSaveFile>
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
@@ -29,6 +31,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QScopedValueRollback>
 
 #include <chrono>
 #include <cmath>
@@ -129,6 +132,152 @@ QCoro::Task<QJsonObject> mediaReview(AbstractCli *cli, QString folder, QString p
                   "JSON fields. Keep real defects and specify the concrete correction for each.";
     }
     co_return QJsonObject{};
+}
+
+bool verifiedCorrection(const QJsonObject &obj)
+{
+    return obj.value("correctionVerified").isBool()
+        && !obj.value("correctionEvidence").toString().trimmed().isEmpty();
+}
+
+QString correctionCheck(const QString &note)
+{
+    return "\nHuman correction to verify independently: " + note
+        + "\nInspect the affected detail at full size. For anatomy trace shoulder, elbow, wrist, hand and "
+          "contact on the correct side. Include boolean correctionVerified and a specific visual observation "
+          "in correctionEvidence. Set false if unresolved, ambiguous or hidden. An unresolved defect is "
+          "critical even if the rest is excellent. Give a concrete alternative pose or angle.";
+}
+
+QCoro::Task<bool> reframeCorrection(ShotContract &shot, AbstractCli *reviewer, QString folder,
+                                    QString note, QString failure, const bool &cancelled)
+{
+    if (!reviewer) co_return false;
+    const auto request = QStringLiteral(
+        "HUMAN FRAME CORRECTION. Inspect the old frame if available. Replace conflicting staging in both "
+        "prompts and prop positions. Choose a materially different, physically natural pose or angle for "
+        "the affected detail. For bent arms keep both elbows visible and contact at a comfortable height. "
+        "Preserve the exact starting cast, wardrobe, location, emotional cue, action, prop ownership, "
+        "timing and adjacent continuity. No dialogue in prompts. Do not write files. Return JSON with "
+        "complete nonempty startFramePrompt and videoPrompt, plus updated propStart and propEnd strings "
+        "where present. Avoid the failed staging.\n")
+        + Development::compact({{"request", note}, {"failure", failure}, {"oldFrame", shot.startFramePath},
+            {"startFramePrompt", shot.startFramePrompt}, {"videoPrompt", shot.videoPrompt},
+            {"direction", shot.direction}, {"preserve", shot.mustPreserve}, {"line", shot.spokenDialogue}});
+    const auto change = co_await mediaReview(reviewer, folder, request, {},
+        [](const QJsonObject &o) {
+            return !o.value("startFramePrompt").toString().trimmed().isEmpty()
+                && !o.value("videoPrompt").toString().trimmed().isEmpty();
+        }, cancelled, 2);
+    auto revised = shot;
+    revised.startFramePrompt = change.value("startFramePrompt").toString().trimmed();
+    revised.videoPrompt = change.value("videoPrompt").toString().trimmed();
+    if (revised.startFramePrompt.isEmpty() || revised.startFramePrompt == shot.startFramePrompt
+        || revised.videoPrompt.isEmpty() || revised.videoPrompt == shot.videoPrompt) co_return false;
+    for (const auto key : {"propStart", "propEnd"})
+    {
+        if (shot.direction.value(key).toString().isEmpty()) continue;
+        const auto position = change.value(key).toString().trimmed();
+        if (position.isEmpty()) co_return false;
+        revised.direction.insert(key, position);
+    }
+    auto issues = Direction::issues(revised);
+    for (const auto &existing : Direction::issues(shot)) issues.removeOne(existing);
+    if (!issues.isEmpty()) co_return false;
+    shot = revised;
+    co_return true;
+}
+
+// Keep speech and its timing on the original beat. A provider-incompatible
+// reference can be replaced by a listener angle, never by disguising the image.
+QCoro::Task<bool> referenceAlternative(StoryProductionState &state, int index, AbstractCli *director,
+                                       QString folder, QString reason, const bool &cancelled)
+{
+    auto &source = state.shots[index];
+    if (!director || source.triggerUpgradeOverlay || source.generationMode != "frames_to_video"
+        || source.direction.contains("referenceFallback")) co_return false;
+    QJsonObject cast;
+    for (const auto &actor : state.bible.cast)
+        cast.insert(actor.characterId, actor.name + " " + actor.appearanceDescription);
+    const auto request = QStringLiteral(
+        "DIRECTOR REFERENCE RECOVERY. The provider failed at the indicated step. Choose ONE compatible "
+        "alternative composition. Never resubmit or disguise an unsupported reference. For minors use only "
+        "an adult listener already in this scene and play the original speaker off camera. Keep dialogue, "
+        "timing, location, look and emotional cause exactly. For audio failure show only a silent listener "
+        "and keep the speaker off camera. Give the listener a distinct reaction before "
+        "the reply. No new people or words. Return {} if the event cannot be preserved. Otherwise return "
+        "JSON with strings actorId, expression (before -> after), sceneSummary, startFramePrompt, "
+        "videoPrompt (visual action only), action, change, propStart, propEnd. No files.\n")
+        + Development::compact({{"reason", reason}, {"cast", cast}, {"line", source.spokenDialogue},
+            {"speaker", source.speakerId}, {"direction", source.direction}, {"scene", source.sceneSummary},
+            {"previous", index ? state.shots.at(index - 1).sceneSummary : QString{}},
+            {"next", index + 1 < state.shots.size() ? state.shots.at(index + 1).sceneSummary : QString{}}});
+    const auto reply = co_await director->runPrompt(request, folder);
+    if (reply.exitCode != 0 || cancelled) co_return false;
+    const auto plan = parseFirstJson(reply.output);
+    const auto text = [&](const char *key) { return plan.value(key).toString().trimmed(); };
+    const auto actor = text("actorId");
+    if (!cast.contains(actor) || !text("expression").contains("->") || text("action").isEmpty()
+        || text("change").isEmpty() || text("sceneSummary").isEmpty() || text("videoPrompt").isEmpty()
+        || text("startFramePrompt").isEmpty() || text("startFramePrompt") == source.startFramePrompt
+        || (reason == "audio" && actor == source.speakerId)
+        || (reason == "unsupported_reference" && source.characterIds.contains(actor))) co_return false;
+    auto angle = source;
+    angle.characterIds = QStringList{actor};
+    angle.sceneSummary = text("sceneSummary");
+    angle.startFramePrompt = text("startFramePrompt");
+    angle.videoPrompt = text("videoPrompt");
+    angle.cameraMotion = "static";
+    auto &d = angle.direction;
+    d.insert("referenceFallback", reason);
+    if (d.value("emotion") == "ordinary") d.insert("listener", actor);
+    d.insert("atStart", QJsonArray{actor});
+    d.insert("enter", QJsonArray{});
+    d.insert("emotions", QJsonObject{{actor, text("expression")}});
+    for (const auto key : {"action", "change", "propStart", "propEnd"}) d.insert(key, text(key));
+    if (!angle.spokenDialogue.isEmpty() && angle.speakerId != actor && angle.speakerMode == "on_camera")
+        angle.speakerMode = "off_camera";
+    if (!Direction::issues(angle).isEmpty()) co_return false;
+    const int part = state.shotPartNumber(index);
+    const auto original = source;
+    const auto prior = Development::validatePart(state, part);
+    source = angle;
+    auto issues = Development::validatePart(state, part);
+    for (const auto &existing : prior) issues.removeOne(existing);
+    if (!issues.isEmpty())
+    {
+        source = original;
+        co_return false;
+    }
+    source.startFrameApproved = false;
+    source.startFramePath.clear();
+    co_return true;
+}
+
+QCoro::Task<QJsonObject> localDialogue(QString action, QString folder, QJsonObject request, const bool &cancelled)
+{
+    if (cancelled) co_return QJsonObject{{"error", "Cancelled."}};
+    QProcess process;
+    process.setWorkingDirectory(folder);
+    const auto script = QDir(QStringLiteral(VIDEO_GEN_SCRIPT_DIR)).filePath("story_dialogue.py");
+    process.start("python3", {script, action});
+    process.write(QJsonDocument(request).toJson(QJsonDocument::Compact));
+    process.closeWriteChannel();
+    QElapsedTimer timer;
+    timer.start();
+    while (process.state() != QProcess::NotRunning && !cancelled && timer.elapsed() < 120000)
+        co_await QCoro::sleepFor(std::chrono::milliseconds(100));
+    if (process.state() != QProcess::NotRunning)
+    {
+        process.kill();
+        process.waitForFinished(1000);
+    }
+    const auto result = QJsonDocument::fromJson(process.readAllStandardOutput()).object();
+    if (!cancelled && process.exitCode() == 0 && QFileInfo(result.value("path").toString()).size() > 0)
+        co_return result;
+    QString error = result.value("error").toString();
+    if (error.isEmpty()) error = cancelled ? "Cancelled." : "Check the local voice installation and FFmpeg.";
+    co_return QJsonObject{{"error", error}};
 }
 
 bool imageVerdict(const QJsonObject &obj)
@@ -269,6 +418,7 @@ StoryProductionWorkflow::StoryProductionWorkflow(QObject *parent)
 void StoryProductionWorkflow::cancel()
 {
     m_cancelled = true;
+    if (m_replacement) m_replacement->cancel();
     emit progress(tr("Cancelling story production after current step..."));
 }
 
@@ -1220,7 +1370,8 @@ QCoro::Task<bool> StoryProductionWorkflow::generateAssets(QString projectDir,
             continue;
         }
 
-        const QString startFile = QStringLiteral("%1_start.png").arg(shot.shotId);
+        const int version = shot.flowRecovery.value("frameVersion").toInt();
+        const QString startFile = shot.shotId + (version ? QString("_v%1").arg(version) : QString{}) + "_start.png";
         const QString startPath = assetsDir.absoluteFilePath(startFile);
         const bool needStart = forceRegenerate || !shot.startFrameApproved || shot.startFramePath.isEmpty() || !QFileInfo::exists(shot.startFramePath);
 
@@ -1348,24 +1499,9 @@ QCoro::Task<bool> StoryProductionWorkflow::generateAssets(QString projectDir,
                 }
             }
 
-            if (!shot.direction.isEmpty())
-            {
-                auto d = shot.direction;
-                if (strict)
-                    d = QJsonObject{{"atStart", d.value("atStart")}, {"enter", d.value("enter")},
-                                    {"emotions", d.value("emotions")}, {"propStart", d.value("propStart")}};
-                d.remove("cause");
-                QJsonObject expressions;
-                for (const auto &actor : d.value("atStart").toArray())
-                {
-                    const auto id = actor.toString();
-                    expressions.insert(id, d.value("emotions").toObject().value(id).toString().section("->", 0, 0));
-                }
-                d.insert("emotions", expressions);
-                prevSceneContinuityClause += "Frame zero contract. Only atStart actors are in frame. "
-                    "Every enter actor is still OFF SCREEN. Expression comes from this contract, never the music.\n"
-                    + Development::compact(d) + "\n";
-            }
+            const QString continuity = prevSceneContinuityClause;
+            const QString originalFrame = shot.startFramePath;
+            const bool correcting = !m_frameCorrection.isEmpty();
             if (strict)
                 refClause += "Only the listed starting cast, fixed matte background, no extras, screens, transit, vehicles, moving reflections, text or effects.\n";
             constexpr int kMaxKeyframeQaRounds = 4;
@@ -1373,6 +1509,37 @@ QCoro::Task<bool> StoryProductionWorkflow::generateAssets(QString projectDir,
             QString lastQaSeverity = QStringLiteral("minor");
             for (int qaRound = 1; qaRound <= kMaxKeyframeQaRounds && !m_cancelled; ++qaRound)
             {
+                if (correcting && (qaRound == 1 || lastQaSeverity == "critical"))
+                {
+                    emit progress(tr("[%1] Rewriting the pose and motion for your correction.").arg(shot.shotId));
+                    const bool changed = co_await reframeCorrection(shot, decisionCli, assetsDir.absolutePath(),
+                                                                    m_frameCorrection, fixNote, m_cancelled);
+                    if (!changed)
+                    {
+                        lastQaSeverity = "critical";
+                        fixNote = tr("Could not verify a new staging for the requested correction.");
+                        break;
+                    }
+                }
+                prevSceneContinuityClause = continuity;
+                if (!shot.direction.isEmpty())
+                {
+                    auto d = shot.direction;
+                    if (strict)
+                        d = QJsonObject{{"atStart", d.value("atStart")}, {"enter", d.value("enter")},
+                                        {"emotions", d.value("emotions")}, {"propStart", d.value("propStart")}};
+                    d.remove("cause");
+                    QJsonObject expressions;
+                    for (const auto &actor : d.value("atStart").toArray())
+                    {
+                        const auto id = actor.toString();
+                        expressions.insert(id, d.value("emotions").toObject().value(id).toString().section("->", 0, 0));
+                    }
+                    d.insert("emotions", expressions);
+                    prevSceneContinuityClause += "Frame zero contract. Only atStart actors are in frame. "
+                        "Every enter actor is still OFF SCREEN. Expression comes from this contract, never the music.\n"
+                        + Development::compact(d) + "\n";
+                }
                 const QString kfPrompt = QStringLiteral(
                     "Generate a high-resolution %1 starting keyframe for shot %2 (%3) of a luxury fashion story:\n"
                     "%4"
@@ -1446,11 +1613,17 @@ QCoro::Task<bool> StoryProductionWorkflow::generateAssets(QString projectDir,
                     const QString checks = strict ? QStringLiteral(
                         "\nCritical failures include ANY additional people, screen, transit, vehicles, crowd, busy reflection, "
                         "or background that would need animation. Suggest a clean static reverse angle preserving the exact starting cast.") : QString{};
-                    const auto qaObj = co_await mediaReview(decisionCli, assetsDir.absolutePath(), qaPrompt + checks,
-                                                            {}, imageVerdict, m_cancelled, strict ? 3 : 1);
+                    const QString verification = correcting
+                        ? correctionCheck(m_frameCorrection) + "\nCompare to the original if available: " + originalFrame
+                        : QString{};
+                    const MediaCheck verdict = correcting
+                        ? +[](const QJsonObject &o) { return imageVerdict(o) && verifiedCorrection(o); }
+                        : imageVerdict;
+                    const auto qaObj = co_await mediaReview(decisionCli, assetsDir.absolutePath(),
+                        qaPrompt + checks + verification, {}, verdict, m_cancelled, strict || correcting ? 3 : 1);
                     if (qaObj.isEmpty())
                     {
-                        if (strict)
+                        if (strict || correcting)
                         {
                             lastQaSeverity = "critical";
                             fixNote = tr("Keyframe review unavailable.");
@@ -1467,14 +1640,18 @@ QCoro::Task<bool> StoryProductionWorkflow::generateAssets(QString projectDir,
                         _saveManifest();
                         co_return false;
                     }
-                    if (qaObj.value("ok").toBool())
+                    const bool unresolved = correcting && !qaObj.value("correctionVerified").toBool();
+                    if (correcting)
+                        emit progress(tr("[%1] Correction check — %2").arg(shot.shotId, qaObj.value("correctionEvidence").toString()));
+                    if (!unresolved && qaObj.value("ok").toBool())
                     {
                         shot.startFrameApproved = true;
                         break;
                     }
                     fixNote = qaObj.value(QStringLiteral("fix")).toString().trimmed();
                     const QString sev = qaObj.value(QStringLiteral("severity")).toString().trimmed().toLower();
-                    lastQaSeverity = (sev == QLatin1String("critical") || (strict && sev != "minor")) ? QStringLiteral("critical") : QStringLiteral("minor");
+                    if (unresolved) fixNote = qaObj.value("correctionEvidence").toString() + " " + fixNote;
+                    lastQaSeverity = (unresolved || sev == QLatin1String("critical") || ((strict || correcting) && sev != "minor")) ? QStringLiteral("critical") : QStringLiteral("minor");
                     emit progress(tr("[%1] Keyframe QA (attempt %2/%3, %4) requested fix: %5")
                                       .arg(shot.shotId).arg(qaRound).arg(kMaxKeyframeQaRounds).arg(lastQaSeverity, fixNote));
 
@@ -1492,7 +1669,7 @@ QCoro::Task<bool> StoryProductionWorkflow::generateAssets(QString projectDir,
 
                     // On repeated critical defects (attempts 2 or 3), automatically simplify the scene's
                     // visual blocking/framing while STRICTLY preserving all Frame-0 atStart cast members!
-                    if (lastQaSeverity == QLatin1String("critical") && (qaRound == 2 || qaRound == 3) && !m_cancelled)
+                    if (!correcting && lastQaSeverity == QLatin1String("critical") && (qaRound == 2 || qaRound == 3) && !m_cancelled)
                     {
                         QStringList requiredVisibleActors;
                         if (shot.direction.value(QStringLiteral("atStart")).isArray())
@@ -1582,7 +1759,7 @@ QCoro::Task<bool> StoryProductionWorkflow::generateAssets(QString projectDir,
                     ++doneAssetSteps;
                     continue;
                 }
-                if (!strict && hasValidImage && (lastQaSeverity != QLatin1String("critical") || continueOnEscalation) && !m_cancelled)
+                if (!correcting && !strict && hasValidImage && (lastQaSeverity != QLatin1String("critical") || continueOnEscalation) && !m_cancelled)
                 {
                     shot.startFrameApproved = true;
                     shot.lastError = fixNote;
@@ -2081,20 +2258,39 @@ QCoro::Task<ShotReview> StoryProductionWorkflow::_reviewShot(int shotIndex,
                   "final consonant. Report late endings accurately so the editor can extend the cut without reshooting.";
     }
     const bool strict = Direction::enabled(m_state);
+    if (shot.flowRecovery.value("audio") == "separate")
+        reviewPrompt += "\nThis is a locally voiced listener angle. Verify the complete audible line against: "
+            + shot.spokenDialogue + ". Reject if the listener mouths it, the voice is implausible for the speaker "
+              "or the reaction is mistimed. Report performance.audioChecked and verbatim timed subtitleCues.";
+    MediaCheck check = strict ? motionVerdict : basicMotionVerdict;
+    if (!m_frameCorrection.isEmpty())
+    {
+        reviewPrompt += correctionCheck(m_frameCorrection) + " Check the whole take, including the final frame.";
+        check = [](const QJsonObject &o) { return motionVerdict(o) && verifiedCorrection(o); };
+    }
     const auto obj = co_await mediaReview(decisionCli, sDir.absolutePath(), reviewPrompt, reviewFile,
-                                          strict ? motionVerdict : basicMotionVerdict, m_cancelled, strict ? 3 : 1);
+                                          check, m_cancelled, strict || !m_frameCorrection.isEmpty() ? 3 : 1);
     if (obj.isEmpty())
     {
         rev.status = "REJECTED";
         rev.repairAction = "ESCALATE";
         rev.summary = tr("No usable review for the saved take.");
-        if (Direction::enabled(m_state)) rev.repairAction = "REVIEW_PENDING";
+        if (Direction::enabled(m_state) || shot.flowRecovery.value("audio") == "separate")
+            rev.repairAction = "REVIEW_PENDING";
         co_return rev;
     }
 
     ShotReview parsed = ShotReview::fromJson(obj);
     parsed.attempt = attemptNum;
     parsed.subtitleSource = QFileInfo(clipPath).fileName();
+    if (!m_frameCorrection.isEmpty() && !obj.value("correctionVerified").toBool())
+    {
+        parsed.status = "REJECTED";
+        parsed.summary = obj.value("correctionEvidence").toString();
+        parsed.repairAction = "REBUILD_START_FRAME";
+        parsed.repairInstruction.clear();
+        co_return parsed;
+    }
     if (Direction::enabled(m_state))
     {
         if (acting && parsed.status == "APPROVED" && parsed.performance.isEmpty() && !m_cancelled)
@@ -2122,7 +2318,7 @@ QCoro::Task<ShotReview> StoryProductionWorkflow::_reviewShot(int shotIndex,
         if (!failure.isEmpty())
         {
             parsed.status = "REJECTED";
-            parsed.summary = failure;
+            parsed.summary = failure + (parsed.summary.isEmpty() ? QString{} : " " + parsed.summary);
             parsed.repairAction = parsed.performance.isEmpty() ? "ESCALATE" : "SIMPLIFY_SHOT";
             if (parsed.repairInstruction.isEmpty())
                 parsed.repairInstruction = "Locked angle on the starting cast. " + shot.direction.value("action").toString()
@@ -2183,6 +2379,7 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
     m_running = true;
     m_cancelled = false;
     m_lastShotQuotaPaused = false;
+    m_flowFailure.clear();
 
     ShotContract &shot = m_state.shots[shotIndex];
     const bool strict = Direction::enabled(m_state);
@@ -2214,6 +2411,7 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
             ? QStringLiteral("ASSETS_APPROVED")
             : QStringLiteral("PLANNED");
         shot.attemptsUsed = 0;
+        shot.flowRecovery = {};
         shot.videoPath.clear();
         shot.trimmedVideoPath.clear();
         shot.humanApproved = false;
@@ -2349,15 +2547,57 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
         return std::make_tuple(review.motionQuality >= 30 && review.narrativeExecution > 0,
                                -critical, review.averageScore(), review.narrativeExecution);
     };
+    auto &recovery = shot.flowRecovery;
+    if (!recovery.contains("audio") && shot.lastError == "Google Flow audio generation failed."
+        && m_state.enableSpokenDialogue && !shot.spokenDialogue.isEmpty())
+        recovery.insert("audio", "simple"); // Also recognize pre-recovery checkpoints.
     // A shutdown during QA leaves a paid clip and an outstanding review.
     // Review that same attempt even if it used the last generation credit.
     bool resumeReview = shot.state == "UNDER_REVIEW" && shot.attemptsUsed > 0
         && QFileInfo(shot.videoPath).isFile() && QFileInfo(shot.videoPath).size() > 0;
-    while ((resumeReview || shot.attemptsUsed < shot.maxAttempts) && !m_cancelled)
+    while ((resumeReview || recovery.contains("pendingVideo") || shot.attemptsUsed < shot.maxAttempts) && !m_cancelled)
     {
-        const int attemptNum = shot.attemptsUsed + (resumeReview ? 0 : 1);
+        const bool resumeMix = recovery.contains("pendingVideo");
+        const bool separate = recovery.value("audio") == "separate";
+        const bool simple = recovery.value("audio") == "simple";
+        const int attemptNum = shot.attemptsUsed + (resumeReview || resumeMix ? 0 : 1);
+        QString speech;
+        if (separate && !resumeReview)
+        {
+            if (!decisionCli || !m_state.enableSpokenDialogue || shot.characterIds.contains(shot.speakerId)
+                || (shot.speakerMode != "off_camera" && shot.speakerMode != "speakerphone"))
+            {
+                shot.lastError = tr("Separate dialogue requires a reviewed listener angle with the speaker off camera.");
+                _saveManifest();
+                m_running = false;
+                co_return false;
+            }
+            emit progress(tr("[%1] Preparing the original off-camera line with a local synthetic voice.").arg(shot.shotId));
+            const auto speaker = m_state.bible.findCharacterById(shot.speakerId);
+            const QJsonObject request{
+                {"line", shot.spokenDialogue}, {"speaker", shot.speakerId},
+                {"profile", speaker.voiceProfile + " " + speaker.appearanceDescription},
+                {"language", m_state.dialogueLanguage.isEmpty() ? "English" : m_state.dialogueLanguage},
+                {"edit", shot.targetEditDurationSec}, {"timing", shot.direction.value("timing")},
+                {"cue", shot.direction.value("cueSec").toDouble()}, {"hold", shot.direction.value("holdSec").toDouble()}};
+            const auto prepared = co_await localDialogue("prepare", shotDir.absolutePath(), request, m_cancelled);
+            speech = prepared.value("path").toString();
+            if (speech.isEmpty() || m_cancelled)
+            {
+                shot.lastError = prepared.value("error").toString();
+                emit progress(tr("[%1] Local dialogue paused. %2").arg(shot.shotId, shot.lastError));
+                _saveManifest();
+                m_running = false;
+                co_return false;
+            }
+        }
         QString candidateClip;
-        if (resumeReview)
+        if (resumeMix)
+        {
+            candidateClip = recovery.value("pendingVideo").toString();
+            emit progress(tr("[%1] Resuming the local mix with the downloaded take.").arg(shot.shotId));
+        }
+        else if (resumeReview)
         {
             resumeReview = false;
             candidateClip = shot.videoPath;
@@ -2505,7 +2745,28 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
                     co_return false;
                 }
             }
-            if (m_state.enableSpokenDialogue)
+            if (separate)
+            {
+                // Leave out dialogue, vocal cues and sound design, including quoted words in the cause.
+                composedVideoPrompt = "Silent reaction shot. No speech or lip movements. Keep only the people "
+                    "in the starting frame. Still background. Camera: " + shot.cameraMotion + ". " + shot.videoPrompt;
+                composedVideoPrompt.replace(shot.spokenDialogue, "");
+                composedVideoPrompt += " Silent video only. Hold the final expression.";
+            }
+            else if (simple)
+            {
+                emit progress(tr("[%1] Retrying with one clear voice and the original words.").arg(shot.shotId));
+                const auto actor = m_state.bible.findCharacterById(shot.speakerId);
+                const auto who = actor.name.isEmpty() ? shot.speakerId : actor.name;
+                const auto mode = shot.speakerMode == "speakerphone" ? "on the phone"
+                    : shot.speakerMode == "off_camera" ? "off camera" : "on camera";
+                composedVideoPrompt.replace(shot.spokenDialogue, "");
+                composedVideoPrompt += QString(" One clear voice, %1 %2, says exactly once in %3: \"%4\" "
+                    "Finish by %5s. Everyone else stays silent. No music or sound effects.")
+                    .arg(who, mode, m_state.dialogueLanguage.isEmpty() ? "English" : m_state.dialogueLanguage,
+                         shot.spokenDialogue).arg(shot.targetEditDurationSec);
+            }
+            else if (m_state.enableSpokenDialogue)
             {
                 const QString spoken = shot.spokenDialogue.trimmed();
                 const QString lang = m_state.dialogueLanguage.isEmpty()
@@ -2559,21 +2820,110 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
             const QString promptToSend = ensureVideoPrompt(composedVideoPrompt, m_state.videoFormatLabel);
             m_usedVideoGeneratorInSession = true;
             AbstractVideoGenerator::Result genRes;
+            if (genId == "google-flow-browser")
+            {
+                AbstractVideoGenerator::WorkerObserver notify = [this, id = shot.shotId](const QString &message) {
+                    if (!message.isEmpty())
+                    {
+                        const auto label = "[" + id + "] " + message;
+                        emit progress(label);
+                        emit progressChanged(0, 1, label);
+                    }
+                    return !m_cancelled;
+                };
+                settings.insert("_workerObserver", QVariant::fromValue(notify));
+            }
             genRes = co_await generator->generate(promptToSend, inputImages, attemptDir.absolutePath(), settings);
 
+            const bool audioFailed = genRes.failureKind == "audio" && genRes.videoPath.isEmpty()
+                && genRes.promptSubmitted && !genRes.quotaExceeded && !genRes.rejected;
+            if (genRes.failureKind.isEmpty() || audioFailed)
+            {
+                ++m_state.totalGenerationAttempts;
+                if (genRes.creditsUsed >= 0)
+                {
+                    shot.creditsUsed += genRes.creditsUsed;
+                    m_state.totalCreditsUsed += genRes.creditsUsed;
+                }
+                if (!genRes.conversationUrl.isEmpty()) shot.conversationUrl = genRes.conversationUrl;
+            }
+            if (genRes.videoPath.isEmpty() && !genRes.failureKind.isEmpty())
+            {
+                // Transport retries stay inside the worker. Confirmed audio failures
+                // have two bounded changes of strategy, independent of visual QA.
+                m_flowFailure = genRes.failureKind;
+                shot.lastError = genRes.errorMessage;
+                shot.state = "ASSETS_APPROVED";
+                emit progress(tr("[%1] %2").arg(shot.shotId, shot.lastError));
+                const bool canSpeak = audioFailed && m_state.enableSpokenDialogue
+                    && !shot.spokenDialogue.trimmed().isEmpty() && !separate;
+                if (canSpeak && !simple)
+                {
+                    recovery.insert("audio", "simple");
+                    _saveManifest();
+                    m_flowFailure.clear();
+                    continue;
+                }
+                const bool listener = (shot.speakerMode == "off_camera" || shot.speakerMode == "speakerphone")
+                    && !shot.characterIds.contains(shot.speakerId);
+                if (canSpeak && listener)
+                {
+                    recovery.insert("audio", "separate");
+                    _saveManifest();
+                    m_flowFailure.clear();
+                    continue;
+                }
+                const bool upload = !genRes.promptSubmitted
+                    && (m_flowFailure == "attachment" || m_flowFailure == "unsupported_reference");
+                if (!m_cancelled && (upload || canSpeak) && imageCli && decisionCli
+                    && !shot.triggerUpgradeOverlay && shot.generationMode == "frames_to_video"
+                    && m_frameCorrection.isEmpty())
+                {
+                    bool changed = false;
+                    // A technical timeout permits a new composition with the same cast.
+                    // An explicit unsupported reference goes straight to the listener.
+                    if (m_flowFailure == "attachment" && !recovery.value("varied").toBool())
+                    {
+                        emit progress(tr("[%1] Trying a different composition with the same cast.").arg(shot.shotId));
+                        recovery.insert("varied", true);
+                        changed = co_await reframeCorrection(shot, decisionCli, shotDir.absolutePath(),
+                            "The upload timed out. Use a simpler composition of the same event, with a quiet background.",
+                            shot.lastError, m_cancelled);
+                    }
+                    if (!changed && !m_cancelled && !shot.direction.contains("referenceFallback"))
+                    {
+                        emit progress(tr("[%1] Asking the director for a compatible alternative angle.").arg(shot.shotId));
+                        changed = co_await referenceAlternative(m_state, shotIndex, decisionCli,
+                            shotDir.absolutePath(), m_flowFailure, m_cancelled);
+                    }
+                    if (changed && !m_cancelled)
+                    {
+                        if (canSpeak) recovery.insert("audio", "separate");
+                        recovery.insert("frameVersion", recovery.value("frameVersion").toInt() + 1);
+                        shot.startFrameApproved = false;
+                        shot.startFramePath.clear();
+                        _saveManifest();
+                        emit progress(tr("[%1] New framing — %2%3").arg(shot.shotId, shot.sceneSummary,
+                            shot.speakerMode == "off_camera" ? tr(" (original line off camera)") : QString{}));
+                        m_running = false;
+                        const bool ok = co_await generateAssets(projectDir, imageCli, decisionCli, false, shotIndex);
+                        m_running = true;
+                        if (ok && shot.startFrameApproved && !m_cancelled)
+                        {
+                            m_flowFailure.clear();
+                            continue;
+                        }
+                    }
+                }
+                if (m_flowFailure == "submission_uncertain")
+                    shot.lastError = tr("Check the existing Flow project before submitting again. %1").arg(shot.lastError);
+                _saveManifest();
+                m_running = false;
+                co_return false;
+            }
             shot.attemptsUsed = attemptNum;
-            ++m_state.totalGenerationAttempts;
-            if (genRes.creditsUsed >= 0)
-            {
-                shot.creditsUsed += genRes.creditsUsed;
-                m_state.totalCreditsUsed += genRes.creditsUsed;
-            }
-            if (!genRes.conversationUrl.isEmpty())
-            {
-                shot.conversationUrl = genRes.conversationUrl;
-            }
 
-            if (m_cancelled)
+            if (m_cancelled && (!separate || !QFileInfo(genRes.videoPath).isFile()))
             {
                 shot.state = QStringLiteral("ASSETS_APPROVED");
                 _saveManifest();
@@ -2745,11 +3095,33 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
                 }
             }
 
-            shot.videoPath = candidateClip;
-            shot.state = QStringLiteral("UNDER_REVIEW");
-            _saveManifest();
-            emit shotUpdated(shotIndex);
+            if (separate)
+            {
+                recovery.insert("pendingVideo", candidateClip);
+                _saveManifest();
+            }
         }
+        if (recovery.contains("pendingVideo"))
+        {
+            const QJsonObject request{{"source", candidateClip}, {"speech", speech}};
+            const auto mix = co_await localDialogue("mux", shotDir.absolutePath(), request, m_cancelled);
+            candidateClip = mix.value("path").toString();
+            if (candidateClip.isEmpty() || m_cancelled)
+            {
+                shot.lastError = mix.value("error").toString();
+                emit progress(tr("[%1] Keeping the downloaded take for audio recovery. %2").arg(shot.shotId, shot.lastError));
+                _saveManifest();
+                m_running = false;
+                co_return false;
+            }
+            recovery.remove("pendingVideo");
+            emit progress(tr("[%1] Local dialogue synchronized. Checking the finished clip.").arg(shot.shotId));
+        }
+        shot.videoPath = candidateClip;
+        shot.state = QStringLiteral("UNDER_REVIEW");
+        shot.lastError.clear();
+        _saveManifest();
+        emit shotUpdated(shotIndex);
 
         emit progress(tr("[%1] Running structured Vision QA & continuity review (attempt %2/%3)...")
                           .arg(shot.shotId).arg(attemptNum).arg(shot.maxAttempts));
@@ -2757,7 +3129,19 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
                                     .arg(shot.shotId).arg(attemptNum).arg(shot.maxAttempts));
 
         ShotReview review = co_await _reviewShot(shotIndex, shot, attemptNum, candidateClip, shotDir.absolutePath(), decisionCli);
-        if (strict && (m_cancelled || review.repairAction == "REVIEW_PENDING"))
+        if (separate && review.status == "APPROVED")
+        {
+            auto checked = shot;
+            checked.reviews.append(review);
+            if (!review.performance.value("audioChecked").toBool()
+                || Development::timedSubtitles(checked, shot.spokenDialogue, shot.targetEditDurationSec, 0.).isEmpty())
+            {
+                review.repairAction = "REVIEW_PENDING";
+                review.summary = tr("Verify the complete off-camera line and its timing on the saved mix.");
+                emit progress(review.summary);
+            }
+        }
+        if ((strict || separate) && (m_cancelled || review.repairAction == "REVIEW_PENDING"))
         {
             shot.state = "UNDER_REVIEW";
             shot.lastError = review.summary;
@@ -2819,7 +3203,7 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
                 && Development::plannedSeconds(m_state) - lost + 1e-6 >= m_state.storyArc.value("minimumDurationSec").toInt()
                 && Direction::performanceIssue(shortened, review.performance, shortened.targetEditDurationSec).isEmpty();
         };
-        if (review.repairAction == QLatin1String("TRIM_END") && review.trimToSec >= 1.8
+        if (!separate && review.repairAction == QLatin1String("TRIM_END") && review.trimToSec >= 1.8
             && canTrim()
             && (shot.spokenDialogue.isEmpty() || (strict && Development::canTrimSpokenTake(shot)))
             && !review.hasCriticalDefect() && review.narrativeExecution >= 70)
@@ -3615,21 +3999,26 @@ QCoro::Task<bool> StoryProductionWorkflow::patchFailedShot(int shotIndex,
     const QString cleanFix = fixInstruction.trimmed();
     shot.humanApproved = false;
     shot.humanNote = cleanFix;
+    QScopedValueRollback<QString> correction(m_frameCorrection, rebuildStartFrame ? cleanFix : QString{});
+    if (rebuildStartFrame && (!decisionCli || !imageCli))
+    {
+        shot.lastError = tr("Rebuilding the start frame requires an image generator and a reviewer.");
+        co_return false;
+    }
     if (!cleanFix.isEmpty())
     {
-        shot.videoPrompt = shot.videoPrompt.trimmed()
-            + QStringLiteral(" Human surgical fix instruction: %1").arg(cleanFix);
-        if (rebuildStartFrame)
-        {
-            shot.startFramePrompt = shot.startFramePrompt.trimmed()
-                + QStringLiteral(" Human fix requirement: %1").arg(cleanFix);
-        }
+        if (!rebuildStartFrame)
+            shot.videoPrompt = shot.videoPrompt.trimmed()
+                + QStringLiteral(" Human surgical fix instruction: %1").arg(cleanFix);
         if (recordHumanStoryLesson(projectDir.isEmpty() ? m_manifestPath : projectDir, cleanFix))
         {
             emit progress(tr("📚 Saved human feedback into workspace prompt_lessons.md for future Story Videos & Vision QA."));
         }
     }
     shot.attemptsUsed = 0;
+    shot.flowRecovery = {};
+    shot.state = "PLANNED";
+    if (rebuildStartFrame) shot.startFrameApproved = false;
     shot.videoPath.clear();
     shot.trimmedVideoPath.clear();
     shot.previewWithOverlayPath.clear();
@@ -3642,7 +4031,7 @@ QCoro::Task<bool> StoryProductionWorkflow::patchFailedShot(int shotIndex,
     {
         emit progress(tr("[%1] Rebuilding start keyframe with human fix before regenerating ONLY this shot...").arg(shot.shotId));
         const bool okKf = co_await generateAssets(projectDir, imageCli, decisionCli, true, shotIndex);
-        if (!okKf)
+        if (!okKf || !shot.startFrameApproved)
         {
             co_return false;
         }
@@ -4286,6 +4675,7 @@ bool StoryProductionWorkflow::requestShotRegenerationWithNote(int shotIndex, con
     }
     shot.state = shot.startFrameApproved ? QStringLiteral("ASSETS_APPROVED") : QStringLiteral("PLANNED");
     shot.attemptsUsed = 0;
+    shot.flowRecovery = {};
     shot.videoPath.clear();
     shot.trimmedVideoPath.clear();
     shot.previewWithOverlayPath.clear();
@@ -4436,8 +4826,10 @@ bool StoryProductionWorkflow::setClipHumanFeedback(int shotIndex,
                                                    const QString &feedbackNote,
                                                    double trimToSec,
                                                    bool rebuildStartFrame,
-                                                   bool rechainNextClip)
+                                                   bool rechainNextClip,
+                                                   int replacementCount)
 {
+    if (replacementCount < 0 || replacementCount > 3) return false;
     if (shotIndex < 0 || shotIndex >= m_state.shots.size())
     {
         return false;
@@ -4452,6 +4844,7 @@ bool StoryProductionWorkflow::setClipHumanFeedback(int shotIndex,
     }
     auto &shot = m_state.shots[shotIndex];
     shot.humanFeedbackAction = cleanAction;
+    shot.humanReplacementCount = cleanAction == "regenerate" ? replacementCount : 1;
     shot.humanNote = feedbackNote.trimmed();
     if (cleanAction == QLatin1String("approve"))
     {
@@ -4513,13 +4906,431 @@ int StoryProductionWorkflow::approveAllUnreviewedShots(int startIdx, int endIdxE
     return approved;
 }
 
+namespace {
+
+QJsonObject angleContext(const ShotContract &shot)
+{
+    return {{"id", shot.shotId}, {"scene", shot.sceneSummary}, {"direction", shot.direction},
+            {"location", shot.locationId}, {"look", shot.outfitLookId}, {"frame", shot.startFramePrompt},
+            {"motion", shot.videoPrompt}, {"cast", QJsonArray::fromStringList(shot.characterIds)},
+            {"speaker", shot.speakerId}, {"speakerMode", shot.speakerMode}, {"line", shot.spokenDialogue},
+            {"upgrade", shot.triggerUpgradeOverlay}, {"seconds", shot.targetEditDurationSec}};
+}
+
+QString replacementPrompt(const StoryProductionState &state, int index)
+{
+    const auto &source = state.shots.at(index);
+    QJsonObject cast;
+    for (const auto &actor : state.bible.cast) cast.insert(actor.characterId, actor.name);
+    QJsonObject context{{"cast", cast}, {"replace", angleContext(source)}, {"request", source.humanNote},
+                        {"rebuildFirstFrame", source.humanRebuildStartFrame}};
+    if (index > 0) context.insert("previous", angleContext(state.shots.at(index - 1)));
+    if (index + 1 < state.shots.size()) context.insert("next", angleContext(state.shots.at(index + 1)));
+    const QString count = source.humanReplacementCount
+        ? QString::number(source.humanReplacementCount)
+        : QStringLiteral("1 to 3 (choose the fewest that tell the moment clearly, one for a simple defect)");
+    return QStringLiteral(R"PLAN(Direct a clip replacement. Return exactly %1 shots for the selected moment only.
+Use previous and next only for continuity. Keep the same event, location, look, screen direction and prop hands.
+Keep the original emotional turn and its listener. Do not steal words or actions from adjacent clips.
+Honor a request to show someone else first. Put that person in the opening angle and move the original
+line to the reply angle. The app can reuse the original frame on that later angle if the opening cast matches.
+For a vehicle arrival, cut to one actor beside a just-parked car, doors still. No moving car or extras.
+Keep the chronology of previous and next. Do not have a person arrive twice.
+Give each clip one action, such as a reveal, a silent reaction, then a choice. Avoid repeating actions.
+Carry the original direction.emotion and listener on the angle that plays the turn. Respect its holdSec.
+If the original reaction is under or after a line, it cannot precede that line. Keep prop positions across cuts.
+Use only named character IDs from this scene. The application adds the original line and subtitles once.
+lineClip is the 1-based index for the complete original line, 0 if silent. Preserve speaker visibility and mode.
+No dialogue in motion prompts. Only the first angle may carry the original silent upgrade.
+Default to no additional dialogue. ONLY when the request explicitly asks another character to talk first,
+supply top-level "openingLine":{"speakerId":"their cast ID","text":"short spoken question or line",
+"requestQuote":"the exact part of the user's note requesting speech"}. Put that speaker on camera in
+shot 1 and the original speaker in the later lineClip. Keep the requested line in the original language.
+Use timing "after" for silent angles. Use timing "under" ONLY during a spoken line and include numeric
+cueSec in local seconds inside that line. Use "before" for a reaction preceding the reply.
+%2
+Return only JSON without markdown. Do not write files. Schema (repeat the object for each angle):
+{"lineClip":1,"shots":[{"sceneSummary":"...","startFramePrompt":"...","videoPrompt":"...","editSec":4,
+"direction":{"atStart":["actorId"],"enter":[],"emotions":{"actorId":"before -> after"},"cause":"...",
+"action":"...","propStart":"...","propEnd":"...","emotion":"ordinary","listener":"actorId",
+"trigger":"...","change":"...","holdSec":1,"timing":"after"}}]}
+Allowed emotion values are ordinary, surprise, betrayal, decision, humiliation, romance, breakdown.
+Use 3 to 10 seconds per edit, enough to hear the full line plus the reaction.
+Context JSON follows.
+%3)PLAN").arg(count, Direction::rules(), Development::compact(context));
+}
+
+// Build new contracts from creative fields only. Paths, approvals, cast references,
+// credits and the screenplay are never supplied by the director's reply.
+QString planReplacement(StoryProductionState &trial, int index, const QJsonObject &plan, const QDir &root)
+{
+    const auto source = trial.shots.at(index);
+    const auto angles = plan.value("shots").toArray();
+    const int count = int(angles.size());
+    if (count < 1 || count > 3 || (source.humanReplacementCount && count != source.humanReplacementCount))
+        return "Return the requested number of shots.";
+    const bool spoken = !source.spokenDialogue.isEmpty();
+    const int line = plan.value("lineClip").toInt(-1);
+    if (spoken ? (line < 1 || line > count) : line != 0)
+        return "Set lineClip to the original line's index, or zero for silence.";
+
+    const auto opening = plan.value("openingLine").toObject();
+    const auto openingSpeaker = opening.value("speakerId").toString().trimmed();
+    const auto openingText = opening.value("text").toString().trimmed();
+    if (!opening.isEmpty())
+    {
+        const auto quote = opening.value("requestQuote").toString().trimmed();
+        if (quote.isEmpty() || !source.humanNote.contains(quote, Qt::CaseInsensitive)
+            || line < 2 || source.triggerUpgradeOverlay || source.direction.contains("feedbackOpening")
+            || openingSpeaker.isEmpty() || openingSpeaker == source.speakerId
+            || openingText.isEmpty() || openingText.simplified() == source.spokenDialogue.simplified())
+            return "Only add a requested new speaker before the original reply. Quote the request exactly.";
+    }
+    const int parts = trial.effectiveDeliveryParts();
+    const int part = trial.shotPartNumber(index);
+    const auto originalIssues = trial.storyArc.isEmpty() ? QStringList{} : Development::validatePart(trial, part);
+    const auto origin = source.splitOrigin.isEmpty() ? source.shotId : source.splitOrigin;
+    const auto turn = source.direction.value("emotion").toString("ordinary");
+    bool preserved = turn == "ordinary";
+    QSet<QString> ids;
+    for (const auto &s : trial.shots) ids.insert(s.shotId);
+    // Materialize implicit delivery boundaries before inserting extra angles.
+    if (count > 1 && parts > 1)
+    {
+        for (int p = 1; p <= parts; ++p)
+        {
+            const auto range = trial.shotRangeForPart(p);
+            for (int i = range.first; i < range.second; ++i)
+                if (trial.shots.at(i).partNumber == 0) trial.shots[i].partNumber = p;
+        }
+    }
+    if (trial.teaserStopAfterShotIndex >= index) trial.teaserStopAfterShotIndex += count - 1;
+    trial.shots.removeAt(index);
+    for (int n = 0; n < count; ++n)
+    {
+        const auto angle = angles.at(n).toObject();
+        ShotContract s;
+        const QString base = source.shotId + QChar('A' + n);
+        s.shotId = base;
+        for (int retry = 2; ids.contains(s.shotId) || root.exists("story_shots/" + s.shotId)
+             || root.exists("story_assets/" + s.shotId + "_start.png"); ++retry)
+            s.shotId = base + QString::number(retry);
+        s.splitOrigin = count > 1 ? origin : source.splitOrigin;
+        s.partNumber = parts > 1 ? part : source.partNumber;
+        s.narrativeFunction = source.narrativeFunction;
+        s.locationId = source.locationId;
+        s.outfitLookId = source.outfitLookId;
+        s.featuredProductId = source.featuredProductId;
+        s.featuredProductName = source.featuredProductName;
+        s.triggerUpgradeOverlay = n == 0 && source.triggerUpgradeOverlay;
+        s.audioMood = source.audioMood;
+        s.aspectRatio = source.aspectRatio;
+        s.maxAttempts = source.maxAttempts;
+        const bool originalAngle = n == (spoken ? line - 1 : 0);
+        if (originalAngle) s.mustPreserve = source.mustPreserve;
+        s.sceneSummary = angle.value("sceneSummary").toString().trimmed();
+        s.startFramePrompt = angle.value("startFramePrompt").toString().trimmed();
+        s.videoPrompt = angle.value("videoPrompt").toString().trimmed();
+        s.targetEditDurationSec = angle.value("editSec").toDouble();
+        if (s.sceneSummary.isEmpty() || s.startFramePrompt.isEmpty() || s.videoPrompt.isEmpty()
+            || s.targetEditDurationSec <= 0 || !angle.value("spokenDialogue").toString().isEmpty())
+            return "Each shot needs a sceneSummary, frame and motion prompts and editSec. Leave out spokenDialogue.";
+        s.direction = angle.value("direction").toObject();
+        s.direction.insert("beat", source.direction.value("beat"));
+        s.direction.remove("feedbackOpening");
+        if (originalAngle && source.direction.contains("feedbackOpening"))
+            s.direction.insert("feedbackOpening", source.direction.value("feedbackOpening"));
+        s.direction.insert("playsLine", n == line - 1);
+        if (originalAngle && source.direction.contains("propStart"))
+            s.direction.insert("propStart", source.direction.value("propStart"));
+        if (n == count - 1 && source.direction.contains("propEnd"))
+            s.direction.insert("propEnd", source.direction.value("propEnd"));
+        const auto initial = s.direction.value("atStart").toArray();
+        const auto arrivals = s.direction.value("enter").toArray();
+        if (!s.direction.value("atStart").isArray() || !s.direction.value("enter").isArray()
+            || s.direction.value("cause").toString().trimmed().isEmpty())
+            return "Give each angle atStart, enter and cause.";
+        for (const auto &actors : {initial, arrivals})
+        {
+            for (const auto &actor : actors)
+            {
+                const auto id = actor.toString();
+                if (id.isEmpty() || s.characterIds.contains(id)
+                    || (!source.characterIds.contains(id) && trial.bible.findCharacterById(id).characterId.isEmpty()))
+                    return "Use known actor IDs once per shot.";
+                s.characterIds << id;
+            }
+        }
+        const bool matchingCast = source.direction.contains("atStart")
+            ? initial == source.direction.value("atStart").toArray()
+            : initial == QJsonArray::fromStringList(source.characterIds);
+        if (originalAngle && matchingCast && !source.humanRebuildStartFrame
+            && source.startFrameApproved && QFileInfo(source.startFramePath).isFile())
+        {
+            s.startFramePrompt = source.startFramePrompt;
+            s.startFramePath = source.startFramePath;
+            s.startFrameApproved = true;
+        }
+        if (originalAngle)
+        {
+            s.speakerId = source.speakerId;
+            s.speakerMode = source.speakerMode;
+            s.spokenDialogue = source.spokenDialogue;
+            s.subtitleText = source.subtitleText;
+            s.voiceOverLine = source.voiceOverLine;
+            s.voiceDirection = source.voiceDirection;
+            if (spoken && s.speakerMode == "on_camera" && !s.speakerId.isEmpty() && !s.characterIds.contains(s.speakerId))
+                return "Show the original speaker in the talking angle.";
+        }
+        else if (!n && !opening.isEmpty())
+        {
+            if (!initial.contains(openingSpeaker))
+                return "Show the requested opening speaker at frame zero.";
+            s.speakerId = openingSpeaker;
+            s.spokenDialogue = s.subtitleText = openingText;
+            s.direction.insert("feedbackOpening", QJsonObject{{"text", openingText}, {"speakerId", openingSpeaker}});
+        }
+
+        // Copying a direction across a split does not copy its audio. Keep a
+        // valid local cue, recover the original cue only on its own line, and
+        // otherwise budget the entire reaction outside the spoken interval.
+        if (s.direction.value("timing") == "under")
+        {
+            const double speech = Direction::speechSeconds(s.spokenDialogue);
+            double cue = s.direction.value("cueSec").toDouble(-1);
+            if ((cue < 0 || cue > speech) && originalAngle && source.direction.value("timing") == "under")
+                cue = source.direction.value("cueSec").toDouble(-1);
+            if (speech > 0 && cue >= 0 && cue <= speech)
+                s.direction.insert("cueSec", cue);
+            else
+                s.direction.insert("timing", originalAngle && source.direction.value("timing") == "before"
+                                   ? "before" : "after");
+        }
+        if (s.direction.value("timing") != "under") s.direction.remove("cueSec");
+        if (turn != "ordinary" && s.direction.value("emotion") == turn
+            && s.direction.value("listener") == source.direction.value("listener"))
+        {
+            if (n < line - 1 && source.direction.value("timing") != "before")
+                return "Show the emotional change only after its spoken cue.";
+            s.direction.insert("holdSec", qMax(s.direction.value("holdSec").toDouble(),
+                                               source.direction.value("holdSec").toDouble()));
+            preserved = true;
+        }
+        Direction::budget(s, trial.flowModel);
+        const auto problems = Direction::issues(s);
+        if (!problems.isEmpty()) return QString("Angle %1: ").arg(n + 1) + problems.join(" / ");
+        trial.shots.insert(index + n, s);
+    }
+    if (!preserved) return "Keep the original " + turn + " reaction and listener.";
+    if (!trial.storyArc.isEmpty())
+    {
+        auto issues = Development::validatePart(trial, part);
+        for (const auto &existing : originalIssues) issues.removeOne(existing);
+        if (!issues.isEmpty()) return issues.join(" / ");
+    }
+    return Development::runtimeIssue(trial);
+}
+
+} // namespace
+
+QCoro::Task<QString> StoryProductionWorkflow::_replaceClip(int index, QString projectDir,
+    TableGenerationSettings *settings, AbstractCli *director, AbstractCli *reviewer, AbstractCli *imageCli)
+{
+    QScopedValueRollback<bool> running(m_running, true);
+    const auto source = m_state.shots.at(index);
+    const auto root = Development::productionDir(projectDir, m_state);
+    if (!root.mkpath(".")) co_return tr("Cannot open the production folder.");
+    StoryProductionWorkflow trial;
+    QString error;
+    const bool single = source.humanReplacementCount == 1;
+    // Persist only the pending angles. Reload them into the CURRENT timeline so
+    // fixes to unrelated shots made since a stop cannot be rolled back.
+    const auto digest = [](const QByteArray &bytes) {
+        return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    };
+    if (!root.mkpath("story_shots")) co_return tr("Cannot save replacement progress.");
+    const auto checkpoint = root.filePath("story_shots/pending_" + digest(source.shotId.toUtf8()) + ".json");
+    const auto signature = digest(Development::compact({
+        {"source", source.toJson()}, {"context", replacementPrompt(m_state, index)},
+        {"model", m_state.flowModel}, {"resolution", m_state.flowResolution},
+        {"provider", m_state.generatorId}, {"bible", m_state.bible.toJson()},
+        {"language", m_state.dialogueLanguage}, {"format", m_state.videoFormatLabel}
+    }).toUtf8());
+    QFile saved(checkpoint);
+    QJsonObject draft;
+    if (saved.open(QIODevice::ReadOnly))
+    {
+        draft = QJsonDocument::fromJson(saved.readAll()).object();
+        saved.close();
+    }
+    const auto angles = draft.value("angles").toArray();
+    QJsonObject plan = draft.value("plan").toObject();
+    bool resume = draft.value("signature") == signature && !angles.isEmpty() && angles.size() <= 3;
+    if (resume)
+    {
+        trial.setState(m_state);
+        if (!single && !planReplacement(trial.state(), index, plan, root).isEmpty()) resume = false;
+        if (trial.state().shots.size() != m_state.shots.size() + angles.size() - 1) resume = false;
+        for (int n = 0; resume && n < angles.size(); ++n)
+        {
+            auto shot = ShotContract::fromJson(angles.at(n).toObject());
+            if (!shot.shotId.startsWith(source.shotId) || shot.shotId == source.shotId
+                || shot.shotId.contains('/') || shot.shotId.contains('\\')
+                || (single && !shot.startFrameApproved))
+            {
+                resume = false;
+                break;
+            }
+            if (!QFileInfo(shot.startFramePath).isFile()) shot.startFrameApproved = false;
+            if (shot.state == "ESCALATED")
+            {
+                // A new explicit Apply permits another take, never a failed preview.
+                shot.state = "ASSETS_APPROVED";
+                shot.attemptsUsed = 0;
+                shot.videoPath.clear();
+                shot.trimmedVideoPath.clear();
+                shot.reviews.clear();
+            }
+            trial.state().shots[index + n] = shot;
+        }
+    }
+    if (resume)
+        emit progress(tr("[%1] Resuming saved replacement angles and approved takes.").arg(source.shotId));
+    else if (single)
+    {
+        if (source.humanRebuildStartFrame && !imageCli)
+            co_return tr("Select an image CLI to rebuild the starting frame.");
+        trial.setState(m_state);
+        // Keep all attempts and regenerated frame files away from the original.
+        trial.state().shots[index].shotId += "_fix_" + QUuid::createUuid().toString(QUuid::Id128).left(12);
+    }
+    else
+    {
+        if (!director || !reviewer) co_return tr("Select a director and a visual reviewer.");
+        emit progress(tr("[%1] Planning replacement angles.").arg(source.shotId));
+        auto prompt = replacementPrompt(m_state, index);
+        for (int pass = 0; pass < 3; ++pass)
+        {
+            const auto reply = co_await director->runPrompt(prompt, root.absolutePath());
+            if (m_cancelled) co_return tr("Cancelled.");
+            if (reply.exitCode != 0) co_return tr("The director could not plan this replacement.");
+            trial.setState(m_state);
+            plan = parseFirstJson(reply.output);
+            error = planReplacement(trial.state(), index, plan, root);
+            if (error.isEmpty()) break;
+            emit progress(tr("[%1] Replacement plan needs revision. %2").arg(source.shotId, error));
+            prompt = replacementPrompt(m_state, index) + "\nPrevious plan: " + Development::compact(plan)
+                + "\nCorrect the plan and return the entire JSON again. " + error;
+        }
+        if (!error.isEmpty()) co_return error;
+
+    }
+
+    // Keep the live timeline and its manifest intact until all new takes pass.
+    // Forward actual spend even if the second or third take fails.
+    QScopedValueRollback<StoryProductionWorkflow *> active(m_replacement, &trial);
+    trial.m_autoWaitOnVideoQuota = m_autoWaitOnVideoQuota;
+    trial.m_quotaRetryDelayMsOverride = m_quotaRetryDelayMsOverride;
+    trial.m_videoSessionDepth = 1;
+    connect(&trial, &StoryProductionWorkflow::progress, this, &StoryProductionWorkflow::progress);
+    connect(&trial, &StoryProductionWorkflow::progressChanged, this, &StoryProductionWorkflow::progressChanged);
+    connect(&trial, &StoryProductionWorkflow::imageCliQuotaReached, this, &StoryProductionWorkflow::imageCliQuotaReached);
+    connect(&trial, &StoryProductionWorkflow::paused, this, &StoryProductionWorkflow::progress);
+    auto &next = trial.state();
+    const int count = int(next.shots.size() - m_state.shots.size()) + 1;
+    const auto saveDraft = [&]() {
+        QJsonArray rows;
+        for (int n = index; n < index + count; ++n) rows.append(next.shots.at(n).toJson());
+        const auto data = QJsonDocument(QJsonObject{
+            {"signature", signature}, {"plan", plan}, {"angles", rows}}).toJson(QJsonDocument::Compact);
+        QSaveFile file(checkpoint);
+        if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit())
+            emit progress(tr("[%1] Could not save pending angles. %2").arg(source.shotId, file.errorString()));
+    };
+    if (!single) saveDraft();
+    connect(&trial, &StoryProductionWorkflow::stateUpdated, this, [this, &trial, &saveDraft]() {
+        saveDraft();
+        const auto &st = trial.state();
+        m_usedVideoGeneratorInSession |= trial.m_usedVideoGeneratorInSession;
+        if (m_state.totalGenerationAttempts == st.totalGenerationAttempts && m_state.totalCreditsUsed == st.totalCreditsUsed
+            && m_state.firstAttemptApprovedShots == st.firstAttemptApprovedShots && m_state.defectCounts == st.defectCounts)
+            return;
+        m_state.totalGenerationAttempts = st.totalGenerationAttempts;
+        m_state.totalCreditsUsed = st.totalCreditsUsed;
+        m_state.firstAttemptApprovedShots = st.firstAttemptApprovedShots;
+        m_state.defectCounts = st.defectCounts;
+        _saveManifest();
+    });
+    if (single && !resume)
+    {
+        emit progress(tr("[%1] Regenerating one clip. Keeping the current edit until approval.").arg(source.shotId));
+        const bool ok = co_await trial.patchFailedShot(index, projectDir, settings, reviewer, imageCli,
+                                                        source.humanNote, source.humanRebuildStartFrame);
+        auto &replacement = next.shots[index];
+        if (!ok || replacement.state != "APPROVED" || !QFileInfo(replacement.effectiveClipPath()).isFile())
+            co_return tr("Regeneration failed. %1").arg(replacement.lastError);
+    }
+    else
+    {
+        if (single && source.humanRebuildStartFrame) trial.m_frameCorrection = source.humanNote;
+        emit progress(tr("[%1] Preparing %2 replacement clip(s).").arg(source.shotId).arg(count));
+        // Check every required keyframe before buying any video for this replacement.
+        for (int n = index; n < index + count; ++n)
+        {
+            if (m_cancelled) co_return tr("Cancelled.");
+            if (!next.shots.at(n).startFrameApproved)
+            {
+                if (!imageCli) co_return tr("Select an image CLI to make the new angles.");
+                const bool ok = co_await trial.generateAssets(projectDir, imageCli, reviewer, false, n);
+                if (!ok || !next.shots.at(n).startFrameApproved)
+                    co_return tr("Keyframe %1 did not pass review.").arg(next.shots.at(n).shotId);
+            }
+        }
+        for (int n = index; n < index + count; ++n)
+        {
+            if (m_cancelled) co_return tr("Cancelled.");
+            if (next.shots.at(n).state == "APPROVED" && QFileInfo(next.shots.at(n).effectiveClipPath()).isFile())
+                continue;
+            const bool ok = co_await trial.produceSingleShot(n, projectDir, settings, reviewer, imageCli);
+            const auto &shot = next.shots.at(n);
+            if (!ok || shot.state != "APPROVED" || !QFileInfo(shot.effectiveClipPath()).isFile())
+                co_return tr("Clip %1 failed. %2").arg(shot.shotId, shot.lastError);
+        }
+    }
+    if (m_cancelled) co_return tr("Cancelled.");
+    if (single)
+    {
+        auto &replacement = next.shots[index];
+        replacement.shotId = source.shotId;
+        replacement.humanFeedbackAction.clear();
+        replacement.humanRebuildStartFrame = false;
+        replacement.humanRechainNextClip = false;
+    }
+    const int part = m_state.shotPartNumber(index);
+    for (int key : {0, part})
+    {
+        next.assemblyRecords.remove(Development::deliveryKey(key));
+        next.audienceReviews.remove(Development::deliveryKey(key));
+    }
+    next.humanConfirmedFinalVideo = false;
+    next.finalReview = {};
+    if (!m_manifestPath.isEmpty() && !next.saveToFile(m_manifestPath, &error))
+        co_return tr("Could not save the replacement. %1").arg(error);
+    m_state = next;
+    QFile::remove(checkpoint);
+    emit stateUpdated();
+    emit progress(tr("[%1] Replaced by %2 approved clip(s).").arg(source.shotId).arg(count));
+    co_return QString{};
+}
+
 QCoro::Task<StoryProductionWorkflow::BatchFeedbackResult> StoryProductionWorkflow::applyAllClipFeedback(
     QString projectDir,
     TableGenerationSettings *generationSettings,
     AbstractCli *decisionCli,
     AbstractCli *imageCli,
     int startIdx,
-    int endIdxExclusive)
+    int endIdxExclusive,
+    AbstractCli *directorCli)
 {
     BatchFeedbackResult res;
     if (m_state.shots.isEmpty())
@@ -4527,7 +5338,7 @@ QCoro::Task<StoryProductionWorkflow::BatchFeedbackResult> StoryProductionWorkflo
         co_return res;
     }
     const int from = qMax(0, startIdx);
-    const int to = (endIdxExclusive < 0 || endIdxExclusive > m_state.shots.size())
+    int to = (endIdxExclusive < 0 || endIdxExclusive > m_state.shots.size())
         ? int(m_state.shots.size())
         : endIdxExclusive;
 
@@ -4652,22 +5463,22 @@ QCoro::Task<StoryProductionWorkflow::BatchFeedbackResult> StoryProductionWorkflo
 
         if (action == QLatin1String("regenerate"))
         {
-            const QString note = m_state.shots[i].humanNote;
-            const bool rebuildKf = m_state.shots[i].humanRebuildStartFrame;
             const bool rechainNext = m_state.shots[i].humanRechainNextClip;
             const QString shotId = m_state.shots[i].shotId;
-            emit progress(tr("[%1] Batch feedback → Regenerating with note: \"%2\"%3")
-                              .arg(shotId,
-                                   note.isEmpty() ? tr("(retry clean)") : note,
-                                   rebuildKf ? tr(" (+ rebuild start keyframe)") : QString{}));
-            const bool patchOk = co_await patchFailedShot(
-                i, projectDir, generationSettings, decisionCli, imageCli, note, rebuildKf);
-            if (!patchOk)
+            const int before = int(m_state.shots.size());
+            const auto error = co_await _replaceClip(i, projectDir, generationSettings,
+                directorCli ? directorCli : decisionCli, decisionCli, imageCli);
+            if (!error.isEmpty())
             {
                 ++res.failedCount;
-                res.errors << tr("%1: Regeneration failed (%2).").arg(shotId, m_state.shots[i].lastError);
+                res.errors << tr("%1 kept the original clip. %2").arg(shotId, error);
                 continue;
             }
+            // Continue at the last new angle so chaining targets the original
+            // successor, and subsequent queued requests are processed once.
+            const int added = int(m_state.shots.size()) - before;
+            i += added;
+            to += added;
             ++res.regeneratedCount;
             ++doneActions;
             emit progressChanged(doneActions, safeTotalActions,

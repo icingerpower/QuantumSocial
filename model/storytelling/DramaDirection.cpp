@@ -44,13 +44,13 @@ QString visualRisk(QString staging)
     static const QRegularExpression hiddenDisplay(
         R"(\b(?:phone (?:display|screen)|screen) (?:is |stays |remains )?(?:hidden|out of view|face down)\b|\b(?:no|without|avoid|exclude) (?:an? )?[\w-]+,\s*screens?(?= (?:or|and)\b))");
     static const QRegularExpression unsafe(QStringLiteral(
-        R"(\b(?:crowds?|crowded|commuters?|passengers?|passers[- ]?by|pedestrians?|extras|audience|background (?:people|faces|actors)|)"
+        R"(\b(?:crowds?|crowded|commuters?|passengers?(?![- ](?:side|door|seat|window)\b)|passers[- ]?by|pedestrians?|extras|audience|background (?:people|faces|actors)|)"
         R"(busy (?:street|plaza|station)|traffic|subway|trams?|trains?|metro|moving (?:cars?|vehicles?|background)|)"
         R"((?:car|taxi|bus|vehicle) (?:pulls|draws|moves|passes|drives|arrives)|revolving doors?|mirrors?|moving reflections?|)"
         R"(recording plays overhead|recorded \w+ speaks directly to the lens|video[- ]in[- ]video|monitors?|televisions?|tv(?![- ]drama)|(?:giant |video |led |digital |wall |phone )displays?|)"
         R"(screens?(?![- ](?:left|right|direction|edge|center|centre))|billboards?|video wall|projection|)"
         R"(whip[- ]?pan|orbit|crane shot|tracking shot|handheld shake|time[- ]?lapse|montage|split[- ]screen|rapid cuts?|)"
-        R"(group hug|(?:lifts?|spins?) (?:him|her(?! (?:eyes|eyeline|gaze|chin|head|eyebrows?|brows?|eyelids?|hand|finger|arm)\b)|the boy|the child)|(?:passes|hands|gives|slips|places|transfers) )"
+        R"(group hug|(?:lifts?|spins?) (?:him|her(?! (?:eyes|eyeline|gaze|chin|head|eyebrows?|brows?|eyelids?|hands?|fingers?|arms?|wrists?|shoulders?|face|left (?:hand|arm|wrist)|right (?:hand|arm|wrist))\b)|the boy|the child)|(?:passes|hands|gives|slips|places|transfers) )"
         R"((?:him |her |\w+ )?(?:the |a |her |his )?ring|ring (?:handoff|exchange|transfer))\b)"));
     staging = staging.toLower().replace(hiddenDisplay, " ").replace(lists, " ").replace(exclusions, " ").replace(sound, " ");
     const auto match = unsafe.match(staging);
@@ -193,10 +193,12 @@ QString performanceIssue(const ShotContract &shot, const QJsonObject &performanc
     const auto cue = performance.value("triggerSec").toDouble(-1);
     const auto reaction = performance.value("reactionSec").toDouble(-1);
     const auto end = performance.value("responseEndSec").toDouble(-1);
+    if (cue >= 0 && reaction >= 0 && reaction + 0.12 < cue)
+        return QString("Reaction starts at %1s, before the cue at %2s. Keep the original expression until the cue.")
+            .arg(reaction, 0, 'f', 2).arg(cue, 0, 'f', 2);
     if (!performance.value("visible").toBool() || !performance.value("complete").toBool()
         || cue < 0 || reaction < 0 || end < reaction)
         return "Show the listener's face and complete the change of expression.";
-    if (reaction + 0.12 < cue) return "Keep the original expression until the cue is perceived.";
     const double hold = qMax(minimumHold(shot.direction), shot.direction.value("holdSec").toDouble());
     if (end > cut + 0.05 || end - reaction + 0.2 < hold)
         return "Leave time after the cue to see the response and decision before cutting.";

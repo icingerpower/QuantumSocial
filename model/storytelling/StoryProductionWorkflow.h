@@ -141,7 +141,8 @@ public:
                               const QString &feedbackNote = {},
                               double trimToSec = 0.0,
                               bool rebuildStartFrame = false,
-                              bool rechainNextClip = false);
+                              bool rechainNextClip = false,
+                              int replacementCount = 1);
     // Convenience: mark all generated-but-unreviewed clips in range as approved
     int approveAllUnreviewedShots(int startIdx = 0, int endIdxExclusive = -1);
     // Apply all queued per-clip feedback (trims + regenerations + optional next-clip chaining) in ONE batch pass
@@ -150,7 +151,8 @@ public:
                                                           AbstractCli *decisionCli,
                                                           AbstractCli *imageCli,
                                                           int startIdx = 0,
-                                                          int endIdxExclusive = -1);
+                                                          int endIdxExclusive = -1,
+                                                          AbstractCli *directorCli = nullptr);
 
     // Confirm a shot's visual continuity & style (marks APPROVED + humanApproved)
     bool confirmShotByHuman(int shotIndex, const QString &note = {});
@@ -188,6 +190,11 @@ signals:
     void paused(const QString &reason);
 
 private:
+    QCoro::Task<QString> _replaceClip(int index, QString projectDir, TableGenerationSettings *settings,
+                                      AbstractCli *director, AbstractCli *reviewer, AbstractCli *imageCli);
+    StoryProductionWorkflow *m_replacement = nullptr;
+    QString m_frameCorrection;
+    QString m_flowFailure;
     StoryProductionState m_state;
     QString m_manifestPath;
     bool m_running = false;

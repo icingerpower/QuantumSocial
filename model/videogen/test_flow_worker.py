@@ -9,6 +9,139 @@ import generate_video_flow as flow
 
 
 class FlowWorkerHelpersTest(unittest.TestCase):
+    def setUp(self):
+        run = patch.object(flow, "_run", flow._FlowRequest())
+        run.start()
+        self.addCleanup(run.stop)
+
+    def test_challenges_require_visible_chrome_or_a_login_page(self):
+        page = MagicMock(url="https://flow.google.com/project/example")
+        page.locator.return_value.count.return_value = 0
+        self.assertEqual(flow._challenge(page), "")
+        page.url = "https://accounts.google.com/signin"
+        self.assertEqual(flow._challenge(page), "login")
+        page.locator.return_value.count.return_value = 1
+        self.assertEqual(flow._challenge(page), "CAPTCHA")
+
+    def test_login_then_captcha_suspend_deadlines_and_stop_can_interrupt(self):
+        with tempfile.TemporaryDirectory() as control, patch.object(flow, "_respond") as output, \
+                patch.object(flow.time, "sleep"), patch.object(flow.time, "monotonic", side_effect=[2, 602, 604]), \
+                patch.object(flow, "_challenge", side_effect=["login", "login", "CAPTCHA", ""]):
+            flow._run = flow._FlowRequest(control)
+            page = Mock()
+            self.assertTrue(flow._wait_for_verification(page))
+            self.assertEqual(flow._active_time(), 4)
+            self.assertEqual([call.args[0]["workerEvent"] for call in output.call_args_list],
+                             ["waiting", "waiting", "waiting", "resumed"])
+            self.assertEqual(page.bring_to_front.call_count, 2)
+        with self.assertRaises(flow._FlowStop):
+            flow._wait_for_verification(page)
+
+    def test_verification_during_render_continues_polling_without_resubmitting(self):
+        page = Mock(url="https://flow.google.com/project/example")
+        with patch.object(flow, "_challenge", side_effect=["", "CAPTCHA", ""]), \
+                patch.object(flow, "install_video_capture"), patch.object(flow, "_ensure_direct_generation_bar"), \
+                patch.object(flow, "_configure_video_settings", return_value=(True, 12)), \
+                patch.object(flow, "_body_text", return_value=""), \
+                patch.object(flow, "_count_video_tiles", side_effect=[0, 1]), \
+                patch.object(flow, "_submit_prompt_in_flow", return_value=(True, None)) as submit, \
+                patch.object(flow, "_open_newest_video_and_download", return_value=("clip.mp4", None, False, False)), \
+                patch.object(flow.time, "sleep"), patch.object(flow.time, "monotonic", side_effect=range(100)):
+            result = flow._run_attempt(None, page, "A portrait", [], "", {}, 90, 60)
+        self.assertEqual(result["video"], "clip.mp4")
+        submit.assert_called_once()
+        page.bring_to_front.assert_called_once()
+
+    def test_story_events_report_browser_attachment_submission_and_download(self):
+        page = Mock(url="https://flow.google.com/project/example")
+        with tempfile.TemporaryDirectory() as output, patch.object(flow, "_respond") as events, \
+                patch.object(flow, "_launch_context", return_value=(Mock(), "profile", None)), \
+                patch.object(flow, "_recover_page", return_value=page), \
+                patch.object(flow, "_enter_project_workspace", return_value=None), \
+                patch.object(flow, "_challenge", return_value=""), patch.object(flow, "install_video_capture"), \
+                patch.object(flow, "_ensure_direct_generation_bar"), patch.object(flow, "_select_direct_command"), \
+                patch.object(flow, "_configure_video_settings", return_value=(True, 12)), \
+                patch.object(flow, "_body_text", return_value=""), \
+                patch.object(flow, "_attach_images_in_flow", return_value=(True, "")), \
+                patch.object(flow, "_count_video_tiles", side_effect=[0, 1]), \
+                patch.object(flow, "_submit_prompt_in_flow", return_value=(True, None)), \
+                patch.object(flow, "_open_newest_video_and_download", return_value=("clip.mp4", None, False, False)), \
+                patch.object(flow.time, "sleep"):
+            flow._run = flow._FlowRequest(output)
+            flow._generate_with_recovery(flow._FlowBrowser(None), "portrait", ["start.png"], output, {}, "fresh", "")
+        messages = [call.args[0]["message"] for call in events.call_args_list]
+        self.assertEqual(len(messages), 4)
+        for word, message in zip(("Launched", "attached", "Submitted", "downloaded"), messages):
+            self.assertIn(word, message)
+
+    def test_upload_recovery_delays_then_restarts_only_before_submission(self):
+        page = Mock()
+        failure = dict(video=None, promptSubmitted=False, failureKind="attachment", retryable=True)
+        for response, count in [(failure, 3), (dict(failure, failureKind="unsupported_reference"), 1),
+                                (dict(failure, promptSubmitted=True), 1)]:
+            browser = Mock()
+            with patch.object(flow, "_generate_once", return_value=(response.copy(), page)) as generate, \
+                    patch.object(flow, "_wait_for_verification", return_value=False), patch.object(flow.time, "sleep") as sleep:
+                result = flow._generate_with_recovery(browser, "same", ["start.png"], "", {}, "fresh", "")
+            self.assertEqual(generate.call_count, count)
+            self.assertEqual(browser.close.call_count, int(count == 3))
+            self.assertEqual(sleep.call_count, 30 if count == 3 else 0)
+            if count == 3:
+                self.assertFalse(result["retryable"])
+
+    def test_verification_during_attachment_reopens_without_spending_an_upload_retry(self):
+        page, browser = Mock(), Mock()
+        reset = {"video": None, "failureKind": "verification_reset", "promptSubmitted": False}
+        complete = {"video": "ready.mp4", "promptSubmitted": True}
+        with patch.object(flow, "_generate_once", side_effect=[(reset, page), (complete, page)]), \
+                patch.object(flow.time, "sleep") as sleep:
+            result = flow._generate_with_recovery(browser, "same", ["start.png"], "", {}, "fresh", "")
+        self.assertEqual(result["video"], "ready.mp4")
+        self.assertEqual(flow._run.upload_round, 1)
+        browser.close.assert_not_called()
+        sleep.assert_not_called()
+
+    def test_slow_attachment_only_gets_extra_time_on_progressing_retry(self):
+        page = MagicMock()
+        page.locator.return_value.count.return_value = 1
+        page.locator.return_value.first.is_visible.return_value = False
+        upload, add = Mock(), Mock()
+        add.is_disabled.return_value = False
+        for retry, progress, success in [(1, True, False), (2, False, False), (2, True, True)]:
+            flow._run.upload_round = retry
+            now = [0]
+            page.evaluate.side_effect = lambda *a: now[0] >= 55
+            page.keyboard.reset_mock()
+            with patch.object(flow, "_active_time", side_effect=lambda: now[0]), \
+                    patch.object(flow, "_wait_for_verification", return_value=False), patch.object(flow, "_dump_state"), \
+                    patch.object(flow, "_accept_upload_consent_if_present"), \
+                    patch.object(flow, "_body_text", side_effect=lambda p: f"{int(now[0])}%" if progress else ""), \
+                    patch.object(flow, "_find_visible_button", side_effect=[upload, add]), \
+                    patch.object(flow.time, "sleep", side_effect=lambda sec: now.__setitem__(0, now[0]+sec)):
+                ok, _ = flow._attach_single_image_via_picker(page, "S16A_start.png", lambda: True)
+            self.assertEqual(ok, success)
+        add.click.assert_called_once()
+
+    def test_uncertain_click_never_presses_enter_or_resubmits_after_restart(self):
+        page, editor = MagicMock(), Mock()
+        page.locator.return_value.count.return_value = 0
+        submit = page.locator.return_value.last
+        submit.count.return_value = 1
+        submit.is_disabled.return_value = False
+        submit.click.side_effect = TimeoutError("ambiguous")
+        with tempfile.TemporaryDirectory() as output, patch.object(flow.time, "sleep"), \
+                patch.object(flow, "_wait_for_verification", return_value=False), patch.object(flow, "_find_prompt_editor", return_value=editor):
+            flow._run = flow._FlowRequest(output)
+            flow._run.pending_path = os.path.join(output, ".flow-submission-pending")
+            ok, _ = flow._submit_prompt_in_flow(page, "one take")
+            self.assertFalse(ok)
+            editor.press.assert_not_called()
+            flow._run = flow._FlowRequest(output)
+            browser = Mock()
+            result = flow._generate_with_recovery(browser, "one take", [], output, {}, "fresh", "")
+            self.assertEqual(result["failureKind"], "submission_uncertain")
+            browser.ready.assert_not_called()
+
     def test_chat_download_uses_last_reply_without_grid_or_edit_view(self):
         context, page = MagicMock(), MagicMock(url="https://flow.google.com/project/example/chat/reply")
         player = page.locator.return_value.last.locator.return_value
@@ -95,6 +228,29 @@ class FlowWorkerHelpersTest(unittest.TestCase):
                                                 {"inPageRejectionRetries": retries})
             self.assertFalse(result["rejected"])
             self.assertEqual(submit.call_count, count)
+
+    def test_story_audio_failure_hands_off_once_without_pending_purchase(self):
+        page = Mock(url="https://flow.google.com/project/example")
+        with tempfile.TemporaryDirectory() as output, patch.object(flow, "_enter_project_workspace", return_value=None), \
+                patch.object(flow, "_run", flow._FlowRequest(output)), patch.object(flow, "_respond") as events:
+            browser = flow._FlowBrowser(None)
+            browser.context = Mock()
+            browser.page = page
+            page.is_closed.return_value = False
+
+            def fail(*args):
+                flow._run.before_submit()
+                return {"audioFailed": True, "retryable": True}
+
+            with patch.object(flow, "_run_attempt", side_effect=fail) as submit:
+                result = flow._generate_with_recovery(browser, "Reaction", [], output,
+                                                     {"inPageRejectionRetries": 3}, "new", "")
+            self.assertEqual(submit.call_count, 1)
+            self.assertEqual(result["failureKind"], "audio")
+            self.assertFalse(result["retryable"])
+            self.assertFalse(flow.os.path.exists(flow._run.pending_path))
+            self.assertIn("Reusing", events.call_args_list[0].args[0]["message"])
+            self.assertIn("audio", events.call_args.args[0]["message"])
 
     def test_dashboard_opens_projects_before_new_project(self):
         page = Mock(url="https://flow.google.com/")

@@ -281,7 +281,7 @@ QStringList validatePart(const StoryProductionState &state, int part)
     QStringList errors, required, seen;
     const auto ch = chapter(state, part);
     for (const auto &v : ch.value("beats").toArray()) required << str(v.toObject(), "id");
-    QSet<QString> cast, locations, looks, spoken;
+    QSet<QString> cast, locations, looks, spoken, introductions;
     QHash<QString, QString> requiredSpeech, lines, reactions;
     bool hasTurn = false;
     for (const auto &v : ch.value("beats").toArray())
@@ -312,6 +312,7 @@ QStringList validatePart(const StoryProductionState &state, int part)
     }
     int upgrades = 0;
     int partShotCount = 0;
+    QString previousOrigin;
     for (const auto &s : state.shots)
     {
         if (s.partNumber != part) continue;
@@ -323,7 +324,12 @@ QStringList validatePart(const StoryProductionState &state, int part)
                 if (laterReveals.contains(id) || (id == target && !upgrades && !s.triggerUpgradeOverlay))
                     errors << s.shotId + " shows " + id + " before its first wear.";
         }
-        ++partShotCount;
+        // The planning limit counts the original shot once. All replacement
+        // angles still undergo the full staging, dialogue and timing checks.
+        if (s.splitOrigin.isEmpty() || s.splitOrigin != previousOrigin
+            || seen.isEmpty() || seen.last() != str(s.direction, "beat"))
+            ++partShotCount;
+        previousOrigin = s.splitOrigin;
         const QString tag = s.shotId + " ";
         const auto d = s.direction;
         const auto beat = str(d, "beat");
@@ -350,7 +356,24 @@ QStringList validatePart(const StoryProductionState &state, int part)
             errors << tag + "check frame-zero cast, entrances and cause.";
         if (!locations.contains(s.locationId) || !looks.contains(s.outfitLookId))
             errors << tag + "unknown location or look.";
-        if (!s.spokenDialogue.isEmpty())
+        // An explicitly requested opening line is additional dialogue.
+        // Never let it satisfy or replace the screenplay line for this beat.
+        const auto opening = d.value("feedbackOpening").toObject();
+        if (!opening.isEmpty())
+        {
+            if (s.splitOrigin.isEmpty() || introductions.contains(beat) || spoken.contains(beat)
+                || !requiredSpeech.contains(beat) || requiredSpeech.value(beat) == s.speakerId
+                || s.spokenDialogue.isEmpty() || s.spokenDialogue != str(opening, "text")
+                || s.speakerId != str(opening, "speakerId")
+                || (s.speakerMode != "on_camera" && !(s.speakerMode == "off_camera"
+                    && (d.value("referenceFallback") == "unsupported_reference" || d.value("referenceFallback") == "attachment"
+                        || d.value("referenceFallback") == "audio")
+                    && !visible.contains(s.speakerId) && !visible.isEmpty()))
+                || (state.enableSubtitles && s.subtitleText != s.spokenDialogue))
+                errors << tag + "invalid opening dialogue for " + beat;
+            introductions.insert(beat);
+        }
+        else if (!s.spokenDialogue.isEmpty())
         {
             if (requiredSpeech.contains(beat) && requiredSpeech.value(beat) != s.speakerId)
                 errors << tag + "wrong speaker for " + beat;
