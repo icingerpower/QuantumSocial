@@ -31,8 +31,44 @@ struct MotionGrade
     QString error;
 };
 
+struct VideoMetadata
+{
+    double durationSec = 0.0;
+    int width = 0;
+    int height = 0;
+    double fps = 0.0;
+    bool hasAudio = false;
+    QString error;
+};
+
+struct ShotSegment
+{
+    double startSec = 0.0;
+    double endSec = 0.0;
+    double cutScore = 0.0;
+};
+
+struct ShotCutsResult
+{
+    VideoMetadata metadata;
+    QList<ShotSegment> shots;
+    QString error;
+};
+
 // Probe the video stream without decoding the entire export. Zero on failure.
 QCoro::Task<double> durationSeconds(QString source);
+// Full ffprobe inspection returning duration, dimensions, fps, and audio presence.
+QCoro::Task<VideoMetadata> probeMetadata(QString source);
+// Deterministic FFmpeg camera-cut detector returning contiguous [startSec, endSec] shots.
+QCoro::Task<ShotCutsResult> detectCameraCuts(QString source,
+                                             double sceneThreshold = 0.27,
+                                             double minShotSec = 0.35);
+// Fast accurate clip slice [startSec, endSec] written atomically to destination.
+QCoro::Task<Result> sliceClip(QString source, double startSec, double endSec, QString destination);
+// Fast single-frame JPEG/PNG thumbnail extraction at timestampSec.
+QCoro::Task<Result> extractFrame(QString source, double timestampSec, QString destination, int maxHeight = 360);
+// Extract lightweight mono 16 kHz audio track for transcription / CLI inspection.
+QCoro::Task<Result> extractAudio(QString source, QString destination);
 
 // Keep short clips unchanged; encode an accurate tail when a download is longer.
 QCoro::Task<Result> trimTail(QString source, double seconds);

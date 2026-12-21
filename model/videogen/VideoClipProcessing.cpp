@@ -66,9 +66,32 @@ struct MediaInfo
     double duration = 0;
     int width = 0;
     int height = 0;
+    double fps = 0.0;
     bool audio = false;
     QString error;
 };
+
+double parseFrameRate(const QString &rateStr)
+{
+    const QString trimmed = rateStr.trimmed();
+    if (trimmed.isEmpty())
+    {
+        return 0.0;
+    }
+    const int slash = trimmed.indexOf(QLatin1Char('/'));
+    if (slash > 0)
+    {
+        const double num = trimmed.left(slash).toDouble();
+        const double den = trimmed.mid(slash + 1).toDouble();
+        if (den > 0.0 && std::isfinite(num / den))
+        {
+            return num / den;
+        }
+        return 0.0;
+    }
+    const double val = trimmed.toDouble();
+    return std::isfinite(val) ? val : 0.0;
+}
 
 QCoro::Task<MediaInfo> inspect(QString path)
 {
@@ -91,6 +114,11 @@ QCoro::Task<MediaInfo> inspect(QString path)
             info.width = stream.value(QStringLiteral("width")).toInt();
             info.height = stream.value(QStringLiteral("height")).toInt();
             info.duration = stream.value(QStringLiteral("duration")).toString().toDouble();
+            info.fps = parseFrameRate(stream.value(QStringLiteral("avg_frame_rate")).toString());
+            if (info.fps <= 0.0 || info.fps > 240.0)
+            {
+                info.fps = parseFrameRate(stream.value(QStringLiteral("r_frame_rate")).toString());
+            }
         }
         info.audio |= stream.value(QStringLiteral("codec_type")).toString() == QLatin1String("audio");
     }
@@ -518,6 +546,227 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::createStillBeatCli
     };
     const auto res = co_await run(QStringLiteral("ffmpeg"), args, 120000);
     if (!res.error.isEmpty()) co_return Result{{}, res.error};
+    const QString err = publish(output, destination);
+    co_return Result{err.isEmpty() ? destination : QString{}, err};
+}
+
+QCoro::Task<VideoClipProcessing::VideoMetadata> VideoClipProcessing::probeMetadata(QString source)
+{
+    const auto info = co_await inspect(source);
+    VideoMetadata meta;
+    meta.durationSec = info.duration;
+    meta.width = info.width;
+    meta.height = info.height;
+    meta.fps = info.fps;
+    meta.hasAudio = info.audio;
+    meta.error = info.error;
+    co_return meta;
+}
+
+QCoro::Task<VideoClipProcessing::ShotCutsResult> VideoClipProcessing::detectCameraCuts(
+    QString source, double sceneThreshold, double minShotSec)
+{
+    ShotCutsResult out;
+    out.metadata = co_await probeMetadata(source);
+    if (!out.metadata.error.isEmpty())
+    {
+        out.error = out.metadata.error;
+        co_return out;
+    }
+
+    const double threshold = qBound(0.05, sceneThreshold, 0.90);
+    const double minDur = qBound(0.10, minShotSec, 5.0);
+
+    // Downscale to 320px width for very fast, frame-accurate shot-boundary detection.
+    QStringList args{
+        QStringLiteral("-threads:v"), QStringLiteral("2"),
+        QStringLiteral("-nostats"),
+        QStringLiteral("-v"), QStringLiteral("info"),
+        QStringLiteral("-i"), source,
+        QStringLiteral("-vf"),
+        QStringLiteral("scale=320:-2:flags=fast_bilinear,"
+                       "select='gt(scene,%1)',showinfo")
+            .arg(QString::number(threshold, 'f', 3)),
+        QStringLiteral("-f"), QStringLiteral("null"), QStringLiteral("-")
+    };
+    const auto res = co_await run(QStringLiteral("ffmpeg"), args, 180000);
+    if (!res.error.isEmpty())
+    {
+        out.error = res.error;
+        co_return out;
+    }
+
+    const QString errText = QString::fromUtf8(res.errorOutput);
+    static const QRegularExpression showInfoPtsRe(
+        QStringLiteral(R"(\[Parsed_showinfo_[^\]]*\]\s+n:\s*\d+\s+pts:\s*\d+\s+pts_time:([0-9]*\.?[0-9]+))"));
+
+    QList<double> boundaries;
+    boundaries.append(0.0);
+    auto it = showInfoPtsRe.globalMatch(errText);
+    while (it.hasNext())
+    {
+        const double pts = it.next().captured(1).toDouble();
+        if (!std::isfinite(pts) || pts <= minDur || pts >= out.metadata.durationSec - minDur)
+        {
+            continue;
+        }
+        if (pts - boundaries.last() >= minDur)
+        {
+            boundaries.append(pts);
+        }
+    }
+    boundaries.append(out.metadata.durationSec);
+
+    out.shots.reserve(boundaries.size() - 1);
+    for (int i = 0; i + 1 < boundaries.size(); ++i)
+    {
+        ShotSegment seg;
+        seg.startSec = boundaries[i];
+        seg.endSec = boundaries[i + 1];
+        out.shots.append(seg);
+    }
+    if (out.shots.isEmpty() && out.metadata.durationSec > 0.0)
+    {
+        out.shots.append(ShotSegment{0.0, out.metadata.durationSec, 0.0});
+    }
+    co_return out;
+}
+
+QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::sliceClip(
+    QString source, double startSec, double endSec, QString destination)
+{
+    if (source.isEmpty() || !QFileInfo::exists(source))
+    {
+        co_return Result{{}, QObject::tr("Source video does not exist.")};
+    }
+    const double s = qMax(0.0, startSec);
+    const double dur = qMax(0.08, endSec - s);
+    QDir().mkpath(QFileInfo(destination).absolutePath());
+    QTemporaryDir temp(QFileInfo(destination).absolutePath() + QStringLiteral("/.slice-XXXXXX"));
+    if (!temp.isValid())
+    {
+        co_return Result{{}, QObject::tr("Could not create temporary slice directory.")};
+    }
+    const QString output = temp.filePath(QStringLiteral("clip.mp4"));
+
+    // Two-stage seek: fast keyframe pre-seek before -i, then exact frame-accurate offset after -i.
+    const double preSeek = qMax(0.0, s - 2.0);
+    const double fineSeek = s - preSeek;
+
+    QStringList args{
+        QStringLiteral("-y"),
+        QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-threads:v"), QStringLiteral("2"),
+    };
+    if (preSeek > 0.01)
+    {
+        args << QStringLiteral("-ss") << QString::number(preSeek, 'f', 4);
+    }
+    args << QStringLiteral("-i") << source;
+    if (fineSeek > 0.001)
+    {
+        args << QStringLiteral("-ss") << QString::number(fineSeek, 'f', 4);
+    }
+    args << QStringLiteral("-t") << QString::number(dur, 'f', 4)
+         << QStringLiteral("-map") << QStringLiteral("0:v:0")
+         << QStringLiteral("-map") << QStringLiteral("0:a:0?")
+         << QStringLiteral("-c:v") << QStringLiteral("libx264")
+         << QStringLiteral("-threads:v") << QStringLiteral("2")
+         << QStringLiteral("-preset") << QStringLiteral("veryfast")
+         << QStringLiteral("-crf") << QStringLiteral("22")
+         << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p")
+         << QStringLiteral("-c:a") << QStringLiteral("aac")
+         << QStringLiteral("-b:a") << QStringLiteral("128k")
+         << QStringLiteral("-movflags") << QStringLiteral("+faststart")
+         << output;
+
+    const auto res = co_await run(QStringLiteral("ffmpeg"), args, 120000);
+    if (!res.error.isEmpty())
+    {
+        co_return Result{{}, res.error};
+    }
+    const QString err = publish(output, destination);
+    co_return Result{err.isEmpty() ? destination : QString{}, err};
+}
+
+QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::extractFrame(
+    QString source, double timestampSec, QString destination, int maxHeight)
+{
+    if (source.isEmpty() || !QFileInfo::exists(source))
+    {
+        co_return Result{{}, QObject::tr("Source video does not exist.")};
+    }
+    const double ts = qMax(0.0, timestampSec);
+    QDir().mkpath(QFileInfo(destination).absolutePath());
+    QTemporaryDir temp(QFileInfo(destination).absolutePath() + QStringLiteral("/.frame-XXXXXX"));
+    if (!temp.isValid())
+    {
+        co_return Result{{}, QObject::tr("Could not create temporary frame directory.")};
+    }
+    const QString ext = QFileInfo(destination).suffix().isEmpty()
+        ? QStringLiteral("jpg") : QFileInfo(destination).suffix();
+    const QString output = temp.filePath(QStringLiteral("frame.") + ext);
+
+    QStringList args{
+        QStringLiteral("-y"),
+        QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-ss"), QString::number(ts, 'f', 4),
+        QStringLiteral("-i"), source,
+        QStringLiteral("-frames:v"), QStringLiteral("1"),
+        QStringLiteral("-vf"), QStringLiteral("scale=-2:'min(ih,%1)'").arg(qMax(64, maxHeight)),
+        QStringLiteral("-q:v"), QStringLiteral("4"),
+        output
+    };
+    const auto res = co_await run(QStringLiteral("ffmpeg"), args, 30000);
+    if (!res.error.isEmpty())
+    {
+        co_return Result{{}, res.error};
+    }
+    const QString err = publish(output, destination);
+    co_return Result{err.isEmpty() ? destination : QString{}, err};
+}
+
+QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::extractAudio(
+    QString source, QString destination)
+{
+    if (source.isEmpty() || !QFileInfo::exists(source))
+    {
+        co_return Result{{}, QObject::tr("Source video does not exist.")};
+    }
+    QDir().mkpath(QFileInfo(destination).absolutePath());
+    QTemporaryDir temp(QFileInfo(destination).absolutePath() + QStringLiteral("/.audio-XXXXXX"));
+    if (!temp.isValid())
+    {
+        co_return Result{{}, QObject::tr("Could not create temporary audio directory.")};
+    }
+    const QString ext = QFileInfo(destination).suffix().isEmpty()
+        ? QStringLiteral("mp3") : QFileInfo(destination).suffix();
+    const QString output = temp.filePath(QStringLiteral("audio.") + ext);
+
+    QStringList args{
+        QStringLiteral("-y"),
+        QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-i"), source,
+        QStringLiteral("-vn"),
+        QStringLiteral("-ac"), QStringLiteral("1"),
+        QStringLiteral("-ar"), QStringLiteral("16000"),
+    };
+    if (ext.compare(QLatin1String("wav"), Qt::CaseInsensitive) == 0)
+    {
+        args << QStringLiteral("-c:a") << QStringLiteral("pcm_s16le");
+    }
+    else
+    {
+        args << QStringLiteral("-c:a") << QStringLiteral("libmp3lame")
+             << QStringLiteral("-b:a") << QStringLiteral("64k");
+    }
+    args << output;
+
+    const auto res = co_await run(QStringLiteral("ffmpeg"), args, 120000);
+    if (!res.error.isEmpty())
+    {
+        co_return Result{{}, res.error};
+    }
     const QString err = publish(output, destination);
     co_return Result{err.isEmpty() ? destination : QString{}, err};
 }

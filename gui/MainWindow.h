@@ -21,6 +21,7 @@ class FavoriteHooks;
 class FavoriteVideoPrompts;
 class CreatorSearchKeywords;
 class SavedPrompts;
+namespace StoryTemplates { class VideoStoryTemplateStore; }
 
 class MainWindow : public QMainWindow
 {
@@ -48,6 +49,7 @@ private:
     FavoriteVideoPrompts *m_favoriteVideoPrompts;
     CreatorSearchKeywords *m_creatorSearchKeywords;
     SavedPrompts *m_savedPrompts;
+    StoryTemplates::VideoStoryTemplateStore *m_storyTemplateStore;
     AvailableCliTable *m_availableCliTable;
     QList<AbstractCli *> m_availableClis;
 };

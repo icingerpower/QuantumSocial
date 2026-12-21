@@ -2,6 +2,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/accounts/accounts.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/imagegen/imagegen.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/properties/properties.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/storytelling/storytelling.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/storytemplates/storytemplates.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/videogen/videogen.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/videos/videos.cmake)
 
@@ -46,6 +47,7 @@ SET(MODEL_FILES
     ${IMAGEGEN_FILES}
     ${PROPERTIES_FILES}
     ${STORYTELLING_FILES}
+    ${STORYTEMPLATES_FILES}
     ${VIDEOGEN_FILES}
     ${VIDEOS_FILES}
 )

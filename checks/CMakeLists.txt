@@ -12,7 +12,7 @@ include("${REPO}/../common/gui/progress/progress.cmake")
 include("${REPO}/../common/workingdirectory/workingdirectory.cmake")
 include("${REPO}/gui/gui.cmake")
 include("${REPO}/model/model.cmake")
-add_executable(generation_checks generation_checks.cpp research_checks.cpp ${GUI_FILES} ${MODEL_FILES}
+add_executable(generation_checks generation_checks.cpp research_checks.cpp story_template_checks.cpp ${GUI_FILES} ${MODEL_FILES}
     ${AICLI_FILES} ${PROGRESS_DIALOG_FILES} ${WORKING_DIR_FILES})
 target_include_directories(generation_checks PRIVATE "${REPO}"
     "${REPO}/../common/aicli" "${REPO}/../common/gui/progress")
@@ -27,4 +27,5 @@ add_test(NAME wardrobe_review_handoff COMMAND generation_checks --wardrobe-revie
 add_test(NAME overnight_story COMMAND generation_checks --overnight-story)
 add_test(NAME flow_recovery COMMAND python3 -m unittest -q test_flow_worker test_story_dialogue
     WORKING_DIRECTORY "${REPO}/model/videogen")
-set_tests_properties(generation_checks wardrobe_review_handoff overnight_story PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+add_test(NAME story_template COMMAND generation_checks --story-template)
+set_tests_properties(generation_checks wardrobe_review_handoff overnight_story story_template PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

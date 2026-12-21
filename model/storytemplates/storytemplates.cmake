@@ -1,0 +1,10 @@
+SET(STORYTEMPLATES_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/SrtParser.h
+    ${CMAKE_CURRENT_LIST_DIR}/SrtParser.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/VideoStoryTemplate.h
+    ${CMAKE_CURRENT_LIST_DIR}/VideoStoryTemplate.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/VideoStoryTemplateStore.h
+    ${CMAKE_CURRENT_LIST_DIR}/VideoStoryTemplateStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/VideoStoryExtractor.h
+    ${CMAKE_CURRENT_LIST_DIR}/VideoStoryExtractor.cpp
+)

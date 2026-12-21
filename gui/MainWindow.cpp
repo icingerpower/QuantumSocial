@@ -6,9 +6,11 @@
 #include "panes/PaneProducts.h"
 #include "panes/PanePublishing.h"
 #include "panes/PaneResearch.h"
+#include "panes/PaneVideoStoryTemplate.h"
 #include "panes/PaneWorkflow.h"
 #include "model/research/ProductVideoIndex.h"
 #include "model/research/ResearchStore.h"
+#include "model/storytemplates/VideoStoryTemplateStore.h"
 #include "panes/PaneProperties.h"
 #include "panes/PaneSettings.h"
 #include "panes/PaneStatistics.h"
@@ -76,6 +78,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_favoriteVideoPrompts = new FavoriteVideoPrompts(workingDir.absolutePath(), this);
     m_creatorSearchKeywords = new CreatorSearchKeywords(workingDir.absolutePath(), this);
     m_savedPrompts = new SavedPrompts(workingDir.absolutePath());
+    m_storyTemplateStore = new StoryTemplates::VideoStoryTemplateStore(workingDir.absolutePath(), this);
 
     // Synchronous PATH-based CLI availability check (same approach as
     // AmazonTemplate3): extra directories cover nvm-managed Node binaries
@@ -112,6 +115,8 @@ MainWindow::MainWindow(QWidget *parent)
                                               m_availableCliTable, this,
                                               m_creatorSearchKeywords),
                           tr("Inspiration"));
+    auto *paneVideoStoryTemplate = new PaneVideoStoryTemplate(m_storyTemplateStore, m_availableClis, this);
+    ui->tabWidget->addTab(paneVideoStoryTemplate, tr("Video story template"));
     auto *paneGeneration = new PaneGeneration(m_properties, m_archive, m_videos,
                                               m_generationSettings, m_hashtags,
                                               m_promptLessons, m_favoriteHooks,

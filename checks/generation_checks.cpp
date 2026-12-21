@@ -1941,6 +1941,7 @@ static void checkLastUpdateColumn(const QDir &root)
 }
 
 void checkResearch(const QDir &root);
+void checkVideoStoryTemplates(const QDir &root);
 
 static void checkMultiGeneratorRoutingAndFlow(const QDir &root)
 {
@@ -6711,6 +6712,11 @@ int main(int argc, char **argv)
             checkContinuousOvernightNoPause(root);
             return 0;
         }
+        if (app.arguments().contains("--story-template"))
+        {
+            checkVideoStoryTemplates(root);
+            return 0;
+        }
         if (qEnvironmentVariableIsSet("QS_STORIES_ONLY"))
         {
             checkPradizeStorytellingAndProducts(root);
@@ -6719,6 +6725,7 @@ int main(int argc, char **argv)
         }
         checkResearch(root);
         if (qEnvironmentVariableIsSet("QS_RESEARCH_ONLY")) return 0;
+        checkVideoStoryTemplates(root);
         checkRecipes(root);
         checkPropertyRetrieveStatistics(root);
         TreeProperties properties(root.filePath("properties.json"));
