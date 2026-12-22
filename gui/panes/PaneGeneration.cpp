@@ -4794,10 +4794,7 @@ void PaneGeneration::_showPreview(const QDir &generationDir)
         m_stackedPreview->setCurrentWidget(m_videoPreview);
         m_mediaPlayer->stop();
         m_mediaPlayer->setSource(QUrl::fromLocalFile(m_currentVideoPreviewPath));
-        if (isVisible())
-        {
-            m_mediaPlayer->play();
-        }
+        // Never auto-play automatically after generation finishes; play only when the user clicks Play/Pause.
         return;
     }
     m_currentVideoPreviewPath.clear();
@@ -5051,10 +5048,12 @@ void PaneGeneration::_togglePreviewPlayback()
             && !m_currentVideoPreviewPath.isEmpty()
             && QFileInfo::exists(m_currentVideoPreviewPath))
         {
+            m_stackedPreview->setCurrentWidget(m_videoPreview);
             m_mediaPlayer->setSource(QUrl::fromLocalFile(m_currentVideoPreviewPath));
         }
         if (!m_mediaPlayer->source().isEmpty())
         {
+            m_stackedPreview->setCurrentWidget(m_videoPreview);
             m_mediaPlayer->play();
         }
     }
