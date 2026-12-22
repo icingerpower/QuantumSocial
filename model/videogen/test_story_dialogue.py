@@ -51,6 +51,17 @@ class DialogueTest(unittest.TestCase):
                 dialogue.mux("raw.mp4", "line.wav")
             run.assert_called_once()
 
+    def test_advance_does_not_cut_into_speech_or_run_past_the_take(self):
+        request = dict(source="take.mp4", speechStart=.50, speechEnd=2.96, advance=.50)
+        with patch.object(dialogue, "run", return_value=b"2.90") as run:
+            with self.assertRaisesRegex(ValueError, "lead time"):
+                dialogue.advance_audio(request)
+            run.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "outside"):
+                dialogue.advance_audio(dict(request, speechStart=1.96))
+            run.assert_called_once()
+        self.assertFalse(Path("take.retimed.mp4").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

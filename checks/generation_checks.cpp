@@ -4820,6 +4820,17 @@ for line in sys.stdin:
     Direction::simplifyLocations(unsafeBible);
     const auto location = unsafeBible.value("productionBible").toObject().value("locations").toArray().first().toObject();
     require(location.value("visualDescription").toString().contains("matte wall"), "Replace the shared plaza reference");
+    require(Direction::visualRisk("No additional actions, people, dialogue, text or screens.").isEmpty()
+            && Direction::visualRisk("No additional people, gestures, dialogue, text or screens.").isEmpty()
+            && Direction::visualRisk("Fixed camera, no additional people, gestures, dialogue, text or screens.").isEmpty()
+            && Direction::visualRisk("No people, props, scarves, flourishes, background chatter or screens.").isEmpty()
+            && Direction::visualRisk("No people, gestures, text or screens, then a moving car enters.") == "moving car"
+            && Direction::visualRisk("No mirrors, a train arrives and a screen lights up.") == "train"
+            && Direction::visualRisk("No dialogue, but a crowd gathers.") == "crowd"
+            && Direction::visualRisk("No additional actions, people, dialogue, text or screens. A train passes.") == "train"
+            && Direction::visualRisk("No visible people, traffic or door movement.").isEmpty()
+            && Direction::visualRisk("No dialogue, but a giant screen lights up.") == "screen",
+            "S20B: a negative list must not discard a valid motion rewrite or hide actual staging risks");
     auto reveal = mkShot("S02", 1, "B2", {"heroine"});
     auto question = reveal;
     question.spokenDialogue = "Who’s that woman?";
@@ -5064,7 +5075,12 @@ if not marker.exists():
     marker.touch()
     print('incomplete')
 elif 'MOTION REPAIR EDITOR' in text:
-    print(json.dumps(dict(videoPrompt='Locked camera. Julia lowers her gaze after the answer.')))
+    print(json.dumps(dict(videoPrompt='Locked camera. Julia lowers her gaze after the answer. No additional actions, people, dialogue, text or screens.')))
+elif 'HUMAN FRAME CORRECTION' in text:
+    print(json.dumps(dict(startFramePrompt='New reverse composition against the matte wall.',
+        videoPrompt='Julia lowers her gaze and pauses in the closer angle.',propStart='Hands still.',propEnd='Unchanged.')))
+elif 'Inspect generated keyframe' in text:
+    print(json.dumps(dict(ok=True)))
 else:
     ok='attempt #3 ' in text
     print(json.dumps(dict(status='APPROVED' if ok else 'REJECTED',productAccuracy=95,characterConsistency=95,
@@ -5075,8 +5091,27 @@ else:
     guarded.state().shots[1].maxAttempts = 3;
     require(awaitMedia(guarded.produceSingleShot(1, workDir.absolutePath(), nullptr, &qaCli, &imgCli, true))
             && verified.shots[1].videoPrompt.contains("lowers her gaze")
-            && verified.shots[1].reviews.size() == 3 && ovFlow.generatedCount == beforeRetry + 3,
+            && verified.shots[1].reviews.size() == 3 && ovFlow.generatedCount == beforeRetry + 3
+            && ovFlow.prompts.at(ovFlow.prompts.size()-2).contains("No additional actions")
+            && ovFlow.prompts.last().contains("closer angle")
+            && verified.shots[1].startFramePath.endsWith("_v1_start.png"),
             "Retry unreadable review on the same take, then let the reviewer direct the last paid attempt");
+
+    // A resumed retry can point back at a previous prompt and the same image.
+    // The guard must survive serialization, including a punctuation-only change.
+    {
+        StoryProductionWorkflow duplicate;
+        auto saved = StoryProductionState::fromJson(verified.toJson());
+        auto &retry = saved.shots[1];
+        retry.state = "REPAIRING";
+        retry.maxAttempts = retry.attemptsUsed + 1;
+        retry.videoPrompt += " ... ";
+        duplicate.setState(saved);
+        const auto calls = ovFlow.prompts.size();
+        require(!awaitMedia(duplicate.produceSingleShot(1, workDir.absolutePath(), nullptr, &qaCli, &imgCli, false))
+                && ovFlow.prompts.size() == calls && duplicate.state().shots[1].lastError.contains("duplicate"),
+                "A previously generated request cannot spend another credit on resume");
+    }
 
     auto ready = verified;
     for (auto &shot : ready.shots)
@@ -5150,6 +5185,74 @@ else:
             && verified.shots[1].state == "APPROVED" && ovFlow.generatedCount == beforeRetry + 3,
             "Revisit reviews that were unavailable after processing the other shots, even on the last paid take");
 
+    {
+        StoryProductionWorkflow retry;
+        auto initial = ready;
+        initial.shots[1].maxAttempts = 2;
+        retry.setState(initial);
+        const int submissions = ovFlow.generatedCount;
+        writeFile(qaScript, QByteArray(R"PY(
+import sys,json
+text=sys.stdin.read()
+if 'MOTION REPAIR EDITOR' in text:
+    print(json.dumps(dict(videoPrompt='A crowd crosses the frame.')))
+elif 'HUMAN FRAME CORRECTION' in text:
+    print(json.dumps(dict(startFramePrompt='Reaction in profile by a matte wall.',
+        videoPrompt='Julia turns in profile and lowers her gaze.',propStart='Hands still.',propEnd='Unchanged.')))
+elif 'Inspect generated keyframe' in text:
+    print(json.dumps(dict(ok=True)))
+else:
+    ok='attempt #2 ' in text
+    print(json.dumps(dict(status='APPROVED' if ok else 'REJECTED',productAccuracy=95,characterConsistency=95,
+        motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE' if ok else 'RETRY_SAME',
+        performance=dict(visible=True,complete=True,triggerSec=0.9,reactionSec=1.1,responseEndSec=2.4))))
+)PY"));
+        require(awaitMedia(retry.produceSingleShot(1, workDir.filePath("first_repair"), nullptr, &qaCli, &imgCli, true))
+                && retry.state().shots[1].videoPrompt.contains("turns in profile")
+                && ovFlow.generatedCount == submissions + 2,
+                "Invalid motion rewrites after take one immediately try a new frame within the take budget");
+    }
+
+    {
+        const auto folder = workDir.filePath("all_parts");
+        QDir().mkpath(folder);
+        StoryProductionWorkflow series;
+        auto initial = strict;
+        initial.musicPreset = "none";
+        initial.shots << mkShot("S04", 2, "B4", {"heroine"}) << mkShot("S05", 3, "B5", {"heroine"});
+        for (auto &shot : initial.shots) Direction::budget(shot);
+        series.setState(initial);
+        series.setManifestPath(QDir(folder).filePath("story_production.json"));
+        QStringList interruptions;
+        QObject::connect(&series, &StoryProductionWorkflow::paused, &series,
+                         [&](const QString &reason) { interruptions << reason; });
+        const int submissions = ovFlow.generatedCount;
+        writeFile(qaScript, QByteArray(R"PY(
+import sys,json
+text=sys.stdin.read()
+if 'STORYBOARD SEQUENCE REVIEW' in text or 'Inspect generated keyframe' in text:
+    print(json.dumps(dict(ok=True,fixes=[])))
+else:
+    print(json.dumps(dict(status='APPROVED',productAccuracy=95,characterConsistency=95,
+        motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE',
+        performance=dict(visible=True,complete=True,triggerSec=0.9,reactionSec=1.1,responseEndSec=2.4))))
+)PY"));
+        require(awaitMedia(series.generateAssets(folder, &imgCli, &qaCli, false, -1, 0, true)),
+                "Generate the frames for all parts in one run");
+        const auto complete = awaitMedia(series.runProduction(folder, nullptr, &qaCli, &imgCli, false, false, true));
+        for (const auto &reason : interruptions) qWarning() << reason;
+        require(complete && interruptions.isEmpty() && ovFlow.generatedCount == submissions + 5
+                && series.state().shots.last().state == "APPROVED",
+                "Generate through the third part without a manual continuation");
+        const auto path = awaitMedia(series.assembleVideoScope(folder, QDir(folder).filePath("story_full_preview.mp4"),
+            StoryProductionWorkflow::AssemblyScope::FullCombined));
+        require(QFileInfo(path).size() > 0 && series.state().assembledVideoPath == path,
+                "Assemble one combined local preview from the three parts");
+        require(awaitMedia(series.runProduction(folder, nullptr, &qaCli, &imgCli, false, false, true))
+                && ovFlow.generatedCount == submissions + 5,
+                "A resumed run must not regenerate completed parts");
+    }
+
     // Exercise the real feedback queue, director, keyframes, motion review and assembly
     // with local stand-ins for the paid providers.
     {
@@ -5190,6 +5293,19 @@ else:
                 "A missing start frame cannot display a stale image");
         studio.loadState(StoryProductionState{});
         require(end->isHidden() && start->icon().isNull(), "An empty project clears both references");
+        auto *all = studio.findChild<QCheckBox *>("checkStoryRunAllParts");
+        auto *run = studio.findChild<QPushButton *>("buttonStoryRunContinuous");
+        auto *fresh = studio.findChild<QPushButton *>("buttonStoryReplan");
+        auto *delivery = studio.findChild<QComboBox *>("comboStoryDeliveryParts");
+        require(all && run && fresh && delivery, "Continuous delivery controls");
+        delivery->setCurrentIndex(delivery->findData(3));
+        require(!all->isHidden() && !all->isChecked() && run->text().contains("Part 1"),
+                "Generating every part requires an explicit choice");
+        all->setChecked(true);
+        require(run->text().contains("Generate All Parts") && fresh->text().contains("Start Fresh (All Parts)"),
+                "Make the scope of resume and fresh generation explicit");
+        delivery->setCurrentIndex(delivery->findData(1));
+        require(all->isHidden() && !all->isChecked(), "Single delivery clears the multi-part opt-in");
     }
     const auto feedbackDir = workDir.filePath("clip_feedback");
     const auto feedbackManifest = QDir(feedbackDir).filePath("story_production.json");
@@ -5250,7 +5366,7 @@ elif 'Inspect generated keyframe' in text:
     print(json.dumps(dict(ok=True)))
 else:
     print(json.dumps(dict(status='APPROVED',productAccuracy=95,characterConsistency=95,
-        motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE')))
+        motionQuality=95,narrativeExecution=95,correctionVerified=True,correctionEvidence='Action visible',eventSec=1.0,defects=[],repairAction='APPROVE')))
 )PY"));
     require(fixes.setClipHumanFeedback(2, "regenerate", "Show her decision", 0, false, false, 0),
             "Let the director choose how many clips for another original shot");
@@ -5325,7 +5441,7 @@ elif 'Inspect generated keyframe' in text:
     print(json.dumps(dict(ok=True)))
 else:
     print(json.dumps(dict(status='APPROVED',productAccuracy=95,characterConsistency=95,
-        motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE')))
+        motionQuality=95,narrativeExecution=95,correctionVerified=True,correctionEvidence='Action visible',eventSec=1.0,defects=[],repairAction='APPROVE')))
 )PY"));
     for (bool speaking : {true, false})
     {
@@ -5411,8 +5527,7 @@ print(json.dumps(dict(path=os.path.abspath('voice.wav'))))
     else qputenv("QS_STORY_VOICE_DIR", previousVoice);
     writeFile(qaScript, recoveryScript);
     fixes.setState(requests);
-    const auto beforeRecovery = ovFlow.generatedCount;
-    ovFlow.failAt = beforeRecovery;
+    ovFlow.failAt = ovFlow.generatedCount;
     ovFlow.transportError = "unsupported_reference";
     result = awaitMedia(fixes.applyAllClipFeedback(feedbackDir, nullptr, &qaCli, &imgCli));
     for (const auto &error : result.errors) qWarning() << error;
@@ -5424,12 +5539,76 @@ print(json.dumps(dict(path=os.path.abspath('voice.wav'))))
             && Development::validatePart(cut, 1).isEmpty(),
             "Use a reviewed listener angle after incompatible input without losing lines or charging for upload");
 
+    // A one-clip note can require an entrance before an already approved off-camera line.
+    // The failed frame-only draft must not prevent a new plan or change either approved clip.
+    {
+        StoryProductionWorkflow entrance;
+        auto arrival = cut;
+        arrival.enableSpokenDialogue = true;
+        const auto speakerClip = arrival.shots[0].effectiveClipPath();
+        const auto reply = arrival.shots[1].toJson();
+        const auto folder = workDir.filePath("entrance");
+        const auto manifest = QDir(folder).filePath("story_production.json");
+        QDir().mkpath(folder);
+        entrance.setState(arrival);
+        entrance.setManifestPath(manifest);
+        entrance.setClipHumanFeedback(0, "regenerate", "We should see his mother arriving needing help before she talks", 0, true);
+        const auto queuedArrival = entrance.state().shots[0].toJson();
+        const auto first = ovFlow.generatedCount;
+        const auto script = QByteArray(R"PY(
+import sys,json
+text=sys.stdin.read()
+if 'CORRECTION DIRECTOR' in text:
+    # Mimic a planner that initially forgets to put the requested arrival in the cast.
+    actor='leo_mother'
+    arrivals=[actor] if 'Correct the plan' in text else []
+    print(json.dumps(dict(kind='insert_before',arrivalId=actor,lineClip=0,shots=[
+        dict(sceneSummary='His mother approaches.',startFramePrompt='Julia alone with space to her right.',
+             videoPrompt='His distressed mother approaches from the right and stops.',editSec=4,
+             direction=dict(atStart=['heroine'],enter=arrivals,emotions={'heroine':'sad -> sad',actor:'worried -> hesitant'},
+                            cause='She needs help.',action='She approaches.',emotion='ordinary',timing='after'))])))
+elif 'Inspect generated keyframe' in text:
+    assert 'correctionVerified' not in text and 'OFF SCREEN' in text
+    print(json.dumps(dict(ok=True)))
+elif 'MOTION REPAIR EDITOR' in text:
+    print(json.dumps(dict(videoPrompt='The mother approaches and stops with her lips closed.')))
+elif 'SILENT LEAD-IN' in text:
+    assert 'following.mp4' in text and 'arriving needing help' in text
+    print(json.dumps(dict(status='APPROVED',productAccuracy=95,characterConsistency=95,
+        motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE',
+        correctionVerified=True,correctionEvidence='Mother approaches after the opening frame.',
+        eventSec=2.2,silent=True)))
+)PY");
+        auto earlySpeech = script;
+        earlySpeech.replace("silent=True", "silent=False");
+        writeFile(qaScript, earlySpeech);
+        auto applied = awaitMedia(entrance.applyAllClipFeedback(folder, nullptr, &qaCli, &imgCli));
+        require(!applied.ok && ovFlow.generatedCount == first + 1
+                && entrance.state().shots[0].toJson() == queuedArrival,
+                "Spoken audio in the lead-in rejects the insert without touching the old edit");
+        writeFile(qaScript, script);
+        applied = awaitMedia(entrance.applyAllClipFeedback(folder, nullptr, &qaCli, nullptr));
+        for (const auto &error : applied.errors) qWarning() << error;
+        const auto &updated = entrance.state();
+        require(applied.ok && ovFlow.generatedCount == first + 2 && updated.shots.size() == arrival.shots.size() + 1
+                && updated.shots[0].spokenDialogue.isEmpty() && updated.shots[0].subtitleText.isEmpty()
+                && updated.shots[0].direction.value("enter").toArray() == QJsonArray{"leo_mother"}
+                && !updated.shots[0].direction.contains("feedbackOpening")
+                && updated.shots[1].effectiveClipPath() == speakerClip && updated.shots[1].humanFeedbackAction.isEmpty()
+                && updated.shots[1].speakerMode == "off_camera" && updated.shots[1].spokenDialogue == "Look at him."
+                && updated.shots[2].toJson() == reply && Development::validatePart(updated, 1).isEmpty()
+                && updated.teaserStopAfterShotIndex == arrival.teaserStopAfterShotIndex + 1,
+                "Resume the new silent entrance only, then keep the existing request and reply exactly once");
+        writeFile(qaScript, recoveryScript);
+    }
+
     fixes.setState(requests);
-    ovFlow.failAt = ovFlow.generatedCount + 1;
+    const auto beforeInterruption = ovFlow.generatedCount;
+    ovFlow.failAt = beforeInterruption + 1;
     ovFlow.transportError = "interrupted";
     result = awaitMedia(fixes.applyAllClipFeedback(feedbackDir, nullptr, &qaCli, &imgCli));
     require(!result.ok && cut.shots[0].toJson() == requests.shots[0].toJson()
-            && ovFlow.generatedCount == beforeRecovery + 3, "An interruption cannot replace part of the edit");
+            && ovFlow.generatedCount == beforeInterruption + 1, "An interruption cannot replace part of the edit");
     StoryProductionWorkflow resumed;
     StoryProductionState reloaded;
     require(StoryProductionState::loadFromFile(feedbackManifest, &reloaded), "Restart from pending feedback");
@@ -5437,10 +5616,10 @@ print(json.dumps(dict(path=os.path.abspath('voice.wav'))))
     resumed.setManifestPath(feedbackManifest);
     // No director or image generator is available to repeat the previous setup.
     writeFile(qaScript, "import json\nprint(json.dumps(dict(status='APPROVED',productAccuracy=95,characterConsistency=95,"
-                        "motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE')))\n");
+                        "motionQuality=95,narrativeExecution=95,correctionVerified=True,correctionEvidence='Action visible',eventSec=1.0,defects=[],repairAction='APPROVE')))\n");
     result = awaitMedia(resumed.applyAllClipFeedback(feedbackDir, nullptr, &qaCli, nullptr));
     for (const auto &error : result.errors) qWarning() << error;
-    require(result.ok && ovFlow.generatedCount == beforeRecovery + 4
+    require(result.ok && ovFlow.generatedCount == beforeInterruption + 2
             && resumed.state().shots[0].spokenDialogue == "Look at him.",
             "Reuse the saved plan, images and approved first angle after restart");
     require(!Direction::visualRisk("A passenger stands by the car").isEmpty()
@@ -5450,8 +5629,8 @@ print(json.dumps(dict(path=os.path.abspath('voice.wav'))))
     fixes.setState(requests);
     fixes.setClipHumanFeedback(0, "regenerate", "Repair the sleeve.");
     const auto oldShot = cut.shots[0].toJson();
-    writeFile(qaScript, "import json\nprint(json.dumps(dict(status='REJECTED',productAccuracy=90,characterConsistency=80,"
-                        "motionQuality=35,narrativeExecution=50,defects=[],repairAction='ESCALATE',summary='Early reaction')))\n");
+    writeFile(qaScript, "import json,sys\nprint(json.dumps(dict(kind='frame') if 'CORRECTION DIRECTOR' in sys.stdin.read() else dict(status='REJECTED',productAccuracy=90,characterConsistency=80,"
+                        "motionQuality=35,narrativeExecution=50,correctionVerified=False,correctionEvidence='Wrong arm',defects=[],repairAction='ESCALATE',summary='Early reaction')))\n");
     result = awaitMedia(fixes.applyAllClipFeedback(feedbackDir, nullptr, &qaCli, &imgCli));
     require(!result.ok && cut.shots[0].toJson() == oldShot && cut.totalGenerationAttempts == requests.totalGenerationAttempts + 1,
             "A failed one-clip fix must preserve the prior approved take, trim and queued feedback");
@@ -5460,7 +5639,9 @@ print(json.dumps(dict(path=os.path.abspath('voice.wav'))))
     auto correctionScript = QByteArray(R"PY(
 import sys,json
 text=sys.stdin.read()
-if 'HUMAN FRAME CORRECTION' in text:
+if 'CORRECTION DIRECTOR' in text:
+    print(json.dumps(dict(kind='frame')))
+elif 'HUMAN FRAME CORRECTION' in text:
     pose='resting at waist height' if 'elbow still twisted' in text else 'beside her'
     print(json.dumps(dict(startFramePrompt='Both elbows '+pose,videoPrompt='Her wrist relaxes '+pose,
         propStart='Hands '+pose,propEnd='Fingers relax.')))
@@ -5488,6 +5669,118 @@ else:
             && cut.shots[0].startFramePrompt.contains("waist height")
             && cut.shots[0].spokenDialogue == requests.shots[0].spokenDialogue,
             "A specific unresolved defect overrides a generic pass and rewrites both prompts before spending");
+    // A previous approval of a parked substitute is not evidence that the car arrived.
+    {
+        const auto folder = workDir.filePath("vehicle_feedback");
+        QDir().mkpath(folder);
+        StoryProductionWorkflow drive;
+        auto vehicle = ready;
+        vehicle.enableSpokenDialogue = true;
+        vehicle.shots[0].maxAttempts = 1;
+        vehicle.shots[0].speakerMode = "off_camera";
+        drive.setState(vehicle);
+        drive.setManifestPath(QDir(folder).filePath("story_production.json"));
+        drive.setClipHumanFeedback(0, "regenerate", "First we see the car arrive. Then the man get out of the car.", 0, true, false, 2);
+        const auto original = drive.state().shots[0].toJson();
+        const int submissions = ovFlow.generatedCount;
+        const auto carScript = QByteArray(R"PY(
+import sys,json
+text=sys.stdin.read()
+if 'Direct a clip replacement' in text:
+    assert 'vehicleAction' in text and 'already outside' in text
+    def angle(step,cast,motion):
+        return dict(sceneSummary=motion,startFramePrompt='Private courtyard.',videoPrompt=motion,editSec=4,
+            direction=dict(atStart=cast,enter=[],emotions={a:'worried -> attentive' for a in cast},
+                vehicleAction=step,cause='Arriving at the courtyard.',emotion='ordinary'))
+    start=angle('arrival',[], 'The car arrives and slows to a stop.')
+    if 'Correct the plan' not in text: start=angle('', ['leo_mother'], 'Already parked.')
+    print(json.dumps(dict(lineClip=2,shots=[start,angle('exit',['leo_mother'],'The driver steps out, then listens.')])))
+elif 'Inspect generated keyframe' in text:
+    assert 'Require exactly one car' in text
+    print(json.dumps(dict(ok=True)))
+else:
+    assert 'REPLACEMENT SEQUENCE' in text and 'First we see the car arrive' in text
+    second='clip 2 of 2' in text
+    if second: assert 'earlier_1.mp4' in text
+    print(json.dumps(dict(status='APPROVED',productAccuracy=95,characterConsistency=95,
+        motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE',
+        correctionVerified=True,correctionEvidence='The driver steps out.' if second else 'The car comes to a stop.',
+        eventSec=1.0,performance=dict(audioChecked=True),subtitleCues=[
+        dict(startSec=1.5,endSec=3.,text='Who is that woman?')] if second else [])))
+)PY");
+        auto parked = carScript;
+        parked.replace("correctionVerified=True", "correctionVerified=False");
+        writeFile(qaScript, parked);
+        auto applied = awaitMedia(drive.applyAllClipFeedback(folder, nullptr, &qaCli, &imgCli));
+        for (const auto &error : applied.errors) qWarning() << error;
+        require(!applied.ok && drive.state().shots[0].toJson() == original
+                && ovFlow.generatedCount == submissions + 1,
+                "S20: reject a generic pass without the actual arrival, before buying the exit");
+        drive.setClipHumanFeedback(0, "regenerate", "First the car arrives. Then the driver steps out.", 0, true, false, 2);
+        auto arriving = carScript;
+        arriving.replace("First we see the car arrive", "First the car arrives");
+        writeFile(qaScript, arriving);
+        applied = awaitMedia(drive.applyAllClipFeedback(folder, nullptr, &qaCli, &imgCli));
+        for (const auto &error : applied.errors) qWarning() << error;
+        const auto &shots = drive.state().shots;
+        require(applied.ok && ovFlow.generatedCount == submissions + 3 && shots.size() == vehicle.shots.size()+1
+                && shots[0].direction.value("vehicleAction") == "arrival" && shots[0].characterIds.isEmpty()
+                && shots[1].direction.value("vehicleAction") == "exit" && shots[1].targetEditDurationSec >= 7.
+                && shots[1].spokenDialogue == vehicle.shots[0].spokenDialogue,
+                "S20: two explicit actions in order and one original line");
+        drive.setState(vehicle);
+        drive.setClipHumanFeedback(0, "regenerate", "First we see the car arrive. Then the man get out of the car.", 0, true, false, 2);
+        auto difficult = carScript;
+        difficult.replace("vehicleAction=step,", "vehicleAction=step,change='The driver looks left in relief.',");
+        difficult.replace("assert 'Require exactly one car' in text", "pass");
+        difficult.replace("second='clip 2 of 2' in text", "second='clip 3 of 3' in text");
+        difficult.replace("correctionVerified=True", "silent=not second,correctionVerified='clip 2 of 2' not in text");
+        writeFile(qaScript, difficult);
+        applied = awaitMedia(drive.applyAllClipFeedback(folder, nullptr, &qaCli, &imgCli));
+        for (const auto &error : applied.errors) qWarning() << error;
+        require(applied.ok && ovFlow.generatedCount == submissions + 7 && shots.size() == vehicle.shots.size()+2
+                && shots[0].direction.value("vehicleAction") == "arrival"
+                && shots[1].direction.value("vehicleAction") == "exit" && shots[1].spokenDialogue.isEmpty()
+                && shots[2].speakerId == vehicle.shots[0].speakerId && shots[2].speakerMode == "off_camera"
+                && shots[2].spokenDialogue == vehicle.shots[0].spokenDialogue
+                && shots[2].direction.value("timing") == "after" && !shots[2].direction.contains("vehicleAction")
+                && shots[3].shotId == vehicle.shots[1].shotId,
+                "Keep approved arrival and separate failed exit from the off-camera line without relaunching");
+    }
+
+    // Test a real FFmpeg audio advance on a saved, final-budget off-camera take.
+    {
+        auto state = ready;
+        auto &lineShot = state.shots[0];
+        lineShot.speakerMode = "off_camera";
+        lineShot.characterIds = QStringList{"leo_mother"};
+        lineShot.direction.insert("atStart", QJsonArray{"leo_mother"});
+        lineShot.direction.insert("timing", "after");
+        lineShot.state = "UNDER_REVIEW";
+        lineShot.attemptsUsed = lineShot.maxAttempts = 1;
+        lineShot.videoPath = workDir.filePath("timing.mp4");
+        lineShot.trimmedVideoPath.clear();
+        lineShot.targetEditDurationSec = 4;
+        require(QProcess::execute("ffmpeg", {"-v","error","-y","-f","lavfi","-i","color=s=160x288:r=15:d=6",
+                "-f","lavfi","-i","sine=duration=1","-af","adelay=1960:all=1,apad","-t","6",
+                "-threads","1",lineShot.videoPath}) == 0, "Create timing fixture");
+        StoryProductionWorkflow timing;
+        timing.setState(state);
+        const int beforeEdit = ovFlow.generatedCount;
+        writeFile(qaScript, QByteArray(R"PY(
+import sys,json
+text=sys.stdin.read()
+ok='RE-TIMED AUDIO' in text
+print(json.dumps(dict(status='APPROVED' if ok else 'REJECTED',productAccuracy=95,characterConsistency=95,
+    motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE' if ok else 'RETRY_SAME',
+    performance=dict(audioChecked=True,visible=True,complete=True,triggerSec=2.46 if ok else 2.96,reactionSec=2.58),
+    subtitleCues=[dict(startSec=1.46 if ok else 1.96,endSec=2.46 if ok else 2.96,text='Who is that woman?')])))
+)PY"));
+        require(awaitMedia(timing.produceSingleShot(0, workDir.absolutePath(), nullptr, &qaCli, &imgCli, false))
+                && timing.state().shots[0].videoPath.endsWith(".retimed.mp4")
+                && ovFlow.generatedCount == beforeEdit && QFileInfo::exists(lineShot.videoPath),
+                "Verify retimed voice on an existing take without another generation or overwriting the original");
+    }
     std::cout << "Continuous overnight no-pause checks passed (minor fast-accept, cast-locked simplify, QA-down & storyboard resilience).\n";
 }
 

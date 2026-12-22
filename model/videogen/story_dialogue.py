@@ -106,6 +106,27 @@ def mux(source, speech):
     return dict(path=str(output.resolve()))
 
 
+def advance_audio(request):
+    """Keep the original video packets and move a verified off-camera line earlier."""
+    source = Path(request["source"])
+    shift = float(request["advance"])
+    if not 0 < shift <= 1 or request["speechStart"] - shift < .15:
+        raise ValueError("Insufficient lead time to advance dialogue safely.")
+    length = float(run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                       "stream=duration", "-of", "csv=p=0", source))
+    if not request["speechStart"] < request["speechEnd"] <= length:
+        raise ValueError("Speech timing outside the clip.")
+    output = source.with_suffix(".retimed.mp4")
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        result = Path(tmp) / "retimed.mp4"
+        run("ffmpeg", "-v", "error", "-filter_threads", "1", "-i", source,
+            "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-c:a", "aac",
+            "-af", f"atrim=start={shift},asetpts=PTS-STARTPTS,apad",
+            "-t", str(length), "-threads", "1", result)
+        result.replace(output)
+    return dict(path=str(output.resolve()))
+
+
 def main():
     home = Path(os.getenv("QS_STORY_VOICE_DIR") or
                 Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "quantumsocial/story-voice")
@@ -118,6 +139,8 @@ def main():
             os.execv(python, [str(python), *sys.argv])
         return prepare(json.load(sys.stdin), home)
     request = json.load(sys.stdin)
+    if sys.argv[1] == "advance":
+        return advance_audio(request)
     return mux(request["source"], request["speech"])
 
 

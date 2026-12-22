@@ -541,6 +541,7 @@ void WidgetStoryStudio::setProjectDir(const QString &projectDir)
         saveManifestNow();
     }
     stopPlayback();
+    if (m_projectDir != projectDir) m_chkAllParts->setChecked(false);
     m_projectDir = projectDir;
     m_manifestPath = QDir(projectDir).absoluteFilePath(QStringLiteral("story_production.json"));
     m_workflow->setManifestPath(m_manifestPath);
@@ -910,16 +911,7 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
                 if (dIdx >= 0) m_comboDeliveryParts->setCurrentIndex(dIdx);
             }
         }
-        if (m_comboDeliveryParts)
-        {
-            const int parts = qBound(1, m_comboDeliveryParts->currentData().toInt(), 3);
-            if (m_btnRunContinuous)
-            {
-                m_btnRunContinuous->setText(
-                    parts >= 2 ? tr("▶ Generate Part 1 (All Steps → Review)")
-                               : tr("▶ Generate Story Video (All Steps → Review)"));
-            }
-        }
+        _updateRunScope();
         saveManifestNow();
         _updateQuickNextPartButton();
     });
@@ -979,6 +971,12 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
     m_spinPart1SplitShot->setPrefix(tr("P1 end #"));
     twoStepRow->addWidget(m_comboDeliveryParts, 1);
     twoStepRow->addWidget(m_spinPart1SplitShot);
+    m_chkAllParts = new QCheckBox(tr("Run all parts"), storyBox);
+    m_chkAllParts->setObjectName("checkStoryRunAllParts");
+    m_chkAllParts->setToolTip(tr("Generate every part and assemble one combined preview. "
+                                "Uses generation credits for all unfinished shots. Publishing stays manual."));
+    twoStepRow->addWidget(m_chkAllParts);
+    connect(m_chkAllParts, &QCheckBox::toggled, this, &WidgetStoryStudio::_updateRunScope);
     storyForm->addRow(tr("Delivery:"), twoStepRow);
 
     auto *audioFlagsRow = new QHBoxLayout;
@@ -1253,15 +1251,12 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
     m_btnRunContinuous->setMinimumHeight(34);
     m_btnRunContinuous->setStyleSheet(QStringLiteral(
         "QPushButton { background: #16a34a; color: white; font-weight: 700; padding: 6px 16px; border-radius: 6px; font-size: 13px; }"));
-    m_btnRunContinuous->setToolTip(
-        tr("Runs continuously from start to finish (Script → Style Bible & Keyframes → All Video Clips → Assembled Draft Preview) "
-           "with zero manual stops (or Part 1 only if 2-Step is checked). You then review everything at once and give one round of feedback."));
     actRow->addWidget(m_btnQuickTemplate);
     actRow->addWidget(m_btnPlanAi);
     actRow->addWidget(m_btnReviewDraft);
     m_btnReplan = new QPushButton(tr("Replan && Generate"), page);
     m_btnReplan->setObjectName("buttonStoryReplan");
-    m_btnReplan->setToolTip(tr("Write and adapt a fresh story automatically and generate the opening part. Keep the previous manifest and footage."));
+    _updateRunScope();
     actRow->addWidget(m_btnReplan);
     connect(m_btnReplan, &QPushButton::clicked, this, [this]() {
         if (m_busy) return;
@@ -1285,12 +1280,7 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
             m_workflow->state().teaserMode = (parts >= 2);
             saveManifestNow();
         }
-        if (m_btnRunContinuous)
-        {
-            m_btnRunContinuous->setText(
-                parts >= 2 ? tr("▶ Generate Part 1 (All Steps → Review)")
-                           : tr("▶ Generate Story Video (All Steps → Review)"));
-        }
+        _updateRunScope();
         _updateQuickNextPartButton();
     });
     auto autoSaveBriefControl = [this]() {
@@ -1322,12 +1312,7 @@ QWidget *WidgetStoryStudio::_buildBriefTab()
                 if (idx >= 0) m_comboDeliveryParts->setCurrentIndex(idx);
             }
         }
-        if (m_btnRunContinuous)
-        {
-            m_btnRunContinuous->setText(
-                multiPart ? tr("▶ Generate Part 1 (All Steps → Review)")
-                          : tr("▶ Generate Story Video (All Steps → Review)"));
-        }
+        _updateRunScope();
         _updateQuickNextPartButton();
     });
     connect(m_btnQuickTemplate, &QPushButton::clicked, this, &WidgetStoryStudio::_onLoadQuickTemplate);
@@ -1944,8 +1929,8 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     m_comboClipReplacement->addItem(tr("2 clips"), 2);
     m_comboClipReplacement->addItem(tr("3 clips"), 3);
     m_comboClipReplacement->addItem(tr("AI decides (1–3)"), 0);
-    m_comboClipReplacement->setToolTip(tr("Queues a fix. Each new clip uses generation credits. "
-        "The director sets the length of each angle and keeps the original dialogue."));
+    m_comboClipReplacement->setToolTip(tr("Choose how many new clips to generate. Each uses credits. "
+        "For an entrance before approved dialogue, one new clip can show the arrival and keep the existing dialogue."));
     m_spinClipGenDur = new QSpinBox(fbBox);
     m_spinClipGenDur->setObjectName(QStringLiteral("spinStoryClipGenDur"));
     m_spinClipGenDur->setRange(3, 15);
@@ -2843,12 +2828,7 @@ void WidgetStoryStudio::_syncUiFromState()
                 ? tr("★ %1").arg(QFileInfo(st.seriesStarImagePath).baseName().left(14))
                 : tr("Reuse Star…"));
     }
-    if (m_btnRunContinuous)
-    {
-        m_btnRunContinuous->setText(
-            effParts >= 2 ? tr("▶ Generate Part 1 (All Steps → Review)")
-                          : tr("▶ Generate Story Video (All Steps → Review)"));
-    }
+    _updateRunScope();
     _updateQuickNextPartButton();
     if (m_spinPart1SplitShot)
     {
@@ -2950,7 +2930,7 @@ void WidgetStoryStudio::_syncUiFromState()
     }
 
     m_btnReviewDraft->setVisible(st.shots.isEmpty() && !Storytelling::StoryPlanner::savedDramaDraft(st, m_projectDir).isEmpty());
-    m_btnReplan->setVisible(!st.shots.isEmpty());
+    m_btnReplan->setVisible(!st.shots.isEmpty() || !m_btnReviewDraft->isHidden());
     m_btnReadStory->setVisible(!st.storyArc.value("prose").toString().isEmpty());
     if (!st.storyArc.isEmpty())
     {
@@ -4000,7 +3980,9 @@ void WidgetStoryStudio::_setBusy(bool busy)
         m_btnReviewDraft->setVisible(state.shots.isEmpty()
             && !Storytelling::StoryPlanner::savedDramaDraft(state, m_projectDir).isEmpty());
     }
+    if (!busy) m_btnReplan->setVisible(!m_workflow->state().shots.isEmpty() || !m_btnReviewDraft->isHidden());
     m_btnReplan->setEnabled(!busy);
+    m_chkAllParts->setEnabled(!busy);
     m_comboPromptCli->setEnabled(!busy);
     m_comboStoryJuryCli->setEnabled(!busy);
     m_comboVisualQaCli->setEnabled(!busy);
@@ -4406,6 +4388,25 @@ void WidgetStoryStudio::_updateQuickNextPartButton()
     }
 }
 
+void WidgetStoryStudio::_updateRunScope()
+{
+    if (!m_btnRunContinuous || !m_btnReplan || !m_chkAllParts) return;
+    const bool multiple = m_comboDeliveryParts->currentData().toInt() > 1
+        || m_comboTemplate->currentData().toString() == "dramabox_long_microdrama";
+    m_chkAllParts->setVisible(multiple);
+    if (!multiple) m_chkAllParts->setChecked(false);
+    const bool all = multiple && m_chkAllParts->isChecked();
+    m_btnRunContinuous->setText(all ? tr("▶ Generate All Parts")
+        : multiple ? tr("▶ Generate Part 1 (All Steps → Review)") : tr("▶ Generate Story Video (All Steps → Review)"));
+    m_btnRunContinuous->setToolTip(all
+        ? tr("Continue the saved plan or create one. Generate all parts and assemble the full draft. Uses credits for unfinished shots.")
+        : tr("Continue the saved plan or create one. Generate the opening part or single video for review."));
+    m_btnReplan->setText(all ? tr("Start Fresh (All Parts)") : tr("Replan && Generate"));
+    m_btnReplan->setToolTip(all
+        ? tr("Write a new story from this brief, generate every part and assemble a combined preview. Uses credits for all parts. Keep the previous manifest and footage.")
+        : tr("Write a fresh story and generate the opening part. Keep the previous manifest and footage."));
+}
+
 void WidgetStoryStudio::_onRunContinuousPipeline(int targetPartNumber)
 {
     if (m_busy) return;
@@ -4421,10 +4422,14 @@ QCoro::Task<void> WidgetStoryStudio::_taskRunContinuousPipeline(int targetPartNu
     _setBusy(true);
     auto &wfState = m_workflow->state();
     const int totalParts = wfState.templateId == "dramabox_long_microdrama" ? 3 : wfState.effectiveDeliveryParts();
-    // targetPartNumber: 0 = auto (Part 1 if multi-part, else Full), 1 = Part 1, 2 = Part 2, 3 = Part 3
+    // Explicit continuation buttons always operate on just the selected part.
+    const bool allParts = targetPartNumber == 0 && totalParts > 1 && m_chkAllParts->isChecked();
+    if (allParts)
+        _appendLog(replan ? tr("Starting a fresh story and generating all parts through the combined preview.")
+                          : tr("Generating all parts through the combined preview. Reusing completed shots."));
     const int effPart = (targetPartNumber >= 1 && targetPartNumber <= 3)
         ? qMin(targetPartNumber, qMax(1, totalParts))
-        : (totalParts >= 2 ? 1 : 0);
+        : (totalParts >= 2 && !allParts ? 1 : 0);
 
     if (effPart == 1) m_activeRunScope = Storytelling::StoryProductionWorkflow::AssemblyScope::Part1Only;
     else if (effPart == 2) m_activeRunScope = Storytelling::StoryProductionWorkflow::AssemblyScope::Part2Only;
@@ -4477,7 +4482,7 @@ QCoro::Task<void> WidgetStoryStudio::_taskRunContinuousPipeline(int targetPartNu
 
     // Switch straight to Tab 4 (Review, Feedback & Save) so user watches clips arrive live
     m_tabs->setCurrentIndex(3);
-    if (m_comboFilmstripPartFilter && effPart >= 1 && effPart <= 3)
+    if (m_comboFilmstripPartFilter && effPart >= 0 && effPart <= 3)
     {
         const int fIdx = m_comboFilmstripPartFilter->findData(effPart);
         if (fIdx >= 0) m_comboFilmstripPartFilter->setCurrentIndex(fIdx);
@@ -4498,7 +4503,6 @@ QCoro::Task<void> WidgetStoryStudio::_taskRunContinuousPipeline(int targetPartNu
     _refreshProductionTelemetry();
     if (!clipsOk)
     {
-        // Only happens if user clicked Stop or video/image quota paused the run
         _setBusy(false);
         _promptImageCliQuotaRecoveryIfPending([this, targetPartNumber]() {
             _onRunContinuousPipeline(targetPartNumber);
@@ -4888,12 +4892,20 @@ QCoro::Task<void> WidgetStoryStudio::_taskPatchFailedShot(int shotIdx, QString f
                                                           bool rebuildStartFrame, bool autoReassemble)
 {
     _setBusy(true);
-    const bool ok = co_await m_workflow->patchFailedShot(
-        shotIdx, m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli(),
-        fixInstruction, rebuildStartFrame);
+    // Use the same staged replacement and review as the queue, limited to this clip.
+    m_workflow->setClipHumanFeedback(shotIdx, "regenerate", fixInstruction, 0., rebuildStartFrame);
+    const auto result = co_await m_workflow->applyAllClipFeedback(
+        m_projectDir, m_generationSettings, _selectedVisualQaCli(), _selectedImageCli(),
+        shotIdx, shotIdx + 1, _selectedPromptCli());
+    for (const auto &error : result.errors) _appendLog(error);
+    if (m_spinPart1SplitShot)
+    {
+        const QSignalBlocker blocker(m_spinPart1SplitShot);
+        m_spinPart1SplitShot->setValue(m_workflow->state().teaserStopAfterShotIndex + 1);
+    }
     _refreshShotTables();
     _refreshProductionTelemetry();
-    if (ok)
+    if (result.ok && result.regeneratedCount == 1)
     {
         _refreshContinuityInspector(shotIdx);
         if (autoReassemble)

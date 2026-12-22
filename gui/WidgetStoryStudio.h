@@ -131,6 +131,7 @@ private:
 
     void _onEditSelectedProduct();
     void _onBrowseLocalProductImage();
+    void _updateRunScope();
     void _onRunContinuousPipeline(int targetPartNumber = 0);
     void _onPlanWithAi();
     void _onLoadQuickTemplate();
@@ -235,6 +236,7 @@ private:
     QComboBox *m_comboFlowRes = nullptr;
     QComboBox *m_comboStoryJuryCli = nullptr;
     QComboBox *m_comboVisualQaCli = nullptr;
+    QCheckBox *m_chkAllParts = nullptr;
     QPushButton *m_btnReplan = nullptr;
     bool m_stopRequested = false;
     QComboBox *m_comboPromptCli = nullptr;

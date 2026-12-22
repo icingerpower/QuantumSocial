@@ -31,14 +31,18 @@ off-camera speech AFTER the decisive word. Trim repeated exposition and travel f
 }
 
 // Inspect staging only. Dialogue, story summaries and the soundtrack are separate.
-QString visualRisk(QString staging)
+QString visualRisk(QString staging, bool controlledArrival)
 {
     // Remove only the negated noun phrase, never an entire sentence that may
     // also contain a positive request for a moving background.
     static const QRegularExpression exclusions(
         R"(\b(?:no|never|avoid|exclude|excluding|without|zero|free of|do not|must not)\b[^,.;:\n]*?(?=[,.;:\n]|\b(?:but|while|instead|yet|then|as|with)\b|$))");
-    static const QRegularExpression lists(
-        R"(\b(?:no|without|exclude|zero|avoid)\s+(?:(?:moving|visible|extra|busy|background|other|additional)\s+)*(?:trains?|trams?|people|extras|crowds?|passengers?|audience|vehicles?|mirrors?|screens?|monitors?|displays?|traffic|faces?|reflections?|text|transit|logos?|ui|subway|camera movement)(?:\s*(?:,\s*(?:and |or )?|and |or )(?:trains?|trams?|people|extras|crowds?|passengers?|audience|vehicles?|mirrors?|screens?|monitors?|displays?|traffic|faces?|reflections?|text|transit|logos?|ui|subway))*(?=[,.;\n]|$))");
+    // Parse the shape of an exclusion list. The nouns ("gestures", "props", ...)
+    // are open-ended. A new clause, contrast or sentence must still be inspected.
+    static const QString item = QStringLiteral(
+        R"((?:(?:moving|visible|extra|busy|background|other|additional|new|door|camera|reflected|unwanted|unrelated|on-screen)\s+)*(?!(?:and|or|but|then|while|yet|instead|as|with|a|an|the)\b)[\p{L}-]+)");
+    static const QRegularExpression lists(QStringLiteral(
+        R"(\b(?:no|without|exclude|excluding|zero|avoid|free of)\s+%1(?:\s*(?:,\s*(?:and |or )?|\b(?:and|or)\s+)%1)+(?=[,.;:\n]|$))").arg(item));
     static const QRegularExpression sound(
         R"(\bon[- ]screen\b|\b(?:off[- ]?(?:screen|camera)|out of frame|unseen|distant sound of|sound of|audio only)\b[ :,-]*(?:an? |the )?(?:studio )?(?:audience|crowd|train|tram|traffic|subway|applause)?\b|\b(?:audience|crowd|train|tram|traffic|subway)\s+(?:(?:heard|cheers?|laughs?|applauds?|is|remains)\s+)*(?:off[- ]?(?:screen|camera)|audio only|unseen|out of frame)\b)");
     static const QRegularExpression hiddenDisplay(
@@ -53,6 +57,12 @@ QString visualRisk(QString staging)
         R"(group hug|(?:lifts?|spins?) (?:him|her(?! (?:eyes|eyeline|gaze|chin|head|eyebrows?|brows?|eyelids?|hands?|fingers?|arms?|wrists?|shoulders?|face|left (?:hand|arm|wrist)|right (?:hand|arm|wrist))\b)|the boy|the child)|(?:passes|hands|gives|slips|places|transfers) )"
         R"((?:him |her |\w+ )?(?:the |a |her |his )?ring|ring (?:handoff|exchange|transfer))\b)"));
     staging = staging.toLower().replace(hiddenDisplay, " ").replace(lists, " ").replace(exclusions, " ").replace(sound, " ");
+    if (controlledArrival)
+    {
+        // Only a single, isolated approach. Other hazards still go through the normal checks.
+        static const QRegularExpression arrival(R"(\b(?:car|vehicle|taxi) (?:arrives|pulls (?:up|in)|moves slowly|drives slowly)\b)");
+        staging.replace(arrival, " ");
+    }
     const auto match = unsafe.match(staging);
     return match.hasMatch() ? match.captured() : QString{};
 }
@@ -152,6 +162,12 @@ QStringList issues(const ShotContract &shot)
     const auto timing = d.value("timing").toString("after");
     if (timing != "before" && timing != "under" && timing != "after")
         errors << "use timing before, under or after";
+    const auto vehicle = d.value("vehicleAction").toString();
+    if (!vehicle.isEmpty() && (shot.splitOrigin.isEmpty() || shot.cameraMotion != "static"
+        || !d.value("enter").toArray().isEmpty() || shot.triggerUpgradeOverlay
+        || (vehicle == "arrival" ? !shot.characterIds.isEmpty() || !shot.spokenDialogue.isEmpty()
+                                 : vehicle != "exit" || shot.characterIds.size() != 1)))
+        errors << "isolate the car stopping and the single actor stepping out in separate fixed shots";
     const auto motion = d.value("backgroundMotion");
     if (shot.characterIds.size() > 2 || d.value("atStart").toArray().size() + d.value("enter").toArray().size() > 2)
         errors << "split cast into angles with at most two people including entrances";
@@ -164,7 +180,7 @@ QStringList issues(const ShotContract &shot)
     const auto risk = visualRisk(QStringList{shot.startFramePrompt, shot.endFramePrompt, shot.videoPrompt,
         shot.cameraMotion, shot.mustPreserve, d.value("cause").toString(), d.value("action").toString(),
         d.value("change").toString(), d.value("actions").toArray().at(0).toString(),
-        d.value("propStart").toString(), d.value("propEnd").toString()}.join('\n'));
+        d.value("propStart").toString(), d.value("propEnd").toString()}.join('\n'), d.value("vehicleAction") == "arrival");
     if (!risk.isEmpty()) errors << "simplify visible staging (" + risk + "), use a quiet reverse angle";
     if (shot.generationDurationSec > 10 || shot.generationDurationSec < (shot.spokenDialogue.isEmpty() ? 4 : 6)
         || shot.targetEditDurationSec > shot.generationDurationSec

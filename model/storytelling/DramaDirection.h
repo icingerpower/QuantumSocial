@@ -6,7 +6,7 @@ namespace Storytelling::Direction
 {
 bool enabled(const StoryProductionState &state);
 QString rules();
-QString visualRisk(QString staging);
+QString visualRisk(QString staging, bool controlledArrival = false);
 void simplifyLocations(QJsonObject &treatment);
 double speechSeconds(const QString &line);
 bool lite(const QString &model);
