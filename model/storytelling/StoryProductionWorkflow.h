@@ -191,12 +191,14 @@ signals:
 
 private:
     QCoro::Task<QString> _replaceClip(int index, QString projectDir, TableGenerationSettings *settings,
-                                      AbstractCli *director, AbstractCli *reviewer, AbstractCli *imageCli);
+                                      AbstractCli *director, AbstractCli *reviewer, AbstractCli *imageCli,
+                                      QJsonObject previousAtBatchStart);
     StoryProductionWorkflow *m_replacement = nullptr;
     QString m_frameCorrection;
     QString m_motionCorrection;
     int m_splitStart = -1;
     int m_splitCount = 0;
+    int m_splitCreditsRemaining = -1;
     bool m_silentLeadIn = false;
     QString m_flowFailure;
     StoryProductionState m_state;

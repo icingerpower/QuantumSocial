@@ -209,7 +209,12 @@ QString performanceIssue(const ShotContract &shot, const QJsonObject &performanc
     const auto cue = performance.value("triggerSec").toDouble(-1);
     const auto reaction = performance.value("reactionSec").toDouble(-1);
     const auto end = performance.value("responseEndSec").toDouble(-1);
-    if (cue >= 0 && reaction >= 0 && reaction + 0.12 < cue)
+    // A speaker's smile may lead their own words slightly. Listeners still need a cause.
+    const bool ownSmile = shot.direction.value("emotion") == "romance" && shot.direction.value("timing") == "under"
+        && shot.speakerMode == "on_camera" && !shot.speakerId.isEmpty() && !shot.spokenDialogue.isEmpty()
+        && shot.direction.value("listener") == shot.speakerId && performance.value("audioChecked").toBool();
+    const double lead = ownSmile ? 0.45 : 0.12;
+    if (cue >= 0 && reaction >= 0 && reaction + lead < cue)
         return QString("Reaction starts at %1s, before the cue at %2s. Keep the original expression until the cue.")
             .arg(reaction, 0, 'f', 2).arg(cue, 0, 'f', 2);
     if (!performance.value("visible").toBool() || !performance.value("complete").toBool()

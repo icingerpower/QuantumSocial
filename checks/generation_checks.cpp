@@ -4869,6 +4869,12 @@ for line in sys.stdin:
     request.performance.insert("complete", true);
     request.defects.append(ShotDefect{"FREEZE_FRAME", "MAJOR", 4, 6});
     require(Development::canTrimSpokenTake(repair), "Use the requested four-second cut before buying another take");
+    request.defects.first().severity = "CRITICAL";
+    require(Development::canTrimSpokenTake(repair), "A documented tail-only defect can be removed for fresh QA");
+    request.defects.first().endSec = 0;
+    require(!Development::canTrimSpokenTake(repair), "Reject a critical defect with unknown bounds");
+    request.defects.first().endSec = 6;
+    request.defects.first().severity = "MAJOR";
     request.defects.first().startSec = 3.9;
     require(!Development::canTrimSpokenTake(repair), "Do not leave a major defect in the cut");
     request.defects.first().startSec = 4;
@@ -4905,6 +4911,25 @@ for line in sys.stdin:
     require(!Direction::issues(lite).isEmpty(), "Request a reverse angle when Lite cannot fit the reaction");
     QJsonObject perf{{"triggerSec", 4.}, {"reactionSec", 3.}, {"responseEndSec", 6.3}, {"visible", true}, {"complete", true}};
     require(!Direction::performanceIssue(reveal, perf, 8).isEmpty(), "Reject anticipation");
+    auto smile = reveal;
+    smile.speakerId = "daniel";
+    smile.speakerMode = "on_camera";
+    smile.direction.insert("emotion", "romance");
+    smile.direction.insert("listener", "daniel");
+    smile.direction.insert("timing", "under");
+    smile.direction.insert("holdSec", 2.3);
+    QJsonObject reply{{"triggerSec", 6.04}, {"reactionSec", 5.63}, {"responseEndSec", 7.96},
+                      {"audioChecked", true}, {"visible", true}, {"complete", true}};
+    require(Direction::performanceIssue(smile, reply, 8).isEmpty(), "A speaker may smile just before their own romantic words");
+    require(!Direction::performanceIssue(reveal, reply, 8).isEmpty(), "A betrayal still requires its cue");
+    smile.direction.insert("listener", "heroine");
+    require(!Direction::performanceIssue(smile, reply, 8).isEmpty(), "Listeners cannot anticipate a romantic line");
+    smile.direction.insert("listener", "daniel");
+    reply.insert("responseEndSec", 7.);
+    require(!Direction::performanceIssue(smile, reply, 8).isEmpty(), "Protect the full reaction hold");
+    reply.insert("responseEndSec", 7.96);
+    reply.insert("triggerSec", 6.45);
+    require(!Direction::performanceIssue(smile, reply, 8).isEmpty(), "Reject a substantially early smile");
     perf.insert("reactionSec", 4.2);
     require(!Direction::performanceIssue(reveal, perf, 4.3).isEmpty(), "Reject a cut hiding the listener");
     reveal.direction.insert("timing", "under");
@@ -5368,7 +5393,9 @@ else:
     writeFile(qaScript, QByteArray(R"PY(
 import sys,json
 text=sys.stdin.read()
-if 'Direct a clip replacement' in text:
+if 'REPLACEMENT CUT REVIEW' in text:
+    print(json.dumps(dict(ok=True,evidence='Both angles verified in order.',fixes=[])))
+elif 'Direct a clip replacement' in text:
     data=json.loads(text.split("Context JSON follows.\n")[1].splitlines()[0])
     count=3 if data['request']=='Show her decision' else 2
     talk=bool(data['replace']['line'])
@@ -5448,7 +5475,9 @@ else:
     writeFile(qaScript, QByteArray(R"PY(
 import sys,json
 text=sys.stdin.read()
-if 'Direct a clip replacement' in text:
+if 'REPLACEMENT CUT REVIEW' in text:
+    print(json.dumps(dict(ok=True,evidence='Both angles verified in order.',fixes=[])))
+elif 'Direct a clip replacement' in text:
     data=json.loads(text.split("Context JSON follows.\n")[1].splitlines()[0])
     speaking='talking' in data['request']
     def angle(actor, motion):
@@ -5638,7 +5667,8 @@ elif 'SILENT LEAD-IN' in text:
     resumed.setState(reloaded);
     resumed.setManifestPath(feedbackManifest);
     // No director or image generator is available to repeat the previous setup.
-    writeFile(qaScript, "import json\nprint(json.dumps(dict(status='APPROVED',productAccuracy=95,characterConsistency=95,"
+    writeFile(qaScript, "import json,sys\nprint(json.dumps(dict(ok=True,evidence='Complete sequence',fixes=[]) "
+                        "if 'REPLACEMENT CUT REVIEW' in sys.stdin.read() else dict(status='APPROVED',productAccuracy=95,characterConsistency=95,"
                         "motionQuality=95,narrativeExecution=95,correctionVerified=True,correctionEvidence='Action visible',eventSec=1.0,defects=[],repairAction='APPROVE')))\n");
     result = awaitMedia(resumed.applyAllClipFeedback(feedbackDir, nullptr, &qaCli, nullptr));
     for (const auto &error : result.errors) qWarning() << error;
@@ -5713,6 +5743,40 @@ text=sys.stdin.read()
 if 'DIALOGUE TIMING CHECK' in text:
     heard='Do I know you?' in text
     print(json.dumps(dict(audioChecked=heard,subtitleCues=[dict(startSec=.1,endSec=2.,text='Do I know you?')] if heard else [])))
+elif 'REPLACEMENT CUT REVIEW' in text:
+    import os
+    data=json.loads(text.split("Context JSON follows.\n")[1])
+    rows=data['angles']
+    assert all(os.path.isfile(a['file']) for a in rows)
+    assert rows[2]['line']=='Did he leave you with the bill again?'
+    fixes=[dict(shotId=rows[2]['id'],problem='Missing off-camera breath')]
+    if rows[0]['scene']!='Visible entrance':
+        fixes.extend(dict(shotId=a['id'],problem='Show the entry or discovery here') for a in rows[:2])
+    elif rows[1]['scene']=='Recognition':
+        fixes.append(dict(shotId=rows[1]['id'],problem='Table jumps in height'))
+    print(json.dumps(dict(ok=False,evidence='Entrance and discovery checked.',fixes=fixes)))
+elif 'EDITORIAL ARBITRATION' in text:
+    data=json.loads(text.split("Context JSON follows.\n")[1])
+    print(json.dumps(dict(decisions=[dict(index=i,blocking='breath' not in f['problem'],
+        reason='Unrequested flourish' if 'breath' in f['problem'] else 'Visible continuity or action error')
+        for i,f in enumerate(data['fixes'])])))
+elif 'REPAIR FLAGGED ANGLES' in text:
+    data=json.loads(text.split("Context JSON follows.\n")[1].splitlines()[0])
+    rows=data['angles']
+    second=rows[0]['scene']=='Visible entrance'
+    assert [a['id'] for a in rows[1 if second else 0:2]]==[f['shotId'] for f in data['fixes']]
+    def revise(a,scene):
+        d=a['direction']
+        if scene=='Visible entrance':
+            d.update(atStart=[],enter=['leo_mother'])
+        return dict(shotId=a['id'],sceneSummary=scene,startFramePrompt='Empty doorway.' if d['enter'] else 'Julia seated alone.',
+                    videoPrompt='She walks in.' if d['enter'] else 'She looks up.',direction=d)
+    if second:
+        matched=revise(rows[1],'Matched table')
+        matched['startFramePrompt']='Julia sits at the same waist-high table.'
+        print(json.dumps(dict(shots=[matched])))
+    else:
+        print(json.dumps(dict(shots=[revise(rows[0],'Visible entrance'),revise(rows[1],'Recognition')])))
 elif 'DIALOGUE EDIT REVIEW' in text:
     print(json.dumps(dict(ok='Fix the sleeve' not in text,fix='Keep the words for a visual fix.')))
 elif 'Direct a clip replacement' in text or 'CORRECTION DIRECTOR' in text:
@@ -5746,6 +5810,10 @@ else:
         auto interrupted = script;
         interrupted.replace("Did he leave you with the bill again?' if 'clip 3 of 3'", "Incorrect transcription' if 'clip 3 of 3'");
         writeFile(qaScript, interrupted);
+        QStringList feedbackLog;
+        QObject::connect(&edit, &StoryProductionWorkflow::progress, &edit, [&](const QString &message) {
+            feedbackLog << message;
+        });
         const int submissions = ovFlow.generatedCount;
         ovFlow.duration = 6;
         edit.setClipHumanFeedback(0, "regenerate", note, 0, false, false, 3);
@@ -5754,16 +5822,21 @@ else:
                 && ovFlow.generatedCount == submissions + 3,
                 "Keep the original screenplay and timeline until the last angle passes QA");
         writeFile(qaScript, script);
-        applied = awaitMedia(edit.applyAllClipFeedback(folder, nullptr, &qaCli, nullptr));
+        applied = awaitMedia(edit.applyAllClipFeedback(folder, nullptr, &qaCli, &imgCli));
         for (const auto &error : applied.errors) qWarning() << error;
         const auto &expanded = edit.state();
+        require(feedbackLog.join(' ').contains("Table jumps in height")
+                && feedbackLog.join(' ').contains("Unrequested flourish"),
+                "Show each review objection and why editorial arbitration kept or dismissed it");
         const QString insult = "Did he leave you with the bill again?";
         require(applied.ok && expanded.shots.size() == 5 && expanded.shots[0].spokenDialogue.isEmpty()
                 && expanded.shots[1].spokenDialogue == initial.shots[0].spokenDialogue
                 && expanded.shots[2].speakerId == "leo_mother" && expanded.shots[2].spokenDialogue == insult
                 && expanded.shots[2].subtitleText == insult && expanded.shots[2].targetEditDurationSec >= 5.
                 && !Development::timedSubtitles(expanded.shots[2], insult, 6, 0).isEmpty()
-                && ovFlow.generatedCount == submissions + 3 && ovFlow.prompts.last().count(insult) == 1
+                && ovFlow.generatedCount == submissions + 6 && ovFlow.prompts.at(ovFlow.prompts.size() - 4).count(insult) == 1
+                && expanded.shots[0].sceneSummary == "Visible entrance" && expanded.shots[1].sceneSummary == "Matched table"
+                && !ovFlow.prompts.last().contains(insult)
                 && expanded.shots[3].toJson() == initial.shots[1].toJson(),
                 "The third clip adds an original insult, timed for speech and a visible response");
         StoryProductionState saved;
@@ -5792,14 +5865,15 @@ else:
         saved.shots[2].subtitleText = "Wrong subtitle";
         require(!Development::validatePart(saved, 1).isEmpty(), "Added lines require matching subtitles");
         edit.setState(initial);
+        const int afterRepair = ovFlow.generatedCount;
         edit.setClipHumanFeedback(0, "regenerate", "Fix the sleeve", 0, false, false, 3);
         applied = awaitMedia(edit.applyAllClipFeedback(folder, nullptr, &qaCli, &imgCli));
-        require(!applied.ok && ovFlow.generatedCount == submissions + 3 && edit.state().storyArc == initial.storyArc,
+        require(!applied.ok && ovFlow.generatedCount == afterRepair && edit.state().storyArc == initial.storyArc,
                 "A visual-only fix cannot authorize extra words even if the director quotes it");
         edit.setClipHumanFeedback(0, "regenerate", "Replace her line with Do I know you?", 0, false, false, 1);
         applied = awaitMedia(edit.applyAllClipFeedback(folder, nullptr, &qaCli, &imgCli));
         for (const auto &error : applied.errors) qWarning() << error;
-        require(applied.ok && ovFlow.generatedCount == submissions + 4 && expanded.shots[0].spokenDialogue == "Do I know you?"
+        require(applied.ok && ovFlow.generatedCount == afterRepair + 1 && expanded.shots[0].spokenDialogue == "Do I know you?"
                 && !Development::timedSubtitles(expanded.shots[0], "Do I know you?", 6, 0).isEmpty()
                 && expanded.shots[0].subtitleText == expanded.shots[0].spokenDialogue
                 && Development::chapter(expanded, 1).value("beats").toArray().first().toObject().value("line") == "Do I know you?"
@@ -5824,7 +5898,9 @@ else:
         const auto carScript = QByteArray(R"PY(
 import sys,json
 text=sys.stdin.read()
-if 'Direct a clip replacement' in text:
+if 'REPLACEMENT CUT REVIEW' in text:
+    print(json.dumps(dict(ok=True,evidence='Both angles verified in order.',fixes=[])))
+elif 'Direct a clip replacement' in text:
     assert 'vehicleAction' in text and 'already outside' in text
     def angle(step,cast,motion):
         return dict(sceneSummary=motion,startFramePrompt='Private courtyard.',videoPrompt=motion,editSec=4,

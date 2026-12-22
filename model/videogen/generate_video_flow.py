@@ -1597,6 +1597,15 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
             "conversationUrl": page.url, "promptSubmitted": False,
         }
 
+    limit = settings.get("splitCreditLimit")
+    if limit is not None:
+        if credits_cost is None or credits_cost > limit:
+            price = "unknown" if credits_cost is None else str(credits_cost)
+            return {"video": None, "retryable": False, "failureKind": "credit_budget",
+                    "promptSubmitted": False,
+                    "error": f"Flow price is {price} credits with {limit} left for this fix. No video submitted."}
+        settings["_splitQuote"] = credits_cost
+
     if image_paths:
         ok, attach_err = _attach_images_in_flow(page, image_paths, mode)
         if not ok:
@@ -1759,7 +1768,10 @@ def _generate_once(context, page, prompt, image_paths, output_dir, settings,
                    chat_mode="fresh", conversation_url=None):
     timeout_s = max(60, int(settings.get("generationTimeoutSec", 900)))
     stall_timeout_s = max(60, int(settings.get("attemptStallTimeoutSec", 300)))
-    in_page_retries = max(0, int(settings.get("inPageRejectionRetries", 3)))
+    # The caller owns the split budget. Return after each submission so the
+    # next one always uses the remaining allowance, even after a rejection.
+    limited = settings.get("splitCreditLimit") is not None
+    in_page_retries = 0 if limited else max(0, int(settings.get("inPageRejectionRetries", 3)))
     capacity_cooldown = max(5, int(settings.get("capacityCooldownSec", 30)))
     flow_url = _normalize_flow_url(settings.get("flowUrl"))
 
@@ -1783,6 +1795,9 @@ def _generate_once(context, page, prompt, image_paths, output_dir, settings,
     # extend it directly with Prolonger (supporting optional new ingredient images!)
     if (chat_mode == "conversation" and conversation_url
             and "/edit/" in (page.url or "")):
+        if limited:
+            return {"video": None, "retryable": False, "failureKind": "credit_budget",
+                    "promptSubmitted": False, "error": "Cannot verify the Flow extension price for this fix."}, page
         ext_dur = int(settings.get("extensionDurationSec") or settings.get("durationSec") or 6)
         capture_state = install_video_capture(page, output_dir, _log)
         ext_ok, ext_err, ext_rej, ext_quota = _extend_in_edit_view(
@@ -1833,6 +1848,8 @@ def _generate_once(context, page, prompt, image_paths, output_dir, settings,
             context, page, variant, image_paths, output_dir, settings,
             deadline, stall_timeout_s,
         )
+        if limited and res.get("promptSubmitted"):
+            res.setdefault("creditsUsed", settings.get("_splitQuote", -1))
         audio_failed = res.pop("audioFailed", False)
         if res.get("video") or res.get("rejected") or audio_failed or res.get("quotaExceeded") or res.get("capacity"):
             _run.confirmed()
@@ -1849,7 +1866,7 @@ def _generate_once(context, page, prompt, image_paths, output_dir, settings,
             _run.event("progress", "Flow declined this generation.")
         elif res.get("capacity"):
             _run.event("progress", "Flow reported a capacity limit.")
-        if res.get("video") or res.get("quotaExceeded") or not res.get("retryable", True):
+        if limited or res.get("video") or res.get("quotaExceeded") or not res.get("retryable", True):
             return res, page
         if audio_failed and attempt == 0 and in_page_retries:
             clean_prompt += " Use only the requested speech and quiet room tone. No music or added sound effects."

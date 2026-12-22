@@ -196,6 +196,36 @@ class FlowWorkerHelpersTest(unittest.TestCase):
         self.assertFalse(result["promptSubmitted"])
         submit.assert_not_called()
 
+    def test_split_budget_checked_before_attachment_or_submission(self):
+        for price in (24, None):
+            with self.subTest(price=price), patch.object(flow, "install_video_capture"), \
+                    patch.object(flow, "_ensure_direct_generation_bar"), patch.object(flow, "_body_text", return_value=""), \
+                    patch.object(flow, "_select_direct_command", return_value=True), \
+                    patch.object(flow, "_configure_video_settings", return_value=(True, price)), \
+                    patch.object(flow, "_attach_images_in_flow", return_value=(False, "unexpected")) as attach, \
+                    patch.object(flow, "_submit_prompt_in_flow") as submit:
+                result = flow._run_attempt(None, Mock(url="https://flow.google.com/project/example"), "Shot", ["still.png"], "", {"splitCreditLimit": 18}, 90, 60)
+                self.assertEqual(result["failureKind"], "credit_budget")
+                self.assertFalse(result["promptSubmitted"])
+                attach.assert_not_called()
+                submit.assert_not_called()
+
+    def test_budgeted_split_returns_after_one_paid_attempt(self):
+        page = Mock(url="https://flow.google.com/project/example")
+        settings = {"splitCreditLimit": 24, "inPageRejectionRetries": 3}
+        with tempfile.TemporaryDirectory() as output, patch.object(flow, "_enter_project_workspace", return_value=None), \
+                patch.object(flow, "install_video_capture"), patch.object(flow, "_ensure_direct_generation_bar"), \
+                patch.object(flow, "_select_direct_command", return_value=True), \
+                patch.object(flow, "_configure_video_settings", return_value=(True, 24)), \
+                patch.object(flow, "_body_text", side_effect=["", "", flow.AUDIO_FAILURE_MARKERS[0]]), \
+                patch.object(flow, "_count_video_tiles", return_value=0), patch.object(flow, "_dump_state"), \
+                patch.object(flow, "_submit_prompt_in_flow", return_value=(True, None)) as submit, \
+                patch.object(flow.time, "sleep"):
+            result, _ = flow._generate_once(None, page, "A portrait", [], output, settings)
+        self.assertTrue(result["promptSubmitted"])
+        self.assertEqual(result["creditsUsed"], 24)
+        submit.assert_called_once()
+
     def test_existing_audio_failure_does_not_reject_next_submission(self):
         old = "Échec de la génération de l'audio. Veuillez essayer avec un autre prompt.\nCette génération vous sera remboursée."
         page = Mock(url="https://flow.google.com/project/example")

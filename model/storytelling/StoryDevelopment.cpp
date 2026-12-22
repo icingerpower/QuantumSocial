@@ -570,9 +570,10 @@ bool canTrimSpokenTake(const ShotContract &shot)
         || review.subtitleSource != QFileInfo(shot.videoPath).fileName()
         || !p.value("audioChecked").toBool() || !p.value("complete").toBool()
         || cut < 1.8 || cut >= shot.generationDurationSec || actionEnd < 0 || actionEnd > cut
-        || p.value("responseEndSec").toDouble() > cut || review.hasCriticalDefect()) return false;
+        || p.value("responseEndSec").toDouble() > cut) return false;
     for (const auto &defect : review.defects)
-        if (defect.severity != "MINOR" && defect.startSec < cut) return false;
+        if (defect.severity != "MINOR" && (defect.startSec < cut || defect.endSec <= defect.startSec
+            || defect.endSec > shot.generationDurationSec + 0.1)) return false;
     const auto cues = timedSubtitles(shot, shot.spokenDialogue, shot.generationDurationSec, 0.);
     if (cues.isEmpty()) return false;
     const double margin = shot.direction.value("timing") == "after" && shot.direction.value("emotion") != "ordinary"
