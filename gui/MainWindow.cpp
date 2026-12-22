@@ -80,27 +80,18 @@ MainWindow::MainWindow(QWidget *parent)
     m_savedPrompts = new SavedPrompts(workingDir.absolutePath());
     m_storyTemplateStore = new StoryTemplates::VideoStoryTemplateStore(workingDir.absolutePath(), this);
 
-    // Synchronous PATH-based CLI availability check (same approach as
-    // AmazonTemplate3): extra directories cover nvm-managed Node binaries
-    // and user-local installs when the app is launched from a desktop
-    // shortcut with a minimal PATH. AbstractCli resolves the same paths
-    // again when actually running, so detection and execution agree.
-    QStringList extraPaths;
-    const QString home = QDir::homePath();
-    extraPaths << home + QStringLiteral("/.local/bin");
-    const QDir nvmNodeDir(home + QStringLiteral("/.nvm/versions/node"));
-    for (const QString &version : nvmNodeDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
-    {
-        extraPaths << nvmNodeDir.filePath(version + QStringLiteral("/bin"));
-    }
-    for (AbstractCli *cli : AbstractCli::ALL_CLIS())
-    {
-        if (!QStandardPaths::findExecutable(cli->getExecutable()).isEmpty()
-            || !QStandardPaths::findExecutable(cli->getExecutable(), extraPaths).isEmpty())
+    auto collectInstalledClis = []() {
+        QList<AbstractCli *> out;
+        for (AbstractCli *cli : AbstractCli::ALL_CLIS())
         {
-            m_availableClis.append(cli);
+            if (cli && cli->isInstalled())
+            {
+                out.append(cli);
+            }
         }
-    }
+        return out;
+    };
+    m_availableClis = collectInstalledClis();
 
     auto *paneAccounts = new PaneAccounts(m_accounts, this);
     ui->tabWidget->addTab(paneAccounts, tr("Accounts"));
@@ -134,6 +125,25 @@ MainWindow::MainWindow(QWidget *parent)
                                           m_availableClis, m_favoriteHooks, this, m_hashtags);
     ui->tabWidget->insertTab(0, paneWorkflow, tr("Workflow"));
     ui->tabWidget->setCurrentIndex(0);
+
+    // Keep all panes live-synced whenever AvailableCliTable discovers dynamic
+    // models asynchronously (e.g. `agy models` or refreshed Codex models).
+    auto syncDynamicClis = [this, collectInstalledClis, research, paneVideoStoryTemplate, paneGeneration, panePublishing, paneWorkflow]() {
+        const QList<AbstractCli *> updated = collectInstalledClis();
+        if (updated == m_availableClis)
+        {
+            return;
+        }
+        m_availableClis = updated;
+        research->setAvailableClis(m_availableClis);
+        paneVideoStoryTemplate->setAvailableClis(m_availableClis);
+        paneGeneration->setAvailableClis(m_availableClis);
+        panePublishing->setAvailableClis(m_availableClis);
+        paneWorkflow->setAvailableClis(m_availableClis);
+    };
+    connect(m_availableCliTable, &QAbstractItemModel::rowsInserted, this, syncDynamicClis);
+    connect(m_availableCliTable, &QAbstractItemModel::rowsRemoved, this, syncDynamicClis);
+    connect(m_availableCliTable, &QAbstractItemModel::modelReset, this, syncDynamicClis);
 
     connect(paneWorkflow, &PaneWorkflow::openResearchTabRequested, this,
             [this, research]() { ui->tabWidget->setCurrentWidget(research); });

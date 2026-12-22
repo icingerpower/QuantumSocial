@@ -40,6 +40,8 @@ public:
                  const QList<AbstractCli *> &clis, QWidget *parent = nullptr);
     ~PaneResearch() override;
 
+    void setAvailableClis(const QList<AbstractCli *> &clis);
+
     bool eventFilter(QObject *watched, QEvent *event) override;
 
     static QString defaultSpyQueryForProduct(const QJsonObject &product);

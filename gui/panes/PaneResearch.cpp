@@ -524,6 +524,27 @@ PaneResearch::~PaneResearch()
     for (int i = 0; i < m_splitters.size(); ++i) settings.setValue(QString("splitter%1").arg(i), m_splitters[i]->saveState());
 }
 
+void PaneResearch::setAvailableClis(const QList<AbstractCli *> &clis)
+{
+    m_clis = clis;
+    if (!m_cli)
+    {
+        return;
+    }
+    const QString prev = m_cli->currentText();
+    QSignalBlocker blocker(m_cli);
+    m_cli->clear();
+    for (auto *cli : m_clis)
+    {
+        if (cli) m_cli->addItem(cli->getName());
+    }
+    const int idx = prev.isEmpty() ? -1 : m_cli->findText(prev);
+    if (idx >= 0)
+    {
+        m_cli->setCurrentIndex(idx);
+    }
+}
+
 void PaneResearch::hideEvent(QHideEvent *event)
 {
     _releaseMediaPlayer();

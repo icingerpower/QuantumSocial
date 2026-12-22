@@ -55,6 +55,8 @@ public:
                           PreferredHashtags *hashtags = nullptr);
     ~PaneWorkflow() override;
 
+    void setAvailableClis(const QList<AbstractCli *> &clis);
+
     struct GeminiCachedChat
     {
         QString chatId;

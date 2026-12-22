@@ -1124,6 +1124,7 @@ void PaneGeneration::setAvailableClis(const QList<AbstractCli *> &clis)
 {
     m_availableClis = clis;
 
+    const QString prevSelected = ui->comboBoxCli->currentText().trimmed();
     QSignalBlocker blocker{ui->comboBoxCli};
     ui->comboBoxCli->clear();
     for (AbstractCli *cli : clis)
@@ -1132,12 +1133,17 @@ void PaneGeneration::setAvailableClis(const QList<AbstractCli *> &clis)
     }
 
     const QString saved = QSettings().value(SETTING_PROMPT_CLI).toString();
+    int restoredPrev = -1;
     int restored = -1;
     // Default to a text-oriented CLI: prompt writing does not need image
     // generation, and image/agentic CLIs are slower.
     int fallback = 0;
     for (int i = 0; i < clis.size(); ++i)
     {
+        if (!prevSelected.isEmpty() && clis[i]->getName() == prevSelected)
+        {
+            restoredPrev = i;
+        }
         if (clis[i]->getName() == saved)
         {
             restored = i;
@@ -1147,7 +1153,11 @@ void PaneGeneration::setAvailableClis(const QList<AbstractCli *> &clis)
             fallback = i;
         }
     }
-    ui->comboBoxCli->setCurrentIndex(restored >= 0 ? restored : fallback);
+    const int targetIdx = (restoredPrev >= 0) ? restoredPrev : (restored >= 0 ? restored : fallback);
+    if (targetIdx >= 0 && targetIdx < ui->comboBoxCli->count())
+    {
+        ui->comboBoxCli->setCurrentIndex(targetIdx);
+    }
     if (m_storyStudio)
     {
         m_storyStudio->setAvailableClis(clis);

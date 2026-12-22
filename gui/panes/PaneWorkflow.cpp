@@ -521,6 +521,82 @@ PaneWorkflow::~PaneWorkflow()
     }
 }
 
+void PaneWorkflow::setAvailableClis(const QList<AbstractCli *> &clis)
+{
+    m_clis = clis;
+    QSettings appSettings;
+    QSettings uiSettings(QStringLiteral("QuantumSocial"), QStringLiteral("PaneWorkflow"));
+
+    if (m_comboPromptCli)
+    {
+        const QString prev = m_comboPromptCli->currentText().trimmed();
+        QSignalBlocker blocker(m_comboPromptCli);
+        m_comboPromptCli->clear();
+        int defaultPromptIdx = 0;
+        bool foundTextOnlyFallback = false;
+        for (AbstractCli *cli : m_clis)
+        {
+            if (!cli) continue;
+            if (!foundTextOnlyFallback && !cli->canGenImages())
+            {
+                defaultPromptIdx = m_comboPromptCli->count();
+                foundTextOnlyFallback = true;
+            }
+            m_comboPromptCli->addItem(cli->getName(), QVariant::fromValue(cli));
+        }
+        if (m_comboPromptCli->count() == 0)
+        {
+            m_comboPromptCli->addItem(tr("(No AI CLI detected)"), QVariant{});
+            m_comboPromptCli->setEnabled(false);
+        }
+        else
+        {
+            m_comboPromptCli->setEnabled(true);
+            int idx = prev.isEmpty() ? -1 : m_comboPromptCli->findText(prev);
+            if (idx < 0)
+            {
+                const QString savedPromptCli = uiSettings.value(
+                    QStringLiteral("autoBatch/promptCli"),
+                    appSettings.value(QStringLiteral("generation/promptCli")).toString()).toString();
+                idx = m_comboPromptCli->findText(savedPromptCli);
+            }
+            m_comboPromptCli->setCurrentIndex(idx >= 0 ? idx : defaultPromptIdx);
+        }
+    }
+
+    if (m_comboImageCli)
+    {
+        const QString prev = m_comboImageCli->currentText().trimmed();
+        QSignalBlocker blocker(m_comboImageCli);
+        m_comboImageCli->clear();
+        for (AbstractCli *cli : m_clis)
+        {
+            if (cli && cli->canGenImages())
+            {
+                m_comboImageCli->addItem(cli->getName(), QVariant::fromValue(cli));
+            }
+        }
+        if (m_comboImageCli->count() == 0)
+        {
+            m_comboImageCli->addItem(tr("(No image-capable CLI detected)"), QVariant{});
+            m_comboImageCli->setEnabled(false);
+        }
+        else
+        {
+            m_comboImageCli->setEnabled(true);
+            int idx = prev.isEmpty() ? -1 : m_comboImageCli->findText(prev);
+            if (idx < 0)
+            {
+                const QString savedImageCli = uiSettings.value(
+                    QStringLiteral("autoBatch/imageCli"),
+                    appSettings.value(QStringLiteral("generation/imageCli")).toString()).toString();
+                idx = m_comboImageCli->findText(savedImageCli);
+            }
+            m_comboImageCli->setCurrentIndex(idx >= 0 ? idx : 0);
+        }
+    }
+}
+
 QWidget *PaneWorkflow::_buildStep1Page()
 {
     auto *page = new QWidget(this);

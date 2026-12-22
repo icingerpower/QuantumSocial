@@ -41,6 +41,8 @@
 #include "gui/DialogPickIntroVideo.h"
 #include "gui/DialogHooks.h"
 #include "AbstractCli.h"
+#include "CliClaude.h"
+#include "CliCodex.h"
 #include "gui/DialogGenerationPlan.h"
 #include "gui/GenerationPlanSection.h"
 #include "gui/MainWindow.h"
@@ -5489,6 +5491,73 @@ else:
     std::cout << "Continuous overnight no-pause checks passed (minor fast-accept, cast-locked simplify, QA-down & storyboard resilience).\n";
 }
 
+static void checkDynamicCliModelSelection()
+{
+    const QByteArray sampleCache = R"({
+        "models": [
+            {
+                "slug": "gpt-6.2-sol",
+                "display_name": "GPT-6.2-Sol",
+                "visibility": "list",
+                "priority": 2,
+                "default_reasoning_level": "low",
+                "supported_reasoning_levels": [{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"}]
+            },
+            {
+                "slug": "gpt-reserve",
+                "display_name": "GPT-Reserve",
+                "visibility": "hide",
+                "priority": 1,
+                "supported_reasoning_levels": [{"effort":"medium"},{"effort":"high"}]
+            },
+            {
+                "slug": "gpt-6.3-astra",
+                "display_name": "GPT-6.3-Astra",
+                "visibility": "list",
+                "priority": 1,
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"}]
+            }
+        ]
+    })";
+    const QList<CliCodex::ModelSpec> parsed = CliCodex::parseModelsCacheJson(sampleCache);
+    require(parsed.size() == 6, "Codex cache parser filters hidden models and produces Medium/High/XHigh for top-ranked models");
+    require(parsed[0].slug == QLatin1String("gpt-6.3-astra") && parsed[0].reasoningEffort == QLatin1String("medium"),
+            "Codex cache parser sorts by priority (GPT-6.3-Astra first)");
+    require(parsed[1].slug == QLatin1String("gpt-6.3-astra") && parsed[1].reasoningEffort == QLatin1String("high"),
+            "Codex cache parser includes High effort for GPT-6.3-Astra");
+    require(parsed[2].slug == QLatin1String("gpt-6.3-astra") && parsed[2].reasoningEffort == QLatin1String("xhigh"),
+            "Codex cache parser includes XHigh effort for GPT-6.3-Astra");
+
+    CliCodex::setModelsForTesting(parsed);
+    AbstractCli *astraHigh = AbstractCli::findByName(QStringLiteral("Codex - GPT-6.3-Astra (High)"), false);
+    require(astraHigh != nullptr, "Codex - GPT-6.3-Astra (High) registered dynamically");
+    require(astraHigh->getModel() == QLatin1String("GPT-6.3-Astra (High)"), "Codex dynamic model reports display model+effort");
+    const QStringList codexArgs = astraHigh->promptArgs();
+    require(codexArgs.contains(QStringLiteral("--model")) && codexArgs.contains(QStringLiteral("gpt-6.3-astra")),
+            "Codex dynamic CLI passes explicit --model <slug>");
+    require(codexArgs.contains(QStringLiteral("-c"))
+                && codexArgs.contains(QStringLiteral("model_reasoning_effort=\"high\"")),
+            "Codex dynamic CLI passes explicit reasoning effort config override");
+
+    AbstractCli *astraMax = AbstractCli::findByName(QStringLiteral("Codex - GPT-6.3-Astra (Max)"), true);
+    require(astraMax != nullptr, "Codex dynamic resolver synthesizes saved model+effort variants on demand");
+    require(astraMax->promptArgs().contains(QStringLiteral("model_reasoning_effort=\"max\"")),
+            "On-demand Codex variant passes requested reasoning effort");
+
+    AbstractCli *claudeOpusHigh = AbstractCli::findByName(QStringLiteral("Claude - Opus (High)"), false);
+    require(claudeOpusHigh != nullptr, "Claude - Opus (High) registered dynamically");
+    const QStringList claudeArgs = claudeOpusHigh->promptArgs();
+    require(claudeArgs.contains(QStringLiteral("--model")) && claudeArgs.contains(QStringLiteral("opus")),
+            "Claude dynamic CLI passes explicit --model opus");
+    require(claudeArgs.contains(QStringLiteral("--effort")) && claudeArgs.contains(QStringLiteral("high")),
+            "Claude dynamic CLI passes explicit --effort high");
+
+    // Restore real local Codex cache if available so test leaves registry clean
+    CliCodex::refreshModelsFromCache();
+    std::cout << "Dynamic Codex & Claude model selection checks passed.\n";
+}
+
 static void checkMultiProductAndInventedProps(const QDir &root)
 {
     const QDir base(root.filePath(QStringLiteral("multi_product_story_checks")));
@@ -6938,6 +7007,7 @@ int main(int argc, char **argv)
         checkStartFrameContinuityAndCardSuppression(root);
         checkPradizeStorytellingAndProducts(root);
         checkWorkspaceBrandScopeAndPricingFilter(root);
+        checkDynamicCliModelSelection();
         checkContinuousOvernightNoPause(root);
         checkMultiProductAndInventedProps(root);
 

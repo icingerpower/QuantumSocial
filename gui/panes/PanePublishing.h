@@ -128,6 +128,8 @@ public:
                             FavoriteHooks *favoriteHooks = nullptr);
     ~PanePublishing() override;
 
+    void setAvailableClis(const QList<AbstractCli *> &clis) { m_clis = clis; }
+
     bool isJobRunning() const { return m_jobActive; }
     bool isPublicationArmed() const { return m_continuousArmed; }
     int queuedItemCount() const;
