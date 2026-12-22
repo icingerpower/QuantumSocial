@@ -3411,7 +3411,8 @@ void WidgetStoryStudio::_refreshShotFilmstrip()
         }
         const double dur = qMax(0.8, s.targetEditDurationSec);
         const QString partTag = QStringLiteral("P%1").arg(partNum);
-        const QString badge = (s.humanFeedbackAction == QLatin1String("regenerate"))
+        const bool fixQueued = s.humanFeedbackAction == QLatin1String("regenerate");
+        const QString badge = fixQueued
             ? (s.humanReplacementCount == 0 ? tr("🔧 AI")
                : s.humanReplacementCount > 1 ? tr("🔧×%1").arg(s.humanReplacementCount) : QStringLiteral("🔧"))
             : (s.humanFeedbackAction == QLatin1String("trim")
@@ -3428,6 +3429,10 @@ void WidgetStoryStudio::_refreshShotFilmstrip()
 
         auto *item = new QListWidgetItem(caption, m_listShotFilmstrip);
         item->setData(Qt::UserRole, i);
+        if (fixQueued)
+        {
+            item->setForeground(QColor(QStringLiteral("#ffbb75")));
+        }
         QString thumbPath = s.lastFrameImagePath;
         if (thumbPath.isEmpty() || !QFileInfo::exists(thumbPath)) thumbPath = s.startFramePath;
         if (!thumbPath.isEmpty() && QFileInfo::exists(thumbPath))

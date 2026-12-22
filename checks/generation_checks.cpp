@@ -5318,8 +5318,9 @@ else:
         studio.setProjectDir(feedbackDir);
         auto *choice = studio.findChild<QComboBox *>("comboStoryClipReplacement");
         auto *table = studio.findChild<QTableWidget *>("tableStoryProduction");
+        auto *strip = studio.findChild<QListWidget *>("listStoryShotFilmstrip");
         auto *apply = studio.findChild<QPushButton *>("buttonStoryApplyAllFeedback");
-        require(choice && table && apply && choice->count() == 4 && choice->currentData().toInt() == 1,
+        require(choice && table && strip && strip->count() == 3 && apply && choice->count() == 4 && choice->currentData().toInt() == 1,
                 "Old manifests start with a single-clip fix");
         table->selectRow(0);
         choice->setCurrentIndex(choice->findData(2));
@@ -5331,7 +5332,12 @@ else:
                 && cancel->maximumWidth() >= cancel->sizeHint().width(), "Show the complete Cancel fix label and tooltip");
         choice->setCurrentIndex(choice->findData(2));
         require(studio.currentState().shots[1].humanFeedbackAction == "regenerate", "Queue a second fix");
+        const QColor queuedColor("#ffbb75");
+        require(strip->item(0)->foreground().color() == queuedColor && strip->item(1)->foreground().color() == queuedColor
+                && !strip->item(2)->data(Qt::ForegroundRole).isValid(), "Only queued fixes have light orange filmstrip text");
         cancel->click();
+        require(strip->item(0)->foreground().color() == queuedColor && !strip->item(1)->data(Qt::ForegroundRole).isValid(),
+                "Cancel restores the default text color for just that clip");
         require(studio.currentState().shots[1].humanFeedbackAction.isEmpty()
                 && studio.currentState().shots[1].effectiveClipPath() == ready.shots[1].effectiveClipPath()
                 && studio.currentState().shots[0].humanFeedbackAction == "regenerate",
@@ -5376,6 +5382,14 @@ else:
     require(result.ok && result.regeneratedCount == 2 && ovFlow.generatedCount == beforeSplit + 5
             && cut.shots.size() == 6 && cut.teaserStopAfterShotIndex == 5,
             "Two clips and three AI-selected angles replace the intended originals in one batch");
+    {
+        WidgetStoryStudio studio({}, nullptr, nullptr);
+        studio.loadState(cut);
+        auto *strip = studio.findChild<QListWidget *>("listStoryShotFilmstrip");
+        require(strip && strip->count() == cut.shots.size(), "Show all approved replacement clips");
+        for (int i = 0; i < strip->count(); ++i)
+            require(!strip->item(i)->data(Qt::ForegroundRole).isValid(), "Applied fixes clear the orange highlight");
+    }
     require(cut.shots[0].spokenDialogue == ready.shots[0].spokenDialogue
             && cut.shots[0].subtitleText == ready.shots[0].subtitleText && cut.shots[0].speakerId == "heroine"
             && cut.shots[0].startFramePath == ready.shots[0].startFramePath
