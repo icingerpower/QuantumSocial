@@ -4,10 +4,12 @@
 #include <QDialog>
 #include <QList>
 #include <QPair>
+#include <QPointer>
 #include <QStringList>
 
 class AbstractCli;
 class PreferredHashtags;
+class QProcess;
 class QTableWidgetItem;
 
 QT_BEGIN_NAMESPACE
@@ -44,8 +46,10 @@ public:
         QStringList favoriteHooks;
         QString codeTag;
         QString workingDir;
+        QString topPostsJsonPath;
         QList<AbstractCli *> availableClis;
         AbstractCli *selectedCli = nullptr;
+        bool autoGenerateIfEmpty = false;
     };
 
     // codeTag: e.g. "qs0001" (legacy "#qs0001"); empty when no video record exists.
@@ -67,6 +71,7 @@ public:
     void setVideoIdea(const QString &idea);
     QList<QPair<QString, QString>> allHooks() const;
     AbstractCli *selectedCli() const;
+    void triggerRegenerate() { _regenerateHooks(); }
 
 private slots:
     void _onCellClicked(int row, int column);
@@ -87,6 +92,7 @@ private:
     int m_hookRow = -1;
     int m_descriptionRow = -1;
     bool m_updatingHighlights = false;
+    QPointer<QProcess> m_activeRegenProcess;
 
     void _initUi(const QList<QPair<QString, QString>> &hooks);
     QString _cellText(int row, int column) const;

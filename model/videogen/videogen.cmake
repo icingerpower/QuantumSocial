@@ -1,4 +1,10 @@
 set(VIDEOGEN_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/AbstractGenerationMethod.h
+    ${CMAKE_CURRENT_LIST_DIR}/AbstractGenerationMethod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/SingleVideoGenerationMethod.h
+    ${CMAKE_CURRENT_LIST_DIR}/SingleVideoGenerationMethod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/MultiVideoGenerationMethod.h
+    ${CMAKE_CURRENT_LIST_DIR}/MultiVideoGenerationMethod.cpp
     ${CMAKE_CURRENT_LIST_DIR}/VideoClipProcessing.h
     ${CMAKE_CURRENT_LIST_DIR}/VideoClipProcessing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/UpgradeOverlayComposer.h

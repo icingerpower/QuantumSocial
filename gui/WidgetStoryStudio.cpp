@@ -1358,12 +1358,40 @@ QWidget *WidgetStoryStudio::_buildScriptTab()
     auto *header = new QHBoxLayout;
     header->addWidget(m_labelJuryScore, 1);
     m_btnReadStory = new QPushButton(tr("Read full story"), page);
+    m_btnReadStory->setToolTip(tr("Read the original prose before shot planning and clip feedback."));
     m_btnReadStory->setObjectName("buttonReadFullStory");
     connect(m_btnReadStory, &QPushButton::clicked, this, [this]() {
         const auto arc = m_workflow->state().storyArc;
         _showStory(arc.value("title").toString(), arc.value("prose").toString());
     });
     header->addWidget(m_btnReadStory);
+    auto *readScript = new QPushButton(tr("Read current script"), page);
+    readScript->setObjectName("buttonReadCurrentScript");
+    readScript->setToolTip(tr("Show the current shots and dialogue, including approved clip changes."));
+    connect(readScript, &QPushButton::clicked, this, [this]() {
+        const auto &state = m_workflow->state();
+        QStringList script;
+        int previousPart = 0;
+        for (int i = 0; i < state.shots.size(); ++i)
+        {
+            const auto &shot = state.shots.at(i);
+            const int part = state.shotPartNumber(i);
+            if (part != previousPart) script << tr("Part %1").arg(part);
+            previousPart = part;
+            QString entry = shot.shotId + "  " + shot.sceneSummary;
+            if (!shot.spokenDialogue.isEmpty())
+            {
+                const auto actor = state.bible.findCharacterById(shot.speakerId);
+                entry += "\n" + (actor.name.isEmpty() ? shot.speakerId : actor.name)
+                    + " — “" + shot.spokenDialogue + "”";
+            }
+            if (!shot.subtitleText.isEmpty() && shot.subtitleText != shot.spokenDialogue)
+                entry += tr("\nSubtitle — %1").arg(shot.subtitleText);
+            script << entry;
+        }
+        _showStory(tr("Current script"), script.isEmpty() ? tr("No shots planned yet.") : script.join("\n\n"));
+    });
+    header->addWidget(readScript);
     lay->addLayout(header);
 
     auto *metaGrid = new QGridLayout;
@@ -1922,7 +1950,9 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
         "QLineEdit { background: #0f172a; color: #f8fafc; border: 1px solid #60a5fa; border-radius: 5px; padding: 3px 8px; } "
         "QLineEdit:focus { border: 2px solid #f59e0b; background: #111827; }"));
     m_editClipFeedback->setPlaceholderText(
-        tr("Type what went wrong in this clip (auto-queues Fix & saves immediately — e.g. 'Fix boot zipper', 'Speak faster')…"));
+        tr("Describe a fix, an extra scene or a dialogue rewrite. Typing queues the fix."));
+    m_editClipFeedback->setToolTip(tr("Visual fixes keep the original words. For an expansion, describe the new moment "
+        "and the director can write extra dialogue. To replace a line, ask for a rewrite explicitly."));
     m_comboClipReplacement = new QComboBox(fbBox);
     m_comboClipReplacement->setObjectName("comboStoryClipReplacement");
     m_comboClipReplacement->addItem(tr("1 clip"), 1);
@@ -1985,7 +2015,8 @@ QWidget *WidgetStoryStudio::_buildProductionTab()
     m_chkClipRechainNext = new QCheckBox(tr("Re-chain next"), fbBox);
     m_chkClipRechainNext->setObjectName(QStringLiteral("checkStoryClipRechainNext"));
     m_chkClipRechainNext->setToolTip(
-        tr("After this clip is fixed or trimmed, update the following clip's opening frame to this clip's new last frame and re-sync it."));
+        tr("Use this clip’s new last frame to regenerate the following clip for visual continuity. "
+           "This can cost extra credits. Dialogue and subtitles update independently."));
     fbNoteRow->addWidget(m_editClipFeedback, 1);
     fbLay->addLayout(fbNoteRow);
     auto *replacementRow = new QHBoxLayout;

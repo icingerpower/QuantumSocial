@@ -19,6 +19,7 @@
 #include "model/research/InspirationAdaptationMethod.h"
 #include "model/research/ResearchStore.h"
 #include "model/storytelling/StorySchemas.h"
+#include "model/videogen/AbstractGenerationMethod.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
 #include "model/videos/SocialStatistics.h"
@@ -393,7 +394,11 @@ PaneWorkflow::PaneWorkflow(TableAccounts *accounts,
                         if (m_genDaemonBatchSpec.value(QStringLiteral("includeImage")).toBool()) ++fmtCnt;
                         if (m_genDaemonBatchSpec.value(QStringLiteral("includeCarousel")).toBool()) ++fmtCnt;
                         if (m_genDaemonBatchSpec.value(QStringLiteral("includeVideo")).toBool()) ++fmtCnt;
-                        if (m_genDaemonBatchSpec.value(QStringLiteral("includeStoryVideo")).toBool()) ++fmtCnt;
+                        if (AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
+                            && m_genDaemonBatchSpec.value(QStringLiteral("includeStoryVideo")).toBool())
+                        {
+                            ++fmtCnt;
+                        }
                         const int slotsPerEntry = qMax(1, m_genDaemonBatchSpec.value(QStringLiteral("generationsPerProduct")).toInt(1))
                             * qMax(1, fmtCnt);
                         const int doneInPass = cappedMidPass
@@ -900,14 +905,23 @@ QWidget *PaneWorkflow::_buildStep1Page()
     m_chkFormatImage->setChecked(uiSettings.value(QStringLiteral("autoBatch/includeImage"), false).toBool());
     form->addRow(QString{}, m_chkFormatImage);
 
+    const bool storyAutoGenAvailable
+        = AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"));
     m_chkFormatStoryVideo = new QCheckBox(
         tr("🎬 Storytelling Video (Google Flow multi-shot, optional upgrade card)"), rightBox);
     m_chkFormatStoryVideo->setObjectName(QStringLiteral("checkWorkflowFormatStoryVideo"));
     m_chkFormatStoryVideo->setToolTip(
         tr("Produces multi-shot storytelling videos piece-by-piece using Google Flow + Vision QA. "
            "Off by default so you can test Storytelling first in the Generation tab before adding it to automated runs."));
-    m_chkFormatStoryVideo->setChecked(uiSettings.value(QStringLiteral("autoBatch/includeStoryVideo"), false).toBool());
-    form->addRow(QString{}, m_chkFormatStoryVideo);
+    m_chkFormatStoryVideo->setChecked(
+        storyAutoGenAvailable
+        && uiSettings.value(QStringLiteral("autoBatch/includeStoryVideo"), false).toBool());
+    m_chkFormatStoryVideo->setEnabled(storyAutoGenAvailable);
+    m_chkFormatStoryVideo->setVisible(storyAutoGenAvailable);
+    if (storyAutoGenAvailable)
+    {
+        form->addRow(QString{}, m_chkFormatStoryVideo);
+    }
 
     m_storyOptionsRow = new QWidget(rightBox);
     m_storyOptionsRow->setObjectName(QStringLiteral("widgetWorkflowStoryOptions"));
@@ -981,7 +995,11 @@ QWidget *PaneWorkflow::_buildStep1Page()
     connect(m_chkFormatVideo, &QCheckBox::toggled, this, updateVideoComboEnabled);
     connect(m_chkFormatStoryVideo, &QCheckBox::toggled, this, updateVideoComboEnabled);
     updateVideoComboEnabled();
-    form->addRow(QString{}, m_storyOptionsRow);
+    m_storyOptionsRow->setVisible(storyAutoGenAvailable);
+    if (storyAutoGenAvailable)
+    {
+        form->addRow(QString{}, m_storyOptionsRow);
+    }
 
     m_chkAutoSyncStats = new QCheckBox(
         tr("Auto-sync latest account statistics before generating"), rightBox);
@@ -3358,7 +3376,9 @@ QJsonObject PaneWorkflow::_buildUnrolledDaemonSpec(const QStringList &chosenIds)
     {
         spec.insert(QStringLiteral("imageCli"), iCli->getName());
     }
-    spec.insert(QStringLiteral("includeStoryVideo"), m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked());
+    spec.insert(QStringLiteral("includeStoryVideo"),
+                AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
+                    && m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked());
     spec.insert(QStringLiteral("storyTemplateId"),
                 m_comboStoryTemplate ? m_comboStoryTemplate->currentData().toString() : QStringLiteral("mix"));
     spec.insert(QStringLiteral("storyUpgradePolicy"),
@@ -3411,7 +3431,9 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
         {
             spec.insert(QStringLiteral("imageCli"), iCli->getName());
         }
-        spec.insert(QStringLiteral("includeStoryVideo"), m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked());
+        spec.insert(QStringLiteral("includeStoryVideo"),
+                AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
+                    && m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked());
         spec.insert(QStringLiteral("storyTemplateId"),
                     m_comboStoryTemplate ? m_comboStoryTemplate->currentData().toString() : QStringLiteral("mix"));
         spec.insert(QStringLiteral("storyUpgradePolicy"),
@@ -4615,7 +4637,11 @@ void PaneWorkflow::_updateHeaderAndStepBadges()
                 if (m_genDaemonBatchSpec.value(QStringLiteral("includeImage")).toBool()) ++fmtCnt;
                 if (m_genDaemonBatchSpec.value(QStringLiteral("includeCarousel")).toBool()) ++fmtCnt;
                 if (m_genDaemonBatchSpec.value(QStringLiteral("includeVideo")).toBool()) ++fmtCnt;
-                if (m_genDaemonBatchSpec.value(QStringLiteral("includeStoryVideo")).toBool()) ++fmtCnt;
+                if (AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
+                    && m_genDaemonBatchSpec.value(QStringLiteral("includeStoryVideo")).toBool())
+                {
+                    ++fmtCnt;
+                }
                 const int slotsPerEntry = qMax(1, m_genDaemonBatchSpec.value(QStringLiteral("generationsPerProduct")).toInt(1))
                     * qMax(1, fmtCnt);
                 const int doneInPass = qBound(

@@ -5,8 +5,10 @@
 #include "model/FavoriteHooks.h"
 #include "model/PreferredHashtags.h"
 #include "model/accounts/AbstractSocialAccount.h"
+#include "model/videos/CreativeCaptionService.h"
 
 #include <QClipboard>
+#include <QTimer>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
@@ -21,6 +23,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QVBoxLayout>
@@ -258,6 +261,11 @@ DialogHooks::DialogHooks(const QList<QPair<QString, QString>> &hooks,
 
 DialogHooks::~DialogHooks()
 {
+    if (m_activeRegenProcess && m_activeRegenProcess->state() != QProcess::NotRunning)
+    {
+        m_activeRegenProcess->kill();
+        m_activeRegenProcess->waitForFinished(500);
+    }
     delete ui;
 }
 
@@ -359,6 +367,11 @@ void DialogHooks::_initUi(const QList<QPair<QString, QString>> &hooks)
 
     connect(ui->editVideoIdea, &QLineEdit::returnPressed,
             this, &DialogHooks::_regenerateHooks);
+
+    if (m_context.autoGenerateIfEmpty && hooks.isEmpty() && selectedCli())
+    {
+        QTimer::singleShot(0, this, &DialogHooks::_regenerateHooks);
+    }
 }
 
 void DialogHooks::preselect(const QString &hook, const QString &description)
@@ -693,7 +706,8 @@ void DialogHooks::_regenerateHooks()
 
     const QString prompt = _buildRegenerationPrompt();
 
-    cli->runPromptAsync(prompt, workingDir, this, [this, cli, workingDir, replyFilePath](CliRunResult result) {
+    m_activeRegenProcess = cli->runPromptAsync(
+        prompt, workingDir, this, [this, cli, workingDir, replyFilePath](CliRunResult result) {
         ui->buttonRegenerate->setEnabled(true);
         ui->buttonPickQuote->setEnabled(true);
         ui->comboCli->setEnabled(true);
@@ -911,83 +925,24 @@ void DialogHooks::_updateButtonStates()
 
 QString DialogHooks::_buildRegenerationPrompt() const
 {
-    QString prompt = QStringLiteral(
-        "Suggest 10 short, catchy hooks and matching post descriptions for a %1 social-media video.\nContext:\n")
-        .arg(m_context.videoFormatLabel.isEmpty() ? QStringLiteral("short") : m_context.videoFormatLabel);
-    if (!m_context.keyword.isEmpty())
+    CreativeCaptionService::Context svcCtx;
+    svcCtx.shortCode = m_context.codeTag;
+    svcCtx.keyword = m_context.keyword;
+    svcCtx.hookIdea = m_context.hookIdea;
+    svcCtx.formatLabel = m_context.videoFormatLabel;
+    svcCtx.videoPrompt = m_context.videoPrompt;
+    svcCtx.videoIdea = videoIdea();
+    svcCtx.workingDir = m_context.workingDir;
+    svcCtx.topPostsJsonPath = m_context.topPostsJsonPath;
+    svcCtx.hashtagsModel = m_context.preferredHashtagsModel;
+    svcCtx.preferredHashtags = m_context.preferredHashtags;
+    svcCtx.favoriteHooksPromptSection = m_context.favoriteHooksPrompt;
+    for (const auto &pair : allHooks())
     {
-        prompt += QStringLiteral("- Keyword / Product: %1\n").arg(m_context.keyword);
-    }
-    const QString currentIdea = videoIdea();
-    if (!currentIdea.isEmpty())
-    {
-        prompt += QStringLiteral("- Current video idea / description: %1\n").arg(currentIdea);
-        prompt += QStringLiteral(
-            "Orientation requirement: Ensure the suggested hooks and post descriptions specifically reflect, match, and highlight this video's visual action, details, and concept.\n");
-        if (!m_context.hookIdea.isEmpty() && m_context.hookIdea.compare(currentIdea, Qt::CaseInsensitive) != 0)
+        if (!pair.first.trimmed().isEmpty())
         {
-            prompt += QStringLiteral("- Overall project hook idea: %1\n").arg(m_context.hookIdea);
+            svcCtx.existingHooksToAvoid << pair.first.trimmed();
         }
     }
-    else
-    {
-        if (!m_context.hookIdea.isEmpty())
-        {
-            prompt += QStringLiteral("- Hook idea: %1\n").arg(m_context.hookIdea);
-        }
-        if (!m_context.videoPrompt.isEmpty())
-        {
-            prompt += QStringLiteral("- Video content / concept: %1\n").arg(m_context.videoPrompt);
-        }
-    }
-    prompt += QStringLiteral(
-        "Style guidance: keep everything tasteful, brand-safe fashion-editorial — "
-        "NOT overtly sexual or lingerie-styled. Confidence and glamour are fine; explicit sexiness is not.\n");
-    if (!m_context.keyword.isEmpty())
-    {
-        prompt += QStringLiteral(
-            "Product focus: this content is about \"%1\". Keep the product a clear focal point.\n")
-            .arg(m_context.keyword);
-        const QString keywordHashtag = QStringLiteral("#")
-            + QString{m_context.keyword}.remove(QLatin1Char(' ')).toLower();
-        prompt += QStringLiteral(
-            "SEO — non-negotiable: the target keyword is \"%1\". EVERY one of "
-            "the 10 descriptions must include \"%1\" as plain readable text somewhere in the caption "
-            "AND include %2 as one of its hashtags (total hashtags must not exceed 5).\n").arg(m_context.keyword, keywordHashtag);
-    }
-    const QStringList prefTags = m_context.preferredHashtagsModel
-        ? m_context.preferredHashtagsModel->hashtags()
-        : m_context.preferredHashtags;
-    prompt += PreferredHashtags::viralHashtagPromptSection(prefTags, m_context.keyword);
-    prompt += QStringLiteral(
-        "VIRAL HOOK GUIDELINES (Maximize 3-Second Retention):\n"
-        "The first 3 seconds decide viral distribution. Write 10 short, punchy hooks (< 8 words each) covering distinct psychological triggers:\n"
-        "- Curiosity Gap / Mystery (e.g. \"The one thing nobody tells you about...\")\n"
-        "- Pattern Interrupt / Contrarian (e.g. \"Stop doing this if you want...\")\n"
-        "- Transformation / Before & After (e.g. \"Wait until you see how this transforms...\")\n"
-        "- Relatable Social Proof / Secret Club (e.g. \"If you're obsessed with...\")\n"
-        "- Direct Benefit / Value (e.g. \"The easiest way to style this look...\")\n"
-        "Do NOT use generic or boring openings.\n");
-    if (!m_context.favoriteHooksPrompt.isEmpty())
-    {
-        prompt += m_context.favoriteHooksPrompt;
-    }
-
-    const auto existing = allHooks();
-    if (!existing.isEmpty())
-    {
-        prompt += QStringLiteral("\nIMPORTANT — The following hooks ALREADY exist in the table. Do NOT duplicate or repeat them. "
-                                 "Generate 10 FRESH, DIFFERENT catchy hooks with new creative angles:\n");
-        for (const auto &pair : existing)
-        {
-            prompt += QStringLiteral("- %1\n").arg(pair.first);
-        }
-    }
-
-    prompt += QStringLiteral(
-        "\nOutput format: reply ONLY with a single valid JSON object as plain text (no markdown fences, no commentary). Exactly this shape:\n"
-        "{\"hooks\": [{\"hook\": \"...\", \"description\": \"...\"}]}\n"
-        "\"hooks\": 10 NEW short catchy hooks; each \"description\" is the matching post description, ending with relevant hashtags (at most 5 hashtags).\n");
-
-    return prompt;
+    return CreativeCaptionService::buildHookCandidatesPrompt(svcCtx, 10);
 }

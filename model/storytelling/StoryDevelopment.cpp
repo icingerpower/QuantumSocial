@@ -283,10 +283,13 @@ QStringList validatePart(const StoryProductionState &state, int part)
     for (const auto &v : ch.value("beats").toArray()) required << str(v.toObject(), "id");
     QSet<QString> cast, locations, looks, spoken, introductions;
     QHash<QString, QString> requiredSpeech, lines, reactions;
+    QHash<QString, QJsonArray> editedDialogue, performedDialogue;
     bool hasTurn = false;
     for (const auto &v : ch.value("beats").toArray())
     {
         const auto beat = v.toObject();
+        if (beat.contains("editedDialogue"))
+            editedDialogue.insert(str(beat, "id"), beat.value("editedDialogue").toArray());
         const auto emotion = str(beat, "emotion").toLower();
         if (Direction::enabled(state) && !emotion.isEmpty() && emotion != "ordinary")
             reactions.insert(str(beat, "id"), emotion);
@@ -356,8 +359,15 @@ QStringList validatePart(const StoryProductionState &state, int part)
             errors << tag + "check frame-zero cast, entrances and cause.";
         if (!locations.contains(s.locationId) || !looks.contains(s.outfitLookId))
             errors << tag + "unknown location or look.";
-        // An explicitly requested opening line is additional dialogue.
-        // Never let it satisfy or replace the screenplay line for this beat.
+        // Edited beats retain the primary line and also lock the order,
+        // speakers and exact wording of the complete revised exchange.
+        const bool edited = editedDialogue.contains(beat);
+        if (edited && !s.spokenDialogue.isEmpty())
+        {
+            performedDialogue[beat].append(QJsonObject{{"speakerId", s.speakerId}, {"text", s.spokenDialogue}});
+            if (state.enableSubtitles && s.subtitleText != s.spokenDialogue)
+                errors << tag + "restore edited subtitles for " + beat;
+        }
         const auto opening = d.value("feedbackOpening").toObject();
         if (!opening.isEmpty())
         {
@@ -372,6 +382,11 @@ QStringList validatePart(const StoryProductionState &state, int part)
                 || (state.enableSubtitles && s.subtitleText != s.spokenDialogue))
                 errors << tag + "invalid opening dialogue for " + beat;
             introductions.insert(beat);
+        }
+        else if (edited && !s.spokenDialogue.isEmpty())
+        {
+            if (lines.value(beat) == s.spokenDialogue.simplified() && requiredSpeech.value(beat) == s.speakerId)
+                spoken.insert(beat);
         }
         else if (!s.spokenDialogue.isEmpty())
         {
@@ -433,6 +448,9 @@ QStringList validatePart(const StoryProductionState &state, int part)
     if (partShotCount > limit)
         errors << QStringLiteral("Part %1 has %2 shots. Use at most %3 and preserve the important reactions.")
                       .arg(part).arg(partShotCount).arg(limit);
+    for (auto it = editedDialogue.cbegin(); it != editedDialogue.cend(); ++it)
+        if (it.value().isEmpty() || performedDialogue.value(it.key()) != it.value())
+            errors << "Restore the edited dialogue in order for " + it.key();
     for (const auto &beat : requiredSpeech.keys())
         if (!spoken.contains(beat)) errors << "Missing spoken beat " + beat;
     if (required.isEmpty() || required != seen) errors << "Missing, reordered or invented story beats. Expected " + required.join(", ");

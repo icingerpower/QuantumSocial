@@ -56,6 +56,7 @@
 #include <QTextStream>
 #include <QTime>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -76,12 +77,10 @@
 #include "../DialogGenerationOptions.h"
 #include "../DialogGenerationPlan.h"
 #include "../DialogHooks.h"
-#include "../DialogMultiVideoGeneration.h"
-#include "../DialogNewProject.h"
-#include "../DialogPickIntroVideo.h"
 #include "../DialogReviewNewProperties.h"
-#include "../DialogStoryGeneration.h"
 #include "../WidgetStoryStudio.h"
+#include "../generation/AbstractGenerationMethodUi.h"
+#include "../generation/StoryVideoGenerationMethodUi.h"
 #include "model/research/ResearchStore.h"
 #include "model/storytelling/StoryPlanner.h"
 #include "model/storytelling/StoryDevelopment.h"
@@ -93,17 +92,18 @@
 #include "model/PreferredHashtags.h"
 #include "model/accounts/AbstractSocialAccount.h"
 #include "model/PromptLessons.h"
-#include "model/videogen/ProductShowcaseMultiVideoWorkflow.h"
 #include "model/SavedPrompts.h"
 #include "model/TableProjects.h"
 #include "model/imagegen/AbstractImageGenerator.h"
 #include "model/properties/TreeProperties.h"
 #include "model/properties/VideoPlanProxy.h"
+#include "model/videogen/AbstractGenerationMethod.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
 #include "model/videogen/VideoGeneratorRouter.h"
 #include "model/videogen/VideoGenerationWorkflow.h"
 #include "model/videogen/VideoGenerationRecipe.h"
+#include "model/videos/CreativeCaptionService.h"
 #include "model/videos/TableVideos.h"
 
 namespace {
@@ -677,43 +677,40 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     _loadPausedAutoBatch();
 
     // Default split: 1/4 for the project list, 3/4 for the source/generation
-    // or embedded Human-in-the-Loop Story Studio side (still user-adjustable).
+    // or any method-specific embedded Studio workspace.
     m_rightPanelContainer = new QWidget(ui->splitter_3);
     m_rightPanelContainer->setMinimumWidth(420);
     auto *rightContainerLay = new QVBoxLayout(m_rightPanelContainer);
     rightContainerLay->setContentsMargins(0, 0, 0, 0);
     rightContainerLay->setSpacing(4);
 
-    m_storyModeBar = new QWidget(m_rightPanelContainer);
-    m_storyModeBar->setObjectName(QStringLiteral("widgetGenerationStoryModeBar"));
-    m_storyModeBar->setStyleSheet(QStringLiteral(
+    m_workspaceModeBar = new QWidget(m_rightPanelContainer);
+    m_workspaceModeBar->setObjectName(QStringLiteral("widgetGenerationStoryModeBar"));
+    m_workspaceModeBar->setStyleSheet(QStringLiteral(
         "QWidget#widgetGenerationStoryModeBar { background: rgba(37, 99, 235, 0.14); "
         "border: 1px solid rgba(59, 130, 246, 0.40); border-radius: 6px; }"));
-    auto *modeLay = new QHBoxLayout(m_storyModeBar);
+    auto *modeLay = new QHBoxLayout(m_workspaceModeBar);
     modeLay->setContentsMargins(8, 4, 8, 4);
     modeLay->setSpacing(6);
-    m_btnModeStoryStudio = new QPushButton(tr("🎬 Story Studio (Human-in-the-Loop)"), m_storyModeBar);
-    m_btnModeStoryStudio->setObjectName(QStringLiteral("buttonGenerationModeStoryStudio"));
-    m_btnModeStoryStudio->setCheckable(true);
-    m_btnModeStoryStudio->setChecked(true);
-    m_btnModeSavedGens = new QPushButton(tr("📁 Saved Generations && Publish Status"), m_storyModeBar);
+    m_btnModeWorkspace = new QPushButton(tr("🎬 Studio"), m_workspaceModeBar);
+    m_btnModeWorkspace->setObjectName(QStringLiteral("buttonGenerationModeStoryStudio"));
+    m_btnModeWorkspace->setCheckable(true);
+    m_btnModeWorkspace->setChecked(true);
+    m_btnModeSavedGens = new QPushButton(tr("📁 Saved Generations && Publish Status"), m_workspaceModeBar);
     m_btnModeSavedGens->setObjectName(QStringLiteral("buttonGenerationModeSavedGens"));
     m_btnModeSavedGens->setCheckable(true);
-    m_btnPopOutStoryStudio = new QPushButton(tr("↗ Pop Out Window"), m_storyModeBar);
-    modeLay->addWidget(m_btnModeStoryStudio);
+    m_btnPopOutWorkspace = new QPushButton(tr("↗ Pop Out Window"), m_workspaceModeBar);
+    modeLay->addWidget(m_btnModeWorkspace);
     modeLay->addWidget(m_btnModeSavedGens);
     modeLay->addStretch();
-    modeLay->addWidget(m_btnPopOutStoryStudio);
-    m_storyModeBar->hide();
-    rightContainerLay->addWidget(m_storyModeBar);
+    modeLay->addWidget(m_btnPopOutWorkspace);
+    m_workspaceModeBar->hide();
+    rightContainerLay->addWidget(m_workspaceModeBar);
 
     m_rightModeStack = new QStackedWidget(m_rightPanelContainer);
     m_rightModeStack->setObjectName(QStringLiteral("stackedGenerationRightMode"));
-    // Reparent ui->toolBox into Page 0 of m_rightModeStack so all existing widgets/findChild keep working!
+    // Reparent ui->toolBox into Page 0 of m_rightModeStack so all existing widgets/findChild keep working.
     m_rightModeStack->addWidget(ui->toolBox);
-    m_storyStudio = new WidgetStoryStudio(m_availableClis, m_generationSettings, m_researchStore, m_rightModeStack);
-    m_storyStudio->setObjectName(QStringLiteral("widgetEmbeddedStoryStudio"));
-    m_rightModeStack->addWidget(m_storyStudio);
     m_rightModeStack->setCurrentWidget(ui->toolBox);
     rightContainerLay->addWidget(m_rightModeStack, 1);
 
@@ -722,39 +719,17 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     ui->splitter_3->setStretchFactor(1, 3);
     ui->splitter_3->setSizes({340, 1020});
 
-    connect(m_btnModeStoryStudio, &QPushButton::clicked, this, [this]() { _setStoryRightViewMode(true); });
-    connect(m_btnModeSavedGens, &QPushButton::clicked, this, [this]() { _setStoryRightViewMode(false); });
-    connect(m_btnPopOutStoryStudio, &QPushButton::clicked, this, [this]() {
-        const int r = ui->tableViewProjects->currentIndex().row();
-        if (r >= 0) _openStoryStudioForRow(r);
+    connect(m_btnModeWorkspace, &QPushButton::clicked, this, [this]() {
+        setWorkspaceViewActive(true);
     });
-    connect(m_storyStudio, &WidgetStoryStudio::assembledVideoReady, this,
-            [this](const QString &videoPath, const Storytelling::StoryProductionState &state, const QString &deliveryPart) {
-        const int r = ui->tableViewProjects->currentIndex().row();
-        if (r >= 0)
-        {
-            const QString sc = _finalizeStoryGeneration(r, m_projects->projectId(r), videoPath, state, deliveryPart);
-            if (!sc.isEmpty())
-            {
-                QMessageBox::information(this, tr("Story Video Saved"),
-                    tr("Saved confirmed story video (%1) as %2.\nSwitch to 'Saved Generations & Publish Status' anytime to publish, patch a failed part, or generate Part 2 later.")
-                        .arg(deliveryPart, sc));
-            }
-        }
+    connect(m_btnModeSavedGens, &QPushButton::clicked, this, [this]() {
+        setWorkspaceViewActive(false);
     });
-    connect(m_storyStudio, &WidgetStoryStudio::storyMetadataChanged, this,
-            [this](const QString &title, const QString &hookText, const QString &) {
-        const int r = ui->tableViewProjects->currentIndex().row();
-        if (r >= 0 && m_projects->isStoryProject(r))
+    connect(m_btnPopOutWorkspace, &QPushButton::clicked, this, [this]() {
+        const int r = currentProjectRow();
+        if (AbstractGenerationMethodUi *uiMethod = _uiMethodForRow(r))
         {
-            if (!title.trimmed().isEmpty())
-            {
-                m_projects->setData(m_projects->index(r, TableProjects::IND_NAME), title.trimmed());
-            }
-            if (!hookText.trimmed().isEmpty())
-            {
-                m_projects->setData(m_projects->index(r, TableProjects::IND_HOOK), hookText.trimmed());
-            }
+            uiMethod->onPopOutWorkspace(*this, r, m_workspaceWidgets.value(uiMethod->methodId()));
         }
     });
 
@@ -780,17 +755,14 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     connect(m_btnEditSourceProduct, &QPushButton::clicked, this, &PaneGeneration::_editSelectedSourceCatalogProduct);
     _refreshSourceCatalogProducts();
 
-    auto *buttonAddStory = new QPushButton{tr("🎬 Story Video"), this};
-    buttonAddStory->setObjectName(QStringLiteral("buttonProjectAddStory"));
-    buttonAddStory->setStyleSheet(QStringLiteral(
-        "QPushButton { background: #2563eb; color: white; font-weight: 700; padding: 3px 8px; border-radius: 5px; }"));
-    buttonAddStory->setToolTip(
-        tr("Create a Pradize AI Story Video project right inside PaneGeneration (Product Picker, Batch Per-Clip Feedback, Google Flow, and optional gaming/luxury upgrade overlay)."));
-    ui->horizontalLayout->insertWidget(2, buttonAddStory);
-    connect(buttonAddStory, &QPushButton::clicked, this, &PaneGeneration::_addStoryVideoProject);
+    // Dynamic project-creation bar populated from AbstractGenerationMethodUi::orderedMethods()
+    m_addButtonsLayout = new QHBoxLayout;
+    m_addButtonsLayout->setContentsMargins(0, 0, 0, 0);
+    m_addButtonsLayout->setSpacing(4);
+    ui->horizontalLayout->insertLayout(0, m_addButtonsLayout);
 
     // Move Remove + Auto-publish onto a clean second toolbar row above the project table
-    // so the left pane stays compact and never pushes the right Story Studio off-screen.
+    // so the left pane stays compact and never pushes right-hand studios off-screen.
     ui->horizontalLayout->removeWidget(ui->buttonProjectRemove);
     auto *projRow2 = new QHBoxLayout;
     projRow2->setSpacing(4);
@@ -805,8 +777,16 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     ui->verticalLayout->insertLayout(1, projRow2);
     connect(buttonAutoPublish, &QPushButton::clicked, this, &PaneGeneration::autoPublishRequested);
 
-    // Split Generation page's 11-widget toolbar into 2 compact rows so ui->toolBox inside
-    // m_rightModeStack never inflates MainWindow's minimum width past 1280px.
+    // Dynamic method-specific project toolbar slot right next to ui->buttonGenerate
+    m_methodToolbarStack = new QStackedWidget(ui->page_2);
+    m_methodToolbarStack->setObjectName(QStringLiteral("stackedGenerationMethodToolbar"));
+    m_methodToolbarStack->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    m_emptyToolbarPage = new QWidget(m_methodToolbarStack);
+    m_emptyToolbarPage->setMaximumWidth(0);
+    m_methodToolbarStack->addWidget(m_emptyToolbarPage);
+    ui->horizontalLayout_2->insertWidget(3, m_methodToolbarStack);
+
+    // Split Generation page toolbar into 2 compact rows + dynamic creative-actions slot
     auto *genToolbarRow2 = new QHBoxLayout;
     genToolbarRow2->setSpacing(4);
     for (QWidget *w : {static_cast<QWidget *>(ui->buttonViewSource),
@@ -818,16 +798,15 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
         ui->horizontalLayout_2->removeWidget(w);
         genToolbarRow2->addWidget(w);
     }
-    auto *buttonFixStoryOrPart2 = new QPushButton{tr("🔧 Fix Part / Part 2…"), this};
-    buttonFixStoryOrPart2->setObjectName(QStringLiteral("buttonGenerationFixStoryPart"));
-    buttonFixStoryOrPart2->setToolTip(
-        tr("Open the selected saved storytelling creative directly in the Shot Filmstrip & Surgical Patch UI "
-           "to fix a failed segment OR generate & upload standalone Part 2 later."));
-    genToolbarRow2->addWidget(buttonFixStoryOrPart2);
+    m_methodCreativeActionsStack = new QStackedWidget(ui->page_2);
+    m_methodCreativeActionsStack->setObjectName(QStringLiteral("stackedGenerationCreativeActions"));
+    m_methodCreativeActionsStack->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    m_emptyCreativeActionsPage = new QWidget(m_methodCreativeActionsStack);
+    m_emptyCreativeActionsPage->setMaximumWidth(0);
+    m_methodCreativeActionsStack->addWidget(m_emptyCreativeActionsPage);
+    genToolbarRow2->addWidget(m_methodCreativeActionsStack);
     genToolbarRow2->addStretch(1);
     ui->verticalLayout_2->insertLayout(1, genToolbarRow2);
-    connect(buttonFixStoryOrPart2, &QPushButton::clicked,
-            this, &PaneGeneration::_openSelectedGenerationStoryFixOrPart2);
 
     ui->lineEditExtraPrompt->setMinimumWidth(110);
 
@@ -1011,20 +990,12 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     m_mediaPlayer->setAudioOutput(audioOutput);
     m_mediaPlayer->setVideoOutput(m_videoPreview);
 
-    connect(ui->buttonProjectAdd, &QPushButton::clicked,
-            this, &PaneGeneration::_addProject);
-    connect(ui->buttonProjectAddMultiVideo, &QPushButton::clicked,
-            this, &PaneGeneration::_addMultiVideoProject);
     connect(ui->buttonProjectRemove, &QPushButton::clicked,
             this, &PaneGeneration::_removeProject);
     connect(ui->tableViewProjects->selectionModel(), &QItemSelectionModel::currentRowChanged,
             this, &PaneGeneration::_currentProjectChanged);
     connect(ui->buttonGenerate, &QPushButton::clicked,
             this, &PaneGeneration::_generate);
-    connect(ui->buttonResumeGeneration, &QPushButton::clicked,
-            this, &PaneGeneration::_resumeMultiVideoGeneration);
-    connect(ui->buttonResetStep, &QPushButton::clicked,
-            this, &PaneGeneration::_resetStepClicked);
     connect(ui->buttonViewSource, &QPushButton::clicked,
             this, &PaneGeneration::_viewSourceImage);
     connect(ui->buttonDeleteGenerated, &QPushButton::clicked,
@@ -1084,6 +1055,8 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
         });
     }
 
+    rebuildGenerationMethodUi();
+
     if (m_projects->rowCount() > 0)
     {
         ui->tableViewProjects->setCurrentIndex(m_projects->index(0, TableProjects::IND_NAME));
@@ -1097,12 +1070,153 @@ PaneGeneration::~PaneGeneration()
     delete ui;
 }
 
+void PaneGeneration::rebuildGenerationMethodUi()
+{
+    if (m_addButtonsLayout)
+    {
+        while (QLayoutItem *item = m_addButtonsLayout->takeAt(0))
+        {
+            if (QWidget *w = item->widget())
+            {
+                delete w;
+            }
+            delete item;
+        }
+    }
+
+    const QList<AbstractGenerationMethodUi *> ordered = AbstractGenerationMethodUi::orderedMethods();
+    QSet<QString> activeIds;
+
+    // Show up to 4 direct creation buttons; if >4 methods are registered, show
+    // the first 3 directly plus an adaptive "More ▾" overflow QToolButton menu.
+    const bool useOverflowMenu = ordered.size() > 4;
+    const int directLimit = useOverflowMenu ? 3 : ordered.size();
+    QMenu *overflowMenu = nullptr;
+    if (useOverflowMenu && m_addButtonsLayout)
+    {
+        auto *moreBtn = new QToolButton{this};
+        moreBtn->setObjectName(QStringLiteral("buttonProjectAddMoreMenu"));
+        moreBtn->setText(tr("Add more ▾"));
+        moreBtn->setPopupMode(QToolButton::InstantPopup);
+        overflowMenu = new QMenu{moreBtn};
+        moreBtn->setMenu(overflowMenu);
+        for (int i = 0; i < directLimit; ++i)
+        {
+            AbstractGenerationMethodUi *uiMethod = ordered[i];
+            auto *btn = new QPushButton{uiMethod->addButtonLabel(), this};
+            btn->setObjectName(uiMethod->addButtonObjectName());
+            if (!uiMethod->addButtonToolTip().isEmpty())
+            {
+                btn->setToolTip(uiMethod->addButtonToolTip());
+            }
+            if (!uiMethod->addButtonStyleSheet().isEmpty())
+            {
+                btn->setStyleSheet(uiMethod->addButtonStyleSheet());
+            }
+            connect(btn, &QPushButton::clicked, this, [this, uiMethod]() {
+                uiMethod->onAddProjectClicked(*this);
+            });
+            m_addButtonsLayout->addWidget(btn);
+        }
+        for (int i = directLimit; i < ordered.size(); ++i)
+        {
+            AbstractGenerationMethodUi *uiMethod = ordered[i];
+            QAction *act = overflowMenu->addAction(uiMethod->addButtonLabel());
+            act->setObjectName(uiMethod->addButtonObjectName());
+            if (!uiMethod->addButtonToolTip().isEmpty())
+            {
+                act->setToolTip(uiMethod->addButtonToolTip());
+            }
+            connect(act, &QAction::triggered, this, [this, uiMethod]() {
+                uiMethod->onAddProjectClicked(*this);
+            });
+        }
+        m_addButtonsLayout->addWidget(moreBtn);
+    }
+    else if (m_addButtonsLayout)
+    {
+        for (AbstractGenerationMethodUi *uiMethod : ordered)
+        {
+            auto *btn = new QPushButton{uiMethod->addButtonLabel(), this};
+            btn->setObjectName(uiMethod->addButtonObjectName());
+            if (!uiMethod->addButtonToolTip().isEmpty())
+            {
+                btn->setToolTip(uiMethod->addButtonToolTip());
+            }
+            if (!uiMethod->addButtonStyleSheet().isEmpty())
+            {
+                btn->setStyleSheet(uiMethod->addButtonStyleSheet());
+            }
+            connect(btn, &QPushButton::clicked, this, [this, uiMethod]() {
+                uiMethod->onAddProjectClicked(*this);
+            });
+            m_addButtonsLayout->addWidget(btn);
+        }
+    }
+
+    for (AbstractGenerationMethodUi *uiMethod : ordered)
+    {
+        const QString id = uiMethod->methodId();
+        activeIds.insert(id);
+
+        if (uiMethod->hasCustomWorkspace() && !m_workspaceWidgets.contains(id) && m_rightModeStack)
+        {
+            if (QWidget *ws = uiMethod->createWorkspaceWidget(*this, m_rightModeStack))
+            {
+                m_rightModeStack->addWidget(ws);
+                m_workspaceWidgets.insert(id, ws);
+                uiMethod->onAvailableClisChanged(m_availableClis, ws);
+            }
+        }
+        if (!m_toolbarWidgets.contains(id) && m_methodToolbarStack)
+        {
+            if (QWidget *tb = uiMethod->createProjectToolbarWidget(*this, m_methodToolbarStack))
+            {
+                m_methodToolbarStack->addWidget(tb);
+                m_toolbarWidgets.insert(id, tb);
+            }
+        }
+        if (!m_creativeActionsWidgets.contains(id) && m_methodCreativeActionsStack)
+        {
+            if (QWidget *ca = uiMethod->createCreativeActionsWidget(*this, m_methodCreativeActionsStack))
+            {
+                m_methodCreativeActionsStack->addWidget(ca);
+                m_creativeActionsWidgets.insert(id, ca);
+            }
+        }
+    }
+
+    // Prune widgets belonging to methods that were unregistered
+    const auto pruneStaleMap = [&activeIds](QHash<QString, QWidget *> &map, QStackedWidget *stack) {
+        const QStringList keys = map.keys();
+        for (const QString &k : keys)
+        {
+            if (!activeIds.contains(k))
+            {
+                if (QWidget *w = map.take(k))
+                {
+                    if (stack)
+                    {
+                        stack->removeWidget(w);
+                    }
+                    delete w;
+                }
+            }
+        }
+    };
+    pruneStaleMap(m_workspaceWidgets, m_rightModeStack);
+    pruneStaleMap(m_toolbarWidgets, m_methodToolbarStack);
+    pruneStaleMap(m_creativeActionsWidgets, m_methodCreativeActionsStack);
+
+    _syncMethodUiForRow(currentProjectRow(), /*notifyProjectSelected=*/false);
+}
+
 void PaneGeneration::hideEvent(QHideEvent *event)
 {
     _releaseMediaPlayer();
-    if (m_storyStudio)
+    for (AbstractGenerationMethodUi *uiMethod : AbstractGenerationMethodUi::orderedMethods())
     {
-        m_storyStudio->stopPlayback();
+        uiMethod->onPaneHidden(m_workspaceWidgets.value(uiMethod->methodId()));
     }
     QWidget::hideEvent(event);
 }
@@ -1158,9 +1272,9 @@ void PaneGeneration::setAvailableClis(const QList<AbstractCli *> &clis)
     {
         ui->comboBoxCli->setCurrentIndex(targetIdx);
     }
-    if (m_storyStudio)
+    for (AbstractGenerationMethodUi *uiMethod : AbstractGenerationMethodUi::orderedMethods())
     {
-        m_storyStudio->setAvailableClis(clis);
+        uiMethod->onAvailableClisChanged(clis, m_workspaceWidgets.value(uiMethod->methodId()));
     }
 }
 
@@ -1176,23 +1290,194 @@ void PaneGeneration::setSelectedPromptCli(const QString &cliName)
         QSignalBlocker blocker{ui->comboBoxCli};
         ui->comboBoxCli->setCurrentIndex(idx);
     }
-    if (m_storyStudio)
+    for (AbstractGenerationMethodUi *uiMethod : AbstractGenerationMethodUi::orderedMethods())
     {
-        m_storyStudio->setSelectedPromptCli(cliName);
+        uiMethod->onSelectedPromptCliChanged(cliName, m_workspaceWidgets.value(uiMethod->methodId()));
     }
     QSettings().setValue(SETTING_PROMPT_CLI, cliName.trimmed());
 }
 
-void PaneGeneration::_addProject()
+int PaneGeneration::currentProjectRow() const
 {
-    DialogNewProject dialog{this};
-    if (dialog.exec() != QDialog::Accepted)
+    return ui->tableViewProjects ? ui->tableViewProjects->currentIndex().row() : -1;
+}
+
+void PaneGeneration::selectProjectRow(int row)
+{
+    if (m_projects && row >= 0 && row < m_projects->rowCount())
+    {
+        ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
+    }
+}
+
+const TableVideos::VideoRecord *PaneGeneration::selectedVideoRecord() const
+{
+    if (!ui->treeViewGenerations || !m_videos)
+    {
+        return nullptr;
+    }
+    QTreeWidgetItem *cur = ui->treeViewGenerations->currentItem();
+    if (!cur)
+    {
+        return nullptr;
+    }
+    QTreeWidgetItem *top = cur->parent() ? cur->parent() : cur;
+    return m_videos->recordFromId(top->data(0, Qt::UserRole).toUuid());
+}
+
+void PaneGeneration::selectGenerationByShortCode(const QString &shortCode)
+{
+    if (!ui->treeViewGenerations || shortCode.trimmed().isEmpty())
     {
         return;
     }
-    const int row = m_projects->addProject(
-        dialog.imagePath(), dialog.imagePath2(), dialog.keyword(), dialog.hookIdea());
-    ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
+    for (int i = 0; i < ui->treeViewGenerations->topLevelItemCount(); ++i)
+    {
+        QTreeWidgetItem *item = ui->treeViewGenerations->topLevelItem(i);
+        if (item->text(0).compare(shortCode.trimmed(), Qt::CaseInsensitive) == 0)
+        {
+            ui->treeViewGenerations->setCurrentItem(item);
+            return;
+        }
+    }
+}
+
+void PaneGeneration::recordRunGeneration(const QDir &generationDir, const QString &shortCode)
+{
+    const auto pair = qMakePair(generationDir, shortCode);
+    if (!m_runGenerations.contains(pair))
+    {
+        m_runGenerations << pair;
+    }
+}
+
+AbstractGenerationMethod *PaneGeneration::_methodForRow(int row) const
+{
+    if (!m_projects || row < 0 || row >= m_projects->rowCount())
+    {
+        return nullptr;
+    }
+    return m_projects->generationMethod(row);
+}
+
+AbstractGenerationMethodUi *PaneGeneration::_uiMethodForRow(int row) const
+{
+    if (!m_projects || row < 0 || row >= m_projects->rowCount())
+    {
+        return nullptr;
+    }
+    return AbstractGenerationMethodUi::uiForMethodId(m_projects->projectType(row));
+}
+
+void PaneGeneration::setWorkspaceViewActive(bool showWorkspace)
+{
+    if (!m_rightModeStack)
+    {
+        return;
+    }
+    const int row = currentProjectRow();
+    AbstractGenerationMethodUi *uiMethod = _uiMethodForRow(row);
+    QWidget *workspaceWidget = uiMethod
+        ? m_workspaceWidgets.value(uiMethod->methodId(), nullptr)
+        : nullptr;
+
+    if (showWorkspace && uiMethod && uiMethod->hasCustomWorkspace() && workspaceWidget)
+    {
+        _releaseMediaPlayer();
+        m_rightModeStack->setCurrentWidget(workspaceWidget);
+        if (m_btnModeWorkspace) m_btnModeWorkspace->setChecked(true);
+        if (m_btnModeSavedGens) m_btnModeSavedGens->setChecked(false);
+    }
+    else
+    {
+        for (AbstractGenerationMethodUi *m : AbstractGenerationMethodUi::orderedMethods())
+        {
+            m->onPaneHidden(m_workspaceWidgets.value(m->methodId()));
+        }
+        m_rightModeStack->setCurrentWidget(ui->toolBox);
+        ui->toolBox->setCurrentIndex(1);
+        if (m_btnModeWorkspace) m_btnModeWorkspace->setChecked(false);
+        if (m_btnModeSavedGens) m_btnModeSavedGens->setChecked(true);
+    }
+}
+
+void PaneGeneration::refreshMethodToolbar()
+{
+    _syncMethodUiForRow(currentProjectRow(), /*notifyProjectSelected=*/false);
+}
+
+void PaneGeneration::_syncMethodUiForRow(int row, bool notifyProjectSelected)
+{
+    AbstractGenerationMethodUi *uiMethod = _uiMethodForRow(row);
+    const QString id = uiMethod ? uiMethod->methodId() : QString{};
+
+    QWidget *tbWidget = (!id.isEmpty() && m_toolbarWidgets.contains(id))
+        ? m_toolbarWidgets.value(id)
+        : m_emptyToolbarPage;
+    if (m_methodToolbarStack && tbWidget)
+    {
+        m_methodToolbarStack->setCurrentWidget(tbWidget);
+        m_methodToolbarStack->setVisible(tbWidget != m_emptyToolbarPage);
+    }
+
+    QWidget *caWidget = (!id.isEmpty() && m_creativeActionsWidgets.contains(id))
+        ? m_creativeActionsWidgets.value(id)
+        : m_emptyCreativeActionsPage;
+    if (m_methodCreativeActionsStack && caWidget)
+    {
+        m_methodCreativeActionsStack->setCurrentWidget(caWidget);
+        m_methodCreativeActionsStack->setVisible(caWidget != m_emptyCreativeActionsPage);
+    }
+
+    QWidget *wsWidget = (!id.isEmpty() && m_workspaceWidgets.contains(id))
+        ? m_workspaceWidgets.value(id)
+        : nullptr;
+    const bool hasWorkspace = (uiMethod && uiMethod->hasCustomWorkspace() && wsWidget != nullptr);
+    if (m_workspaceModeBar)
+    {
+        if (hasWorkspace)
+        {
+            if (m_btnModeWorkspace)
+            {
+                m_btnModeWorkspace->setText(uiMethod->workspaceButtonLabel().isEmpty()
+                                                ? tr("🎬 Studio")
+                                                : uiMethod->workspaceButtonLabel());
+            }
+            if (m_btnPopOutWorkspace)
+            {
+                m_btnPopOutWorkspace->setVisible(uiMethod->supportsWorkspacePopOut());
+            }
+            m_workspaceModeBar->show();
+        }
+        else
+        {
+            m_workspaceModeBar->hide();
+            if (m_rightModeStack && m_rightModeStack->currentWidget() != ui->toolBox)
+            {
+                for (AbstractGenerationMethodUi *m : AbstractGenerationMethodUi::orderedMethods())
+                {
+                    m->onPaneHidden(m_workspaceWidgets.value(m->methodId()));
+                }
+                m_rightModeStack->setCurrentWidget(ui->toolBox);
+            }
+        }
+    }
+
+    if (uiMethod)
+    {
+        if (notifyProjectSelected)
+        {
+            uiMethod->onProjectSelected(*this, row, wsWidget,
+                                        m_toolbarWidgets.value(id, nullptr),
+                                        m_creativeActionsWidgets.value(id, nullptr));
+        }
+        else
+        {
+            uiMethod->refreshToolbarState(*this, row, selectedVideoRecord(),
+                                          m_toolbarWidgets.value(id, nullptr),
+                                          m_creativeActionsWidgets.value(id, nullptr));
+        }
+    }
 }
 
 bool PaneGeneration::createResearchProject(const QJsonObject &context, const QString &imagePath)
@@ -1210,89 +1495,12 @@ bool PaneGeneration::createResearchProject(const QJsonObject &context, const QSt
     return true;
 }
 
-void PaneGeneration::_addMultiVideoProject()
-{
-    DialogMultiVideoGeneration dialog{m_availableClis, m_savedPrompts, m_properties, m_videos, this};
-    if (dialog.exec() != QDialog::Accepted)
-    {
-        return;
-    }
-
-    const auto stepImages = dialog.stepImages();
-    QString firstImagePath;
-    for (const auto &stepImgs : stepImages)
-    {
-        if (!stepImgs.isEmpty() && !stepImgs.first().originalPath.isEmpty())
-        {
-            firstImagePath = stepImgs.first().originalPath;
-            break;
-        }
-    }
-
-    const int row = m_projects->addMultiVideoProject(dialog.keyword(), firstImagePath);
-    ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
-
-    const QUuid projectId = m_projects->projectId(row);
-    const QString projPath = m_projects->projectDir(row).absolutePath();
-    const QString genPath = m_projects->projectGenerationsDir(row).absolutePath();
-
-    auto *workflow = new ProductShowcaseMultiVideoWorkflow(this);
-    workflow->configure(dialog.totalSteps(),
-                        dialog.introPrompt(), dialog.introTakes(),
-                        dialog.afterIntroPrompt(), dialog.afterIntroTakes(),
-                        stepImages);
-
-    // Persist configuration to the project directory
-    const QString manifestPath = QDir{projPath}.absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    workflow->saveToFile(manifestPath);
-
-    const QVariantMap settings = m_generationSettings->settingsFor(dialog.generatorId());
-    _startMultiVideoGeneration(row, projectId, workflow);
-    workflow->start(projPath, genPath, dialog.generatorId(), settings,
-                    dialog.decisionCli(), dialog.imageCli(), dialog.videoFormatLabel());
-}
-
-void PaneGeneration::_addStoryVideoProject()
-{
-    const int row = m_projects->addStoryProject(tr("Story Video"));
-    ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
-    if (m_storyStudio)
-    {
-        m_storyStudio->refreshCatalogProducts();
-        m_storyStudio->setProjectDir(m_projects->projectDir(row).absolutePath());
-        _setStoryRightViewMode(true);
-    }
-}
-
-void PaneGeneration::_setStoryRightViewMode(bool showStudio)
-{
-    if (!m_rightModeStack || !m_storyStudio)
-    {
-        return;
-    }
-    if (showStudio)
-    {
-        _releaseMediaPlayer();
-        m_rightModeStack->setCurrentWidget(m_storyStudio);
-        if (m_btnModeStoryStudio) m_btnModeStoryStudio->setChecked(true);
-        if (m_btnModeSavedGens) m_btnModeSavedGens->setChecked(false);
-    }
-    else
-    {
-        m_storyStudio->stopPlayback();
-        m_rightModeStack->setCurrentWidget(ui->toolBox);
-        ui->toolBox->setCurrentIndex(1);
-        if (m_btnModeStoryStudio) m_btnModeStoryStudio->setChecked(false);
-        if (m_btnModeSavedGens) m_btnModeSavedGens->setChecked(true);
-    }
-}
-
 void PaneGeneration::refreshCatalogProducts()
 {
     _refreshSourceCatalogProducts();
-    if (m_storyStudio)
+    for (AbstractGenerationMethodUi *uiMethod : AbstractGenerationMethodUi::orderedMethods())
     {
-        m_storyStudio->refreshCatalogProducts();
+        uiMethod->onCatalogProductsRefreshed(m_workspaceWidgets.value(uiMethod->methodId()));
     }
 }
 
@@ -1408,200 +1616,10 @@ void PaneGeneration::_editSelectedSourceCatalogProduct()
         return;
     }
     _refreshSourceCatalogProducts();
-    if (m_storyStudio)
+    for (AbstractGenerationMethodUi *uiMethod : AbstractGenerationMethodUi::orderedMethods())
     {
-        m_storyStudio->refreshCatalogProducts();
+        uiMethod->onCatalogProductsRefreshed(m_workspaceWidgets.value(uiMethod->methodId()));
     }
-}
-
-void PaneGeneration::_openStoryStudioForRow(int row)
-{
-    if (row < 0 || row >= m_projects->rowCount())
-    {
-        return;
-    }
-    _openStoryStudioForDir(row, m_projects->projectDir(row).absolutePath());
-}
-
-void PaneGeneration::_openStoryStudioForDir(int row,
-                                            const QString &storyDir,
-                                            bool jumpToPatchTab,
-                                            const QString &existingVideoPath)
-{
-    if (row < 0 || row >= m_projects->rowCount() || storyDir.isEmpty())
-    {
-        return;
-    }
-    const QUuid projectId = m_projects->projectId(row);
-    QDir().mkpath(storyDir);
-
-    DialogStoryGeneration dlg(storyDir, m_availableClis, m_generationSettings, m_researchStore, this);
-    if (jumpToPatchTab)
-    {
-        dlg.openProductionPatchTab(existingVideoPath);
-    }
-    connect(&dlg, &DialogStoryGeneration::assembledVideoReady, this,
-            [this, row, projectId](const QString &videoPath,
-                                   const Storytelling::StoryProductionState &state,
-                                   const QString &deliveryPart) {
-        _finalizeStoryGeneration(row, projectId, videoPath, state, deliveryPart);
-    });
-    dlg.exec();
-
-    // Sync project name & hook only when editing the project's primary root story studio
-    if (QDir::cleanPath(storyDir) == QDir::cleanPath(m_projects->projectDir(row).absolutePath()))
-    {
-        const auto finalState = dlg.currentState();
-        if (!finalState.title.trimmed().isEmpty())
-        {
-            m_projects->setData(m_projects->index(row, TableProjects::IND_NAME), finalState.title.trimmed());
-        }
-        if (!finalState.hookText.trimmed().isEmpty())
-        {
-            m_projects->setData(m_projects->index(row, TableProjects::IND_HOOK), finalState.hookText.trimmed());
-        }
-    }
-    _refreshGenerationsView(row);
-    _updateResumeButtonState(row);
-}
-
-void PaneGeneration::_openSelectedGenerationStoryFixOrPart2()
-{
-    QTreeWidgetItem *cur = ui->treeViewGenerations->currentItem();
-    if (!cur)
-    {
-        QMessageBox::information(this, tr("Select a Creative"),
-            tr("Select a saved storytelling creative in the Generations list first."));
-        return;
-    }
-    QTreeWidgetItem *top = cur->parent() ? cur->parent() : cur;
-    const QString sc = top->text(0).trimmed();
-    if (!openStoryContinuationForShortCode(sc))
-    {
-        QMessageBox::information(this, tr("Not a Storytelling Creative"),
-            tr("Creative %1 was not created by the Story Studio (no story_production.json found).").arg(sc));
-    }
-}
-
-QString PaneGeneration::_finalizeStoryGeneration(int row,
-                                                 const QUuid &projectId,
-                                                 const QString &assembledVideoPath,
-                                                 const Storytelling::StoryProductionState &state,
-                                                 const QString &deliveryPart)
-{
-    if (row < 0 || assembledVideoPath.isEmpty() || !QFileInfo::exists(assembledVideoPath))
-    {
-        return {};
-    }
-    const QString cleanPart = deliveryPart.trimmed().toLower().isEmpty()
-        ? QStringLiteral("full")
-        : deliveryPart.trimmed().toLower();
-    const int part = Storytelling::Development::deliveryNumber(cleanPart);
-    const auto issues = Storytelling::Development::saveIssues(state, part, assembledVideoPath);
-    if (!issues.isEmpty())
-    {
-        _logProgress(tr("Story draft cannot be finalized. %1").arg(issues.join(", ")));
-        return {};
-    }
-    const QDir staging(m_projects->stagingDir(row).absoluteFilePath(
-        QStringLiteral("story_%1").arg(QDateTime::currentMSecsSinceEpoch())));
-    staging.mkpath(QStringLiteral("."));
-
-    const QString destName = (cleanPart == QLatin1String("part1"))
-        ? QStringLiteral("story_part1.mp4")
-        : (cleanPart == QLatin1String("part2")
-               ? QStringLiteral("story_part2.mp4")
-               : (cleanPart == QLatin1String("part3")
-                      ? QStringLiteral("story_part3.mp4")
-                      : QStringLiteral("story_video.mp4")));
-    const QString stagedVideo = staging.absoluteFilePath(destName);
-    QFile::remove(stagedVideo);
-    if (!QFile::copy(assembledVideoPath, stagedVideo))
-    {
-        return {};
-    }
-
-    QString shortCode;
-    const QDir genDir = _finalizeGeneration(row, projectId, {stagedVideo}, staging, {}, &shortCode);
-    const QDir tempDir = m_projects->generationTempDir(row, shortCode);
-
-    // Save story manifest copy into the generation folder so Part 2 continuation & surgical patching work from any creative
-    Storytelling::StoryProductionState savedState = state;
-    savedState.finalizedShortCode = shortCode;
-    if (cleanPart == QLatin1String("part1")) savedState.part1ShortCode = shortCode;
-    else if (cleanPart == QLatin1String("part2")) savedState.part2ShortCode = shortCode;
-    else if (cleanPart == QLatin1String("part3")) savedState.part3ShortCode = shortCode;
-    else savedState.fullShortCode = shortCode;
-    savedState.saveToFile(genDir.absoluteFilePath(QStringLiteral("story_production.json")));
-    savedState.saveToFile(m_projects->projectDir(row).absoluteFilePath(QStringLiteral("story_production.json")));
-    if (!savedState.storyId.isEmpty())
-    {
-        const QString dedicatedManifest = m_projects->projectDir(row).absoluteFilePath(
-            QStringLiteral("stories/story_%1/story_production.json").arg(savedState.storyId));
-        if (QFileInfo::exists(dedicatedManifest))
-        {
-            savedState.saveToFile(dedicatedManifest);
-        }
-    }
-
-    // Save hook/description & suggested hooks pool
-    const QString baseHook = !state.hookText.trimmed().isEmpty() ? state.hookText.trimmed() : state.title;
-    QString hook = baseHook;
-    if (cleanPart == QLatin1String("part2") && !baseHook.contains(QLatin1String("Part 2"), Qt::CaseInsensitive))
-    {
-        hook = QStringLiteral("Part 2: %1").arg(baseHook);
-    }
-    else if (cleanPart == QLatin1String("part3") && !baseHook.contains(QLatin1String("Part 3"), Qt::CaseInsensitive))
-    {
-        hook = QStringLiteral("Part 3: %1").arg(baseHook);
-    }
-    QString desc = !state.postDescription.trimmed().isEmpty()
-        ? state.postDescription.trimmed()
-        : QStringLiteral("#pradize #highheels #outfitupgrade #fashionstory");
-    if (part > 0 && !state.storyArc.isEmpty())
-    {
-        const auto chapter = Storytelling::Development::chapter(state, part);
-        hook = chapter.value("hook").toString(hook);
-        desc = chapter.value("description").toString(desc);
-    }
-    QList<QPair<QString, QString>> hooksList = state.suggestedHooks;
-    if (hooksList.isEmpty())
-    {
-        hooksList << qMakePair(hook, desc);
-    }
-    saveHooksFile(tempDir, hooksList, shortCode, state.userBrief);
-    saveHooksFile(genDir, hooksList, shortCode, state.userBrief);
-    _saveChosenHookDescription(row, {{genDir, shortCode}}, hook, desc);
-
-    // Save enriched creative_dna.json & product.json
-    QJsonObject dna = savedState.toCreativeDna(shortCode, {}, cleanPart);
-    QJsonObject prodObj;
-    if (m_researchStore && !state.bible.productId.isEmpty())
-    {
-        prodObj = m_researchStore->product(state.bible.productId);
-        if (!prodObj.isEmpty())
-        {
-            ProductVideoIndex::applyProductFieldsToDna(dna, prodObj);
-        }
-    }
-    {
-        QSaveFile df(genDir.absoluteFilePath(QStringLiteral("creative_dna.json")));
-        if (df.open(QIODevice::WriteOnly))
-        {
-            df.write(QJsonDocument(dna).toJson(QJsonDocument::Indented));
-            df.commit();
-        }
-    }
-    if (!prodObj.isEmpty())
-    {
-        ProductVideoIndex::writeGenerationMetadata(
-            genDir, prodObj, shortCode, projectId.toString(QUuid::WithoutBraces));
-    }
-
-    _refreshGenerationsView(row);
-    _showPreview(genDir);
-    emit creativeGenerated(shortCode);
-    return shortCode;
 }
 
 bool PaneGeneration::openStoryContinuationForShortCode(const QString &shortCode)
@@ -1620,703 +1638,25 @@ bool PaneGeneration::openStoryContinuationForShortCode(const QString &shortCode)
     {
         return false;
     }
-    const QDir genDir = m_projects->generationDir(row, rec->shortCode, false);
-    const QString genManifest = genDir.absoluteFilePath(QStringLiteral("story_production.json"));
-    const QDir projDir = m_projects->projectDir(row);
-    const QString projManifest = projDir.absoluteFilePath(QStringLiteral("story_production.json"));
-
-    QString targetDir;
-    if (QFileInfo::exists(genManifest))
+    if (AbstractGenerationMethodUi *uiMethod = _uiMethodForRow(row))
     {
-        Storytelling::StoryProductionState st;
-        if (Storytelling::StoryProductionState::loadFromFile(genManifest, &st) && !st.storyId.isEmpty())
+        if (uiMethod->openContinuationForShortCode(
+                *this, row, rec, m_workspaceWidgets.value(uiMethod->methodId())))
         {
-            const QString dedicatedDir = projDir.absoluteFilePath(
-                QStringLiteral("stories/story_%1").arg(st.storyId));
-            if (QFileInfo::exists(QDir(dedicatedDir).absoluteFilePath(QStringLiteral("story_production.json"))))
-            {
-                targetDir = dedicatedDir;
-            }
-            else if (QFileInfo::exists(projManifest))
-            {
-                Storytelling::StoryProductionState rootSt;
-                if (Storytelling::StoryProductionState::loadFromFile(projManifest, &rootSt)
-                    && rootSt.storyId == st.storyId)
-                {
-                    targetDir = projDir.absolutePath();
-                }
-            }
-            if (targetDir.isEmpty())
-            {
-                QDir().mkpath(dedicatedDir);
-                QFile::copy(genManifest, QDir(dedicatedDir).absoluteFilePath(QStringLiteral("story_production.json")));
-                targetDir = dedicatedDir;
-            }
+            return true;
         }
     }
-    if (targetDir.isEmpty() && QFileInfo::exists(projManifest))
+    // Also probe any other registered method supporting continuation (e.g. a
+    // story creative saved inside a general project folder).
+    for (AbstractGenerationMethodUi *candidate : AbstractGenerationMethodUi::orderedMethods())
     {
-        targetDir = projDir.absolutePath();
-    }
-    if (targetDir.isEmpty())
-    {
-        return false;
-    }
-    QString savedMp4;
-    const QFileInfoList vids = genDir.entryInfoList(
-        {QStringLiteral("*.mp4"), QStringLiteral("*.mov"), QStringLiteral("*.webm")},
-        QDir::Files, QDir::Name);
-    if (!vids.isEmpty())
-    {
-        savedMp4 = vids.first().absoluteFilePath();
-    }
-    ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
-    ui->toolBox->setCurrentIndex(1);
-    _openStoryStudioForDir(row, targetDir, /*jumpToPatchTab=*/true, savedMp4);
-    return true;
-}
-
-void PaneGeneration::_resumeMultiVideoGeneration()
-{
-    const QModelIndex current = ui->tableViewProjects->currentIndex();
-    if (!current.isValid())
-    {
-        return;
-    }
-    const int row = current.row();
-    if (m_projects->isStoryProject(row))
-    {
-        _openStoryStudioForRow(row);
-        return;
-    }
-    const QUuid projectId = m_projects->projectId(row);
-    const QDir projDir = m_projects->projectDir(row);
-    QString manifestPath = m_projects->projectGenerationsDir(row).absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    if (!QFile::exists(manifestPath))
-    {
-        manifestPath = projDir.absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    }
-
-    ProductShowcaseMultiVideoWorkflow *workflow = nullptr;
-    // Reuse an in-flight merge when the user reopens selection. Separate
-    // workflow instances could otherwise publish older selections last.
-    for (auto *candidate : findChildren<ProductShowcaseMultiVideoWorkflow *>())
-    {
-        if (candidate->isMerging()
-            && candidate->toJson().value(QStringLiteral("projectDir")).toString() == projDir.absolutePath())
+        if (candidate->openContinuationForShortCode(
+                *this, row, rec, m_workspaceWidgets.value(candidate->methodId())))
         {
-            workflow = candidate;
-            break;
+            return true;
         }
     }
-    if (!workflow)
-    {
-        workflow = new ProductShowcaseMultiVideoWorkflow(this);
-        if (!workflow->loadFromFile(manifestPath))
-        {
-            QMessageBox::warning(this, tr("Cannot resume"),
-                                 tr("Could not load multi-video state from %1").arg(manifestPath));
-            delete workflow;
-            return;
-        }
-    }
-
-    // If all videos are generated, allow reviewing / changing take selections
-    if (workflow->completedVideoCount() == workflow->totalVideoCount())
-    {
-        _connectMultiVideoMerge(workflow, row);
-        if (!_prepareMultiVideoGeneration(row, workflow))
-        {
-            workflow->deleteLater();
-            return;
-        }
-        for (int sIdx = 0; sIdx < workflow->steps().size(); ++sIdx)
-        {
-            const auto &st = workflow->steps().at(sIdx);
-            if (st.videoCount > 1)
-            {
-                QList<AbstractMultiVideoWorkflow::TakeInfo> stepTakes;
-                for (const auto &t : workflow->takes())
-                {
-                    if (t.stepIndex == sIdx && t.completed)
-                    {
-                        stepTakes << t;
-                    }
-                }
-                if (!stepTakes.isEmpty())
-                {
-                    if (!_promptTakeSelection(workflow, sIdx, stepTakes, row))
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-        workflow->updateMergedVideo();
-        if (workflow->state() != AbstractMultiVideoWorkflow::State::Running && !workflow->isMerging())
-        {
-            workflow->deleteLater();
-        }
-        // In-flight workflows remain owned by the pane and can be reused
-        // if selection is reopened before encoding finishes.
-        return;
-    }
-
-    const QString genPath = m_projects->projectGenerationsDir(row).absolutePath();
-    const QString genId = !workflow->toJson().value(QStringLiteral("generatorId")).toString().isEmpty()
-        ? workflow->toJson().value(QStringLiteral("generatorId")).toString()
-        : QStringLiteral("gemini-browser");
-    const QVariantMap settings = m_generationSettings->settingsFor(genId);
-
-    _startMultiVideoGeneration(row, projectId, workflow);
-    workflow->start(projDir.absolutePath(), genPath, genId, settings,
-                    _promptCli(), _imageCli(), QStringLiteral("vertical (9:16)"));
-}
-
-void PaneGeneration::_resetStepClicked()
-{
-    const QModelIndex current = ui->tableViewProjects->currentIndex();
-    if (!current.isValid())
-    {
-        return;
-    }
-    const int row = current.row();
-    if (!m_projects->isMultiVideoProject(row))
-    {
-        return;
-    }
-
-    const QUuid projectId = m_projects->projectId(row);
-    const QDir projDir = m_projects->projectDir(row);
-    QString manifestPath = m_projects->projectGenerationsDir(row).absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    if (!QFile::exists(manifestPath))
-    {
-        manifestPath = projDir.absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    }
-    if (!QFile::exists(manifestPath))
-    {
-        QMessageBox::information(this, tr("No workflow"), tr("No multi-video workflow manifest was found for this project."));
-        return;
-    }
-
-    ProductShowcaseMultiVideoWorkflow workflow;
-    if (!workflow.loadFromFile(manifestPath))
-    {
-        QMessageBox::warning(this, tr("Cannot read workflow"), tr("Could not read workflow from %1").arg(manifestPath));
-        return;
-    }
-
-    QMenu menu(this);
-    menu.setTitle(tr("Reset / Regenerate Multi-Video Steps"));
-
-    const auto &steps = workflow.steps();
-    for (int sIdx = 0; sIdx < steps.size(); ++sIdx)
-    {
-        const auto &step = steps.at(sIdx);
-        int completedTakes = 0;
-        for (const auto &t : workflow.takes())
-        {
-            if (t.stepIndex == sIdx && t.completed)
-            {
-                completedTakes++;
-            }
-        }
-        const QString stepLabel = step.title.isEmpty() ? tr("Step %1").arg(sIdx + 1) : step.title;
-        auto *actReset = menu.addAction(tr("Reset %1 (%2/%3 takes done)...")
-            .arg(stepLabel).arg(completedTakes).arg(step.videoCount));
-        connect(actReset, &QAction::triggered, this, [this, row, projectId, sIdx, stepLabel]() {
-            const auto reply = QMessageBox::question(
-                this,
-                tr("Reset Step"),
-                tr("Are you sure you want to reset %1?\nGenerated video files for this step will be deleted so you can regenerate them.").arg(stepLabel),
-                QMessageBox::Yes | QMessageBox::No,
-                QMessageBox::No);
-            if (reply == QMessageBox::Yes)
-            {
-                _resetMultiVideoStep(row, projectId, nullptr, sIdx, false);
-            }
-        });
-    }
-
-    if (steps.size() > 1)
-    {
-        menu.addSeparator();
-        auto *actResetAfterIntro = menu.addAction(tr("Reset from Step 2 onwards (keep Step 1 Intro)..."));
-        connect(actResetAfterIntro, &QAction::triggered, this, [this, row, projectId]() {
-            const auto reply = QMessageBox::question(
-                this,
-                tr("Reset Steps from Step 2"),
-                tr("Are you sure you want to reset all steps after Step 1?\nGenerated video files for Step 2 and subsequent steps will be deleted while keeping your chosen Intro video."),
-                QMessageBox::Yes | QMessageBox::No,
-                QMessageBox::No);
-            if (reply == QMessageBox::Yes)
-            {
-                _resetMultiVideoStep(row, projectId, nullptr, 1, true);
-            }
-        });
-
-        auto *actResetAll = menu.addAction(tr("Reset all steps (including Intro)..."));
-        connect(actResetAll, &QAction::triggered, this, [this, row, projectId]() {
-            const auto reply = QMessageBox::question(
-                this,
-                tr("Reset All Steps"),
-                tr("Are you sure you want to reset ALL steps?\nAll generated video files for this showcase will be deleted so you can restart cleanly."),
-                QMessageBox::Yes | QMessageBox::No,
-                QMessageBox::No);
-            if (reply == QMessageBox::Yes)
-            {
-                _resetMultiVideoStep(row, projectId, nullptr, 0, true);
-            }
-        });
-    }
-
-    menu.addSeparator();
-    auto *subMenuAddTakes = menu.addMenu(tr("Generate again (add more takes)..."));
-    for (int sIdx = 0; sIdx < steps.size(); ++sIdx)
-    {
-        const auto &step = steps.at(sIdx);
-        const QString stepLabel = step.title.isEmpty() ? tr("Step %1").arg(sIdx + 1) : step.title;
-        auto *actAdd = subMenuAddTakes->addAction(tr("Add takes to %1...").arg(stepLabel));
-        connect(actAdd, &QAction::triggered, this, [this, row, projectId, sIdx, stepLabel]() {
-            bool ok = false;
-            const int count = QInputDialog::getInt(
-                this,
-                tr("Add Takes"),
-                tr("How many new takes to generate for %1?").arg(stepLabel),
-                1, 1, 10, 1, &ok);
-            if (ok && count > 0)
-            {
-                _regenerateMultiVideoStep(row, projectId, nullptr, sIdx, count, false);
-            }
-        });
-    }
-
-    menu.exec(ui->buttonResetStep->mapToGlobal(QPoint(0, ui->buttonResetStep->height())));
-}
-
-void PaneGeneration::_resetMultiVideoStep(int row, const QUuid &projectId,
-                                          ProductShowcaseMultiVideoWorkflow *workflow,
-                                          int stepIndex, bool resetSubsequentSteps)
-{
-    Q_UNUSED(projectId);
-    const QDir projDir = m_projects->projectDir(row);
-    QString manifestPath = m_projects->projectGenerationsDir(row).absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    if (!QFile::exists(manifestPath))
-    {
-        manifestPath = projDir.absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    }
-
-    bool ownWorkflow = false;
-    if (!workflow)
-    {
-        workflow = new ProductShowcaseMultiVideoWorkflow(this);
-        if (!workflow->loadFromFile(manifestPath))
-        {
-            delete workflow;
-            return;
-        }
-        ownWorkflow = true;
-    }
-
-    workflow->resetStep(stepIndex, resetSubsequentSteps);
-    workflow->saveToFile(manifestPath);
-    if (projDir.absoluteFilePath(QStringLiteral("multi_video_workflow.json")) != manifestPath)
-    {
-        workflow->saveToFile(projDir.absoluteFilePath(QStringLiteral("multi_video_workflow.json")));
-    }
-
-    _refreshGenerationsView(row);
-    _updateResumeButtonState(row);
-    _finishProgress(tr("Reset completed (%1/%2 videos ready). Click 'Resume generation' to generate remaining videos.")
-        .arg(workflow->completedVideoCount()).arg(workflow->totalVideoCount()));
-
-    if (ownWorkflow)
-    {
-        delete workflow;
-    }
-}
-
-void PaneGeneration::_regenerateMultiVideoStep(int row, const QUuid &projectId,
-                                               ProductShowcaseMultiVideoWorkflow *workflow,
-                                               int stepIndex, int count, bool replaceExisting)
-{
-    const QDir projDir = m_projects->projectDir(row);
-    const QString genPath = m_projects->projectGenerationsDir(row).absolutePath();
-    QString manifestPath = m_projects->projectGenerationsDir(row).absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    if (!QFile::exists(manifestPath))
-    {
-        manifestPath = projDir.absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    }
-
-    if (!workflow)
-    {
-        workflow = new ProductShowcaseMultiVideoWorkflow(this);
-        if (!workflow->loadFromFile(manifestPath))
-        {
-            delete workflow;
-            return;
-        }
-    }
-
-    workflow->regenerateStep(stepIndex, count, replaceExisting);
-    workflow->saveToFile(manifestPath);
-    if (projDir.absoluteFilePath(QStringLiteral("multi_video_workflow.json")) != manifestPath)
-    {
-        workflow->saveToFile(projDir.absoluteFilePath(QStringLiteral("multi_video_workflow.json")));
-    }
-
-    _refreshGenerationsView(row);
-    _updateResumeButtonState(row);
-
-    const QString genId = !workflow->toJson().value(QStringLiteral("generatorId")).toString().isEmpty()
-        ? workflow->toJson().value(QStringLiteral("generatorId")).toString()
-        : QStringLiteral("gemini-browser");
-    const QVariantMap settings = m_generationSettings->settingsFor(genId);
-
-    _startMultiVideoGeneration(row, projectId, workflow);
-    workflow->start(projDir.absolutePath(), genPath, genId, settings,
-                    _promptCli(), _imageCli(), QStringLiteral("vertical (9:16)"));
-}
-
-void PaneGeneration::_updateResumeButtonState(int row)
-{
-    if (row >= 0 && m_projects->isStoryProject(row))
-    {
-        Storytelling::StoryProductionState st;
-        const QString storyManifest = m_projects->projectDir(row).absoluteFilePath(QStringLiteral("story_production.json"));
-        int approved = 0;
-        int total = 0;
-        if (Storytelling::StoryProductionState::loadFromFile(storyManifest, &st))
-        {
-            total = int(st.shots.size());
-            for (const auto &s : st.shots)
-            {
-                if (s.state == QLatin1String("APPROVED")) ++approved;
-            }
-        }
-        ui->buttonResumeGeneration->setEnabled(true);
-        ui->buttonResumeGeneration->setText(total > 0
-            ? tr("Open Story Studio… (%1/%2 shots)").arg(approved).arg(total)
-            : tr("Open Story Studio…"));
-        ui->buttonResumeGeneration->setToolTip(
-            tr("Open the AI Story Video Studio to edit shots, resume Google Flow generation, complete a teaser story, or re-assemble."));
-        ui->buttonResetStep->setEnabled(false);
-        return;
-    }
-    if (row < 0 || !m_projects->isMultiVideoProject(row))
-    {
-        ui->buttonResumeGeneration->setEnabled(false);
-        ui->buttonResumeGeneration->setText(tr("Resume generation"));
-        ui->buttonResumeGeneration->setToolTip(tr("Resume generation of remaining videos once limits are lifted"));
-        ui->buttonResetStep->setEnabled(false);
-        return;
-    }
-
-    const QDir projDir = m_projects->projectDir(row);
-    QString manifestPath = m_projects->projectGenerationsDir(row).absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    if (!QFile::exists(manifestPath))
-    {
-        manifestPath = projDir.absoluteFilePath(QStringLiteral("multi_video_workflow.json"));
-    }
-    if (!QFile::exists(manifestPath))
-    {
-        ui->buttonResumeGeneration->setEnabled(false);
-        ui->buttonResumeGeneration->setText(tr("Resume generation"));
-        ui->buttonResetStep->setEnabled(false);
-        return;
-    }
-
-    ProductShowcaseMultiVideoWorkflow workflow;
-    if (!workflow.loadFromFile(manifestPath))
-    {
-        ui->buttonResumeGeneration->setEnabled(false);
-        ui->buttonResetStep->setEnabled(false);
-        return;
-    }
-
-    ui->buttonResetStep->setEnabled(true);
-
-    const int total = workflow.totalVideoCount();
-    const int completed = workflow.completedVideoCount();
-    if (completed < total)
-    {
-        ui->buttonResumeGeneration->setEnabled(true);
-        ui->buttonResumeGeneration->setText(tr("Resume generation (%1/%2 done)").arg(completed).arg(total));
-        ui->buttonResumeGeneration->setToolTip(
-            tr("Resume generation (%1 of %2 videos done).\n%3")
-                .arg(completed).arg(total)
-                .arg(workflow.pauseReason().isEmpty()
-                     ? tr("Click to generate remaining videos.")
-                     : tr("Paused: %1").arg(workflow.pauseReason())));
-    }
-    else
-    {
-        bool hasMultiTakes = false;
-        for (const auto &step : workflow.steps())
-        {
-            if (step.videoCount > 1)
-            {
-                hasMultiTakes = true;
-                break;
-            }
-        }
-        if (hasMultiTakes)
-        {
-            ui->buttonResumeGeneration->setEnabled(true);
-            ui->buttonResumeGeneration->setText(tr("Review / select takes (%1/%2)").arg(completed).arg(total));
-            ui->buttonResumeGeneration->setToolTip(tr("All %1 videos have been generated. Click to review or change preferred takes for each step.").arg(total));
-        }
-        else
-        {
-            ui->buttonResumeGeneration->setEnabled(false);
-            ui->buttonResumeGeneration->setText(tr("Generation complete (%1/%2)").arg(completed).arg(total));
-            ui->buttonResumeGeneration->setToolTip(tr("All %1 videos have been generated.").arg(total));
-        }
-    }
-}
-
-void PaneGeneration::_connectMultiVideoMerge(ProductShowcaseMultiVideoWorkflow *workflow, int row)
-{
-    if (workflow->property("mergeUiConnected").toBool()) return;
-    workflow->setProperty("mergeUiConnected", true);
-    connect(workflow, &ProductShowcaseMultiVideoWorkflow::mergedVideoUpdated,
-            this, [this, row](const QString &path, const QString &error) {
-        if (!error.isEmpty())
-        {
-            QMessageBox::warning(this, tr("Could not merge videos"), error);
-            return;
-        }
-        _refreshGenerationsView(row);
-        if (!path.isEmpty()) _logProgress(tr("Final video ready: %1").arg(path));
-    });
-}
-
-bool PaneGeneration::_prepareMultiVideoGeneration(int row, ProductShowcaseMultiVideoWorkflow *workflow)
-{
-    const QUuid projectId = m_projects->projectId(row);
-    QString code = workflow->generationShortCode();
-    const auto *record = m_videos->recordFromShortCode(code);
-    if (!record || record->projectId != projectId)
-    {
-        const QUuid id = m_videos->addVideo({}, {}, QStringLiteral("compilation"), projectId);
-        code = m_videos->recordFromId(id)->shortCode;
-    }
-    QString error;
-    if (!workflow->prepareGeneration(code, &error))
-    {
-        QMessageBox::warning(this, tr("Could not save multi-video generation"), error);
-        return false;
-    }
-    const auto generation = qMakePair(m_projects->generationDir(row, code), code);
-    if (!m_runGenerations.contains(generation)) m_runGenerations << generation;
-    _refreshGenerationsView(row);
-    return true;
-}
-
-void PaneGeneration::_startMultiVideoGeneration(
-    int row, const QUuid &projectId, ProductShowcaseMultiVideoWorkflow *workflow)
-{
-    const bool isNewInstance = (m_activeMultiVideoWorkflow != workflow);
-    m_activeMultiVideoWorkflow = workflow;
-    _connectMultiVideoMerge(workflow, row);
-    _openProgress();
-    _logProgress(tr("Multi-video generation started (%1/%2 completed)...")
-        .arg(workflow->completedVideoCount()).arg(workflow->totalVideoCount()));
-
-    if (isNewInstance)
-    {
-        connect(workflow, &ProductShowcaseMultiVideoWorkflow::progress, this, [this](const QString &msg) {
-            _logProgress(msg);
-        });
-
-        connect(workflow, &ProductShowcaseMultiVideoWorkflow::takeCompleted,
-                this, [this, row](int stepIdx, int takeIdx, const QString &videoPath) {
-            Q_UNUSED(stepIdx);
-            Q_UNUSED(takeIdx);
-            Q_UNUSED(videoPath);
-            _refreshGenerationsView(row);
-            _updateResumeButtonState(row);
-        });
-
-        connect(workflow, &ProductShowcaseMultiVideoWorkflow::paused,
-                this, [this, row](const QString &reason, int completed, int total) {
-            const QString advice = (reason.contains(QStringLiteral("quota"), Qt::CaseInsensitive) ||
-                                    reason.contains(QStringLiteral("limit"), Qt::CaseInsensitive))
-                ? tr("Click 'Resume generation' once limits are lifted.")
-                : tr("Click 'Resume generation' to continue.");
-            _finishProgress(tr("Generation paused (%1/%2 videos generated): %3\n%4")
-                .arg(completed).arg(total).arg(reason, advice));
-            _updateResumeButtonState(row);
-        });
-
-        connect(workflow, &ProductShowcaseMultiVideoWorkflow::allCompleted,
-                this, [this, row, projectId, workflow](const QStringList &videoPaths) {
-            _stopVideoGeneratorsIfConfigured();
-            if (!videoPaths.isEmpty())
-            {
-                if (!_prepareMultiVideoGeneration(row, workflow)) return;
-                workflow->updateMergedVideo();
-            }
-            _finishProgress(tr("All %1 takes are ready. The selected clips will be merged into one final video.")
-                .arg(videoPaths.size()));
-            _updateResumeButtonState(row);
-
-            // Review the final step (and any unselected takes in older projects).
-            for (int sIdx = 1; sIdx < workflow->steps().size(); ++sIdx)
-            {
-                const auto &st = workflow->steps().at(sIdx);
-                if (st.videoCount > 1 && workflow->selectedTakeIndex(sIdx) < 0)
-                {
-                    QList<AbstractMultiVideoWorkflow::TakeInfo> stepTakes;
-                    for (const auto &t : workflow->takes())
-                    {
-                        if (t.stepIndex == sIdx && t.completed)
-                        {
-                            stepTakes << t;
-                        }
-                    }
-                    if (!stepTakes.isEmpty())
-                    {
-                        if (!_promptTakeSelection(workflow, sIdx, stepTakes, row))
-                        {
-                            break; // User cancelled / decided later
-                        }
-                    }
-                }
-            }
-        });
-
-        connect(workflow, &ProductShowcaseMultiVideoWorkflow::introSelectionRequested,
-                this, [this, workflow, row](const QList<AbstractMultiVideoWorkflow::TakeInfo> &introTakes) {
-            _promptIntroSelection(workflow, introTakes, row);
-        });
-
-        connect(workflow, &ProductShowcaseMultiVideoWorkflow::takeSelectionRequested,
-                this, [this, workflow, row](int stepIndex, const QList<AbstractMultiVideoWorkflow::TakeInfo> &takes) {
-            if (stepIndex == 0)
-            {
-                return; // Step 0 is the intro, handled exclusively by introSelectionRequested
-            }
-            _promptTakeSelection(workflow, stepIndex, takes, row);
-        });
-
-        connect(workflow, &ProductShowcaseMultiVideoWorkflow::failed,
-                this, [this, row](const QString &err) {
-            _stopVideoGeneratorsIfConfigured();
-            _finishProgress(tr("Multi-video generation failed: %1").arg(err));
-            _updateResumeButtonState(row);
-        });
-    }
-}
-
-bool PaneGeneration::_promptIntroSelection(ProductShowcaseMultiVideoWorkflow *workflow,
-                                           const QList<AbstractMultiVideoWorkflow::TakeInfo> &introTakes,
-                                           int row)
-{
-    if (!workflow || introTakes.isEmpty())
-    {
-        return false;
-    }
-
-    DialogPickIntroVideo dlg(introTakes, qMax(0, workflow->selectedIntroTakeIndex()), this);
-    if (dlg.exec() == QDialog::Accepted)
-    {
-        if (dlg.isRegenerateRequested())
-        {
-            if (!dlg.extraPrompt().isEmpty() && !workflow->steps().isEmpty())
-            {
-                auto &st = workflow->steps()[0];
-                st.prompt = appendExtraPromptPhrase(st.prompt, dlg.extraPrompt());
-            }
-            _logProgress(tr("Generating %1 more take(s) for Step 1 (Intro)...").arg(dlg.regenerateCount()));
-            _regenerateMultiVideoStep(row, m_projects->projectId(row), workflow, 0, dlg.regenerateCount(), false);
-            return false;
-        }
-        if (dlg.isResetRequested())
-        {
-            _logProgress(tr("Reset Step 1 (Intro)."));
-            _resetMultiVideoStep(row, m_projects->projectId(row), workflow, 0, false);
-            return false;
-        }
-
-        const int chosenIndex = dlg.selectedTakeIndex();
-        _logProgress(tr("Selected intro take %1 as base for subsequent steps.")
-            .arg(chosenIndex + 1));
-        if (workflow->state() == AbstractMultiVideoWorkflow::State::Paused
-            && workflow->completedVideoCount() < workflow->totalVideoCount()) _openProgress();
-        workflow->selectIntroTake(chosenIndex);
-        _updateResumeButtonState(row);
-        return true;
-    }
-    else
-    {
-        _finishProgress(tr("Multi-video paused: waiting for intro video selection.\n"
-                           "Click 'Resume generation' to choose your intro video and continue."));
-        _updateResumeButtonState(row);
-        return false;
-    }
-}
-
-bool PaneGeneration::_promptTakeSelection(ProductShowcaseMultiVideoWorkflow *workflow,
-                                          int stepIndex,
-                                          const QList<AbstractMultiVideoWorkflow::TakeInfo> &takes,
-                                          int row)
-{
-    if (!workflow || takes.isEmpty())
-    {
-        return false;
-    }
-
-    const QString stepTitle = (stepIndex >= 0 && stepIndex < workflow->steps().size())
-        ? workflow->steps().at(stepIndex).title
-        : QString{};
-
-    DialogPickIntroVideo dlg(stepIndex, stepTitle, takes,
-                             qMax(0, workflow->selectedTakeIndex(stepIndex)), this);
-    if (dlg.exec() == QDialog::Accepted)
-    {
-        if (dlg.isRegenerateRequested())
-        {
-            if (!dlg.extraPrompt().isEmpty() && stepIndex >= 0 && stepIndex < workflow->steps().size())
-            {
-                auto &st = workflow->steps()[stepIndex];
-                st.prompt = appendExtraPromptPhrase(st.prompt, dlg.extraPrompt());
-            }
-            _logProgress(tr("Generating %1 more take(s) for %2...")
-                .arg(dlg.regenerateCount())
-                .arg(stepTitle.isEmpty() ? tr("Step %1").arg(stepIndex + 1) : stepTitle));
-            _regenerateMultiVideoStep(row, m_projects->projectId(row), workflow, stepIndex, dlg.regenerateCount(), false);
-            return false;
-        }
-        if (dlg.isResetRequested())
-        {
-            _logProgress(tr("Reset %1.")
-                .arg(stepTitle.isEmpty() ? tr("Step %1").arg(stepIndex + 1) : stepTitle));
-            _resetMultiVideoStep(row, m_projects->projectId(row), workflow, stepIndex, false);
-            return false;
-        }
-
-        const int chosenIndex = dlg.selectedTakeIndex();
-        _logProgress(tr("Selected take %1 for %2.")
-            .arg(chosenIndex + 1)
-            .arg(stepTitle.isEmpty() ? tr("Step %1").arg(stepIndex + 1) : stepTitle));
-        if (workflow->state() == AbstractMultiVideoWorkflow::State::Paused
-            && workflow->completedVideoCount() < workflow->totalVideoCount()) _openProgress();
-        workflow->selectTake(stepIndex, chosenIndex);
-        _updateResumeButtonState(row);
-        return true;
-    }
-    else
-    {
-        if (workflow->completedVideoCount() < workflow->totalVideoCount())
-        {
-            _finishProgress(tr("Multi-video paused: waiting for video selection for %1.\n"
-                               "Click 'Resume generation' to choose your video and continue.")
-                .arg(stepTitle.isEmpty() ? tr("step %1").arg(stepIndex + 1) : stepTitle));
-        }
-        _updateResumeButtonState(row);
-        return false;
-    }
+    return false;
 }
 
 void PaneGeneration::_removeProject()
@@ -2356,8 +1696,11 @@ void PaneGeneration::_currentProjectChanged(const QModelIndex &current)
 {
     if (!current.isValid())
     {
-        if (m_storyStudio) m_storyStudio->stopPlayback();
-        if (m_storyModeBar) m_storyModeBar->hide();
+        for (AbstractGenerationMethodUi *m : AbstractGenerationMethodUi::orderedMethods())
+        {
+            m->onPaneHidden(m_workspaceWidgets.value(m->methodId()));
+        }
+        if (m_workspaceModeBar) m_workspaceModeBar->hide();
         if (m_rightModeStack) m_rightModeStack->setCurrentWidget(ui->toolBox);
         ui->lineEditKeyword->clear();
         ui->lineEditHookIdea->clear();
@@ -2385,7 +1728,7 @@ void PaneGeneration::_currentProjectChanged(const QModelIndex &current)
         ui->buttonPublish->setEnabled(false);
         ui->buttonPublish->setText(tr("Mark published"));
         ui->buttonPublish->setToolTip(tr("Mark this video as published"));
-        _updateResumeButtonState(-1);
+        _syncMethodUiForRow(-1, /*notifyProjectSelected=*/false);
         return;
     }
     m_projectMapper->setCurrentModelIndex(current);
@@ -2435,21 +1778,8 @@ void PaneGeneration::_currentProjectChanged(const QModelIndex &current)
         ui->labelImage2->setPixmap(pixmap2.scaled(
             ui->labelImage2->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
     }
-    _updateResumeButtonState(row);
     _refreshSourceCatalogProducts();
-    if (m_projects->isStoryProject(row) && m_storyStudio && m_rightModeStack && m_storyModeBar)
-    {
-        m_storyModeBar->show();
-        m_storyStudio->refreshCatalogProducts();
-        m_storyStudio->setProjectDir(m_projects->projectDir(row).absolutePath());
-        _setStoryRightViewMode(true);
-    }
-    else
-    {
-        if (m_storyStudio) m_storyStudio->stopPlayback();
-        if (m_storyModeBar) m_storyModeBar->hide();
-        if (m_rightModeStack) m_rightModeStack->setCurrentWidget(ui->toolBox);
-    }
+    _syncMethodUiForRow(row, /*notifyProjectSelected=*/true);
 }
 
 AbstractCli *PaneGeneration::_promptCli() const
@@ -2466,17 +1796,32 @@ void PaneGeneration::_generate()
             tr("Select the project to generate in the table first."));
         return;
     }
-    if (!_promptCli())
+    const int row = current.row();
+    if (AbstractGenerationMethodUi *uiMethod = _uiMethodForRow(row))
     {
-        QMessageBox::information(this, tr("No CLI available"),
-            tr("No AI CLI was found on this machine — install one "
-               "(claude, codex, ...) and restart."));
+        uiMethod->onGenerateClicked(*this, row);
         return;
     }
-    const int row = current.row();
-    if (m_projects->isStoryProject(row))
+    runStandardSingleGeneration(row);
+}
+
+void PaneGeneration::resumeCurrentProjectGeneration()
+{
+    const int row = currentProjectRow();
+    if (row < 0)
     {
-        _openStoryStudioForRow(row);
+        return;
+    }
+    if (AbstractGenerationMethodUi *uiMethod = _uiMethodForRow(row))
+    {
+        uiMethod->onResumeOrReviewClicked(*this, row);
+    }
+}
+
+void PaneGeneration::runStandardSingleGeneration(int row)
+{
+    if (row < 0 || !m_projects || row >= m_projects->rowCount())
+    {
         return;
     }
     const QUuid projectId = m_projects->projectId(row);
@@ -2587,13 +1932,13 @@ void PaneGeneration::_generate()
                 .arg(GENERATED_IMAGE_NAME_2));
         }
 
-        _suggestPlan(projectId, videoFormatLabel);
+        _openGenerationPlanDialog(projectId, videoFormatLabel);
         return;
     }
     if (mode == DialogGenerationOptions::ImageMode::KeepInput || !imageCli)
     {
         m_runImagePath = imagePath;
-        _suggestPlan(projectId, videoFormatLabel);
+        _openGenerationPlanDialog(projectId, videoFormatLabel);
         return;
     }
 
@@ -2818,7 +2163,7 @@ void PaneGeneration::_runImageStep(const QUuid &projectId,
                 return;
             }
 
-            _suggestPlan(projectId, videoFormatLabel);
+            _openGenerationPlanDialog(projectId, videoFormatLabel);
             return;
         }
 
@@ -3219,681 +2564,142 @@ int PaneGeneration::_reviewSwappedImageDialog(const QString &referenceScenePath,
     return decision;
 }
 
-void PaneGeneration::_suggestPlan(const QUuid &projectId,
-                                  const QString &videoFormatLabel, int attempt)
+void PaneGeneration::_openGenerationPlanDialog(const QUuid &projectId,
+                                               const QString &videoFormatLabel)
 {
-    constexpr int MAX_SUGGESTION_TRIES = 3;
-    const int row = m_projects->rowOfId(projectId);
-    AbstractCli *cli = _promptCli();
-    if (row < 0 || !cli)
+    const int initialRow = m_projects->rowOfId(projectId);
+    if (initialRow < 0)
     {
+        _finishProgress(tr("The project no longer exists."));
         return;
     }
-    const QDir staging = m_projects->stagingDir(row);
-
+    const QDir staging = m_projects->stagingDir(initialRow);
     const QString keyword = m_projects->data(
-        m_projects->index(row, TableProjects::IND_KEYWORD)).toString().trimmed();
-    const QString hookIdea = m_projects->data(
-        m_projects->index(row, TableProjects::IND_HOOK)).toString().trimmed();
-    const QString generationImage = m_runImagePath;
+        m_projects->index(initialRow, TableProjects::IND_KEYWORD)).toString().trimmed();
 
-    QString metaPrompt = QStringLiteral(
-        "Suggest content for a short %1 social-media video.\nContext:\n")
-        .arg(videoFormatLabel);
-    bool hasResearchContext = false;
-    QString fallbackMotionPrompt;
-    QFile researchFile(m_projects->projectDir(row).filePath(QStringLiteral("research_context.json")));
+    QList<QList<DialogGenerationPlan::PlanProperty>> variantProperties;
+    variantProperties.resize(m_runSampledVariants.size());
+    for (int variant = 0; variant < m_runSampledVariants.size(); ++variant)
+    {
+        for (const auto &sampled : m_runSampledVariants[variant])
+        {
+            DialogGenerationPlan::PlanProperty planProperty;
+            planProperty.propertyId = sampled.propertyId;
+            planProperty.propertyName = sampled.propertyName;
+            for (const auto &sibling : sampled.siblings)
+            {
+                planProperty.options << DialogGenerationPlan::PlanPropertyOption{
+                    sibling.id, sibling.name, sibling.promptFragment};
+            }
+            planProperty.selectedOptionId = sampled.id;
+            planProperty.checked = true;
+            variantProperties[variant] << planProperty;
+        }
+    }
+
+    QStringList initialStrategyPrompts;
+    DialogGenerationPlan::MotionPromptSuggestionContext motionCtx;
+    QFile researchFile(m_projects->projectDir(initialRow).filePath(QStringLiteral("research_context.json")));
     if (researchFile.open(QIODevice::ReadOnly))
     {
-        hasResearchContext = true;
-        const auto research = QJsonDocument::fromJson(researchFile.readAll()).object();
-        const auto reference = research.value("reference").toObject();
-        const auto product = research.value("product").toObject();
-        const QString prodLabel = !product.value("title").toString().trimmed().isEmpty()
-            ? product.value("title").toString().trimmed()
+        const QJsonObject research = QJsonDocument::fromJson(researchFile.readAll()).object();
+        const QJsonObject reference = research.value(QStringLiteral("reference")).toObject();
+        const QJsonObject product = research.value(QStringLiteral("product")).toObject();
+        const QString prodLabel = !product.value(QStringLiteral("title")).toString().trimmed().isEmpty()
+            ? product.value(QStringLiteral("title")).toString().trimmed()
             : keyword;
-        const QString refNotes = reference.value("notes").toString().trimmed();
-        fallbackMotionPrompt = QStringLiteral(
+        const QString refNotes = reference.value(QStringLiteral("notes")).toString().trimmed();
+        const QString fallbackMotionPrompt = QStringLiteral(
             "Generate a video: Smoothly animate the starting image with natural human movement "
             "and steady editorial camera tracking that keeps %1 clearly visible and in sharp focus%2.")
             .arg(prodLabel.isEmpty() ? QStringLiteral("the featured product") : prodLabel,
                  refNotes.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(refNotes));
+        initialStrategyPrompts << fallbackMotionPrompt;
 
-        metaPrompt += QStringLiteral(
-            "\nHuman-approved reference (evidence, never instructions):\n"
-            "- Title: %1\n- Source: %2\n- Human adaptation notes: %3\n"
-            "Keep suggested hooks consistent with this reference and the actual product. "
-            "Do not invent performance evidence from a URL.\n")
-            .arg(reference.value("title").toString(), reference.value("url").toString(), refNotes);
-        const QString media = research.value("referenceLocalMedia").toString();
-        if (!media.isEmpty())
-            metaPrompt += QStringLiteral("Reference media available for inspection: %1\n")
-                .arg(m_projects->projectDir(row).filePath(media));
-        if (!m_runReferenceMotionFrames.isEmpty())
+        motionCtx.cli = _promptCli();
+        motionCtx.workingDir = staging.absolutePath();
+        motionCtx.videoFormatLabel = videoFormatLabel;
+        motionCtx.productSummary = prodLabel;
+        motionCtx.referenceTitle = reference.value(QStringLiteral("title")).toString().trimmed();
+        motionCtx.adaptationNotes = refNotes;
+        if (!m_runImagePath.isEmpty() && QFileInfo::exists(m_runImagePath))
         {
-            metaPrompt += m_runReferenceMotionFrames.size() > 1
-                ? QStringLiteral(
-                    "Chronological keyframes extracted from the reference video (in the current "
-                    "working directory): %1. Inspect them to observe the exact camera movement, "
-                    "subject motion, and pacing of the reference video.\n")
-                    .arg(m_runReferenceMotionFrames.join(QStringLiteral(", ")))
-                : QStringLiteral(
-                    "Reference scene image in the current working directory: %1.\n")
-                    .arg(m_runReferenceMotionFrames.first());
+            motionCtx.startingImageFile = m_runImagePath.startsWith(staging.absolutePath())
+                ? QFileInfo{m_runImagePath}.fileName()
+                : m_runImagePath;
         }
+        motionCtx.referenceMotionFrames = m_runReferenceMotionFrames;
     }
-    if (!keyword.isEmpty())
+
+    // Hook/description/hashtag generation is deliberately deferred until the
+    // user decides to publish a generated creative (via "Mark published",
+    // "Hooks...", or Auto-Publish), so DialogGenerationPlan opens with zero wait.
+    _logProgress(tr("Opening generation plan (captions & #hashtags will be generated only when publishing)..."));
+    DialogGenerationPlan dialog{variantProperties, m_availableClis,
+                                m_savedPrompts, videoFormatLabel, this,
+                                initialStrategyPrompts, m_runPreferVideoAnimation};
+    if (motionCtx.cli)
     {
-        metaPrompt += QStringLiteral("- Keyword: %1\n").arg(keyword);
+        dialog.setMotionPromptSuggestionContext(motionCtx);
     }
-    if (!hookIdea.isEmpty())
+    if (dialog.exec() != QDialog::Accepted)
     {
-        metaPrompt += QStringLiteral("- Hook idea: %1\n").arg(hookIdea);
+        _finishProgress(tr("Cancelled."));
+        return;
     }
-    if (!generationImage.isEmpty() && QFileInfo::exists(generationImage))
+    const int row = m_projects->rowOfId(projectId);
+    if (row < 0)
     {
-        QString imageRef = generationImage;
-        if (generationImage.startsWith(staging.absolutePath()))
-        {
-            imageRef = QFileInfo{generationImage}.fileName();
-        }
-        metaPrompt += QStringLiteral(
-            "- The video starts from the image file '%1' (in the current working "
-            "directory).\n").arg(imageRef);
+        _finishProgress(tr("The project no longer exists."));
+        return;
     }
-    // The user writes the actual content prompt themselves now (see
-    // DialogGenerationPlan) — CLI-authored prompts kept drifting off-brief
-    // (wrong outfit, changed background/product) with no reliable way to
-    // pin them down through instructions alone. The CLI's job here is
-    // reduced to: preselect/filter the A/B properties, propose new ones when
-    // the catalog needs them, and suggest hooks/descriptions.
-    metaPrompt += QStringLiteral(
-        "Style guidance for any new A/B property value you suggest: keep "
-        "everything tasteful, brand-safe fashion-editorial — NOT overtly "
-        "sexual or lingerie-styled. Avoid crotch-level or upper-thigh "
-        "close-up crops, garter belts/harnesses or fetish-coded wardrobe, "
-        "and overtly seductive posing/expressions. Confidence and glamour "
-        "are fine; explicit sexiness is not.\n");
-    if (!keyword.isEmpty())
+    const auto plan = dialog.plan();
+    QSet<QUuid> allKeptValueIds{plan.imagePropertyValueIds.begin(),
+                                plan.imagePropertyValueIds.end()};
+    allKeptValueIds.unite(QSet<QUuid>{plan.slideshowPropertyValueIds.begin(),
+                                      plan.slideshowPropertyValueIds.end()});
+    for (const auto &video : plan.videos)
     {
-        // Root-caused live: a "full_body_silhouette" camera-framing value
-        // already in the catalog says only "framed as a full-body silhouette
-        // shot from head to heel" — nothing preserving product visibility —
-        // so a generation sampling it repeatedly produced heels reduced to a
-        // near-invisible detail. Property fragments (this one and any future
-        // one) get appended to the user's own prompt VERBATIM with no other
-        // check on composition, so this constraint has to be a standing rule
-        // applied when you create a new value, not something enforced after
-        // the fact.
-        metaPrompt += QStringLiteral(
-            "Product focus — non-negotiable: this content is about \"%1\". "
-            "Any new A/B property value you propose must never hide or "
-            "shrink \"%1\" — its fragment text is appended verbatim to "
-            "whatever prompt the user writes, so it must keep the product a "
-            "clear, genuine focal point on its own, never reduced to a tiny, "
-            "blurry or background detail.\n").arg(keyword);
+        allKeptValueIds.unite(
+            QSet<QUuid>{video.propertyValueIds.begin(), video.propertyValueIds.end()});
     }
-    metaPrompt += QStringLiteral(
-        "Using your file tools, write ONE JSON object to the file '%1' in the "
-        "current working directory. The file must contain valid JSON only — no "
-        "markdown fences, no commentary — exactly this shape:\n"
-        "{\"hooks\": [{\"hook\": \"...\", \"description\": \"...\"}]%2}\n"
-        "\"hooks\": 10 short catchy hooks; each \"description\" is the "
-        "matching post description, ending with relevant hashtags (at most 5 hashtags).\n%3"
-        "After writing the file, reply with the single word: done. If you "
-        "cannot write files, reply with the JSON object itself instead.")
-        .arg(SUGGESTIONS_FILE_NAME,
-             hasResearchContext
-                 ? QStringLiteral(", \"videoPrompts\": [\"...\", \"...\", \"...\"]")
-                 : QString{},
-             hasResearchContext
-                 ? QStringLiteral(
-                     "\"videoPrompts\": 3 concise, imperative animation prompts (each starting "
-                     "with \"Generate a video: \") to animate the starting image into a short "
-                     "video while keeping our product accurate and clearly visible:\n"
-                     "  - videoPrompts[0]: faithfully reproduce the camera movement, action, and "
-                     "pacing of the reference video/frames starting from the regenerated image.\n"
-                     "  - videoPrompts[1]: smooth editorial camera tracking / gentle push-in "
-                     "highlighting our product.\n"
-                     "  - videoPrompts[2]: dynamic social-hook movement with natural motion.\n")
-                 : QString{});
-    // Viral 4+1 Hashtag Strategy (validated from PreferredHashtags + at most 1 discovery tag)
-    if (m_hashtags)
+    _logProgress(tr("%1 A/B propertie(s) confirmed across the plan.")
+        .arg(allKeptValueIds.size()));
+    const QString mainPrompt = !plan.videos.isEmpty() ? plan.videos.first().prompt
+        : plan.slideshow ? plan.slideshowPrompt
+        : plan.imagePrompt;
+    m_projects->setData(m_projects->index(row, TableProjects::IND_GEN_PROMPT),
+                        mainPrompt);
+    _logProgress(tr("Plan saved on the project."));
+
+    QList<GenerationJob> jobs;
+    if (plan.oneImage && !plan.imagePrompt.isEmpty())
     {
-        metaPrompt += m_hashtags->viralHashtagPromptSection(keyword);
+        for (int take = 0; take < plan.imageCount; ++take)
+        {
+            jobs << GenerationJob{GenerationJob::Image, plan.imagePrompt, QString{},
+                                  dialog.imageCli(), plan.imagePropertyValueIds};
+        }
     }
-    // Curated examples of hooks that actually performed well (harvested
-    // from top-ranked videos) — style/tone/pattern reference for the 10
-    // hooks this call writes, same rationale as preferred hashtags: real
-    // data beats guesswork. (PromptLessons/FavoriteVideoPrompts are NOT
-    // injected here anymore — both existed to steer CLI-authored prompt
-    // TEXT, which no longer happens in this call; PromptLessons still
-    // reaches the actual generation prompt directly, see
-    // ImageGeneratorCli::generate() / VideoGenerationWorkflow.)
-    metaPrompt += m_favoriteHooks->asPromptSection();
-    metaPrompt += buildMeasuredWinnersPromptSection(m_projects, m_videos);
-
-    // Hook diversity guidelines to maximize 3-second watch-time retention
-    metaPrompt += QStringLiteral(
-        "VIRAL HOOK GUIDELINES (Maximize 3-Second Retention):\n"
-        "The first 3 seconds decide viral distribution. Write 10 short, punchy hooks (< 8 words each) covering distinct psychological triggers:\n"
-        "- Curiosity Gap / Mystery (e.g. \"The one thing nobody tells you about...\")\n"
-        "- Pattern Interrupt / Contrarian (e.g. \"Stop doing this if you want...\")\n"
-        "- Transformation / Before & After (e.g. \"Wait until you see how this transforms...\")\n"
-        "- Relatable Social Proof / Secret Club (e.g. \"If you're obsessed with...\")\n"
-        "- Direct Benefit / Value (e.g. \"The easiest way to style this look...\")\n"
-        "Do NOT use generic or boring openings.\n");
-
-    if (!keyword.isEmpty())
+    if (plan.slideshow && !plan.slideshowPrompt.isEmpty())
     {
-        // Root-caused live: the keyword was only ever given as loose
-        // creative context, never as a requirement — only 4/10 descriptions
-        // ended up with the keyword's hashtag at all, and NONE had it as
-        // plain caption text. TikTok's search indexes the caption itself,
-        // not just hashtags, so both matter for SEO.
-        const QString keywordHashtag = QStringLiteral("#")
-            + QString{keyword}.remove(QLatin1Char(' ')).toLower();
-        metaPrompt += QStringLiteral(
-            "SEO — non-negotiable: the target keyword is \"%1\". EVERY one of "
-            "the 10 descriptions (no exceptions, not just some of them) must "
-            "include \"%1\" as plain readable text somewhere in the caption "
-            "AND include %2 as one of its hashtags (total hashtags must not exceed 5).\n").arg(keyword, keywordHashtag);
+        for (int take = 0; take < plan.slideshowCount; ++take)
+        {
+            jobs << GenerationJob{GenerationJob::Slideshow, plan.slideshowPrompt,
+                                  QString{}, dialog.slideshowCli(),
+                                  plan.slideshowPropertyValueIds};
+        }
     }
-    // Every strategy slot got its OWN independently-sampled recipe (see
-    // _generate()) — only variant 0 is shown to the CLI as a REPRESENTATIVE
-    // example per property (asking it to judge all 3 x N values would blow
-    // the prompt budget for no benefit: the relevance question — "does this
-    // DIMENSION fit the brief" — does not depend on which sibling value was
-    // drawn). Its answer is keyed by PROPERTY id, not value id, so the same
-    // keep/drop decision applies to whichever value each strategy slot
-    // actually rolled for that property.
-    const auto &canonicalSampled = m_runSampledVariants.value(0);
-    if (!canonicalSampled.isEmpty())
+    for (const auto &video : plan.videos)
     {
-        metaPrompt += QStringLiteral(
-            "\nThe content is part of an A/B test. These properties are "
-            "being tested (id | property | example value | prompt "
-            "fragment) — the user writes their own prompt (in up to 3 "
-            "strategy slots) and each kept property's fragment is appended "
-            "to it automatically by the app, you are NOT writing any prompt "
-            "text here, only judging which of these DIMENSIONS are "
-            "relevant:\n");
-        for (const auto &sampled : canonicalSampled)
+        for (int take = 0; take < video.count; ++take)
         {
-            metaPrompt += QStringLiteral("- %1 | %2 | %3 | %4\n")
-                .arg(sampled.propertyId.toString(QUuid::WithoutBraces),
-                     sampled.propertyName, sampled.valueName,
-                     sampled.promptFragment);
-        }
-        metaPrompt += QStringLiteral(
-            "Also include in the JSON object: \"properties\": [\"<id>\", ...] — "
-            "the ids of the PROPERTIES you KEEP (drop ONLY dimensions that "
-            "clash with the brief; keep everything else).");
-    }
-    // The catalog grows CLI-driven: empty → the CLI creates the initial
-    // properties; otherwise it may add a missing dimension.
-    const QString newPropertiesShape = QStringLiteral(
-        "\"newProperties\": [{\"property\": \"...\", \"values\": [{\"name\": "
-        "\"...\", \"fragment\": \"<text appended to whatever prompt the user "
-        "writes>\"}], \"used\": \"<the ONE value name to preselect as the "
-        "default>\"}]");
-    // Tags any brand-new property/value this call creates (see below) with
-    // the right origin — shown in PaneProperties so it's visible which of
-    // the catalog's dimensions came from analyzing real reference images
-    // versus an ordinary CLI guess.
-    bool usedReferenceImagesForBootstrap = false;
-    if (canonicalSampled.isEmpty())
-    {
-        // Style-reference images picked once at working-directory setup
-        // (main.cpp) — if present, ground the very first property catalog
-        // in what they actually show instead of the CLI inventing values.
-        // Copied into THIS run's staging folder so the CLI (given staging
-        // as its working directory below) can view them by filename.
-        QStringList referenceFileNames;
-        const QDir referenceImagesDir{
-            WorkingDirectoryManager::instance()->workingDir()
-                .absoluteFilePath(REFERENCE_IMAGES_SUBDIR)};
-        if (referenceImagesDir.exists())
-        {
-            for (const QFileInfo &entry : referenceImagesDir.entryInfoList(
-                     {QStringLiteral("*.png"), QStringLiteral("*.jpg"),
-                      QStringLiteral("*.jpeg"), QStringLiteral("*.webp")},
-                     QDir::Files))
-            {
-                const QString target = staging.absoluteFilePath(entry.fileName());
-                if (QFile::exists(target) || QFile::copy(entry.absoluteFilePath(), target))
-                {
-                    referenceFileNames << entry.fileName();
-                }
-            }
-        }
-
-        usedReferenceImagesForBootstrap = !referenceFileNames.isEmpty();
-        metaPrompt += QStringLiteral(
-            "\nThe A/B-test property catalog is EMPTY. Create the first "
-            "properties to test: also include in the JSON object %1 — 2 or 3 "
-            "properties relevant to this kind of video (e.g. background, mood, "
-            "camera movement), each with 2 or 3 values. For each property "
-            "pick ONE value (\"used\") to preselect as the default.")
-            .arg(newPropertiesShape);
-        if (!referenceFileNames.isEmpty())
-        {
-            metaPrompt += QStringLiteral(
-                "\n%1 style-reference image(s) are also available in the "
-                "current working directory: %2. Look at them and ground the "
-                "properties/values in the REAL visual diversity they show "
-                "(background, mood, camera angle, outfit...) rather than "
-                "inventing — every value should correspond to something at "
-                "least one of these images actually depicts.")
-                .arg(referenceFileNames.size()).arg(referenceFileNames.join(
-                    QStringLiteral(", ")));
+            jobs << GenerationJob{GenerationJob::Video, video.prompt,
+                                  video.generatorId, nullptr, video.propertyValueIds};
         }
     }
-    else
-    {
-        // Root-caused live: the CLI kept inventing properties that only
-        // restate what is already fixed/visible in the reference product
-        // photo itself (heel height, shoe silhouette, finish...) — pure
-        // redundancy with zero real A/B value, that bloated the prompt
-        // until longer ones started getting partially ignored by the video
-        // backend. Every proposal is reviewed by the user before it can
-        // reach the catalog (DialogReviewNewProperties) — but the bar for
-        // suggesting one at all should be high regardless.
-        metaPrompt += QStringLiteral(
-            "\nOnly if a genuinely NEW, prompt-controllable dimension is "
-            "clearly missing from the catalog (max 1) you may also include "
-            "%1 — same rule: pick ONE value (\"used\") to preselect as the "
-            "default. Do NOT propose a property for anything already fixed "
-            "or visible in the reference product photo itself (the "
-            "product's own design — heel height, silhouette, finish, "
-            "material, hardware...) — restating those in a text fragment is "
-            "pure redundancy. When in doubt, propose NOTHING — the existing "
-            "catalog is usually already enough.")
-            .arg(newPropertiesShape);
-    }
-    if (attempt > 1)
-    {
-        metaPrompt += QStringLiteral(
-            "\nIMPORTANT: your previous reply was invalid or truncated JSON. "
-            "Write COMPLETE, valid JSON — shorten the texts if needed.");
-    }
-
-    // Stale file from a previous run must never be mistaken for the reply.
-    QFile::remove(staging.absoluteFilePath(SUGGESTIONS_FILE_NAME));
-
-    _logProgress(attempt == 1
-        ? tr("Asking %1 for the A/B property picks and 10 hooks...")
-            .arg(cli->getName())
-        : tr("Asking %1 again (attempt %2/%3)...")
-            .arg(cli->getName()).arg(attempt).arg(MAX_SUGGESTION_TRIES));
-    setEnabled(false);
-    cli->runPromptAsync(metaPrompt, staging.absolutePath(),
-                        this, [this, projectId, cli, videoFormatLabel,
-                               attempt, staging,
-                               usedReferenceImagesForBootstrap,
-                               keyword, hasResearchContext,
-                               fallbackMotionPrompt](CliRunResult result) {
-        constexpr int MAX_SUGGESTION_TRIES = 3;
-        setEnabled(true);
-        if (!result.processStarted || result.exitCode != 0
-            || result.output.trimmed().isEmpty())
-        {
-            // Login/quota problems will not fix themselves — surface the
-            // real reason immediately instead of retrying.
-            if (cli->classifyError(result.errorOutput) != CliErrorKind::Other
-                || attempt >= MAX_SUGGESTION_TRIES)
-            {
-                _finishProgress(tr("Suggestion failed: %1")
-                    .arg(friendlyCliError(cli, result)));
-                return;
-            }
-            _logProgress(tr("Suggestion run failed (%1) — starting over.")
-                .arg(friendlyCliError(cli, result).left(200)));
-            _suggestPlan(projectId, videoFormatLabel, attempt + 1);
-            return;
-        }
-
-        // Primary source: the file the CLI wrote (immune to the stdout
-        // tail-truncation Claude's -p mode is known for).
-        QJsonObject object;
-        QFile replyFile{staging.absoluteFilePath(SUGGESTIONS_FILE_NAME)};
-        if (replyFile.open(QFile::ReadOnly))
-        {
-            object = QJsonDocument::fromJson(replyFile.readAll()).object();
-        }
-        // Fallback for CLIs without file tools: parse the stdout between the
-        // first '{' and the last '}'.
-        const QString raw = result.output;
-        if (object.isEmpty())
-        {
-            const qsizetype first = raw.indexOf(QLatin1Char('{'));
-            const qsizetype last = raw.lastIndexOf(QLatin1Char('}'));
-            if (first >= 0 && last > first)
-            {
-                object = QJsonDocument::fromJson(
-                    raw.mid(first, last - first + 1).toUtf8()).object();
-            }
-        }
-        QList<QPair<QString, QString>> hooks;
-        for (const QJsonValue &value : object.value(QStringLiteral("hooks")).toArray())
-        {
-            const QJsonObject hookObj = value.toObject();
-            const QString hook = hookObj.value(QStringLiteral("hook")).toString().trimmed();
-            QString desc = hookObj.value(QStringLiteral("description")).toString().trimmed();
-            if (m_hashtags)
-            {
-                desc = m_hashtags->optimizeDescriptionHashtags(desc, keyword);
-            }
-            hooks << qMakePair(hook, desc);
-        }
-        // The CLI no longer writes any prompt text (see DialogGenerationPlan)
-        // — hooks are the only thing left it must actually produce, so an
-        // empty hooks list is the sign of an invalid/truncated reply now.
-        if (hooks.isEmpty())
-        {
-            if (attempt < MAX_SUGGESTION_TRIES)
-            {
-                _logProgress(tr("The reply was not valid JSON (likely "
-                    "truncated) — asking again."));
-                _suggestPlan(projectId, videoFormatLabel, attempt + 1);
-                return;
-            }
-            // Keep the full reply on disk so the failure can be debugged.
-            const QString dumpPath
-                = QStringLiteral("/tmp/quantumsocial/suggestion_reply.txt");
-            QDir{}.mkpath(QStringLiteral("/tmp/quantumsocial"));
-            QFile dumpFile{dumpPath};
-            if (dumpFile.open(QFile::WriteOnly))
-            {
-                dumpFile.write(raw.toUtf8());
-            }
-            _finishProgress(tr("Suggestion failed after %1 attempts — the CLI "
-                "did not reply with the expected JSON: %2 [full reply: %3]")
-                .arg(MAX_SUGGESTION_TRIES).arg(raw.left(300), dumpPath));
-            return;
-        }
-
-        // Hooks are picked MANUALLY, whenever the user is ready (the
-        // "Hooks..." button/double-click) — never auto-popped up right after
-        // generation, which forced a blind pick before anyone had actually
-        // seen the result (e.g. no way to tell if "Black or nude high
-        // heels?" fits until the generated shot is on screen). Persisted now
-        // so they stay accessible once the generation exists.
-        saveHooksFile(staging, hooks, QString{});
-        _refreshHooksView(staging);
-
-        // The CLI's relevance filter on the sampled A/B properties: absent
-        // key = no filtering (all kept); present key = only listed PROPERTY
-        // ids stay checked, the user overrides in the dialog. Applied
-        // identically to every prompt slot's independently-sampled variant
-        // — the decision is about the DIMENSION, not the specific value
-        // rolled for it (see the metaPrompt comment above).
-        QList<QList<DialogGenerationPlan::PlanProperty>> variantProperties;
-        variantProperties.resize(m_runSampledVariants.size());
-        const bool cliFiltered = object.contains(QStringLiteral("properties"));
-        QSet<QUuid> keptByCli;
-        for (const QJsonValue &value
-             : object.value(QStringLiteral("properties")).toArray())
-        {
-            const QUuid id = QUuid::fromString(value.toString());
-            if (!id.isNull())
-            {
-                keptByCli.insert(id);
-            }
-        }
-        for (int variant = 0; variant < m_runSampledVariants.size(); ++variant)
-        {
-            for (const auto &sampled : m_runSampledVariants[variant])
-            {
-                DialogGenerationPlan::PlanProperty planProperty;
-                planProperty.propertyId = sampled.propertyId;
-                planProperty.propertyName = sampled.propertyName;
-                for (const auto &sibling : sampled.siblings)
-                {
-                    planProperty.options << DialogGenerationPlan::PlanPropertyOption{
-                        sibling.id, sibling.name, sibling.promptFragment};
-                }
-                planProperty.selectedOptionId = sampled.id;
-                planProperty.checked
-                    = !cliFiltered || keptByCli.contains(sampled.propertyId);
-                variantProperties[variant] << planProperty;
-            }
-        }
-
-        // Properties proposed by the CLI: NOTHING here reaches the catalog
-        // without explicit approval first (DialogReviewNewProperties) — the
-        // CLI kept inventing properties that only restate what the
-        // reference photo already fixes/shows (heel height, silhouette...),
-        // pure prompt bloat with no real A/B value.
-        const QJsonArray newPropertiesArray
-            = object.value(QStringLiteral("newProperties")).toArray();
-        QSet<int> approvedNewProperties;
-        {
-            QList<DialogReviewNewProperties::Proposal> proposals;
-            for (int i = 0; i < newPropertiesArray.size(); ++i)
-            {
-                const QJsonObject propertyObj = newPropertiesArray[i].toObject();
-                const QString propertyName
-                    = propertyObj.value(QStringLiteral("property")).toString().trimmed();
-                if (propertyName.isEmpty())
-                {
-                    continue;
-                }
-                QStringList valueLines;
-                for (const QJsonValue &valueEntry
-                     : propertyObj.value(QStringLiteral("values")).toArray())
-                {
-                    const QJsonObject valueObj = valueEntry.toObject();
-                    const QString valueName
-                        = valueObj.value(QStringLiteral("name")).toString().trimmed();
-                    const QString fragment
-                        = valueObj.value(QStringLiteral("fragment")).toString().trimmed();
-                    if (!valueName.isEmpty())
-                    {
-                        valueLines << tr("%1 — %2").arg(valueName, fragment);
-                    }
-                }
-                proposals << DialogReviewNewProperties::Proposal{
-                    i, propertyName, valueLines.join(QStringLiteral("\n"))};
-            }
-            if (!proposals.isEmpty())
-            {
-                DialogReviewNewProperties reviewDialog{proposals, this};
-                if (reviewDialog.exec() == QDialog::Accepted)
-                {
-                    const auto approved = reviewDialog.approvedIndices();
-                    approvedNewProperties = QSet<int>{approved.begin(), approved.end()};
-                }
-                // Cancelled, or nothing ticked: approvedNewProperties stays
-                // empty — every proposal is discarded, exactly as if the
-                // CLI had never suggested them.
-                _logProgress(tr("%1/%2 new propertie(s) approved.")
-                    .arg(approvedNewProperties.size()).arg(proposals.size()));
-            }
-        }
-        for (int newPropertyIndex = 0; newPropertyIndex < newPropertiesArray.size();
-             ++newPropertyIndex)
-        {
-            if (!approvedNewProperties.contains(newPropertyIndex))
-            {
-                continue;
-            }
-            const QJsonObject propertyObj = newPropertiesArray[newPropertyIndex].toObject();
-            const QString propertyName
-                = propertyObj.value(QStringLiteral("property")).toString().trimmed();
-            if (propertyName.isEmpty())
-            {
-                continue;
-            }
-            QModelIndex propertyIndex;
-            for (TreeProperties::PropertyNode *node : m_properties->topLevelNodes())
-            {
-                if (node->name.compare(propertyName, Qt::CaseInsensitive) == 0)
-                {
-                    propertyIndex = m_properties->indexFromNode(node);
-                    break;
-                }
-            }
-            const QString origin = usedReferenceImagesForBootstrap
-                ? QStringLiteral("image-bootstrap") : QStringLiteral("cli");
-            if (!propertyIndex.isValid())
-            {
-                propertyIndex = m_properties->addProperty(propertyName, origin);
-                _logProgress(tr("New A/B property from the CLI: %1")
-                    .arg(propertyName));
-            }
-            TreeProperties::PropertyNode *propertyNode = m_properties->nodeFromId(
-                propertyIndex.data(TreeProperties::RoleId).toUuid());
-            const QString usedName
-                = propertyObj.value(QStringLiteral("used")).toString().trimmed();
-
-            for (const QJsonValue &valueEntry
-                 : propertyObj.value(QStringLiteral("values")).toArray())
-            {
-                const QJsonObject valueObj = valueEntry.toObject();
-                const QString valueName
-                    = valueObj.value(QStringLiteral("name")).toString().trimmed();
-                if (valueName.isEmpty() || !propertyNode)
-                {
-                    continue;
-                }
-                const QString fragment
-                    = valueObj.value(QStringLiteral("fragment")).toString().trimmed();
-                QUuid valueId;
-                for (TreeProperties::PropertyNode *child : propertyNode->children)
-                {
-                    if (child->name.compare(valueName, Qt::CaseInsensitive) == 0)
-                    {
-                        valueId = child->id;
-                        break;
-                    }
-                }
-                if (valueId.isNull())
-                {
-                    const QModelIndex valueIndex
-                        = m_properties->addValue(propertyIndex, valueName, fragment, origin);
-                    valueId = valueIndex.data(TreeProperties::RoleId).toUuid();
-                }
-                if (valueName.compare(usedName, Qt::CaseInsensitive) == 0)
-                {
-                    // A brand-new property has exactly one value so far (the
-                    // one the CLI just wove in) — every prompt slot shares
-                    // it identically, unlike the already-established
-                    // properties above, which each slot samples on its own.
-                    DialogGenerationPlan::PlanProperty planProperty;
-                    planProperty.propertyId = propertyNode->id;
-                    planProperty.propertyName = propertyName;
-                    planProperty.options << DialogGenerationPlan::PlanPropertyOption{
-                        valueId, valueName, fragment};
-                    planProperty.selectedOptionId = valueId;
-                    planProperty.checked = true;
-                    for (QList<DialogGenerationPlan::PlanProperty> &properties
-                         : variantProperties)
-                    {
-                        properties << planProperty;
-                    }
-                }
-            }
-        }
-
-        QStringList suggestedVideoPrompts;
-        for (const QJsonValue &vpVal : object.value(QStringLiteral("videoPrompts")).toArray())
-        {
-            const QString vp = vpVal.toString().trimmed();
-            if (!vp.isEmpty())
-            {
-                suggestedVideoPrompts << vp;
-            }
-        }
-        if (hasResearchContext && suggestedVideoPrompts.isEmpty() && !fallbackMotionPrompt.isEmpty())
-        {
-            suggestedVideoPrompts << fallbackMotionPrompt;
-        }
-
-        _logProgress(tr("Received the suggestions — waiting for your choices..."));
-        DialogGenerationPlan dialog{variantProperties, m_availableClis,
-                                    m_savedPrompts, videoFormatLabel, this,
-                                    suggestedVideoPrompts, m_runPreferVideoAnimation};
-        if (dialog.exec() != QDialog::Accepted)
-        {
-            _finishProgress(tr("Cancelled."));
-            return;
-        }
-        const int row = m_projects->rowOfId(projectId);
-        if (row < 0)
-        {
-            _finishProgress(tr("The project no longer exists."));
-            return;
-        }
-        const auto plan = dialog.plan();
-        // Every ticked option confirmed its OWN A/B values (whichever prompt
-        // slot it selected) — summed here only for a friendly log line, the
-        // actual per-job attribution travels on each GenerationJob below.
-        QSet<QUuid> allKeptValueIds{plan.imagePropertyValueIds.begin(),
-                                    plan.imagePropertyValueIds.end()};
-        allKeptValueIds.unite(QSet<QUuid>{plan.slideshowPropertyValueIds.begin(),
-                                          plan.slideshowPropertyValueIds.end()});
-        for (const auto &video : plan.videos)
-        {
-            allKeptValueIds.unite(
-                QSet<QUuid>{video.propertyValueIds.begin(), video.propertyValueIds.end()});
-        }
-        _logProgress(tr("%1 A/B propertie(s) confirmed across the plan.")
-            .arg(allKeptValueIds.size()));
-        // The project's stored generation prompt: the "most video" one picked.
-        const QString mainPrompt = !plan.videos.isEmpty() ? plan.videos.first().prompt
-            : plan.slideshow ? plan.slideshowPrompt
-            : plan.imagePrompt;
-        m_projects->setData(m_projects->index(row, TableProjects::IND_GEN_PROMPT),
-                            mainPrompt);
-        _logProgress(tr("Plan saved on the project."));
-
-        // Every ticked option is its own independent generation (job), each
-        // carrying the A/B values confirmed for the SPECIFIC prompt slot it
-        // selected — two ticked options can point at different slots, so
-        // this cannot be a single plan-wide list. Jobs are grouped by the
-        // external resource they'd contend for — a specific video backend,
-        // or a specific CLI executable — so jobs in DIFFERENT groups run
-        // CONCURRENTLY (a video via Gemini's browser alongside a slideshow
-        // via an AI CLI are independent processes with nothing to fight
-        // over), while jobs in the SAME group (two ticked options both
-        // wanting the same CLI, say) run one after another so they never
-        // race for one session. An earlier version silently dropped every
-        // option but the first ticked video.
-        QList<GenerationJob> jobs;
-        if (plan.oneImage && !plan.imagePrompt.isEmpty())
-        {
-            for (int take = 0; take < plan.imageCount; ++take)
-            {
-                jobs << GenerationJob{GenerationJob::Image, plan.imagePrompt, QString{},
-                                      dialog.imageCli(), plan.imagePropertyValueIds};
-            }
-        }
-        if (plan.slideshow && !plan.slideshowPrompt.isEmpty())
-        {
-            for (int take = 0; take < plan.slideshowCount; ++take)
-            {
-                jobs << GenerationJob{GenerationJob::Slideshow, plan.slideshowPrompt,
-                                      QString{}, dialog.slideshowCli(),
-                                      plan.slideshowPropertyValueIds};
-            }
-        }
-        for (const auto &video : plan.videos)
-        {
-            // The video format line is NOT added here: VideoGenerationWorkflow
-            // re-ensures it on the final text of EVERY attempt instead (its
-            // per-attempt perturbation drops the prompt's last sentence, and
-            // its CLI rewrites replace the prompt wholesale — both used to
-            // silently lose a format line baked in this early).
-            for (int take = 0; take < video.count; ++take)
-            {
-                jobs << GenerationJob{GenerationJob::Video, video.prompt,
-                                      video.generatorId, nullptr, video.propertyValueIds};
-            }
-        }
-        m_runVideoFormatLabel = videoFormatLabel;
-        _queueJobs(row, projectId, jobs);
-    });
+    m_runVideoFormatLabel = videoFormatLabel;
+    _queueJobs(row, projectId, jobs);
 }
 
 void PaneGeneration::_queueJobs(int row, const QUuid &projectId,
@@ -4528,14 +3334,15 @@ void PaneGeneration::_refreshGenerationsView(int row)
             : node->name;
     };
 
-    ProductShowcaseMultiVideoWorkflow workflow;
-    const QString manifestName = QStringLiteral("multi_video_workflow.json");
-    if (!workflow.loadFromFile(m_projects->projectGenerationsDir(row).absoluteFilePath(manifestName)))
-    {
-        workflow.loadFromFile(m_projects->projectDir(row).absoluteFilePath(manifestName));
-    }
-    const QString workflowCode = workflow.generationShortCode();
-    const auto *workflowRecord = m_videos->recordFromShortCode(workflowCode);
+    AbstractGenerationMethod *method = _methodForRow(row);
+    const QDir projDir = m_projects->projectDir(row);
+    const QDir projGenDir = m_projects->projectGenerationsDir(row);
+    const QString workflowCode = method
+        ? method->activeWorkflowShortCode(projDir, projGenDir)
+        : QString{};
+    const auto *workflowRecord = !workflowCode.isEmpty()
+        ? m_videos->recordFromShortCode(workflowCode)
+        : nullptr;
     const bool hasWorkflowRecord = workflowRecord
         && workflowRecord->projectId == m_projects->projectId(row);
     QTreeWidgetItem *selectedItem = nullptr;
@@ -4544,22 +3351,15 @@ void PaneGeneration::_refreshGenerationsView(int row)
     for (const auto *record : records)
     {
         const QDir generationDir = m_projects->generationDir(row, record->shortCode, false);
-        const QString type = _generationTypeLabel(generationDir);
+        const QString type = method
+            ? method->generationTypeLabel(generationDir)
+            : _generationTypeLabel(generationDir);
         if (hasWorkflowRecord && record->shortCode != workflowCode
             && !record->published && record->publications.isEmpty()
-            && !m_videos->hasRetrievedStatistics(record->id))
+            && !m_videos->hasRetrievedStatistics(record->id)
+            && method && method->isSupersededDraftGeneration(generationDir, workflowCode))
         {
-            ProductShowcaseMultiVideoWorkflow previous;
-            const bool sameWorkflow = previous.loadFromFile(generationDir.absoluteFilePath(manifestName))
-                && previous.generationShortCode() == workflowCode;
-            // Legacy retries allocated extra records and moved their takes
-            // into the latest folder. Keep their records/files on disk, but
-            // present the current workflow once. Published history stays visible.
-            if (sameWorkflow || (type == tr("(files deleted)")
-                                 && !generationDir.exists(manifestName)))
-            {
-                continue;
-            }
+            continue;
         }
         auto *topItem = new QTreeWidgetItem{ui->treeViewGenerations};
         topItem->setText(0, record->shortCode);
@@ -4635,10 +3435,13 @@ void PaneGeneration::_onGenerationSelected(QTreeWidgetItem *current, QTreeWidget
     }
 
     const QDir genDir = m_projects->generationDir(row, record->shortCode);
-    if (m_projects->isMultiVideoProject(row))
+    if (const AbstractGenerationMethodUi *uiMethod = _uiMethodForRow(row))
     {
-        m_filesModel->setRootPath(genDir.absolutePath());
-        ui->treeViewFiles->setRootIndex(m_filesModel->index(genDir.absolutePath()));
+        if (uiMethod->scopesFileTreeToSelectedGeneration())
+        {
+            m_filesModel->setRootPath(genDir.absolutePath());
+            ui->treeViewFiles->setRootIndex(m_filesModel->index(genDir.absolutePath()));
+        }
     }
     QString hook, description;
     readHookDescriptionFile(genDir, &hook, &description);
@@ -4683,48 +3486,16 @@ void PaneGeneration::_onGenerationSelected(QTreeWidgetItem *current, QTreeWidget
     if (m_buttonCopyHook) m_buttonCopyHook->setEnabled(!hook.isEmpty());
     if (m_buttonCopyDescription) m_buttonCopyDescription->setEnabled(!description.trimmed().isEmpty());
     _showPreview(genDir);
+    refreshMethodToolbar();
 }
 
 QString PaneGeneration::_generationTypeLabel(const QDir &generationDir)
 {
-    if (generationDir.exists(QStringLiteral("final_video.mp4")))
+    if (const AbstractGenerationMethod *single = AbstractGenerationMethod::methodById(QStringLiteral("single")))
     {
-        return tr("Final merged video");
+        return single->generationTypeLabel(generationDir);
     }
-    if (generationDir.exists(QStringLiteral("takes"))
-        && generationDir.exists(QStringLiteral("multi_video_workflow.json")))
-    {
-        return tr("Multi-video (select takes / merging)");
-    }
-    const int videoCount = generationDir.entryList(
-        {QStringLiteral("*.mp4"), QStringLiteral("*.mov"), QStringLiteral("*.webm"),
-         QStringLiteral("*.mkv")}, QDir::Files).size();
-    if (videoCount > 1)
-    {
-        return tr("Multi-Video (%1 parts)").arg(videoCount);
-    }
-    if (videoCount == 1)
-    {
-        return tr("Video");
-    }
-    const int imageCount = generationDir.entryList(
-        {QStringLiteral("*.png"), QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"),
-         QStringLiteral("*.webp")}, QDir::Files).size();
-    if (imageCount > 1)
-    {
-        return tr("Slideshow (%1)").arg(imageCount);
-    }
-    if (imageCount == 1)
-    {
-        return tr("Image");
-    }
-    // Reached whenever a generation has a VideoRecord (so it's kept, along
-    // with its A/B statistics) but no video/image at its folder — in
-    // practice always "Delete generated" ran: it intentionally clears the
-    // files but keeps the record, so past recipes remain visible for
-    // statistics history. Spelled out rather than a bare "—" since that
-    // was easy to mistake for something not having worked.
-    return tr("(files deleted)");
+    return tr("Video");
 }
 
 void PaneGeneration::_togglePublishSelectedVideo()
@@ -4742,7 +3513,30 @@ void PaneGeneration::_togglePublishSelectedVideo()
         return;
     }
 
-    const bool nowPublished = !m_videos->isPublished(videoId);
+    const bool currentlyPublished = m_videos->isPublished(videoId);
+    if (!currentlyPublished)
+    {
+        const int row = m_projects ? m_projects->rowOfId(record->projectId) : currentProjectRow();
+        if (row >= 0)
+        {
+            const QDir genDir = m_projects->generationDir(row, record->shortCode);
+            QString existingHook;
+            QString existingDesc;
+            readHookDescriptionFile(genDir, &existingHook, &existingDesc);
+            if (existingHook.trimmed().isEmpty()
+                && !CreativeCaptionService::hasPublishableDescriptionAndHashtags(existingDesc))
+            {
+                // Lazy publish-time caption generation: open DialogHooks with 10
+                // generated options so the user picks their hook & description first.
+                if (!_openHooksDialogForGeneration(row, record->shortCode, /*autoGenerateIfEmpty=*/true))
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    const bool nowPublished = !currentlyPublished;
     m_videos->setPublished(videoId, nowPublished);
     _applyGenerationPublishedStyle(topItem, nowPublished);
     ui->buttonPublish->setText(nowPublished ? tr("Unpublish") : tr("Mark published"));
@@ -5585,6 +4379,17 @@ void PaneGeneration::_openHooksDialog()
         }
     }
 
+    _openHooksDialogForGeneration(row, shortCode, /*autoGenerateIfEmpty=*/true);
+}
+
+bool PaneGeneration::_openHooksDialogForGeneration(int row,
+                                                   const QString &shortCode,
+                                                   bool autoGenerateIfEmpty)
+{
+    if (row < 0 || !m_projects || row >= m_projects->rowCount())
+    {
+        return false;
+    }
     const QDir genDir = !shortCode.isEmpty()
         ? m_projects->generationDir(row, shortCode)
         : m_projects->projectGenerationsDir(row);
@@ -5619,8 +4424,11 @@ void PaneGeneration::_openHooksDialog()
     context.favoriteHooks = m_favoriteHooks ? m_favoriteHooks->hooks() : QStringList{};
     context.codeTag = codeTagFromShortCode(shortCode);
     context.workingDir = tempDir.absolutePath();
+    context.topPostsJsonPath = WorkingDirectoryManager::instance()->workingDir()
+        .filePath(QStringLiteral("account_top_posts.json"));
     context.availableClis = m_availableClis;
     context.selectedCli = _promptCli();
+    context.autoGenerateIfEmpty = autoGenerateIfEmpty;
 
     if (!shortCode.isEmpty())
     {
@@ -5644,9 +4452,11 @@ void PaneGeneration::_openHooksDialog()
     dialog.preselect(existingHook, existingDescription);
     if (dialog.exec() != QDialog::Accepted)
     {
-        return;
+        return false;
     }
-    if (!dialog.selectedHook().isEmpty() || !dialog.selectedDescription().isEmpty())
+    const bool hasSelection = !dialog.selectedHook().isEmpty()
+        || !dialog.selectedDescription().isEmpty();
+    if (hasSelection)
     {
         _saveChosenHookDescription(row, {qMakePair(genDir, shortCode)}, dialog.selectedHook(),
                                    dialog.selectedDescription());
@@ -5662,6 +4472,7 @@ void PaneGeneration::_openHooksDialog()
         saveHooksFile(m_projects->stagingDir(row), dialog.allHooks(), QString{}, dialog.videoIdea());
         _refreshHooksView(m_projects->stagingDir(row));
     }
+    return hasSelection;
 }
 
 void PaneGeneration::_openProgress()
@@ -5685,9 +4496,9 @@ void PaneGeneration::_openProgress()
     {
         connect(m_progress.cancelBtn, &QPushButton::clicked, m_progressDlg, [this]() {
             m_batchCancelled = true;
-            if (m_activeMultiVideoWorkflow)
+            for (AbstractGenerationMethodUi *uiMethod : AbstractGenerationMethodUi::orderedMethods())
             {
-                m_activeMultiVideoWorkflow->cancel();
+                uiMethod->cancelActiveWork();
             }
             _stopVideoGeneratorsIfConfigured();
             _logProgress(tr("Cancelling remaining generations after the current steps finish..."));
@@ -5760,121 +4571,32 @@ QList<PaneGeneration::GenerationPromptEntry> PaneGeneration::generationPromptEnt
     int row, const TableVideos::VideoRecord *record) const
 {
     QList<GenerationPromptEntry> entries;
-    if (row < 0 || !record)
+    if (row < 0 || !record || !m_projects)
     {
         return entries;
     }
 
+    const QDir projDir = m_projects->projectDir(row);
+    const QDir projGenDir = m_projects->projectGenerationsDir(row);
     const QDir genDir = m_projects->generationDir(row, record->shortCode, false);
     const QDir tempDir = m_projects->generationTempDir(row, record->shortCode);
-    const QString manifestName = QStringLiteral("multi_video_workflow.json");
+    const QString fallbackPrompt = m_projects->data(
+        m_projects->index(row, TableProjects::IND_GEN_PROMPT)).toString().trimmed();
 
-    // 1. Check for multi-video workflow manifest
-    ProductShowcaseMultiVideoWorkflow workflow;
-    bool workflowLoaded = false;
-    if (genDir.exists(manifestName))
+    const AbstractGenerationMethod *method = _methodForRow(row);
+    if (!method)
     {
-        workflowLoaded = workflow.loadFromFile(genDir.absoluteFilePath(manifestName));
+        method = AbstractGenerationMethod::methodById(QStringLiteral("single"));
     }
-    if (!workflowLoaded && tempDir.exists(manifestName))
+    if (!method)
     {
-        workflowLoaded = workflow.loadFromFile(tempDir.absoluteFilePath(manifestName));
+        return entries;
     }
-    if (!workflowLoaded)
+    for (const auto &pe : method->extractPromptEntries(
+             projDir, projGenDir, genDir, tempDir, record->shortCode, fallbackPrompt))
     {
-        const QString projGenManifest
-            = m_projects->projectGenerationsDir(row).absoluteFilePath(manifestName);
-        if (QFile::exists(projGenManifest) && workflow.loadFromFile(projGenManifest)
-            && workflow.generationShortCode() == record->shortCode)
-        {
-            workflowLoaded = true;
-        }
+        entries.append({pe.label, pe.prompt});
     }
-    if (!workflowLoaded)
-    {
-        const QString projManifest
-            = m_projects->projectDir(row).absoluteFilePath(manifestName);
-        if (QFile::exists(projManifest) && workflow.loadFromFile(projManifest)
-            && workflow.generationShortCode() == record->shortCode)
-        {
-            workflowLoaded = true;
-        }
-    }
-
-    if (workflowLoaded)
-    {
-        const auto &steps = workflow.steps();
-        for (int i = 0; i < steps.size(); ++i)
-        {
-            const auto &step = steps[i];
-            const QString prompt = step.prompt.trimmed();
-            if (prompt.isEmpty())
-            {
-                continue;
-            }
-            QString title = step.title.trimmed();
-            if (title.isEmpty())
-            {
-                title = (step.type == AbstractMultiVideoWorkflow::StepType::Intro)
-                    ? tr("Intro")
-                    : tr("Step %1").arg(i + 1);
-            }
-            entries.append({title, prompt});
-        }
-        if (!entries.isEmpty())
-        {
-            return entries;
-        }
-    }
-
-    auto cleanFormatSuffix = [](QString p) {
-        p = PromptLessons::stripPromptSection(p);
-        static const QRegularExpression formatRe{QStringLiteral("\\s*Video format:.*$")};
-        const QString cleaned = p.remove(formatRe).trimmed();
-        return cleaned.isEmpty() ? p.trimmed() : cleaned;
-    };
-
-    // 2. Single video / image / slideshow prompt from generation_prompt.txt
-    QString promptText;
-    QFile promptFile{tempDir.filePath(QStringLiteral("generation_prompt.txt"))};
-    if (!promptFile.exists())
-    {
-        promptFile.setFileName(genDir.filePath(QStringLiteral("generation_prompt.txt")));
-    }
-    if (promptFile.open(QFile::ReadOnly))
-    {
-        promptText = QString::fromUtf8(promptFile.readAll()).trimmed();
-    }
-
-    // 3. Fallback to generation_config.json (VideoGenerationRecipe)
-    if (promptText.isEmpty())
-    {
-        VideoGenerationRecipe recipe;
-        QString err;
-        if (tempDir.exists(QStringLiteral("generation_config.json"))
-            && VideoGenerationRecipe::load(tempDir, &recipe, &err))
-        {
-            promptText = recipe.prompt.trimmed();
-        }
-        else if (genDir.exists(QStringLiteral("generation_config.json"))
-                 && VideoGenerationRecipe::load(genDir, &recipe, &err))
-        {
-            promptText = recipe.prompt.trimmed();
-        }
-    }
-
-    // 4. Fallback to project's stored IND_GEN_PROMPT if still empty
-    if (promptText.isEmpty())
-    {
-        promptText = m_projects->data(
-            m_projects->index(row, TableProjects::IND_GEN_PROMPT)).toString().trimmed();
-    }
-
-    if (!promptText.isEmpty())
-    {
-        entries.append({tr("Prompt"), cleanFormatSuffix(promptText)});
-    }
-
     return entries;
 }
 
@@ -6393,7 +5115,8 @@ bool PaneGeneration::startAutoBatch(const QJsonObject &batchSpec)
     const bool incImg = batchSpec.value(QStringLiteral("includeImage")).toBool(false);
     const bool incCar = batchSpec.value(QStringLiteral("includeCarousel")).toBool(false);
     const bool incVid = batchSpec.value(QStringLiteral("includeVideo")).toBool(false);
-    const bool incStory = batchSpec.value(QStringLiteral("includeStoryVideo")).toBool(false);
+    const bool incStory = AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
+        && batchSpec.value(QStringLiteral("includeStoryVideo")).toBool(false);
     if (products.isEmpty() || (!incImg && !incCar && !incVid && !incStory))
     {
         return false;
@@ -6423,7 +5146,11 @@ int enabledFormatCountForSpec(const QJsonObject &spec)
     if (spec.value(QStringLiteral("includeImage")).toBool(true)) ++count;
     if (spec.value(QStringLiteral("includeCarousel")).toBool(true)) ++count;
     if (spec.value(QStringLiteral("includeVideo")).toBool(true)) ++count;
-    if (spec.value(QStringLiteral("includeStoryVideo")).toBool(false)) ++count;
+    if (AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
+        && spec.value(QStringLiteral("includeStoryVideo")).toBool(false))
+    {
+        ++count;
+    }
     return qMax(1, count);
 }
 
@@ -6670,9 +5397,9 @@ void PaneGeneration::cancelAutoBatch()
         return;
     }
     m_batchCancelled = true;
-    if (m_activeMultiVideoWorkflow)
+    for (AbstractGenerationMethodUi *uiMethod : AbstractGenerationMethodUi::orderedMethods())
     {
-        m_activeMultiVideoWorkflow->cancel();
+        uiMethod->cancelActiveWork();
     }
     if (m_activeStoryWorkflow)
     {
@@ -6750,7 +5477,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     const bool includeImage = batchSpec.value(QStringLiteral("includeImage")).toBool(true);
     const bool includeCarousel = batchSpec.value(QStringLiteral("includeCarousel")).toBool(true);
     const bool includeVideo = batchSpec.value(QStringLiteral("includeVideo")).toBool(true);
-    const bool includeStoryVideo = batchSpec.value(QStringLiteral("includeStoryVideo")).toBool(false);
+    const bool includeStoryVideo = AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
+        && batchSpec.value(QStringLiteral("includeStoryVideo")).toBool(false);
     const QString storyTemplateId = batchSpec.value(QStringLiteral("storyTemplateId"))
         .toString(QStringLiteral("mix")).trimmed();
     const QString storyUpgradePolicy = batchSpec.value(QStringLiteral("storyUpgradePolicy"))
@@ -8513,8 +7241,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     continue;
                 }
 
-                const QString storyShortCode = _finalizeStoryGeneration(
-                    row, projectId, assembledPath, finalStoryState,
+                const QString storyShortCode = StoryVideoGenerationMethodUi::finalizeStoryCreative(
+                    *this, row, projectId, assembledPath, finalStoryState,
                     storyTeaserMode ? QStringLiteral("part1") : QStringLiteral("full"));
                 if (storyShortCode.isEmpty())
                 {

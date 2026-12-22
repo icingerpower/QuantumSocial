@@ -5,6 +5,7 @@
 #include <QTextStream>
 
 #include "TableProjects.h"
+#include "videogen/AbstractGenerationMethod.h"
 #include "videos/TableVideos.h"
 
 namespace {
@@ -329,6 +330,18 @@ int TableProjects::addProject(const QString &imagePath, const QString &imagePath
                               const QString &keyword, const QString &hookIdea,
                               const QString &type)
 {
+    const QString storedType = type.trimmed().isEmpty()
+        ? QStringLiteral("single")
+        : AbstractGenerationMethod::normalizeTypeId(type);
+    return addProjectForMethod(storedType, keyword, imagePath, imagePath2, hookIdea);
+}
+
+int TableProjects::addProjectForMethod(const QString &methodId,
+                                       const QString &nameOrKeyword,
+                                       const QString &imagePath,
+                                       const QString &imagePath2,
+                                       const QString &hookIdea)
+{
     const QUuid id = QUuid::createUuid();
     const QString idString = id.toString(QUuid::WithoutBraces);
     m_workingDir.mkpath(PROJECTS_SUBDIR + QLatin1Char('/') + idString);
@@ -338,21 +351,27 @@ int TableProjects::addProject(const QString &imagePath, const QString &imagePath
     const QString storedImagePath2
         = storeProjectImage(m_workingDir, idString, QStringLiteral("source2"), imagePath2);
 
-    const QString name = keyword.trimmed().isEmpty()
-        ? tr("Project %1").arg(m_listOfVariantList.size() + 1)
-        : keyword.trimmed();
+    const QString storedType = methodId.trimmed().isEmpty()
+        ? QStringLiteral("single")
+        : AbstractGenerationMethod::normalizeTypeId(methodId);
+    const AbstractGenerationMethod *method = AbstractGenerationMethod::methodById(storedType);
+    const QString prefix = (method && !method->defaultProjectNamePrefix().trimmed().isEmpty())
+        ? method->defaultProjectNamePrefix().trimmed()
+        : tr("Project");
 
-    const QString storedType = type.trimmed().isEmpty() ? QStringLiteral("single") : type.trimmed();
+    const QString name = nameOrKeyword.trimmed().isEmpty()
+        ? QStringLiteral("%1 %2").arg(prefix).arg(m_listOfVariantList.size() + 1)
+        : nameOrKeyword.trimmed();
 
     const int row = m_listOfVariantList.size();
     beginInsertRows(QModelIndex{}, row, row);
     m_listOfVariantList << QVariantList{
         name
         , QDateTime::currentDateTimeUtc().toString(Qt::ISODate)
-        , keyword
+        , nameOrKeyword
         , hookIdea
         , storedImagePath
-        , QString{} // generation prompt, filled once the CLI suggested one
+        , QString{} // generation prompt
         , QString{} // picked hook
         , QString{} // picked description (with hashtags)
         , storedImagePath2
@@ -365,102 +384,39 @@ int TableProjects::addProject(const QString &imagePath, const QString &imagePath
     return row;
 }
 
+AbstractGenerationMethod *TableProjects::generationMethod(int row) const
+{
+    if (row < 0 || row >= m_listOfVariantList.size())
+    {
+        return nullptr;
+    }
+    const QString rawType = m_listOfVariantList[row][IND_TYPE].toString();
+    const QString folderName = projectGenerationFolderName(row);
+    const QDir nonCreatingGenDir = folderName.isEmpty()
+        ? QDir{}
+        : QDir{m_workingDir.absoluteFilePath(
+              PROJECTS_SUBDIR + QStringLiteral("/generations/") + folderName)};
+    return AbstractGenerationMethod::resolveForProject(rawType, projectDir(row), nonCreatingGenDir);
+}
+
 int TableProjects::addMultiVideoProject(const QString &keyword, const QString &firstImagePath)
 {
-    const QUuid id = QUuid::createUuid();
-    const QString idString = id.toString(QUuid::WithoutBraces);
-    m_workingDir.mkpath(PROJECTS_SUBDIR + QLatin1Char('/') + idString);
-
-    const QString storedImagePath = !firstImagePath.isEmpty()
-        ? storeProjectImage(m_workingDir, idString, QStringLiteral("source"), firstImagePath)
-        : QString{};
-
-    const QString name = keyword.trimmed().isEmpty()
-        ? tr("Multi-Video %1").arg(m_listOfVariantList.size() + 1)
-        : keyword.trimmed();
-
-    const int row = m_listOfVariantList.size();
-    beginInsertRows(QModelIndex{}, row, row);
-    m_listOfVariantList << QVariantList{
-        name
-        , QDateTime::currentDateTimeUtc().toString(Qt::ISODate)
-        , keyword
-        , QString{} // hook idea
-        , storedImagePath
-        , QString{} // gen prompt
-        , QString{} // gen hook
-        , QString{} // gen desc
-        , QString{} // image 2
-        , QStringLiteral("multi_video")
-        , QString{} // last update
-        , idString
-    };
-    endInsertRows();
-    _saveInFile();
-    return row;
+    return addProjectForMethod(QStringLiteral("multi_video"), keyword, firstImagePath);
 }
 
 int TableProjects::addStoryProject(const QString &title, const QString &firstImagePath)
 {
-    const QUuid id = QUuid::createUuid();
-    const QString idString = id.toString(QUuid::WithoutBraces);
-    m_workingDir.mkpath(PROJECTS_SUBDIR + QLatin1Char('/') + idString);
-
-    const QString storedImagePath = !firstImagePath.isEmpty()
-        ? storeProjectImage(m_workingDir, idString, QStringLiteral("source"), firstImagePath)
-        : QString{};
-
-    const QString name = title.trimmed().isEmpty()
-        ? tr("Story Video %1").arg(m_listOfVariantList.size() + 1)
-        : title.trimmed();
-
-    const int row = m_listOfVariantList.size();
-    beginInsertRows(QModelIndex{}, row, row);
-    m_listOfVariantList << QVariantList{
-        name
-        , QDateTime::currentDateTimeUtc().toString(Qt::ISODate)
-        , title
-        , QString{} // hook idea
-        , storedImagePath
-        , QString{} // gen prompt
-        , QString{} // gen hook
-        , QString{} // gen desc
-        , QString{} // image 2
-        , QStringLiteral("story")
-        , QString{} // last update
-        , idString
-    };
-    endInsertRows();
-    _saveInFile();
-    return row;
+    return addProjectForMethod(QStringLiteral("story"), title, firstImagePath);
 }
 
 bool TableProjects::isMultiVideoProject(int row) const
 {
-    if (row < 0 || row >= m_listOfVariantList.size())
-    {
-        return false;
-    }
-    const QString type = m_listOfVariantList[row][IND_TYPE].toString();
-    if (type == QLatin1String("multi_video"))
-    {
-        return true;
-    }
-    return projectDir(row).exists(QStringLiteral("multi_video_workflow.json"))
-        || projectGenerationsDir(row).exists(QStringLiteral("multi_video_workflow.json"));
+    return projectType(row) == QLatin1String("multi_video");
 }
 
 bool TableProjects::isStoryProject(int row) const
 {
-    if (row < 0 || row >= m_listOfVariantList.size())
-    {
-        return false;
-    }
-    if (m_listOfVariantList[row][IND_TYPE].toString() == QLatin1String("story"))
-    {
-        return true;
-    }
-    return projectDir(row).exists(QStringLiteral("story_production.json"));
+    return projectType(row) == QLatin1String("story");
 }
 
 QString TableProjects::projectType(int row) const
@@ -469,27 +425,32 @@ QString TableProjects::projectType(int row) const
     {
         return QString{};
     }
-    const QString type = m_listOfVariantList[row][IND_TYPE].toString();
-    if (!type.isEmpty())
+    if (const AbstractGenerationMethod *method = generationMethod(row))
     {
-        return type;
+        return method->getId();
     }
-    return isMultiVideoProject(row) ? QStringLiteral("multi_video") : QStringLiteral("single");
+    const QString stored = AbstractGenerationMethod::normalizeTypeId(
+        m_listOfVariantList[row][IND_TYPE].toString());
+    return stored.isEmpty() ? QStringLiteral("single") : stored;
 }
 
 QString TableProjects::formatTypeLabel(const QString &type)
 {
-    const QString trimmed = type.trimmed().toLower();
-    if (trimmed.isEmpty() || trimmed == QLatin1String("single"))
+    const QString norm = AbstractGenerationMethod::normalizeTypeId(type);
+    if (norm.isEmpty())
     {
+        if (const AbstractGenerationMethod *single = AbstractGenerationMethod::methodById(QStringLiteral("single")))
+        {
+            return single->getDisplayName();
+        }
         return tr("Single");
     }
-    if (trimmed == QLatin1String("multi_video") || trimmed == QLatin1String("multi-video"))
+    if (const AbstractGenerationMethod *method = AbstractGenerationMethod::methodById(norm))
     {
-        return tr("Multi-video");
+        return method->getDisplayName();
     }
-    // Future kinds: capitalize words and convert underscores to hyphens
-    QString formatted = trimmed;
+    // Unregistered / future custom kinds: capitalize and convert underscores to hyphens
+    QString formatted = norm;
     formatted.replace(QLatin1Char('_'), QLatin1Char('-'));
     if (!formatted.isEmpty())
     {
@@ -707,21 +668,20 @@ void TableProjects::_loadFromFile()
         if (type.isEmpty())
         {
             const QDir projDir{m_workingDir.absoluteFilePath(PROJECTS_SUBDIR + QLatin1Char('/') + id)};
-            const QString manifestName = QStringLiteral("multi_video_workflow.json");
-            bool isMulti = projDir.exists(manifestName);
-            if (!isMulti)
+            const QString slug = QStringLiteral("%1-%2")
+                .arg(m_listOfVariantList.size() + 1, 3, 10, QLatin1Char('0'))
+                .arg(slugify(elements[IND_NAME]));
+            const QDir genDir{m_workingDir.absoluteFilePath(
+                QStringLiteral("projects/generations/") + slug)};
+            if (const AbstractGenerationMethod *resolved
+                = AbstractGenerationMethod::resolveForProject(QString{}, projDir, genDir))
             {
-                const QString slug = QStringLiteral("%1-%2")
-                    .arg(m_listOfVariantList.size() + 1, 3, 10, QLatin1Char('0'))
-                    .arg(slugify(elements[IND_NAME]));
-                const QDir genDir{m_workingDir.absoluteFilePath(
-                    QStringLiteral("projects/generations/") + slug)};
-                if (genDir.exists(manifestName))
-                {
-                    isMulti = true;
-                }
+                type = resolved->getId();
             }
-            type = isMulti ? QStringLiteral("multi_video") : QStringLiteral("single");
+            else
+            {
+                type = QStringLiteral("single");
+            }
         }
         m_listOfVariantList << QVariantList{
             elements[IND_NAME]

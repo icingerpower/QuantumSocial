@@ -1,4 +1,13 @@
 SET(GUI_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/generation/GenerationPaneHost.h
+    ${CMAKE_CURRENT_LIST_DIR}/generation/AbstractGenerationMethodUi.h
+    ${CMAKE_CURRENT_LIST_DIR}/generation/AbstractGenerationMethodUi.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/generation/SingleVideoGenerationMethodUi.h
+    ${CMAKE_CURRENT_LIST_DIR}/generation/SingleVideoGenerationMethodUi.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/generation/MultiVideoGenerationMethodUi.h
+    ${CMAKE_CURRENT_LIST_DIR}/generation/MultiVideoGenerationMethodUi.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/generation/StoryVideoGenerationMethodUi.h
+    ${CMAKE_CURRENT_LIST_DIR}/generation/StoryVideoGenerationMethodUi.cpp
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneResearch.h
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneResearch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/DialogEditProductDetails.cpp

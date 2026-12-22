@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QList>
 #include <QPair>
+#include <QPointer>
 #include <QSharedPointer>
 #include <QString>
 #include <QStringList>
@@ -22,6 +23,7 @@ class QComboBox;
 class QGroupBox;
 class QLabel;
 class QPlainTextEdit;
+class QProcess;
 class QPushButton;
 class QStackedWidget;
 class SavedPrompts;
@@ -135,6 +137,23 @@ public:
                                   bool preferVideoOnly = false);
     ~DialogGenerationPlan();
 
+    struct MotionPromptSuggestionContext
+    {
+        AbstractCli *cli = nullptr;
+        QString workingDir;
+        QString videoFormatLabel;
+        QString productSummary;
+        QString referenceTitle;
+        QString adaptationNotes;
+        QString startingImageFile;
+        QStringList referenceMotionFrames;
+    };
+
+    // Enables an optional non-blocking "Suggest motion prompts with AI" button
+    // (for research-backed projects) so opening DialogGenerationPlan has zero LLM delay.
+    void setMotionPromptSuggestionContext(const MotionPromptSuggestionContext &ctx);
+    void applyStrategyPrompts(const QStringList &prompts);
+
     // Every ticked option's prompt AND the A/B-test values confirmed for IT
     // specifically (the VideoRecord of that option's generation references
     // only its own recipe, not a plan-wide shared one).
@@ -211,6 +230,13 @@ private:
     // immediately loadable from every other tab too.
     QList<QComboBox *> m_savedPromptCombos;
     QList<QPushButton *> m_editSavedPromptButtons;
+    MotionPromptSuggestionContext m_motionCtx;
+    QWidget *m_motionAiBar = nullptr;
+    QPushButton *m_btnSuggestMotionAi = nullptr;
+    QLabel *m_labelMotionAiStatus = nullptr;
+    QPointer<QProcess> m_activeMotionProcess;
+
+    void _requestAiMotionPrompts();
 
     OptionSection _makeSection(const QString &title,
                                const QList<QList<PlanProperty>> &propertiesPerStrategy,

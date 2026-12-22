@@ -7,11 +7,13 @@
 #include <string>
 #include <unordered_map>
 
+#include <QDialog>
 #include <QDir>
 #include <QFileInfo>
 #include <QHash>
 #include <QList>
 #include <QPair>
+#include <QPushButton>
 #include <QUuid>
 #include <QWidget>
 
@@ -20,24 +22,26 @@
 #include "model/properties/PropertySampler.h"
 
 #include "../DialogGenerationOptions.h"
-#include "model/videogen/AbstractMultiVideoWorkflow.h"
+#include "../generation/GenerationPaneHost.h"
 #include "model/videos/TableVideos.h"
 
 QT_BEGIN_NAMESPACE
 namespace Ui { class PaneGeneration; }
 QT_END_NAMESPACE
 
+class AbstractGenerationMethod;
+class AbstractGenerationMethodUi;
 class QComboBox;
 class QDialog;
+class QHBoxLayout;
 class QLabel;
 class QMediaPlayer;
 class QPushButton;
 class QStackedWidget;
 class QTreeWidgetItem;
 class QVideoWidget;
-class WidgetStoryStudio;
 
-namespace Storytelling { struct StoryProductionState; class StoryProductionWorkflow; }
+namespace Storytelling { class StoryProductionWorkflow; }
 
 class AbstractCli;
 class QDataWidgetMapper;
@@ -74,7 +78,7 @@ class VideoPlanProxy;
 // video/images and hook-description.txt (what matters to publish); an
 // inner subfolder named with the project ID holds the rest (source-image variant, prompts,
 // suggestions/hooks JSON, rejected takes, extracted frames).
-class PaneGeneration : public QWidget
+class PaneGeneration : public QWidget, public GenerationPaneHost
 {
     Q_OBJECT
 
@@ -90,19 +94,71 @@ public:
                             QWidget *parent = nullptr,
                             CreatorSearchKeywords *creatorSearchKeywords = nullptr,
                             ResearchStore *researchStore = nullptr);
-    ~PaneGeneration();
+    ~PaneGeneration() override;
+
+    // Rebuilds creation buttons, optional embedded studio pages, and dynamic
+    // method toolbars from AbstractGenerationMethodUi::orderedMethods().
+    void rebuildGenerationMethodUi();
 
     // Fills the prompt-suggestion CLI combo (top of the Generation page).
     // The image-step CLI is chosen separately in DialogGenerationOptions.
     void setAvailableClis(const QList<AbstractCli *> &clis);
     void setSelectedPromptCli(const QString &cliName);
 
-    TableProjects *projectsModel() const { return m_projects; }
+    TableProjects *projectsModel() const override { return m_projects; }
     TableGenerationSettings *generationSettings() const { return m_generationSettings; }
     ResearchStore *researchStore() const { return m_researchStore; }
     void setResearchStore(ResearchStore *store) { m_researchStore = store; }
     void refreshCatalogProducts();
     bool createResearchProject(const QJsonObject &context, const QString &imagePath);
+
+    // GenerationPaneHost overrides
+    QWidget *paneWidget() override { return this; }
+    TableVideos *videosModel() const override { return m_videos; }
+    TableGenerationSettings *generationSettingsModel() const override { return m_generationSettings; }
+    TreeProperties *propertiesModel() const override { return m_properties; }
+    SavedPrompts *savedPromptsModel() const override { return m_savedPrompts; }
+    ResearchStore *researchStoreModel() const override { return m_researchStore; }
+    PreferredHashtags *hashtagsModel() const override { return m_hashtags; }
+    FavoriteHooks *favoriteHooksModel() const override { return m_favoriteHooks; }
+    PromptLessons *promptLessonsModel() const override { return m_promptLessons; }
+    QList<AbstractCli *> availableClis() const override { return m_availableClis; }
+    AbstractCli *selectedPromptCli() const override { return _promptCli(); }
+    AbstractCli *defaultImageCli() const override { return _imageCli(); }
+    int currentProjectRow() const override;
+    void selectProjectRow(int row) override;
+    const TableVideos::VideoRecord *selectedVideoRecord() const override;
+    void selectGenerationByShortCode(const QString &shortCode) override;
+    void setWorkspaceViewActive(bool showWorkspace) override;
+    QDialog *openProgressDialog() override { _openProgress(); return m_progressDlg; }
+    QDialog *currentProgressDialog() const override { return m_progressDlg; }
+    QPushButton *progressCancelButton() const override { return m_progress.cancelBtn; }
+    void logProgress(const QString &message) override { _logProgress(message); }
+    void finishProgress(const QString &message) override { _finishProgress(message); }
+    bool isBatchCancelled() const override { return m_batchCancelled; }
+    void stopVideoGeneratorsIfConfigured() override { _stopVideoGeneratorsIfConfigured(); }
+    QDir finalizeCreative(int row,
+                          const QUuid &projectId,
+                          const QStringList &outputPaths,
+                          const QDir &jobStaging,
+                          const QList<QUuid> &keptValueIds,
+                          QString *outShortCode = nullptr) override
+    {
+        return _finalizeGeneration(row, projectId, outputPaths, jobStaging, keptValueIds, outShortCode);
+    }
+    void recordRunGeneration(const QDir &generationDir, const QString &shortCode) override;
+    void saveChosenHookDescription(int row,
+                                   const QList<QPair<QDir, QString>> &generations,
+                                   const QString &hook,
+                                   const QString &description) override
+    {
+        _saveChosenHookDescription(row, generations, hook, description);
+    }
+    void refreshGenerationsView(int row) override { _refreshGenerationsView(row); }
+    void showGenerationPreview(const QDir &generationDir) override { _showPreview(generationDir); }
+    void notifyCreativeGenerated(const QString &shortCode) override { emit creativeGenerated(shortCode); }
+    void refreshMethodToolbar() override;
+    void runStandardSingleGeneration(int row) override;
     bool startAutoBatch(const QJsonObject &batchSpec);
     bool isAutoBatchRunning() const { return m_autoBatchRunning; }
     void cancelAutoBatch();
@@ -151,7 +207,6 @@ signals:
     void pausedAutoBatchChanged();
 
 private slots:
-    void _addProject();
     void _removeProject();
     void _currentProjectChanged(const QModelIndex &current);
     void _generate();
@@ -195,11 +250,8 @@ private slots:
     void _favoriteCurrentVideoPrompt();
     void _generateAgain();
     void _togglePublishSelectedVideo();
-    void _addMultiVideoProject();
-    void _addStoryVideoProject();
-    void _resumeMultiVideoGeneration();
-    void _connectMultiVideoMerge(class ProductShowcaseMultiVideoWorkflow *workflow, int row);
-    void _resetStepClicked();
+    void resumeCurrentProjectGeneration();
+    void _resumeMultiVideoGeneration() { resumeCurrentProjectGeneration(); }
 
 protected:
     void hideEvent(QHideEvent *event) override;
@@ -207,50 +259,34 @@ protected:
 private:
     void _releaseMediaPlayer();
     void _applyGenerationPublishedStyle(class QTreeWidgetItem *topItem, bool published);
-    void _updateResumeButtonState(int row);
-    void _openStoryStudioForRow(int row);
-    void _openStoryStudioForDir(int row, const QString &storyDir,
-                                bool jumpToPatchTab = false,
-                                const QString &existingVideoPath = {});
-    void _openSelectedGenerationStoryFixOrPart2();
+    AbstractGenerationMethod *_methodForRow(int row) const;
+    AbstractGenerationMethodUi *_uiMethodForRow(int row) const;
+    void _syncMethodUiForRow(int row, bool notifyProjectSelected = false);
     void _refreshSourceCatalogProducts();
     void _applySelectedSourceCatalogProduct();
     void _editSelectedSourceCatalogProduct();
-    void _setStoryRightViewMode(bool showStudio);
-    QString _finalizeStoryGeneration(int row,
-                                     const QUuid &projectId,
-                                     const QString &assembledVideoPath,
-                                     const Storytelling::StoryProductionState &state,
-                                     const QString &deliveryPart = QStringLiteral("full"));
+    bool _openHooksDialogForGeneration(int row,
+                                       const QString &shortCode,
+                                       bool autoGenerateIfEmpty);
     QPointer<Storytelling::StoryProductionWorkflow> m_activeStoryWorkflow;
+    QHBoxLayout *m_addButtonsLayout = nullptr;
     QWidget *m_rightPanelContainer = nullptr;
-    QWidget *m_storyModeBar = nullptr;
-    QPushButton *m_btnModeStoryStudio = nullptr;
+    QWidget *m_workspaceModeBar = nullptr;
+    QPushButton *m_btnModeWorkspace = nullptr;
     QPushButton *m_btnModeSavedGens = nullptr;
-    QPushButton *m_btnPopOutStoryStudio = nullptr;
+    QPushButton *m_btnPopOutWorkspace = nullptr;
     QStackedWidget *m_rightModeStack = nullptr;
-    WidgetStoryStudio *m_storyStudio = nullptr;
+    QStackedWidget *m_methodToolbarStack = nullptr;
+    QWidget *m_emptyToolbarPage = nullptr;
+    QStackedWidget *m_methodCreativeActionsStack = nullptr;
+    QWidget *m_emptyCreativeActionsPage = nullptr;
+    QHash<QString, QWidget *> m_workspaceWidgets;
+    QHash<QString, QWidget *> m_toolbarWidgets;
+    QHash<QString, QWidget *> m_creativeActionsWidgets;
     QWidget *m_sourceProductBar = nullptr;
     QComboBox *m_comboSourceProduct = nullptr;
     QPushButton *m_btnApplySourceProduct = nullptr;
     QPushButton *m_btnEditSourceProduct = nullptr;
-    bool _prepareMultiVideoGeneration(int row, class ProductShowcaseMultiVideoWorkflow *workflow);
-    void _startMultiVideoGeneration(int row, const QUuid &projectId,
-                                    class ProductShowcaseMultiVideoWorkflow *workflow);
-    void _resetMultiVideoStep(int row, const QUuid &projectId,
-                              class ProductShowcaseMultiVideoWorkflow *workflow,
-                              int stepIndex, bool resetSubsequentSteps = false);
-    void _regenerateMultiVideoStep(int row, const QUuid &projectId,
-                                   class ProductShowcaseMultiVideoWorkflow *workflow,
-                                   int stepIndex, int count, bool replaceExisting = false);
-    bool _promptIntroSelection(class ProductShowcaseMultiVideoWorkflow *workflow,
-                               const QList<AbstractMultiVideoWorkflow::TakeInfo> &introTakes,
-                               int row);
-    bool _promptTakeSelection(class ProductShowcaseMultiVideoWorkflow *workflow,
-                              int stepIndex,
-                              const QList<AbstractMultiVideoWorkflow::TakeInfo> &takes,
-                              int row);
-    QPointer<class ProductShowcaseMultiVideoWorkflow> m_activeMultiVideoWorkflow;
     Ui::PaneGeneration *ui;
     TreeProperties *m_properties;
     TreeProperties *m_archive;
@@ -430,8 +466,9 @@ private:
     // failure is retried (up to 3 attempts, with a corrective instruction);
     // only login/quota errors (classifyError) stop immediately, with the
     // real reason displayed.
-    void _suggestPlan(const QUuid &projectId, const QString &videoFormatLabel,
-                      int attempt = 1);
+    // Opens DialogGenerationPlan immediately (zero pre-generation hook/hashtag
+    // LLM call) using the C++-sampled A/B recipes in m_runSampledVariants.
+    void _openGenerationPlanDialog(const QUuid &projectId, const QString &videoFormatLabel);
     // Runs (and, on an invalid/truncated reply, retries up to 3 times) the
     // actual analysis call for _bootstrapPropertiesFromImages(); bootstrapDir
     // is a throwaway folder (holds only copies of the picked images plus the

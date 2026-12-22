@@ -40,7 +40,14 @@
 #include "gui/DialogGenerateAgain.h"
 #include "gui/DialogPickIntroVideo.h"
 #include "gui/DialogHooks.h"
+#include "gui/DialogGenerationOptions.h"
+#include "gui/generation/AbstractGenerationMethodUi.h"
+#include "gui/panes/PanePublishing.h"
+#include "gui/panes/PaneWorkflow.h"
 #include "AbstractCli.h"
+#include <QRadioButton>
+#include <QStackedWidget>
+#include <QToolButton>
 #include "CliClaude.h"
 #include "CliCodex.h"
 #include "gui/DialogGenerationPlan.h"
@@ -64,7 +71,9 @@
 #include "model/videogen/VideoGenerationWorkflow.h"
 #include "model/properties/TreeProperties.h"
 #include "model/videos/SocialStatistics.h"
+#include "model/videos/CreativeCaptionService.h"
 #include "model/videos/TableVideoStatistics.h"
+#include "model/videogen/AbstractGenerationMethod.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
 #include "model/videogen/VideoGenerationRecipe.h"
@@ -5683,6 +5692,121 @@ else:
             && cut.shots[0].startFramePrompt.contains("waist height")
             && cut.shots[0].spokenDialogue == requests.shots[0].spokenDialogue,
             "A specific unresolved defect overrides a generic pass and rewrites both prompts before spending");
+    // The request specifies the dramatic result, not the words. Exercise the
+    // real planner, screenplay checks, voice prompts and subtitle assembly.
+    {
+        const auto folder = workDir.filePath("expanded_scene");
+        QDir().mkpath(folder);
+        StoryProductionWorkflow edit;
+        auto initial = ready;
+        initial.enableSpokenDialogue = true;
+        initial.enableSubtitles = true;
+        initial.shots[0].maxAttempts = 1;
+        edit.setState(initial);
+        const auto manifest = QDir(folder).filePath("story_production.json");
+        edit.setManifestPath(manifest);
+        const auto note = QStringLiteral("First they enter the restaurant. Only in clip two does she notice "
+                                         "the woman alone. Third clip should be an extra humilation.");
+        const auto script = QByteArray(R"PY(
+import sys,json
+text=sys.stdin.read()
+if 'DIALOGUE TIMING CHECK' in text:
+    heard='Do I know you?' in text
+    print(json.dumps(dict(audioChecked=heard,subtitleCues=[dict(startSec=.1,endSec=2.,text='Do I know you?')] if heard else [])))
+elif 'DIALOGUE EDIT REVIEW' in text:
+    print(json.dumps(dict(ok='Fix the sleeve' not in text,fix='Keep the words for a visual fix.')))
+elif 'Direct a clip replacement' in text or 'CORRECTION DIRECTOR' in text:
+    def angle(actor,motion):
+        return dict(sceneSummary=motion,startFramePrompt='Static medium angle.',videoPrompt=motion,editSec=3,
+            direction=dict(atStart=[actor],enter=[],emotions={actor:'calm -> alert'},cause='She sees her.',emotion='ordinary'))
+    if 'Direct a clip replacement' in text:
+        quote='Fix the sleeve' if 'Fix the sleeve' in text else 'extra humilation'
+        third=angle('leo_mother','She smiles at Julia.')
+        third['dialogue']=dict(speakerId='leo_mother',text='Did he leave you with the bill again?')
+        third['direction'].update(atStart=['leo_mother','heroine'],emotion='humiliation',listener='heroine',
+            trigger='The insult lands.',change='Her smile fades.',timing='after')
+        third['direction']['emotions']['heroine']='calm -> hurt'
+        print(json.dumps(dict(dialogueIntent='expand',requestQuote=quote,lineClip=2,shots=[
+            angle('leo_mother','She steps inside.'),angle('heroine','Julia notices her.'),third])))
+    else:
+        shot=angle('heroine','Julia looks up.')
+        shot['dialogue']=dict(speakerId='heroine',text='Do I know you?')
+        print(json.dumps(dict(kind='motion',dialogueIntent='rewrite',requestQuote='Replace her line',
+                              lineClip=1,shots=[shot])))
+elif 'Inspect generated keyframe' in text:
+    print(json.dumps(dict(ok=True)))
+else:
+    line='Did he leave you with the bill again?' if 'clip 3 of 3' in text else 'Stale caption'
+    print(json.dumps(dict(status='APPROVED',productAccuracy=95,characterConsistency=95,
+        motionQuality=95,narrativeExecution=95,defects=[],repairAction='APPROVE',
+        correctionVerified=True,correctionEvidence='Action visible.',eventSec=1.0,
+        subtitleCues=[dict(startSec=.1,endSec=3.,text=line)],
+        performance=dict(visible=True,complete=True,triggerSec=3.0,reactionSec=3.1,responseEndSec=4.7,audioChecked=True))))
+)PY");
+        auto interrupted = script;
+        interrupted.replace("Did he leave you with the bill again?' if 'clip 3 of 3'", "Incorrect transcription' if 'clip 3 of 3'");
+        writeFile(qaScript, interrupted);
+        const int submissions = ovFlow.generatedCount;
+        ovFlow.duration = 6;
+        edit.setClipHumanFeedback(0, "regenerate", note, 0, false, false, 3);
+        auto applied = awaitMedia(edit.applyAllClipFeedback(folder, nullptr, &qaCli, &imgCli));
+        require(!applied.ok && edit.state().storyArc == initial.storyArc && edit.state().shots.size() == 3
+                && ovFlow.generatedCount == submissions + 3,
+                "Keep the original screenplay and timeline until the last angle passes QA");
+        writeFile(qaScript, script);
+        applied = awaitMedia(edit.applyAllClipFeedback(folder, nullptr, &qaCli, nullptr));
+        for (const auto &error : applied.errors) qWarning() << error;
+        const auto &expanded = edit.state();
+        const QString insult = "Did he leave you with the bill again?";
+        require(applied.ok && expanded.shots.size() == 5 && expanded.shots[0].spokenDialogue.isEmpty()
+                && expanded.shots[1].spokenDialogue == initial.shots[0].spokenDialogue
+                && expanded.shots[2].speakerId == "leo_mother" && expanded.shots[2].spokenDialogue == insult
+                && expanded.shots[2].subtitleText == insult && expanded.shots[2].targetEditDurationSec >= 5.
+                && !Development::timedSubtitles(expanded.shots[2], insult, 6, 0).isEmpty()
+                && ovFlow.generatedCount == submissions + 3 && ovFlow.prompts.last().count(insult) == 1
+                && expanded.shots[3].toJson() == initial.shots[1].toJson(),
+                "The third clip adds an original insult, timed for speech and a visible response");
+        StoryProductionState saved;
+        require(StoryProductionState::loadFromFile(manifest, &saved)
+                && Development::chapter(saved, 1).value("beats").toArray().first().toObject()
+                       .value("editedDialogue").toArray().size() == 2
+                && Development::validatePart(saved, 1).isEmpty(), "Persist the expanded screenplay in order");
+        WidgetStoryStudio studio({}, nullptr, nullptr);
+        studio.loadState(saved);
+        auto *readScript = studio.findChild<QPushButton *>("buttonReadCurrentScript");
+        require(readScript, "Offer the current script independently of the original prose");
+        QString transcript;
+        QTimer::singleShot(0, &studio, [&]() {
+            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+            {
+                if (auto *view = dialog->findChild<QPlainTextEdit *>()) transcript = view->toPlainText();
+                dialog->accept();
+            }
+        });
+        readScript->click();
+        require(transcript.contains(insult) && transcript.indexOf(initial.shots[0].spokenDialogue) < transcript.indexOf(insult),
+                "Show the added line after the original in the script reader");
+        saved.shots[2].spokenDialogue.clear();
+        require(!Development::validatePart(saved, 1).isEmpty(), "An added line cannot silently disappear");
+        saved = expanded;
+        saved.shots[2].subtitleText = "Wrong subtitle";
+        require(!Development::validatePart(saved, 1).isEmpty(), "Added lines require matching subtitles");
+        edit.setState(initial);
+        edit.setClipHumanFeedback(0, "regenerate", "Fix the sleeve", 0, false, false, 3);
+        applied = awaitMedia(edit.applyAllClipFeedback(folder, nullptr, &qaCli, &imgCli));
+        require(!applied.ok && ovFlow.generatedCount == submissions + 3 && edit.state().storyArc == initial.storyArc,
+                "A visual-only fix cannot authorize extra words even if the director quotes it");
+        edit.setClipHumanFeedback(0, "regenerate", "Replace her line with Do I know you?", 0, false, false, 1);
+        applied = awaitMedia(edit.applyAllClipFeedback(folder, nullptr, &qaCli, &imgCli));
+        for (const auto &error : applied.errors) qWarning() << error;
+        require(applied.ok && ovFlow.generatedCount == submissions + 4 && expanded.shots[0].spokenDialogue == "Do I know you?"
+                && !Development::timedSubtitles(expanded.shots[0], "Do I know you?", 6, 0).isEmpty()
+                && expanded.shots[0].subtitleText == expanded.shots[0].spokenDialogue
+                && Development::chapter(expanded, 1).value("beats").toArray().first().toObject().value("line") == "Do I know you?"
+                && Development::validatePart(expanded, 1).isEmpty(),
+                "An explicit rewrite updates the original screenplay line and caption together");
+        ovFlow.duration = 4;
+    }
     // A previous approval of a parked substitute is not evidence that the car arrived.
     {
         const auto folder = workDir.filePath("vehicle_feedback");
@@ -7099,6 +7223,9 @@ int main(int argc, char **argv)
             checkMultiProductAndInventedProps(root);
             return 0;
         }
+        const bool onlyMethodRegistry = app.arguments().contains("--method-registry");
+        if (!onlyMethodRegistry)
+        {
         checkResearch(root);
         if (qEnvironmentVariableIsSet("QS_RESEARCH_ONLY")) return 0;
         checkVideoStoryTemplates(root);
@@ -7317,6 +7444,403 @@ int main(int argc, char **argv)
         checkDynamicCliModelSelection();
         checkContinuousOvernightNoPause(root);
         checkMultiProductAndInventedProps(root);
+        } // end if (!onlyMethodRegistry)
+
+        // Verify Recorder-based Generation Methods, supportsAutoGeneration(), dynamic 4th method UI,
+        // zero-wait "Add" generation, and lazy publish-time DialogHooks (10 options) / CreativeCaptionService.
+        {
+            const QDir regDir(root.filePath(QStringLiteral("method_registry_and_lazy_captions")));
+            regDir.mkpath(QStringLiteral("."));
+            const QString previousWd = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+            WorkingDirectoryManager::instance()->open(regDir.path());
+
+            // 1. Built-in Recorder registrations & supportsAutoGeneration()
+            require(AbstractGenerationMethod::methodById(QStringLiteral("single")) != nullptr,
+                    "single method registered");
+            require(AbstractGenerationMethod::methodById(QStringLiteral("multi_video")) != nullptr,
+                    "multi_video method registered");
+            require(AbstractGenerationMethod::methodById(QStringLiteral("story")) != nullptr,
+                    "story method registered");
+            require(AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("single")),
+                    "single supports automatic batch generation");
+            require(AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("multi_video")),
+                    "multi_video supports automatic batch generation");
+            require(!AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story")),
+                    "story long video workflow is excluded from automatic batch generation");
+
+            const QString sampleImg = regDir.filePath(QStringLiteral("sample_shoe.png"));
+            {
+                QImage img(120, 180, QImage::Format_RGB32);
+                img.fill(Qt::darkRed);
+                require(img.save(sampleImg), "save sample_shoe.png");
+            }
+            const QString spyLogPath = regDir.filePath(QStringLiteral("spy_cli_calls.log"));
+            const QString spyScriptPath = regDir.filePath(QStringLiteral("spy_hooks_cli.py"));
+            writeFile(spyScriptPath, QStringLiteral(
+                "import json, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "with open(%1, 'a', encoding='utf-8') as lf:\n"
+                "    lf.write(prompt.replace('\\n', ' ')[:200] + '\\n')\n"
+                "if 'videoPrompts' in prompt:\n"
+                "    print(json.dumps({'videoPrompts': [\n"
+                "        'Generate a video: AI motion slot 1.',\n"
+                "        'Generate a video: AI motion slot 2.',\n"
+                "        'Generate a video: AI motion slot 3.'\n"
+                "    ]}))\n"
+                "elif '\"hook\":' in prompt and '\"hooks\"' not in prompt:\n"
+                "    print(json.dumps({'hook': 'Would you wear these red heels?',\n"
+                "                      'description': 'Statement red heels styled for evening dinner. #redheels #highheels #ootd'}))\n"
+                "else:\n"
+                "    hooks = [{'hook': f'Catchy hook option {i}?',\n"
+                "              'description': f' chic red heels outfit idea {i}. #redheels #highheels #fashionshoes #ootd'}\n"
+                "             for i in range(1, 11)]\n"
+                "    print(json.dumps({'hooks': hooks}))\n")
+                .arg(QStringLiteral("'") + spyLogPath + QStringLiteral("'")).toUtf8());
+
+            class SpyCaptionCli final : public AbstractCli
+            {
+            public:
+                QString scriptPath;
+                QString getName() const override { return QStringLiteral("Spy Caption CLI"); }
+                QString getDescription() const override { return QStringLiteral("Mock CLI for lazy caption checks"); }
+                bool canGenSvg() const override { return false; }
+                bool canGenImages() const override { return true; }
+                bool canGenVideosFromText() const override { return false; }
+                bool canGenVideoFromImages() const override { return false; }
+                QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+                QStringList promptArgs() const override { return {scriptPath}; }
+            };
+            // Declared BEFORE rPane so spyCli strictly outlives rPane and any async QProcess callbacks
+            SpyCaptionCli spyCli;
+            spyCli.scriptPath = spyScriptPath;
+
+            TreeProperties rProps(regDir.filePath(QStringLiteral("props.json")));
+            const QModelIndex bgProp = rProps.addProperty(QStringLiteral("Background"));
+            rProps.addValue(bgProp, QStringLiteral("Marble"), QStringLiteral("on a marble floor"));
+            TreeProperties rArch(regDir.filePath(QStringLiteral("arch.json")));
+            TableVideos rVids(regDir.path());
+            TableGenerationSettings rSettings(regDir.path());
+            PreferredHashtags rTags(regDir.path());
+            rTags.setHashtags({QStringLiteral("#highheels"), QStringLiteral("#fashionshoes"),
+                               QStringLiteral("#ootd"), QStringLiteral("#outfitinspo")});
+            PromptLessons rLessons(regDir.path());
+            FavoriteHooks rFavHooks(regDir.path());
+            FavoriteVideoPrompts rFavPrompts(regDir.path());
+            SavedPrompts rSaved(regDir.path());
+            ResearchStore rStore(regDir.path());
+            TableAccounts rAccounts(regDir.path());
+
+            QWidget rHostWindow;
+            PaneGeneration rPane(&rProps, &rArch, &rVids, &rSettings, &rTags,
+                                 &rLessons, &rFavHooks, &rFavPrompts, &rSaved,
+                                 &rHostWindow, nullptr, &rStore);
+            rPane.setAvailableClis({&spyCli});
+
+            QJsonObject storyOnlyBatch{
+                {QStringLiteral("includeImage"), false},
+                {QStringLiteral("includeCarousel"), false},
+                {QStringLiteral("includeVideo"), false},
+                {QStringLiteral("includeStoryVideo"), true},
+                {QStringLiteral("products"), QJsonArray{QJsonObject{{QStringLiteral("title"), QStringLiteral("Shoe")}}}}
+            };
+            require(!rPane.startAutoBatch(storyOnlyBatch),
+                    "startAutoBatch rejects story-only batch when supportsAutoGeneration() is false");
+
+            // Verify PaneWorkflow hides/disables story format checkbox when supportsAutoGeneration() is false
+            {
+                PanePublishing tmpPub(&rAccounts, rPane.projectsModel(), &rVids, {&spyCli}, nullptr, &rTags, &rFavHooks);
+                PaneWorkflow wfPane(&rAccounts, &rStore, nullptr, &rPane, &tmpPub, &rVids, {&spyCli}, &rFavHooks, nullptr, &rTags);
+                auto *chkStory = wfPane.findChild<QCheckBox *>(QStringLiteral("checkWorkflowFormatStoryVideo"));
+                require(chkStory != nullptr, "checkWorkflowFormatStoryVideo exists");
+                require(!chkStory->isEnabled() && !chkStory->isChecked() && chkStory->isHidden(),
+                        "Storytelling checkbox disabled and hidden in PaneWorkflow automatic generation");
+            }
+
+            // 2. Dynamic 4th Method ("world_3d") & 5th Overflow Method adaptation via scoped Recorder
+            require(rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAdd")) != nullptr,
+                    "Single Add button dynamically created");
+            require(rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAddMultiVideo")) != nullptr,
+                    "Multi-video Add button dynamically created");
+            require(rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAddStory")) != nullptr,
+                    "Story Video Add button dynamically created");
+
+            {
+                class DummyWorld3dMethod final : public AbstractGenerationMethod
+                {
+                public:
+                    QString getId() const override { return QStringLiteral("world_3d"); }
+                    QString getDisplayName() const override { return QStringLiteral("3D World"); }
+                    int sortOrder() const override { return 40; }
+                    QString defaultProjectNamePrefix() const override { return QStringLiteral("3D World"); }
+                    bool supportsAutoGeneration() const override { return false; }
+                    QStringList manifestFileNames() const override { return {QStringLiteral("world_3d_production.json")}; }
+                };
+
+                class DummyWorld3dMethodUi final : public AbstractGenerationMethodUi
+                {
+                public:
+                    QString methodId() const override { return QStringLiteral("world_3d"); }
+                    QString addButtonLabel() const override { return QStringLiteral("🌐 3D World Video"); }
+                    QString addButtonObjectName() const override { return QStringLiteral("buttonProjectAddWorld3d"); }
+                    void onAddProjectClicked(GenerationPaneHost &host) override
+                    {
+                        const int r = host.projectsModel()->addProjectForMethod(methodId(), QStringLiteral("My 3D World"));
+                        host.selectProjectRow(r);
+                        host.setWorkspaceViewActive(true);
+                    }
+                    bool hasCustomWorkspace() const override { return true; }
+                    QString workspaceButtonLabel() const override { return QStringLiteral("🌐 3D World Studio"); }
+                    QWidget *createWorkspaceWidget(GenerationPaneHost &, QWidget *parent) override
+                    {
+                        auto *w = new QWidget(parent);
+                        w->setObjectName(QStringLiteral("widgetEmbeddedWorld3dStudio"));
+                        return w;
+                    }
+                    QWidget *createProjectToolbarWidget(GenerationPaneHost &, QWidget *parent) override
+                    {
+                        auto *w = new QWidget(parent);
+                        auto *b = new QPushButton(QStringLiteral("Render 3D"), w);
+                        b->setObjectName(QStringLiteral("buttonWorld3dRender"));
+                        return w;
+                    }
+                    void onGenerateClicked(GenerationPaneHost &host, int) override
+                    {
+                        host.setWorkspaceViewActive(true);
+                    }
+                };
+
+                DummyWorld3dMethod m4;
+                AbstractGenerationMethod::Recorder recM4(&m4);
+                DummyWorld3dMethodUi ui4;
+                AbstractGenerationMethodUi::Recorder recUi4(&ui4);
+
+                require(!AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("world_3d")),
+                        "4th long 3D world method reports supportsAutoGeneration() == false");
+                require(TableProjects::formatTypeLabel(QStringLiteral("world_3d")) == QStringLiteral("3D World"),
+                        "TableProjects resolves dynamic 4th method display name");
+
+                rPane.rebuildGenerationMethodUi();
+                auto *btnWorld3d = rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAddWorld3d"));
+                auto *studioWorld3d = rPane.findChild<QWidget *>(QStringLiteral("widgetEmbeddedWorld3dStudio"));
+                auto *btnRender3d = rPane.findChild<QPushButton *>(QStringLiteral("buttonWorld3dRender"));
+                require(btnWorld3d != nullptr, "4th method creation button added dynamically");
+                require(studioWorld3d != nullptr, "4th method custom studio mounted dynamically");
+                require(btnRender3d != nullptr, "4th method custom toolbar mounted dynamically");
+
+                btnWorld3d->click();
+                const int wRow = rPane.currentProjectRow();
+                require(wRow >= 0 && rPane.projectsModel()->projectType(wRow) == QStringLiteral("world_3d"),
+                        "clicking 4th method Add button creates world_3d project");
+                auto *rightStack = rPane.findChild<QStackedWidget *>(QStringLiteral("stackedGenerationRightMode"));
+                require(rightStack && rightStack->currentWidget() == studioWorld3d,
+                        "selecting 4th method project activates its embedded studio workspace");
+
+                // Test >4 methods overflow menu
+                class DummyFifthUi final : public AbstractGenerationMethodUi
+                {
+                public:
+                    QString methodId() const override { return QStringLiteral("fifth_extra"); }
+                    QString addButtonLabel() const override { return QStringLiteral("Fifth Extra"); }
+                    QString addButtonObjectName() const override { return QStringLiteral("buttonProjectAddFifth"); }
+                    void onAddProjectClicked(GenerationPaneHost &) override {}
+                    void onGenerateClicked(GenerationPaneHost &, int) override {}
+                };
+                DummyFifthUi ui5;
+                AbstractGenerationMethodUi::Recorder recUi5(&ui5);
+                rPane.rebuildGenerationMethodUi();
+                require(rPane.findChild<QToolButton *>(QStringLiteral("buttonProjectAddMoreMenu")) != nullptr,
+                        "5th method automatically creates compact 'Add more' overflow menu");
+
+                rPane.projectsModel()->removeProject(wRow);
+            }
+
+            // Leaving scope unregistered m4/ui4/ui5 — rebuild UI and verify clean removal!
+            rPane.rebuildGenerationMethodUi();
+            require(rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAddWorld3d")) == nullptr,
+                    "unregistering 4th method removes its creation button");
+            require(rPane.findChild<QWidget *>(QStringLiteral("widgetEmbeddedWorld3dStudio")) == nullptr,
+                    "unregistering 4th method prunes its workspace widget");
+            require(rPane.findChild<QToolButton *>(QStringLiteral("buttonProjectAddMoreMenu")) == nullptr,
+                    "overflow menu disappears once method count returns to <= 4");
+
+            // 3. Human-saved long video ("story") joins PanePublishing eligible pool automatically
+            {
+                const int storyRow = rPane.projectsModel()->addStoryProject(QStringLiteral("Manual Drama"), sampleImg);
+                const QUuid storyProjId = rPane.projectsModel()->projectId(storyRow);
+                const QUuid storyVidId = rVids.addVideo({}, {}, QStringLiteral("original"), storyProjId);
+                const QString storyCode = rVids.recordFromId(storyVidId)->shortCode;
+                const QDir storyGenDir = rPane.projectsModel()->generationDir(storyRow, storyCode);
+                writeFile(storyGenDir.filePath(QStringLiteral("story_video.mp4")), "human-rendered long story mp4");
+
+                PanePublishing pubCheck(&rAccounts, rPane.projectsModel(), &rVids, {&spyCli}, nullptr, &rTags, &rFavHooks);
+                const auto eligible = pubCheck.collectEligibleCreatives(10, true);
+                bool foundStory = false;
+                for (const auto &ec : eligible)
+                {
+                    if (ec.shortCode == storyCode)
+                    {
+                        foundStory = true;
+                        break;
+                    }
+                }
+                require(foundStory, "human-produced story video is eligible for auto-publication");
+            }
+
+            // 4. Zero-wait "Add" ("single") video production: zero pre-gen CLI calls, instant DialogGenerationPlan
+            QFile::remove(spyLogPath);
+            const int singleRow = rPane.projectsModel()->addProject(
+                sampleImg, QString{}, QStringLiteral("red heels"), QStringLiteral("Evening red heels"));
+            const QUuid singleProjId = rPane.projectsModel()->projectId(singleRow);
+            writeFile(rPane.projectsModel()->projectDir(singleRow).filePath(QStringLiteral("research_context.json")),
+                      QJsonDocument(QJsonObject{
+                          {QStringLiteral("schemaVersion"), 1},
+                          {QStringLiteral("product"), QJsonObject{{QStringLiteral("title"), QStringLiteral("Crimson Stiletto")}}},
+                          {QStringLiteral("reference"), QJsonObject{{QStringLiteral("title"), QStringLiteral("Runway Walk")},
+                                                                    {QStringLiteral("notes"), QStringLiteral("slow pan")}}}
+                      }).toJson());
+            rPane.selectProjectRow(singleRow);
+
+            bool sawInstantPlanWithoutCliCall = false;
+            bool sawOptionalAiMotionButton = false;
+            QTimer planModalDriver;
+            planModalDriver.setInterval(20);
+            QObject::connect(&planModalDriver, &QTimer::timeout, [&]() {
+                QWidget *modal = QApplication::activeModalWidget();
+                if (!modal) return;
+                if (auto *optDlg = qobject_cast<DialogGenerationOptions *>(modal))
+                {
+                    if (auto *rk = optDlg->findChild<QRadioButton *>(QStringLiteral("radioKeep")))
+                    {
+                        rk->setChecked(true);
+                    }
+                    optDlg->accept();
+                }
+                else if (auto *planDlg = qobject_cast<DialogGenerationPlan *>(modal))
+                {
+                    sawInstantPlanWithoutCliCall = !QFileInfo::exists(spyLogPath);
+                    sawOptionalAiMotionButton
+                        = (planDlg->findChild<QPushButton *>(QStringLiteral("buttonSuggestMotionPromptsAi")) != nullptr);
+                    for (auto *sec : planDlg->findChildren<QGroupBox *>())
+                    {
+                        if (sec->isCheckable())
+                        {
+                            const bool wantTestBackend = sec->title().contains(QStringLiteral("Test backend"));
+                            sec->setChecked(wantTestBackend);
+                            if (wantTestBackend)
+                            {
+                                if (auto *genSec = dynamic_cast<GenerationPlanSection *>(sec))
+                                {
+                                    genSec->setGenerationCount(1);
+                                }
+                            }
+                        }
+                    }
+                    planModalDriver.stop();
+                    planDlg->accept();
+                }
+            });
+            planModalDriver.start();
+            generator.onCall = {};
+            generator.browserFailures = 0;
+            generator.rejectionFailures = 0;
+            generator.fail = false;
+            generator.calls.clear();
+            auto *btnGen = rPane.findChild<QPushButton *>(QStringLiteral("buttonGenerate"));
+            require(btnGen != nullptr, "buttonGenerate present");
+            btnGen->click();
+            planModalDriver.stop();
+            waitForBatch(rPane);
+
+            require(sawInstantPlanWithoutCliCall,
+                    "DialogGenerationPlan opened immediately with ZERO pre-generation hook/hashtag CLI calls");
+            require(sawOptionalAiMotionButton,
+                    "research-backed project exposes optional 'Suggest motion prompts with AI' button inside DialogGenerationPlan");
+            require(!QFileInfo::exists(spyLogPath),
+                    "entire 'Add' video generation completed with ZERO pre-publish caption/hashtag CLI calls");
+            const auto singleRecords = rVids.recordsForProject(singleProjId);
+            require(singleRecords.size() == 1, "single video record created");
+            const QString singleCode = singleRecords.first()->shortCode;
+            const QDir singleGenDir = rPane.projectsModel()->generationDir(singleRow, singleCode, false);
+            require(!QFileInfo::exists(singleGenDir.filePath(QStringLiteral("hook-description.txt"))),
+                    "hook-description.txt is NOT pre-generated before publish decision");
+
+            // 5. Manual "Mark published" opens DialogHooks and auto-generates 10 options so user picks one first
+            auto *genTree = rPane.findChild<QTreeWidget *>(QStringLiteral("treeViewGenerations"));
+            auto *btnPublish = rPane.findChild<QPushButton *>(QStringLiteral("buttonPublish"));
+            require(genTree && btnPublish, "treeViewGenerations and buttonPublish present");
+            rPane.selectGenerationByShortCode(singleCode);
+            require(btnPublish->isEnabled(), "buttonPublish enabled on selected creative");
+
+            // 5a. Cancel DialogHooks -> creative must remain UNPUBLISHED
+            QTimer rejectHooksTimer;
+            rejectHooksTimer.setInterval(25);
+            QObject::connect(&rejectHooksTimer, &QTimer::timeout, [&]() {
+                if (auto *hooksDlg = qobject_cast<DialogHooks *>(QApplication::activeModalWidget()))
+                {
+                    rejectHooksTimer.stop();
+                    hooksDlg->reject();
+                }
+            });
+            rejectHooksTimer.start();
+            btnPublish->click();
+            rejectHooksTimer.stop();
+            require(!rVids.isPublished(singleRecords.first()->id),
+                    "cancelling DialogHooks leaves uncaptioned creative unpublished");
+
+            // 5b. Click "Mark published" again -> wait for 10 generated options in DialogHooks -> pick & accept!
+            int generatedHookCountInDialog = 0;
+            QTimer pollHooksTimer;
+            pollHooksTimer.setInterval(25);
+            QObject::connect(&pollHooksTimer, &QTimer::timeout, [&]() {
+                if (auto *hooksDlg = qobject_cast<DialogHooks *>(QApplication::activeModalWidget()))
+                {
+                    if (hooksDlg->allHooks().size() >= 10)
+                    {
+                        generatedHookCountInDialog = hooksDlg->allHooks().size();
+                        pollHooksTimer.stop();
+                        hooksDlg->accept();
+                    }
+                }
+            });
+            pollHooksTimer.start();
+            btnPublish->click();
+            pollHooksTimer.stop();
+
+            require(generatedHookCountInDialog == 10,
+                    "Mark published opened DialogHooks and auto-generated 10 hook+description+#hashtag options");
+            require(rVids.isPublished(singleRecords.first()->id),
+                    "accepting DialogHooks marks creative published");
+            QString pickedHook, pickedDesc;
+            require(CreativeCaptionService::readHookDescriptionFile(singleGenDir, &pickedHook, &pickedDesc),
+                    "hook-description.txt persisted after picking in DialogHooks");
+            require(CreativeCaptionService::hasPublishableDescriptionAndHashtags(pickedDesc),
+                    "persisted description contains caption and #hashtags");
+            require(AbstractSocialAccount::extractShortCode(pickedDesc) == singleCode,
+                    "persisted description carries tracking shortCode");
+
+            // 6. Automated publish lazy caption generation via CreativeCaptionService::ensurePublishCaption
+            const QDir autoCapDir(regDir.filePath(QStringLiteral("auto_pub_gen_dir")));
+            autoCapDir.mkpath(QStringLiteral("."));
+            CreativeCaptionService::Context autoCtx;
+            autoCtx.shortCode = QStringLiteral("QS-0999");
+            autoCtx.keyword = QStringLiteral("red heels");
+            autoCtx.productSummary = QStringLiteral("Crimson Stiletto Heels");
+            autoCtx.formatLabel = QStringLiteral("video");
+            autoCtx.hashtagsModel = &rTags;
+            const CreativeCaptionService::SingleCaptionResult lazyRes
+                = awaitMedia(CreativeCaptionService::ensurePublishCaption(autoCapDir, autoCtx, &spyCli));
+            require(lazyRes.generatedByCli, "CreativeCaptionService lazily generated publish caption via CLI");
+            require(CreativeCaptionService::hasPublishableDescriptionAndHashtags(lazyRes.description),
+                    "auto-publish lazy caption has description and #hashtags");
+            require(lazyRes.combinedCaption.contains(QStringLiteral("qs0999"), Qt::CaseInsensitive),
+                    "auto-publish lazy caption embeds qs0999 tracking tag");
+
+            QApplication::processEvents();
+            if (!previousWd.isEmpty())
+            {
+                WorkingDirectoryManager::instance()->open(previousWd);
+            }
+        }
 
         std::cout << "Generation checks passed: counts, persistence, replay, isolation, failure, cancellation, products & storytelling.\n";
     }

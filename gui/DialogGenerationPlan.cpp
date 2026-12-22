@@ -7,12 +7,17 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDir>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
@@ -133,6 +138,154 @@ DialogGenerationPlan::DialogGenerationPlan(const QList<QList<PlanProperty>> &pro
     _updateOkButton();
 }
 
+void DialogGenerationPlan::setMotionPromptSuggestionContext(const MotionPromptSuggestionContext &ctx)
+{
+    m_motionCtx = ctx;
+    if (!m_motionCtx.cli)
+    {
+        if (m_motionAiBar)
+        {
+            m_motionAiBar->hide();
+        }
+        return;
+    }
+    if (!m_motionAiBar)
+    {
+        m_motionAiBar = new QWidget{this};
+        m_motionAiBar->setObjectName(QStringLiteral("widgetSuggestMotionPromptsBar"));
+        auto *barLay = new QHBoxLayout{m_motionAiBar};
+        barLay->setContentsMargins(0, 0, 0, 0);
+        barLay->setSpacing(8);
+        m_btnSuggestMotionAi = new QPushButton{tr("✨ Suggest motion prompts with AI"), m_motionAiBar};
+        m_btnSuggestMotionAi->setObjectName(QStringLiteral("buttonSuggestMotionPromptsAi"));
+        m_btnSuggestMotionAi->setToolTip(
+            tr("Optional: ask %1 to tailor 3 motion prompts from the reference video frames and starting image.")
+                .arg(m_motionCtx.cli->getName()));
+        m_labelMotionAiStatus = new QLabel{
+            tr("Ready immediately with default motion prompt — click to tailor with AI if desired."),
+            m_motionAiBar};
+        m_labelMotionAiStatus->setWordWrap(true);
+        barLay->addWidget(m_btnSuggestMotionAi);
+        barLay->addWidget(m_labelMotionAiStatus, 1);
+        ui->verticalLayout->insertWidget(1, m_motionAiBar);
+        connect(m_btnSuggestMotionAi, &QPushButton::clicked,
+                this, &DialogGenerationPlan::_requestAiMotionPrompts);
+    }
+    m_motionAiBar->show();
+}
+
+void DialogGenerationPlan::applyStrategyPrompts(const QStringList &prompts)
+{
+    const auto applyToSection = [&prompts](OptionSection &section) {
+        for (int i = 0; i < section.strategies.size() && i < prompts.size(); ++i)
+        {
+            const QString p = prompts[i].trimmed();
+            if (!p.isEmpty() && section.strategies[i] && section.strategies[i]->promptEdit)
+            {
+                section.strategies[i]->promptEdit->setPlainText(p);
+            }
+        }
+    };
+    applyToSection(m_imageSection);
+    applyToSection(m_slideshowSection);
+    for (auto &video : m_videoSections)
+    {
+        applyToSection(video.second);
+    }
+    _updateOkButton();
+}
+
+void DialogGenerationPlan::_requestAiMotionPrompts()
+{
+    if (!m_motionCtx.cli || !m_btnSuggestMotionAi)
+    {
+        return;
+    }
+    m_btnSuggestMotionAi->setEnabled(false);
+    if (m_labelMotionAiStatus)
+    {
+        m_labelMotionAiStatus->setText(
+            tr("Asking %1 for 3 motion prompt variants...").arg(m_motionCtx.cli->getName()));
+    }
+
+    QString prompt = QStringLiteral(
+        "Write 3 concise, imperative animation prompts (each starting with \"Generate a video: \") "
+        "to animate a starting image into a short %1 social-media video while keeping our featured "
+        "product accurate and clearly visible.\n")
+        .arg(m_motionCtx.videoFormatLabel.isEmpty()
+                 ? QStringLiteral("vertical (9:16)")
+                 : m_motionCtx.videoFormatLabel);
+    if (!m_motionCtx.productSummary.isEmpty())
+    {
+        prompt += QStringLiteral("- Product: %1\n").arg(m_motionCtx.productSummary);
+    }
+    if (!m_motionCtx.referenceTitle.isEmpty() || !m_motionCtx.adaptationNotes.isEmpty())
+    {
+        prompt += QStringLiteral("- Reference context: %1 (%2)\n")
+            .arg(m_motionCtx.referenceTitle, m_motionCtx.adaptationNotes);
+    }
+    if (!m_motionCtx.startingImageFile.isEmpty())
+    {
+        prompt += QStringLiteral("- Starting image file in working directory: '%1'\n")
+            .arg(m_motionCtx.startingImageFile);
+    }
+    if (!m_motionCtx.referenceMotionFrames.isEmpty())
+    {
+        prompt += QStringLiteral("- Reference keyframes in working directory: %1\n")
+            .arg(m_motionCtx.referenceMotionFrames.join(QStringLiteral(", ")));
+    }
+    prompt += QStringLiteral(
+        "- videoPrompts[0]: faithfully reproduce the camera movement, action, and pacing of the reference.\n"
+        "- videoPrompts[1]: smooth editorial camera tracking / gentle push-in highlighting the product.\n"
+        "- videoPrompts[2]: dynamic social-hook movement with natural motion.\n"
+        "Do NOT generate hooks, descriptions, or hashtags.\n"
+        "Reply ONLY with valid JSON (no markdown fences):\n"
+        "{\"videoPrompts\": [\"Generate a video: ...\", \"Generate a video: ...\", \"Generate a video: ...\"]}");
+
+    const QString workDir = !m_motionCtx.workingDir.isEmpty()
+        ? m_motionCtx.workingDir
+        : QDir::tempPath();
+    m_activeMotionProcess = m_motionCtx.cli->runPromptAsync(
+        prompt, workDir, this, [this](CliRunResult res) {
+        if (m_btnSuggestMotionAi)
+        {
+            m_btnSuggestMotionAi->setEnabled(true);
+        }
+        const qsizetype first = res.output.indexOf(QLatin1Char('{'));
+        const qsizetype last = res.output.lastIndexOf(QLatin1Char('}'));
+        QStringList prompts;
+        if (res.processStarted && res.exitCode == 0 && first >= 0 && last > first)
+        {
+            const QJsonObject obj = QJsonDocument::fromJson(
+                res.output.mid(first, last - first + 1).toUtf8()).object();
+            for (const QJsonValue &v : obj.value(QStringLiteral("videoPrompts")).toArray())
+            {
+                const QString p = v.toString().trimmed();
+                if (!p.isEmpty())
+                {
+                    prompts << p;
+                }
+            }
+        }
+        if (prompts.isEmpty())
+        {
+            if (m_labelMotionAiStatus)
+            {
+                m_labelMotionAiStatus->setText(
+                    tr("Could not parse AI motion prompts — kept current prompt."));
+            }
+            return;
+        }
+        applyStrategyPrompts(prompts);
+        if (m_labelMotionAiStatus)
+        {
+            m_labelMotionAiStatus->setText(
+                tr("Applied %1 AI motion prompt variant(s) across the 3 strategy slots.")
+                    .arg(prompts.size()));
+        }
+    });
+}
+
 void DialogGenerationPlan::_refreshSavedPromptCombos()
 {
     QStringList names;
@@ -154,6 +307,11 @@ void DialogGenerationPlan::_refreshSavedPromptCombos()
 
 DialogGenerationPlan::~DialogGenerationPlan()
 {
+    if (m_activeMotionProcess && m_activeMotionProcess->state() != QProcess::NotRunning)
+    {
+        m_activeMotionProcess->kill();
+        m_activeMotionProcess->waitForFinished(500);
+    }
     delete ui;
 }
 

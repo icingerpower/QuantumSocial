@@ -11,6 +11,7 @@
 #include "model/PreferredHashtags.h"
 #include "model/TableAccounts.h"
 #include "model/TableProjects.h"
+#include "model/videos/CreativeCaptionService.h"
 #include "model/accounts/AbstractSocialAccount.h"
 #include "model/research/InspirationAdaptationMethod.h"
 #include "model/research/ProductVideoIndex.h"
@@ -2642,7 +2643,7 @@ QCoro::Task<QList<PanePublishing::ScheduledItem>> PanePublishing::buildAiPlanned
                      c.referenceUrl.isEmpty() ? QStringLiteral("none") : c.referenceUrl,
                      c.productSummary,
                      c.hookCategory,
-                     c.hook.left(70));
+                     c.hook.trimmed().isEmpty() ? QStringLiteral("(generated on publish)") : c.hook.left(70));
         }
         prompt += QStringLiteral(
             "\nReply with STRICT JSON only (no markdown fences):\n"
@@ -3675,137 +3676,70 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
     }
 
     // Pre-publish caption & hashtag completeness check:
-    // Never let an older generation (like QS-0001) go out with only "qs0001" and zero description/#hashtags!
+    // Creatives generated without pre-production hooks/hashtags (such as manual "Add" videos)
+    // lazily receive their hook + SEO description + #hashtags + qsXXXX right here at publish time!
     QString effectiveCaption = item.creative.caption;
-    QString strippedCheck = effectiveCaption;
-    strippedCheck.remove(QRegularExpression{QStringLiteral("(?:#\\s*)?\\bqs[-_]?[0-9a-z]+\\b"),
-                                            QRegularExpression::CaseInsensitiveOption});
-    strippedCheck = strippedCheck.trimmed();
-    const bool missingDescOrTags = (strippedCheck.size() < 15) || !strippedCheck.contains(QLatin1Char('#'));
-    if (missingDescOrTags)
+    if (!CreativeCaptionService::hasPublishableDescriptionAndHashtags(effectiveCaption))
     {
-        const QString projKw = m_projects
+        const QString projKw = (m_projects && item.creative.projectRow >= 0)
             ? m_projects->data(m_projects->index(item.creative.projectRow, TableProjects::IND_KEYWORD)).toString().trimmed()
             : QString{};
+        const QString projHookIdea = (m_projects && item.creative.projectRow >= 0)
+            ? m_projects->data(m_projects->index(item.creative.projectRow, TableProjects::IND_HOOK)).toString().trimmed()
+            : QString{};
         const QString seoKeyword = !projKw.isEmpty() ? projKw : item.creative.productSummary;
-        _appendLog(tr("[CAPTION-AUTO] %1 was missing a full description or #hashtags — generating optimized hook + description + hashtags...")
+        _appendLog(tr("[CAPTION-AUTO] %1 has no publish caption/#hashtags yet — generating optimized hook + description + hashtags...")
             .arg(item.creative.shortCode));
 
-        QString autoHook;
-        QString autoDesc;
-        if (m_activeConfig.plannerCli)
+        QDir genDir = QDir::temp();
+        QString renderedPrompt;
+        if (m_projects && item.creative.projectRow >= 0)
         {
-            QString capPrompt = QStringLiteral(
-                "Write ONE high-converting TikTok post hook and SEO description (with 4-5 relevant #hashtags) "
-                "for this fashion/product creative:\n"
-                "- Product / Topic: %1\n"
-                "- Format: %2\n")
-                .arg(item.creative.productSummary.isEmpty() ? seoKeyword : item.creative.productSummary,
-                     item.creative.format);
-            if (!seoKeyword.isEmpty())
+            genDir = m_projects->generationDir(item.creative.projectRow, item.creative.shortCode, true);
+            const QDir tempDir = m_projects->generationTempDir(item.creative.projectRow, item.creative.shortCode);
+            for (const QString &pPath : {tempDir.filePath(QStringLiteral("generation_prompt.txt")),
+                                         genDir.filePath(QStringLiteral("generation_prompt.txt"))})
             {
-                capPrompt += QStringLiteral("- Target SEO keyword: %1\n").arg(seoKeyword);
-            }
-            if (m_hashtags)
-            {
-                capPrompt += m_hashtags->viralHashtagPromptSection(seoKeyword);
-            }
-            if (m_favoriteHooks)
-            {
-                capPrompt += m_favoriteHooks->asPromptSection();
-            }
-            // Include proven winning captions from account_top_posts.json if available
-            const QDir wd = WorkingDirectoryManager::instance()->workingDir();
-            QFile topFile{wd.filePath(QStringLiteral("account_top_posts.json"))};
-            if (topFile.open(QIODevice::ReadOnly))
-            {
-                const QJsonArray topArr = QJsonDocument::fromJson(topFile.readAll())
-                    .object().value(QStringLiteral("posts")).toArray();
-                if (!topArr.isEmpty())
+                QFile pf{pPath};
+                if (pf.open(QIODevice::ReadOnly))
                 {
-                    capPrompt += QStringLiteral("\nProven top-performing posts on our TikTok account (imitate their hook style & hashtag mix):\n");
-                    for (int ti = 0; ti < qMin<int>(4, topArr.size()); ++ti)
+                    renderedPrompt = QString::fromUtf8(pf.readAll()).trimmed();
+                    if (!renderedPrompt.isEmpty())
                     {
-                        const QJsonObject tp = topArr[ti].toObject();
-                        capPrompt += QStringLiteral("  - (%1 views, %2 likes) %3\n")
-                            .arg(tp.value(QStringLiteral("views")).toInteger())
-                            .arg(tp.value(QStringLiteral("likes")).toInteger())
-                            .arg(tp.value(QStringLiteral("caption")).toString().left(180));
+                        break;
                     }
                 }
             }
-            capPrompt += QStringLiteral(
-                "\nReply with STRICT JSON only (no markdown fences):\n"
-                "{\"hook\": \"<short engaging question or hook>\", \"description\": \"<1-2 sentence caption ending with 4-5 #hashtags>\"}");
-
-            CliRunResult capRes;
-            capRes = co_await m_activeConfig.plannerCli->runPrompt(capPrompt, QDir::tempPath());
-            if (cancelToken && *cancelToken)
-            {
-                m_uploadingNow = false;
-                co_return;
-            }
-            const QJsonObject capObj = parseJsonObjFromText(capRes.output);
-            autoHook = capObj.value(QStringLiteral("hook")).toString().trimmed();
-            autoDesc = capObj.value(QStringLiteral("description")).toString().trimmed();
         }
 
-        if (autoHook.isEmpty())
-        {
-            autoHook = !item.creative.hook.isEmpty()
-                ? item.creative.hook
-                : tr("How would you style this %1 look?")
-                      .arg(seoKeyword.isEmpty() ? QStringLiteral("high heels") : seoKeyword.toLower());
-        }
-        if (autoDesc.isEmpty())
-        {
-            autoDesc = !strippedCheck.isEmpty()
-                ? strippedCheck
-                : tr("Elevated %1 styling for effortless confidence from day to night.")
-                      .arg(item.creative.productSummary.isEmpty() ? QStringLiteral("high heels") : item.creative.productSummary);
-        }
-        if (m_hashtags && !m_hashtags->hashtags(false).isEmpty())
-        {
-            autoDesc = m_hashtags->optimizeDescriptionHashtags(autoDesc, seoKeyword);
-        }
-        if (!autoDesc.contains(QLatin1Char('#')))
-        {
-            QString kwTag = QString{seoKeyword.isEmpty() ? QStringLiteral("highheels") : seoKeyword}
-                .remove(QRegularExpression{QStringLiteral("[^A-Za-z0-9]")}).toLower();
-            if (kwTag.isEmpty()) kwTag = QStringLiteral("highheels");
-            autoDesc = autoDesc.trimmed()
-                + QStringLiteral(" #%1 #highheels #heels #fashionshoes #outfitinspo").arg(kwTag);
-        }
+        CreativeCaptionService::Context capCtx;
+        capCtx.shortCode = item.creative.shortCode;
+        capCtx.keyword = seoKeyword;
+        capCtx.hookIdea = projHookIdea;
+        capCtx.productSummary = item.creative.productSummary;
+        capCtx.formatLabel = item.creative.format;
+        capCtx.videoPrompt = renderedPrompt;
+        capCtx.topPostsJsonPath = WorkingDirectoryManager::instance()->workingDir()
+            .filePath(QStringLiteral("account_top_posts.json"));
+        capCtx.hashtagsModel = m_hashtags;
+        capCtx.favoriteHooksModel = m_favoriteHooks;
 
-        const QString codeTag = codeTagFromShortCodePub(item.creative.shortCode);
-        QString persistedDesc = autoDesc;
-        if (!codeTag.isEmpty() && !persistedDesc.contains(codeTag, Qt::CaseInsensitive))
+        CreativeCaptionService::SingleCaptionResult capRes;
+        capRes = co_await CreativeCaptionService::ensurePublishCaption(
+            genDir, capCtx, m_activeConfig.plannerCli, cancelToken);
+        if (cancelToken && *cancelToken)
         {
-            persistedDesc += QLatin1Char(' ') + codeTag;
+            m_uploadingNow = false;
+            co_return;
         }
-        // Persist back to genDir/hook-description.txt so it is saved permanently
-        if (m_projects && item.creative.projectRow >= 0)
-        {
-            const QDir genDir = m_projects->generationDir(item.creative.projectRow, item.creative.shortCode, true);
-            QSaveFile hf{genDir.filePath(QStringLiteral("hook-description.txt"))};
-            if (hf.open(QIODevice::WriteOnly))
-            {
-                hf.write((autoHook + QStringLiteral("\n\n") + persistedDesc + QLatin1Char('\n')).toUtf8());
-                hf.commit();
-            }
-        }
-        const auto normAutoPrefix = [](QString s) {
-            s = s.trimmed().toLower();
-            s.remove(QRegularExpression{QStringLiteral("[^a-z0-9]+")});
-            return s;
-        };
-        const QString nh = normAutoPrefix(autoHook);
-        const QString nd = normAutoPrefix(persistedDesc);
-        effectiveCaption = (!nh.isEmpty() && nd.startsWith(nh))
-            ? persistedDesc
-            : (autoHook + QStringLiteral(" — ") + persistedDesc);
-        m_queue[itemIndex].creative.hook = autoHook;
+        effectiveCaption = capRes.combinedCaption;
+        m_queue[itemIndex].creative.hook = capRes.hook;
         m_queue[itemIndex].creative.caption = effectiveCaption;
+        if (m_queue[itemIndex].addVideoText && m_queue[itemIndex].videoOverlayText.trimmed().isEmpty())
+        {
+            m_queue[itemIndex].videoOverlayText = cleanShortHookForOverlay(
+                capRes.hook, item.creative.productSummary);
+        }
         _appendLog(tr("[CAPTION-AUTO] Ready caption (%1 chars): %2")
             .arg(effectiveCaption.size()).arg(effectiveCaption.left(180)));
     }

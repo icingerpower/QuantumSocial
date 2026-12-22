@@ -1722,17 +1722,18 @@ void checkResearch(const QDir &callerWorkingDir)
             "    src = 'reference_scene.png' if os.path.isfile('reference_scene.png') else [f for f in os.listdir('.') if f.startswith('my_product.')][0]\n"
             "    shutil.copyfile(src, out_name)\n"
             "    print(out_name)\n"
-            "elif 'suggestions.json' in prompt:\n"
+            "elif 'Do NOT generate hooks, descriptions, or hashtags.' in prompt:\n"
             "    assert os.path.isfile('generation_source.png'), 'missing generation_source.png'\n"
             "    assert os.path.isfile('reference_frame_1.png'), 'missing extracted video motion frame'\n"
-            "    assert '\"videoPrompts\"' in prompt, 'missing videoPrompts request in metaPrompt'\n"
+            "    assert '\"videoPrompts\"' in prompt, 'missing videoPrompts request in motion prompt'\n"
             "    out = {\n"
-            "        'hooks': [{'hook': 'Wait for the heel reveal', 'description': 'Studio heels outfit #heels'}],\n"
-            "        'videoPrompts': ['Generate a video: Woman steps down marble stairs showcasing Studio Black Heels']\n"
+            "        'videoPrompts': [\n"
+            "            'Generate a video: Woman steps down marble stairs showcasing Studio Black Heels',\n"
+            "            'Generate a video: Smooth push-in on Studio Black Heels',\n"
+            "            'Generate a video: Dynamic stride in Studio Black Heels'\n"
+            "        ]\n"
             "    }\n"
-            "    with open('suggestions.json', 'w', encoding='utf-8') as f:\n"
-            "        json.dump(out, f)\n"
-            "    print('done')\n"
+            "    print(json.dumps(out))\n"
             "elif 'scheduling an automated social-media publishing queue' in prompt:\n"
             "    codes = re.findall(r'code=(QS-[0-9A-Z]+)', prompt)\n"
             "    plan = []\n"
@@ -1790,6 +1791,8 @@ void checkResearch(const QDir &callerWorkingDir)
 
         bool sawReplaceModePreselected = false;
         bool sawReviewSwappedDialog = false;
+        bool sawInstantFallbackPlan = false;
+        bool clickedSuggestMotionAi = false;
         bool sawPrefilledMotionPlan = false;
         QTimer modalDriver;
         modalDriver.setInterval(25);
@@ -1813,17 +1816,31 @@ void checkResearch(const QDir &callerWorkingDir)
             else if (auto *planDlg = qobject_cast<DialogGenerationPlan *>(modal))
             {
                 const auto p = planDlg->plan();
-                sawPrefilledMotionPlan = (!p.oneImage && !p.slideshow && !p.videos.isEmpty()
-                    && p.videos.first().prompt.contains("Woman steps down marble stairs showcasing Studio Black Heels"));
-                // Route test execution exclusively to the offline ResearchVideoBackendFixture
-                for (auto *grp : planDlg->findChildren<QGroupBox *>())
+                if (!clickedSuggestMotionAi)
                 {
-                    if (auto *sec = dynamic_cast<GenerationPlanSection *>(grp))
+                    sawInstantFallbackPlan = (!p.oneImage && !p.slideshow && !p.videos.isEmpty()
+                        && p.videos.first().prompt.contains("Smoothly animate the starting image"));
+                    if (auto *aiBtn = planDlg->findChild<QPushButton *>("buttonSuggestMotionPromptsAi"))
                     {
-                        sec->setChecked(sec->title().contains("Gemini Research Test"));
+                        clickedSuggestMotionAi = true;
+                        aiBtn->click();
+                        return;
                     }
                 }
-                planDlg->accept();
+                if (!p.videos.isEmpty()
+                    && p.videos.first().prompt.contains("Woman steps down marble stairs showcasing Studio Black Heels"))
+                {
+                    sawPrefilledMotionPlan = sawInstantFallbackPlan;
+                    // Route test execution exclusively to the offline ResearchVideoBackendFixture
+                    for (auto *grp : planDlg->findChildren<QGroupBox *>())
+                    {
+                        if (auto *sec = dynamic_cast<GenerationPlanSection *>(grp))
+                        {
+                            sec->setChecked(sec->title().contains("Gemini Research Test"));
+                        }
+                    }
+                    planDlg->accept();
+                }
             }
             else if (auto * anyDlg = qobject_cast<QDialog *>(modal))
             {

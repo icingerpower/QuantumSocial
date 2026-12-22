@@ -2388,6 +2388,9 @@ QCoro::Task<ShotReview> StoryProductionWorkflow::_reviewShot(int shotIndex,
                   "final consonant. Report late endings accurately so the editor can extend the cut without reshooting.";
     }
     const bool strict = Direction::enabled(m_state);
+    if (shot.direction.value("editedSpeech").toBool() && m_state.enableSpokenDialogue)
+        reviewPrompt += "\nVerify the actual revised dialogue and correct speaker. Reject wrong or missing words. "
+            "For approval supply performance.audioChecked=true and exact subtitleCues covering the spoken line.";
     if (shot.flowRecovery.value("audio") == "separate")
         reviewPrompt += "\nThis is a locally voiced listener angle. Verify the complete audible line against: "
             + shot.spokenDialogue + ". Reject if the listener mouths it, the voice is implausible for the speaker "
@@ -3394,11 +3397,36 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
             }
         }
         const bool retimed = candidateClip.endsWith(".retimed.mp4");
-        if ((separate || retimed) && review.status == "APPROVED")
+        const bool editedSpeech = m_state.enableSpokenDialogue && shot.direction.value("editedSpeech").toBool();
+        if ((separate || retimed || editedSpeech) && review.status == "APPROVED")
         {
             auto checked = shot;
             checked.reviews.append(review);
-            const auto cues = Development::timedSubtitles(checked, shot.spokenDialogue, shot.targetEditDurationSec, 0.);
+            const double duration = editedSpeech && !retimed && !separate
+                ? shot.generationDurationSec : shot.targetEditDurationSec;
+            auto cues = Development::timedSubtitles(checked, shot.spokenDialogue, duration, 0.);
+            if (editedSpeech && decisionCli && !m_cancelled
+                && (cues.isEmpty() || !review.performance.value("audioChecked").toBool()))
+            {
+                emit progress(tr("[%1] Checking missing or inconsistent dialogue timing on the saved take.").arg(shot.shotId));
+                const auto prompt = QStringLiteral(
+                    "DIALOGUE TIMING CHECK. Listen to %1. Verify the actual speaker (%2) and line %3. "
+                    "Return JSON with audioChecked=true only if you heard the exact words from that speaker, "
+                    "and subtitleCues=[{\"startSec\":0.1,\"endSec\":1.5,\"text\":\"...\"}] with measured clip-local "
+                    "times and verbatim text including punctuation. Never infer speech from the script. "
+                    "If uncertain or different return audioChecked=false and an empty array.")
+                    .arg(shotDir.relativeFilePath(candidateClip), shot.speakerId, shot.spokenDialogue);
+                const auto audio = co_await mediaReview(decisionCli, shotDir.absolutePath(), prompt, {},
+                    [](const QJsonObject &o) { return o.value("audioChecked").isBool() && o.value("subtitleCues").isArray(); },
+                    m_cancelled, 1);
+                if (audio.value("audioChecked").toBool())
+                {
+                    review.performance.insert("audioChecked", true);
+                    review.subtitleCues = audio.value("subtitleCues").toArray();
+                    checked.reviews.last() = review;
+                    cues = Development::timedSubtitles(checked, shot.spokenDialogue, duration, 0.);
+                }
+            }
             const auto reaction = review.performance.value("reactionSec").toDouble(-1);
             if (retimed && !cues.isEmpty() && reaction >= 0 && reaction < cues.last().endSec)
             {
@@ -3411,11 +3439,12 @@ QCoro::Task<bool> StoryProductionWorkflow::produceSingleShot(int shotIndex,
                          || !review.performance.value("visible").toBool() || reaction < 0 || reaction >= shot.targetEditDurationSec)))
             {
                 review.repairAction = "REVIEW_PENDING";
-                review.summary = tr("Verify the complete off-camera line and its timing on the saved mix.");
+                review.summary = editedSpeech ? tr("Verify the revised line and subtitle timestamps on the saved take.")
+                                              : tr("Verify the complete off-camera line and its timing on the saved mix.");
                 emit progress(review.summary);
             }
         }
-        if ((strict || separate || retimed || !m_motionCorrection.isEmpty()) && (m_cancelled || review.repairAction == "REVIEW_PENDING"))
+        if ((strict || separate || retimed || editedSpeech || !m_motionCorrection.isEmpty()) && (m_cancelled || review.repairAction == "REVIEW_PENDING"))
         {
             shot.state = "UNDER_REVIEW";
             shot.lastError = review.summary;
@@ -5236,7 +5265,34 @@ QString vehicleRule(const QString &step)
     return {};
 }
 
-QString replacementPrompt(const StoryProductionState &state, int index)
+// Only the director writes new words. Shot contracts, timestamps and captions
+// are derived locally and checked against the approved sequence.
+QString dialogueInstructions(const StoryProductionState &state)
+{
+    return QStringLiteral(R"WORDS(
+Read the user's meaning in any language, including typos. Choose top-level dialogueIntent:
+- preserve (default): visual repairs, entrances, acting, timing, split angles or silence alone do
+  not authorize new words. Keep the existing line exactly once, with its speaker, on lineClip.
+- expand: when the user asks for an extra story moment that benefits from speech, WRITE the brief
+  new dialogue yourself. No verbatim wording is required from the user. For example, an entrance,
+  discovery of someone alone, then an extra humiliation calls for a silent entrance, recognition,
+  then a pointed new insult on clip 3 with time for the listener's reaction. Don't repeat a prior insult.
+  Keep the original line once on lineClip. A new line can come before OR after it, including from the
+  same speaker. If the source was silent keep lineClip=0 and put new dialogue on the requested angle.
+- rewrite: ONLY if the user explicitly asks to change the original words. Give the same speaker the
+  revised words on lineClip. Respect exact requested wording. Other lines still require an expansion request.
+For expand or rewrite, include top-level requestQuote copied exactly from the user's request justifying it.
+Add "dialogue":{"speakerId":"cast ID","text":"words only"} inside EACH shot with new or rewritten words.
+Omit dialogue on unchanged or silent shots. Use at most one speaker per angle. For new lines show the
+speaker, or set dialogue.speakerMode="off_camera" with a visible listener. Keep adjacent lines untouched.
+Never put words in the visual prompts. Use the same language, voice and character knowledge as the scene.
+Respect an explicit request for silence. Keep wardrobe reveals silent. Budget speech AND the emotional
+response in editSec. Give a humiliation a visible listener, trigger, change and a hold after the insult.
+Dialogue language: %1
+)WORDS").arg(state.dialogueLanguage);
+}
+
+QString replacementPrompt(const StoryProductionState &state, int index, bool legacySignature = false)
 {
     const auto &source = state.shots.at(index);
     QJsonObject cast;
@@ -5248,6 +5304,18 @@ QString replacementPrompt(const StoryProductionState &state, int index)
     const QString count = source.humanReplacementCount
         ? QString::number(source.humanReplacementCount)
         : QStringLiteral("1 to 3 (choose the fewest that tell the moment clearly, one for a simple defect)");
+    // Pending paid takes from the original opening-line planner use its exact prompt in their digest.
+    const auto speech = legacySignature ? QStringLiteral(R"OLD(Default to no additional dialogue. ONLY when the request explicitly asks another character to talk first,
+supply top-level "openingLine":{"speakerId":"their cast ID","text":"short spoken question or line",
+"requestQuote":"the exact part of the user's note requesting speech"}. Put that speaker on camera in
+shot 1 and the original speaker in the later lineClip. Keep the requested line in the original language.
+)OLD") : dialogueInstructions(state);
+    if (!legacySignature)
+    {
+        for (const auto &actor : state.bible.cast)
+            cast.insert(actor.characterId, actor.name + " " + actor.role);
+        context.insert("cast", cast);
+    }
     QString instructions = QStringLiteral(R"PLAN(Direct a clip replacement. Return exactly %1 shots for the selected moment only.
 Use previous and next only for continuity. Keep the same event, location, look, screen direction and prop hands.
 Keep the original emotional turn and its listener. Do not steal words or actions from adjacent clips.
@@ -5261,11 +5329,7 @@ If the original reaction is under or after a line, it cannot precede that line. 
 Use only named character IDs from this scene. The application adds the original line and subtitles once.
 lineClip is the 1-based index for the complete original line, 0 if silent. Preserve speaker visibility and mode.
 No dialogue in motion prompts. Only the first angle may carry the original silent upgrade.
-Default to no additional dialogue. ONLY when the request explicitly asks another character to talk first,
-supply top-level "openingLine":{"speakerId":"their cast ID","text":"short spoken question or line",
-"requestQuote":"the exact part of the user's note requesting speech"}. Put that speaker on camera in
-shot 1 and the original speaker in the later lineClip. Keep the requested line in the original language.
-Use timing "after" for silent angles. Use timing "under" ONLY during a spoken line and include numeric
+%4Use timing "after" for silent angles. Use timing "under" ONLY during a spoken line and include numeric
 cueSec in local seconds inside that line. Use "before" for a reaction preceding the reply.
 %2
 Return only JSON without markdown. Do not write files. Schema (repeat the object for each angle):
@@ -5276,7 +5340,7 @@ Return only JSON without markdown. Do not write files. Schema (repeat the object
 Allowed emotion values are ordinary, surprise, betrayal, decision, humiliation, romance, breakdown.
 Use 3 to 10 seconds per edit, enough to hear the full line plus the reaction.
 Context JSON follows.
-%3)PLAN").arg(count, Direction::rules(), Development::compact(context));
+%3)PLAN").arg(count, Direction::rules(), Development::compact(context), speech);
     const auto steps = vehicleSteps(source.humanNote);
     if (!steps.isEmpty())
     {
@@ -5308,7 +5372,8 @@ QString correctionPrompt(const StoryProductionState &state, int index)
 Read the request in its own language. Choose the correction by what must change, independently of rebuildStart.
 1. A still-image defect (anatomy, clothing, identity, pose, or composition) only: return {"kind":"frame"}.
 2. Changed motion, timing or acting with the same cast: kind "motion". An entrance or changed cast
-requires kind "restage". Keep the existing line and reaction in this clip. lineClip=1 if spoken, else 0.
+requires kind "restage". For a spoken rewrite choose motion or restage, never frame or insert_before.
+Keep the reaction. lineClip=1 if the source is spoken, else 0.
 3. If the requested action should happen BEFORE the existing dialogue and that take can be kept,
 use kind "insert_before". Plan ONLY the missing silent action. lineClip=0. The approved clip and
 its following reply play unchanged afterwards. An off-camera speaker can be visible in this silent
@@ -5325,7 +5390,7 @@ Return {"kind":"motion|restage|insert_before","arrivalId":"ID for an entrance, o
 "action":"...","propStart":"...","propEnd":"...","emotion":"ordinary","listener":"id",
 "trigger":"...","change":"...","holdSec":0.5,"timing":"after"}}]}.
 Include a transition for every starting and entering actor. For timing under provide numeric cueSec.
-)FIX") + Direction::rules() + "\n" + Development::compact(context);
+)FIX") + Direction::rules() + dialogueInstructions(state) + "\n" + Development::compact(context);
 }
 
 // A failed exit with off-camera speech is two independent tasks. Keep the
@@ -5387,6 +5452,48 @@ bool separateVehicleReaction(QJsonObject &plan, const ShotContract &source,
     return true;
 }
 
+// Keep the beat ID, story promises and original prose. The edited screenplay
+// records the entire ordered exchange, including other angles of this beat.
+QString recordDialogueEdit(StoryProductionState &trial, int part, const ShotContract &source,
+                           const QString &rewrite)
+{
+    if (trial.storyArc.isEmpty()) return {};
+    auto chapters = trial.storyArc.value("chapters").toArray();
+    auto chapter = Development::chapter(trial, part);
+    auto beats = chapter.value("beats").toArray();
+    const auto id = source.direction.value("beat").toString();
+    if (id.isEmpty() || chapter.value("firstWearBeat") == id)
+        return "Choose a dialogue beat outside the silent first wear.";
+    for (int i = 0; i < beats.size(); ++i)
+    {
+        auto beat = beats.at(i).toObject();
+        if (beat.value("id") != id) continue;
+        QJsonArray exchange;
+        for (const auto &shot : trial.shots)
+        {
+            if (shot.partNumber != part || shot.direction.value("beat") != id || shot.spokenDialogue.isEmpty()) continue;
+            exchange.append(QJsonObject{{"speakerId", shot.speakerId}, {"text", shot.spokenDialogue}});
+        }
+        if (!rewrite.isEmpty() && beat.value("speakerId") == source.speakerId
+            && beat.value("line").toString().simplified() == source.spokenDialogue.simplified())
+        {
+            beat.insert("line", rewrite);
+            auto protectedLines = trial.storyArc.value("keepLines").toArray();
+            for (int k = 0; k < protectedLines.size(); ++k)
+                if (protectedLines.at(k).toString().simplified() == source.spokenDialogue.simplified())
+                    protectedLines.replace(k, rewrite);
+            if (!protectedLines.isEmpty()) trial.storyArc.insert("keepLines", protectedLines);
+        }
+        beat.insert("editedDialogue", exchange);
+        beats.replace(i, beat);
+        chapter.insert("beats", beats);
+        chapters.replace(part - 1, chapter);
+        trial.storyArc.insert("chapters", chapters);
+        return {};
+    }
+    return "Missing screenplay beat for the dialogue change.";
+}
+
 // Build new contracts from creative fields only. Paths, approvals, cast references,
 // credits and the screenplay are never supplied by the director's reply.
 QString planReplacement(StoryProductionState &trial, int index, const QJsonObject &plan, const QDir &root)
@@ -5423,6 +5530,18 @@ QString planReplacement(StoryProductionState &trial, int index, const QJsonObjec
             || openingText.isEmpty() || openingText.simplified() == source.spokenDialogue.simplified())
             return "Only add a requested new speaker before the original reply. Quote the request exactly.";
     }
+    const auto intent = plan.value("dialogueIntent").toString("preserve");
+    const bool editWords = intent == "expand" || intent == "rewrite";
+    if (editWords)
+    {
+        const auto quote = plan.value("requestQuote").toString().trimmed();
+        if (insert || source.triggerUpgradeOverlay || !opening.isEmpty() || quote.isEmpty()
+            || !source.humanNote.contains(quote, Qt::CaseInsensitive))
+            return "Quote the user's exact expansion or rewrite request. Leave preserved takes and first wears silent.";
+        if (intent == "rewrite" && !spoken) return "Use expand to give a silent shot a new line.";
+    }
+    QString rewrite;
+    QStringList added;
     const int parts = trial.effectiveDeliveryParts();
     const int part = trial.shotPartNumber(index);
     const auto originalIssues = trial.storyArc.isEmpty() ? QStringList{} : Development::validatePart(trial, part);
@@ -5483,6 +5602,9 @@ QString planReplacement(StoryProductionState &trial, int index, const QJsonObjec
         s.direction = angle.value("direction").toObject();
         s.direction.insert("beat", source.direction.value("beat"));
         s.direction.remove("feedbackOpening");
+        s.direction.remove("editedSpeech");
+        if (originalAngle && source.direction.value("editedSpeech").toBool())
+            s.direction.insert("editedSpeech", true);
         s.direction.remove("referenceFallback");
         if (originalAngle && source.direction.contains("feedbackOpening"))
             s.direction.insert("feedbackOpening", source.direction.value("feedbackOpening"));
@@ -5572,6 +5694,44 @@ QString planReplacement(StoryProductionState &trial, int index, const QJsonObjec
             s.direction.insert("feedbackOpening", QJsonObject{{"text", openingText}, {"speakerId", openingSpeaker}});
         }
 
+        const auto dialogue = angle.value("dialogue").toObject();
+        if (angle.contains("dialogue") && !angle.value("dialogue").isNull() && !angle.value("dialogue").isObject())
+            return "Use a dialogue object with speakerId and text, or omit it.";
+        if (!dialogue.isEmpty())
+        {
+            const auto speaker = dialogue.value("speakerId").toString().trimmed();
+            const auto text = dialogue.value("text").toString().trimmed();
+            if (!editWords || text.isEmpty() || speaker.isEmpty() || !step.isEmpty()
+                || (trial.bible.findCharacterById(speaker).characterId.isEmpty() && !source.characterIds.contains(speaker)))
+                return "Only requested story changes may add speech. Use a known speaker on a non-vehicle angle.";
+            if (text.simplified() == source.spokenDialogue.simplified() || added.contains(text.simplified())
+                || text.simplified() == rewrite.simplified())
+                return "Never repeat the original or another added line. Omit dialogue on unchanged shots.";
+            if (n == line - 1)
+            {
+                if (intent != "rewrite" || speaker != source.speakerId)
+                    return "An expansion must keep lineClip verbatim. Only an explicit rewrite can change its words.";
+                rewrite = text;
+                if (s.direction.contains("feedbackOpening"))
+                    s.direction.insert("feedbackOpening", QJsonObject{{"speakerId", speaker}, {"text", text}});
+                if (s.voiceOverLine == source.spokenDialogue) s.voiceOverLine = text;
+            }
+            else
+            {
+                const auto mode = dialogue.value("speakerMode").toString("on_camera");
+                if (mode == "on_camera" ? !s.characterIds.contains(speaker)
+                    : mode != "off_camera" || s.characterIds.isEmpty() || s.characterIds.contains(speaker))
+                    return "Show the speaker on camera or a listener alone for an off-camera voice.";
+                s.speakerId = speaker;
+                s.speakerMode = mode;
+                added << text.simplified();
+            }
+            s.spokenDialogue = s.subtitleText = text;
+            s.direction.insert("editedSpeech", true);
+            s.direction.insert("playsLine", true);
+            s.voiceDirection = dialogue.value("voiceDirection").toString().trimmed();
+        }
+
         // Copying a direction across a split does not copy its audio. Keep a
         // valid local cue, recover the original cue only on its own line, and
         // otherwise budget the entire reaction outside the spoken interval.
@@ -5603,6 +5763,13 @@ QString planReplacement(StoryProductionState &trial, int index, const QJsonObjec
         trial.shots.insert(index + n, s);
     }
     if (!preserved) return "Keep the original " + turn + " reaction and listener.";
+    if (editWords)
+    {
+        if (intent == "rewrite" ? rewrite.isEmpty() : added.isEmpty())
+            return "Supply the requested dialogue on the relevant shot.";
+        const auto error = recordDialogueEdit(trial, part, source, rewrite);
+        if (!error.isEmpty()) return error;
+    }
     if (!trial.storyArc.isEmpty())
     {
         auto issues = Development::validatePart(trial, part);
@@ -5636,7 +5803,7 @@ QCoro::Task<QString> StoryProductionWorkflow::_replaceClip(int index, QString pr
     if (!root.mkpath("story_shots")) co_return tr("Cannot save replacement progress.");
     const auto checkpoint = root.filePath("story_shots/pending_" + digest(source.shotId.toUtf8()) + ".json");
     // Keep unrelated paid checkpoints compatible with the earlier planner wording.
-    auto checkpointContext = replacementPrompt(m_state, index);
+    auto checkpointContext = replacementPrompt(m_state, index, true);
     if (vehicle.isEmpty())
         checkpointContext.replace("Unless specifically requested, keep any car parked with doors still. No extras.",
                                   "For a vehicle arrival, cut to one actor beside a just-parked car, doors still. No moving car or extras.");
@@ -5740,6 +5907,28 @@ QCoro::Task<QString> StoryProductionWorkflow::_replaceClip(int index, QString pr
                 break;
             }
             error = planReplacement(trial.state(), index, plan, root);
+            if (error.isEmpty() && (plan.value("dialogueIntent") == "expand" || plan.value("dialogueIntent") == "rewrite"))
+            {
+                emit progress(tr("[%1] Checking the new dialogue against your request before generation.").arg(source.shotId));
+                QJsonObject context{{"request", source.humanNote}, {"original", angleContext(source)},
+                    {"language", m_state.dialogueLanguage}, {"proposal", plan}};
+                if (index > 0) context.insert("previous", angleContext(m_state.shots.at(index - 1)));
+                if (index + 1 < m_state.shots.size()) context.insert("next", angleContext(m_state.shots.at(index + 1)));
+                const auto check = QStringLiteral(
+                    "DIALOGUE EDIT REVIEW. Compare the user's request with the original clip and the proposed sequence. "
+                    "Reject new dialogue for visual-only fixes or a silent request. An extra story moment such as "
+                    "a fresh humiliation can imply a new line even when the user gave no wording. "
+                    "Only an explicit request to change existing words authorizes a rewrite. Check who says what, "
+                    "the requested language, neighboring lines, timing, emotional response and any quoted wording. "
+                    "Return JSON {\"ok\":true,\"fix\":\"\"} or ok=false with a precise correction.\n")
+                    + Development::compact(context);
+                const auto verdict = co_await mediaReview(reviewer, root.absolutePath(), check, {},
+                    [](const QJsonObject &o) { return o.value("ok").isBool(); }, m_cancelled, 2);
+                if (m_cancelled) co_return tr("Cancelled.");
+                if (verdict.isEmpty()) co_return tr("Could not verify the dialogue edit. No video submitted.");
+                if (!verdict.value("ok").toBool())
+                    error = "Revise the dialogue proposal. " + verdict.value("fix").toString();
+            }
             if (error.isEmpty()) break;
             emit progress(tr("[%1] Replacement plan needs revision. %2").arg(source.shotId, error));
             prompt = instructions + "\nPrevious plan: " + Development::compact(plan)

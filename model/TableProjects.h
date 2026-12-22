@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QUuid>
 
+class AbstractGenerationMethod;
 class TableVideos;
 
 // One row per video project. Visible columns: Name (renameable in place)
@@ -71,7 +72,15 @@ public:
                    const QString &keyword, const QString &hookIdea,
                    const QString &type = QStringLiteral("single"));
 
-    // Creates a multi-video project row and folder
+    // Generic creation and lookup backed by AbstractGenerationMethod::ALL_GENERATION_METHODS().
+    int addProjectForMethod(const QString &methodId,
+                            const QString &nameOrKeyword = QString{},
+                            const QString &imagePath = QString{},
+                            const QString &imagePath2 = QString{},
+                            const QString &hookIdea = QString{});
+    AbstractGenerationMethod *generationMethod(int row) const;
+
+    // Convenience wrappers preserved for existing callers / unit tests
     int addMultiVideoProject(const QString &keyword, const QString &firstImagePath = QString{});
     int addStoryProject(const QString &title, const QString &firstImagePath = QString{});
     bool isMultiVideoProject(int row) const;
