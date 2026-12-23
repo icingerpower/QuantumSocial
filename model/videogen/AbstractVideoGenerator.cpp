@@ -560,6 +560,8 @@ QCoro::Task<AbstractVideoGenerator::Result> AbstractVideoGenerator::runGenerator
     result.conversationUrl = obj.value(QStringLiteral("conversationUrl")).toString();
     result.promptSubmitted = obj.value(QStringLiteral("promptSubmitted")).toBool();
     result.quotaExceeded = obj.value(QStringLiteral("quotaExceeded")).toBool();
+    result.quotaResetAtIso = obj.value(QStringLiteral("quotaResetAt")).toString().trimmed();
+    result.retryAfterSec = obj.value(QStringLiteral("retryAfterSec")).toInt(-1);
     result.creditsUsed = obj.value(QStringLiteral("creditsUsed")).toInt(-1);
     if (!result.videoPath.isEmpty() && !QFileInfo::exists(result.videoPath))
     {

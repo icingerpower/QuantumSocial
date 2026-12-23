@@ -20,3 +20,23 @@ QList<AbstractImageGenerator::SettingSpec> AbstractImageGenerator::availableSett
 {
     return {};
 }
+
+void AbstractImageGenerator::stopWorker()
+{
+}
+
+bool AbstractImageGenerator::isWorkerRunning() const
+{
+    return false;
+}
+
+void AbstractImageGenerator::stopAllWorkers()
+{
+    for (AbstractImageGenerator *generator : ALL_IMAGE_GENERATORS())
+    {
+        if (generator)
+        {
+            generator->stopWorker();
+        }
+    }
+}

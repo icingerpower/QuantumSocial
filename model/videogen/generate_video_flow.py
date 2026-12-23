@@ -56,6 +56,7 @@ import time
 import uuid
 
 from gemini_downloads import install_video_capture
+from quota_reset_parser import extract_quota_context, parse_quota_reset
 
 # Reuse QuantumSocial's dedicated Google profile so users already signed into
 # Gemini are automatically signed into Google Flow without a second login.
@@ -1567,12 +1568,16 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
     pre_quota = _quota_in(pre_text)
     if pre_quota:
         _dump_state(page, "quota_pre")
+        q_ctx = extract_quota_context(pre_text, pre_quota)
+        reset_iso, retry_after = parse_quota_reset(q_ctx)
         return {
             "video": None,
-            "error": f"Google Flow quota / credits exhausted ({pre_quota}).",
+            "error": f"Google Flow quota / credits exhausted ({q_ctx or pre_quota}).",
             "rejected": False,
             "retryable": False,
             "quotaExceeded": True,
+            "quotaResetAt": reset_iso,
+            "retryAfterSec": retry_after,
             "conversationUrl": page.url,
             "promptSubmitted": False,
         }
@@ -1715,12 +1720,16 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
         q = _quota_in(body)
         if q:
             _dump_state(page, "quota_post")
+            q_ctx = extract_quota_context(body, q)
+            reset_iso, retry_after = parse_quota_reset(q_ctx)
             return {
                 "video": None,
-                "error": f"Google Flow quota / credits exhausted ({q}).",
+                "error": f"Google Flow quota / credits exhausted ({q_ctx or q}).",
                 "rejected": False,
                 "retryable": False,
                 "quotaExceeded": True,
+                "quotaResetAt": reset_iso,
+                "retryAfterSec": retry_after,
                 "conversationUrl": page.url,
                 "promptSubmitted": True,
             }

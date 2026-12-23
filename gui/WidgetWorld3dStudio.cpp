@@ -804,10 +804,16 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     auto *playBtns = new QHBoxLayout();
     auto *btnPlay = new QPushButton(tr("▶ Play"), rightBox);
     auto *btnPause = new QPushButton(tr("⏸ Pause"), rightBox);
+    m_btnPreviewApprovedSoFar = new QPushButton(tr("▶ Preview Approved So Far"), rightBox);
+    m_btnPreviewApprovedSoFar->setObjectName(QStringLiteral("buttonWorld3dPreviewApprovedSoFar"));
+    m_btnPreviewApprovedSoFar->setToolTip(tr(
+        "Merges ONLY the contiguous [APPROVED] clips finished so far into a temporary preview MP4 and plays it "
+        "(safe to click even while Step 7 generation is still running!)."));
     auto *btnPreview3d = new QPushButton(tr("Preview Full 3D"), rightBox);
     auto *btnPreviewFinal = new QPushButton(tr("Preview Final"), rightBox);
     playBtns->addWidget(btnPlay);
     playBtns->addWidget(btnPause);
+    playBtns->addWidget(m_btnPreviewApprovedSoFar);
     playBtns->addWidget(btnPreview3d);
     playBtns->addWidget(btnPreviewFinal);
     playBtns->addStretch(1);
@@ -869,6 +875,7 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
 
     connect(btnPlay, &QPushButton::clicked, m_player, &QMediaPlayer::play);
     connect(btnPause, &QPushButton::clicked, m_player, &QMediaPlayer::pause);
+    connect(m_btnPreviewApprovedSoFar, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onPreviewApprovedSoFar);
     connect(btnPreview3d, &QPushButton::clicked, this, [this]() {
         _loadVideoIntoPlayer(m_workflow->state().preview3dVideoPath, tr("Full 3D Voiced Preview"));
     });
@@ -1854,6 +1861,13 @@ void WidgetWorld3dStudio::_onAssemblePreview()
         _taskAssemble(m_workflow->state().config.threeDOnly, _selectedTargetPartNumber()));
 }
 
+void WidgetWorld3dStudio::_onPreviewApprovedSoFar()
+{
+    // Safe to invoke while the pipeline is busy — uses dedicated m_previewTask and never writes manifest.
+    m_previewTask = std::make_unique<QCoro::Task<void>>(
+        _taskPreviewApprovedSoFar(_selectedTargetPartNumber()));
+}
+
 void WidgetWorld3dStudio::_onSaveFinalCreative()
 {
     _syncConfigFromUi();
@@ -2014,4 +2028,31 @@ QCoro::Task<void> WidgetWorld3dStudio::_taskAssemble(bool force3dOnly, int targe
                              targetPartNumber > 0 ? tr("Assembled Part %1").arg(targetPartNumber) : tr("Assembled Preview"));
     }
     _appendLog(res.ok ? res.message : tr("Assembly failed: %1").arg(res.message));
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskPreviewApprovedSoFar(int targetPartNumber)
+{
+    if (m_btnPreviewApprovedSoFar)
+    {
+        m_btnPreviewApprovedSoFar->setEnabled(false);
+    }
+    _appendLog(tr("Merging finished [APPROVED] clips so far into temporary preview…"));
+    const auto res = co_await m_workflow->assembleApprovedSoFar(targetPartNumber);
+    if (m_btnPreviewApprovedSoFar)
+    {
+        m_btnPreviewApprovedSoFar->setEnabled(true);
+    }
+    if (res.ok && !res.outputPath.isEmpty())
+    {
+        _loadVideoIntoPlayer(res.outputPath, tr("Approved So Far"));
+        if (m_player)
+        {
+            m_player->play();
+        }
+        _appendLog(tr("%1\nPath: %2").arg(res.message, res.outputPath));
+    }
+    else
+    {
+        _appendLog(tr("Preview approved so far: %1").arg(res.message));
+    }
 }

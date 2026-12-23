@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "../imagegen/AbstractImageGenerator.h"
 #include "AbstractVideoGenerator.h"
 
 namespace
@@ -144,6 +145,7 @@ VideoGeneratorRouter VideoGeneratorRouter::alternating(
 
 QString VideoGeneratorRouter::pickNext()
 {
+    refreshAvailable();
     QList<int> availableIndices;
     double totalWeight = 0.0;
     for (int i = 0; i < m_candidates.size(); ++i)
@@ -205,18 +207,51 @@ QString VideoGeneratorRouter::pickNext()
     return m_candidates[bestIdx].id;
 }
 
-QString VideoGeneratorRouter::failOverFrom(const QString &failedGeneratorId)
+QString VideoGeneratorRouter::failOverFrom(const QString &failedGeneratorId,
+                                           const QDateTime &resetAtUtc)
 {
-    markQuotaExceeded(failedGeneratorId);
+    markQuotaExceeded(failedGeneratorId, resetAtUtc);
     return pickNext();
 }
 
-void VideoGeneratorRouter::markQuotaExceeded(const QString &generatorId)
+void VideoGeneratorRouter::markQuotaExceeded(const QString &generatorId,
+                                             const QDateTime &resetAtUtc)
 {
     if (!generatorId.isEmpty())
     {
         m_exhaustedIds.insert(generatorId);
+        if (resetAtUtc.isValid())
+        {
+            m_resetAtById.insert(generatorId, resetAtUtc.toUTC());
+        }
+        else
+        {
+            m_resetAtById.remove(generatorId);
+        }
     }
+}
+
+QStringList VideoGeneratorRouter::refreshAvailable(const QDateTime &nowUtc)
+{
+    const QDateTime refNow = nowUtc.isValid() ? nowUtc.toUTC() : QDateTime::currentDateTimeUtc();
+    QStringList recovered;
+    for (auto it = m_resetAtById.begin(); it != m_resetAtById.end();)
+    {
+        if (it.value().isValid() && it.value() <= refNow)
+        {
+            const QString id = it.key();
+            if (m_exhaustedIds.remove(id))
+            {
+                recovered << id;
+            }
+            it = m_resetAtById.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    return recovered;
 }
 
 bool VideoGeneratorRouter::isExhausted(const QString &generatorId) const
@@ -224,16 +259,59 @@ bool VideoGeneratorRouter::isExhausted(const QString &generatorId) const
     return m_exhaustedIds.contains(generatorId);
 }
 
-bool VideoGeneratorRouter::hasAvailable() const
+bool VideoGeneratorRouter::hasAvailable(const QDateTime &nowUtc) const
 {
+    const QDateTime refNow = nowUtc.isValid() ? nowUtc.toUTC() : QDateTime::currentDateTimeUtc();
     for (const Candidate &c : m_candidates)
     {
-        if (!m_exhaustedIds.contains(c.id) && c.weight > 0)
+        if (c.weight <= 0)
+        {
+            continue;
+        }
+        if (!m_exhaustedIds.contains(c.id))
+        {
+            return true;
+        }
+        const QDateTime resetAt = m_resetAtById.value(c.id);
+        if (resetAt.isValid() && resetAt <= refNow)
         {
             return true;
         }
     }
     return false;
+}
+
+QDateTime VideoGeneratorRouter::resetTimeFor(const QString &generatorId) const
+{
+    return m_resetAtById.value(generatorId);
+}
+
+QDateTime VideoGeneratorRouter::earliestResetAt(QString *outGeneratorId) const
+{
+    QDateTime best;
+    QString bestId;
+    for (const Candidate &c : m_candidates)
+    {
+        if (!m_exhaustedIds.contains(c.id))
+        {
+            continue;
+        }
+        const QDateTime dt = m_resetAtById.value(c.id);
+        if (!dt.isValid())
+        {
+            continue;
+        }
+        if (!best.isValid() || dt < best)
+        {
+            best = dt;
+            bestId = c.id;
+        }
+    }
+    if (outGeneratorId)
+    {
+        *outGeneratorId = bestId;
+    }
+    return best;
 }
 
 QStringList VideoGeneratorRouter::activeGeneratorIds() const
@@ -269,6 +347,9 @@ void VideoGeneratorRouter::releaseOtherWorkersIfNeeded(
     const TableGenerationSettings *settings)
 {
     Q_UNUSED(settings);
+    // Also stop any browser-backed image generator (e.g. Gemini Web Ultra) that
+    // shares ~/.cache/quantumsocial/gemini-profile before launching a video browser.
+    AbstractImageGenerator::stopAllWorkers();
     const auto &allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
     for (auto it = allGens.cbegin(); it != allGens.cend(); ++it)
     {

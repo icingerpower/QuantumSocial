@@ -11,7 +11,10 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
+#include <QProcess>
 #include <QRegularExpression>
+#include <QStandardPaths>
 
 const QString VideoGeneratorGrok::GENERATOR_ID = QStringLiteral("grok-cli");
 
@@ -354,6 +357,20 @@ QCoro::Task<AbstractVideoGenerator::Result> VideoGeneratorGrok::generateWithCli(
     if (isGrokQuotaOrLimitText(combined, cli))
     {
         result.quotaExceeded = true;
+        QDateTime resetUtc = parseUsageResetTime(combined);
+        if (!resetUtc.isValid())
+        {
+            resetUtc = queryUsageResetTime(cli);
+        }
+        if (resetUtc.isValid())
+        {
+            result.quotaResetAtIso = resetUtc.toUTC().toString(Qt::ISODate);
+            const qint64 secs = QDateTime::currentDateTimeUtc().secsTo(resetUtc.toUTC());
+            if (secs > 0)
+            {
+                result.retryAfterSec = static_cast<int>(qMin<qint64>(secs, 35LL * 86400LL));
+            }
+        }
         result.errorMessage = combined.isEmpty()
             ? QObject::tr("%1 reached its usage/rate limit.").arg(cli->getName())
             : combined.left(400);
@@ -380,6 +397,112 @@ QCoro::Task<AbstractVideoGenerator::Result> VideoGeneratorGrok::generateWithCli(
               .arg(cli->getName()).arg(cliRes.exitCode)
         : combined.left(400);
     co_return result;
+}
+
+QDateTime VideoGeneratorGrok::parseUsageResetTime(const QString &usageOutput,
+                                                  const QDateTime &nowLocal)
+{
+    if (usageOutput.trimmed().isEmpty())
+    {
+        return {};
+    }
+    static const QHash<QString, int> kMonths{
+        {QStringLiteral("jan"), 1}, {QStringLiteral("january"), 1},
+        {QStringLiteral("feb"), 2}, {QStringLiteral("february"), 2},
+        {QStringLiteral("mar"), 3}, {QStringLiteral("march"), 3},
+        {QStringLiteral("apr"), 4}, {QStringLiteral("april"), 4},
+        {QStringLiteral("may"), 5},
+        {QStringLiteral("jun"), 6}, {QStringLiteral("june"), 6},
+        {QStringLiteral("jul"), 7}, {QStringLiteral("july"), 7},
+        {QStringLiteral("aug"), 8}, {QStringLiteral("august"), 8},
+        {QStringLiteral("sep"), 9}, {QStringLiteral("sept"), 9}, {QStringLiteral("september"), 9},
+        {QStringLiteral("oct"), 10}, {QStringLiteral("october"), 10},
+        {QStringLiteral("nov"), 11}, {QStringLiteral("november"), 11},
+        {QStringLiteral("dec"), 12}, {QStringLiteral("december"), 12},
+    };
+    const QDateTime refNow = nowLocal.isValid() ? nowLocal : QDateTime::currentDateTime();
+
+    // Example: "Next reset: December 30, 11:25" or "Next reset: Dec 30, 2026 11:25 AM"
+    static const QRegularExpression reNextReset(
+        QStringLiteral(R"(Next\s+reset\s*:\s*([A-Za-z]+)\.?\s+(\d{1,2})(?:\s*,?\s*(20\d{2}))?(?:\s*,?\s*(?:at\s+)?(\d{1,2}):(\d{2})(?:\s*(AM|PM))?)?)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch m = reNextReset.match(usageOutput);
+    if (!m.hasMatch())
+    {
+        return {};
+    }
+
+    const int month = kMonths.value(m.captured(1).toLower(), 0);
+    const int day = m.captured(2).toInt();
+    int year = m.captured(3).isEmpty() ? refNow.date().year() : m.captured(3).toInt();
+    int hour = m.captured(4).isEmpty() ? 0 : m.captured(4).toInt();
+    const int minute = m.captured(5).isEmpty() ? 0 : m.captured(5).toInt();
+    const QString ampm = m.captured(6).toLower();
+    if (month <= 0 || day < 1 || day > 31 || minute < 0 || minute > 59)
+    {
+        return {};
+    }
+    if (!ampm.isEmpty())
+    {
+        if (hour < 1 || hour > 12) return {};
+        if (ampm == QLatin1String("pm") && hour != 12) hour += 12;
+        else if (ampm == QLatin1String("am") && hour == 12) hour = 0;
+    }
+    else if (hour < 0 || hour > 23)
+    {
+        return {};
+    }
+
+    QDate date(year, month, day);
+    if (!date.isValid())
+    {
+        return {};
+    }
+    QDateTime cand(date, QTime(hour, minute, 0), refNow.timeZone());
+    if (m.captured(3).isEmpty() && refNow.secsTo(cand) < -12 * 3600)
+    {
+        date = QDate(year + 1, month, day);
+        if (!date.isValid()) return {};
+        cand = QDateTime(date, QTime(hour, minute, 0), refNow.timeZone());
+    }
+    if (refNow.secsTo(cand) <= 0)
+    {
+        return {};
+    }
+    return cand.toUTC();
+}
+
+QDateTime VideoGeneratorGrok::queryUsageResetTime(const AbstractCli *cli)
+{
+    if (!cli)
+    {
+        return {};
+    }
+    const QString exe = cli->getExecutable().trimmed();
+    if (exe.isEmpty())
+    {
+        return {};
+    }
+    const QString resolved = QFileInfo::exists(exe) ? exe : QStandardPaths::findExecutable(exe);
+    if (resolved.isEmpty())
+    {
+        return {};
+    }
+    QProcess proc;
+    proc.setProcessChannelMode(QProcess::MergedChannels);
+    proc.start(resolved, {QStringLiteral("usage")});
+    if (!proc.waitForStarted(3000))
+    {
+        return {};
+    }
+    if (!proc.waitForFinished(8000))
+    {
+        proc.kill();
+        proc.waitForFinished(1000);
+        return {};
+    }
+    const QString out = QString::fromUtf8(proc.readAllStandardOutput());
+    return parseUsageResetTime(out);
 }
 
 DECLARE_VIDEO_GENERATOR(VideoGeneratorGrok)

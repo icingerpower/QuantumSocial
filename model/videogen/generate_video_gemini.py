@@ -68,6 +68,7 @@ import tempfile
 import time
 
 from gemini_downloads import install_video_capture
+from quota_reset_parser import extract_quota_context, parse_quota_reset
 
 PROFILE_DIR = os.path.expanduser("~/.cache/quantumsocial/gemini-profile")
 SYSTEM_CHROME_PROFILE = os.path.expanduser("~/.config/google-chrome")
@@ -262,14 +263,20 @@ def _dump_state(page, tag):
         _log(f"dump[{tag}]: page text failed: {exc}")
 
 
-def _emit(video=None, error=None, rejected=False, retryable=True, quotaExceeded=False):
+def _emit(video=None, error=None, rejected=False, retryable=True,
+          quotaExceeded=False, quotaResetAt=None, retryAfterSec=-1):
     if error:
         _log("EMIT error: " + error)
         error = f"{error} [debug log: {LOG_PATH}]"
     else:
         _log("EMIT video: " + str(video))
-    print(json.dumps({"video": video, "error": error, "rejected": rejected,
-                      "retryable": retryable, "quotaExceeded": quotaExceeded}))
+    payload = {"video": video, "error": error, "rejected": rejected,
+               "retryable": retryable, "quotaExceeded": quotaExceeded}
+    if quotaResetAt:
+        payload["quotaResetAt"] = quotaResetAt
+    if retryAfterSec is not None and retryAfterSec > 0:
+        payload["retryAfterSec"] = int(retryAfterSec)
+    print(json.dumps(payload))
 
 
 def _is_logged_out(text):
@@ -1533,7 +1540,7 @@ def _video_quota_in(text):
     for marker in VIDEO_QUOTA_MARKERS:
         idx = lowered.find(marker.lower())
         if idx >= 0:
-            return text[idx:idx + 200].split("\n")[0].strip()
+            return extract_quota_context(text, marker, max_chars=340)
     return None
 
 
@@ -2486,11 +2493,16 @@ def _generate_once_impl(context, page, prompt, image_paths, output_dir, settings
                 elif active_chat_url and _extract_chat_id(active_chat_url):
                     _record_cached_chat(active_chat_url, status="delete_failed")
             conv_url = page.url if page and not page.is_closed() else None
+            reset_iso, retry_after = parse_quota_reset(payload)
+            if reset_iso:
+                _log(f"quota reset parsed: {reset_iso} (in {retry_after}s)")
             return ({"video": None,
                      "error": f"Gemini daily video quota reached: {payload}",
                      "rejected": False,
                      "retryable": False,
                      "quotaExceeded": True,
+                     "quotaResetAt": reset_iso,
+                     "retryAfterSec": retry_after,
                      "conversationUrl": conv_url}, page)
         if status == "capacity":
             if should_cleanup_fresh_chat:
@@ -2508,11 +2520,18 @@ def _generate_once_impl(context, page, prompt, image_paths, output_dir, settings
                     time.sleep(wait_s)
                 continue
             conv_url = page.url if page and not page.is_closed() else None
+            reset_iso, retry_after = parse_quota_reset(payload)
+            if not reset_iso and retry_after <= 0:
+                retry_after = 180
+                reset_iso = (datetime.datetime.now(datetime.timezone.utc)
+                             + datetime.timedelta(seconds=retry_after)).strftime("%Y-%m-%dT%H:%M:%SZ")
             return ({"video": None,
                      "error": f"Gemini video servers at full capacity (limit reached): {payload}",
                      "rejected": False,
                      "retryable": False,
                      "quotaExceeded": True,
+                     "quotaResetAt": reset_iso,
+                     "retryAfterSec": retry_after,
                      "conversationUrl": conv_url}, page)
         last_capacity_note = None
         if status in ("error", "browser_lost"):

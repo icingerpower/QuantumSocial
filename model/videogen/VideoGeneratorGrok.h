@@ -3,6 +3,8 @@
 
 #include "AbstractVideoGenerator.h"
 
+#include <QDateTime>
+
 class AbstractCli;
 
 // Generates short MP4 clips via the local Grok Build CLI (`grok`) using its
@@ -36,6 +38,13 @@ public:
                                                const QStringList &imagePaths,
                                                const QString &outputDir,
                                                const QVariantMap &settings);
+
+    // Parses `grok usage` output (e.g. "Next reset: December 30, 11:25") into a UTC QDateTime.
+    static QDateTime parseUsageResetTime(const QString &usageOutput,
+                                         const QDateTime &nowLocal = QDateTime::currentDateTime());
+
+    // Runs `<cli->getExecutable()> usage` (best-effort, <= 8s timeout) and returns the parsed UTC reset time.
+    static QDateTime queryUsageResetTime(const AbstractCli *cli);
 };
 
 #endif // VIDEOGENERATORGROK_H

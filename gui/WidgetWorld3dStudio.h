@@ -121,6 +121,7 @@ private:
     void _onTrimSelectedScene();
     void _onDeleteSelectedScene();
     void _onAssemblePreview();
+    void _onPreviewApprovedSoFar();
     void _onSaveFinalCreative();
 
     QCoro::Task<void> _taskRunFullPipeline(int targetPartNumber);
@@ -132,6 +133,7 @@ private:
     QCoro::Task<void> _taskRegenerateScene(int sceneIdx, QString feedback, int tier);
     QCoro::Task<void> _taskTrimScene(int sceneIdx, double targetSec);
     QCoro::Task<void> _taskAssemble(bool force3dOnly, int targetPartNumber);
+    QCoro::Task<void> _taskPreviewApprovedSoFar(int targetPartNumber);
 
     QString m_projectDir;
     QString m_workingDirPath;
@@ -140,6 +142,7 @@ private:
     ResearchStore *m_researchStore = nullptr;
     World3d::World3dProductionWorkflow *m_workflow = nullptr;
     std::unique_ptr<QCoro::Task<void>> m_activeTask;
+    std::unique_ptr<QCoro::Task<void>> m_previewTask;
     bool m_updatingUi = false;
     bool m_busy = false;
     bool m_realisticThreeDOnlyPref = false;
@@ -228,6 +231,7 @@ private:
     QPushButton *m_btnGenerateNextPart = nullptr;
     QComboBox *m_comboSelectedBegin = nullptr;
     QPushButton *m_btnPreviewBegin = nullptr;
+    QPushButton *m_btnPreviewApprovedSoFar = nullptr;
     QPlainTextEdit *m_editJournalView = nullptr;
     QPushButton *m_btnSaveFinal = nullptr;
 };

@@ -35,6 +35,9 @@ public:
         QStringList imagePaths;   // absolute paths of the produced image(s)
         QString errorMessage;
         bool rejected = false;    // the backend refused the prompt (content policy)
+        bool quotaExceeded = false;
+        QString quotaResetAtIso;  // optional ISO-8601 UTC reset timestamp
+        int retryAfterSec = -1;
     };
 
     // One tunable setting of a backend — same shape as
@@ -79,6 +82,12 @@ public:
                                              &logProgress = {},
                                          const std::function<void(const QString &)>
                                              &recordLesson = {}) const = 0;
+
+    // Shuts down any persistent worker process (e.g. browser-backed image generators)
+    // so shared browser profiles never collide with video workers. Default: no-op.
+    virtual void stopWorker();
+    virtual bool isWorkerRunning() const;
+    static void stopAllWorkers();
 
     // Returns all registered backends keyed by id.
     static const QMap<QString, AbstractImageGenerator *> &ALL_IMAGE_GENERATORS();

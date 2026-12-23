@@ -1,6 +1,7 @@
 #ifndef VIDEOGENERATORROUTER_H
 #define VIDEOGENERATORROUTER_H
 
+#include <QDateTime>
 #include <QHash>
 #include <QList>
 #include <QMap>
@@ -44,11 +45,19 @@ public:
 
     // Picks an alternative non-exhausted generator ID after `failedGeneratorId`
     // hit its quota limit (marks `failedGeneratorId` exhausted first).
-    QString failOverFrom(const QString &failedGeneratorId);
+    QString failOverFrom(const QString &failedGeneratorId,
+                         const QDateTime &resetAtUtc = {});
 
-    void markQuotaExceeded(const QString &generatorId);
+    void markQuotaExceeded(const QString &generatorId,
+                           const QDateTime &resetAtUtc = {});
+    // Re-enables any exhausted generator whose known quota reset timestamp has elapsed.
+    // Returns the list of generator IDs that became available again.
+    QStringList refreshAvailable(const QDateTime &nowUtc = QDateTime::currentDateTimeUtc());
     bool isExhausted(const QString &generatorId) const;
-    bool hasAvailable() const;
+    bool hasAvailable(const QDateTime &nowUtc = QDateTime::currentDateTimeUtc()) const;
+    QDateTime resetTimeFor(const QString &generatorId) const;
+    // Returns the earliest valid reset timestamp among currently exhausted candidates.
+    QDateTime earliestResetAt(QString *outGeneratorId = nullptr) const;
     bool isPinned() const { return m_pinned; }
     TableGenerationSettings::RoutingMode mode() const { return m_mode; }
 
@@ -67,6 +76,7 @@ private:
     bool m_pinned = false;
     QList<Candidate> m_candidates;
     QSet<QString> m_exhaustedIds;
+    QHash<QString, QDateTime> m_resetAtById;
 };
 
 #endif // VIDEOGENERATORROUTER_H

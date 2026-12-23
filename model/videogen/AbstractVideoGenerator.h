@@ -46,6 +46,11 @@ public:
         bool promptSubmitted = false;
         // True when generation was blocked because of an account quota or rate limit.
         bool quotaExceeded = false;
+        // Optional ISO-8601 UTC timestamp when quota resets (e.g. "2026-12-24T13:30:00Z"),
+        // extracted from Gemini/Flow banners or `grok usage`. Empty if unknown.
+        QString quotaResetAtIso;
+        // Optional seconds until quota resets (-1 = unknown).
+        int retryAfterSec = -1;
         // Credits reported by the backend for this generation (-1 = unknown).
         int creditsUsed = -1;
         // Distinguish failures before Generate from an uncertain paid submission.

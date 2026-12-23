@@ -5,10 +5,12 @@
 #include "World3dSchemas.h"
 
 #include <QCoro/QCoroTask>
+#include <QDateTime>
 #include <QObject>
 #include <QString>
 
 class AbstractCli;
+class AbstractImageGenerator;
 class AbstractVideoGenerator;
 class ResearchStore;
 class TableGenerationSettings;
@@ -52,6 +54,17 @@ public:
         // Optional explicit video generator override for policy-fallback video retries
         // (mainly for deterministic testing; when null, invokes VideoGeneratorGrok::generateWithCli).
         AbstractVideoGenerator *policyFallbackVideoGeneratorOverride = nullptr;
+        // Extra Gemini Web Ultra image generator fallback (cbettingerpro@gmail.com)
+        // used automatically when primary image CLI hits capacity/quota limits.
+        bool enableGeminiWebImageFallback = true;
+        // Optional explicit override for deterministic testing (when null, uses ImageGeneratorGeminiWeb).
+        AbstractImageGenerator *geminiWebImageGeneratorOverride = nullptr;
+        // Maximum seconds to auto-wait when all backends hit quota and a reset time is known (0 = disable).
+        int maxQuotaAutoWaitSec = 24 * 3600;
+        // Safety buffer after reset timestamp before resuming (seconds).
+        int quotaResetBufferSec = 30;
+        // Base backoff seconds for transient HTTP 503 image capacity spikes (0 = immediate in tests).
+        int capacityBackoffBaseSec = 15;
         TableGenerationSettings *generationSettings = nullptr;
         ResearchStore *researchStore = nullptr;
         QString workingDirPath;
@@ -114,6 +127,9 @@ public:
                                               bool renderImmediately = true);
     QCoro::Task<StepResult> trimSceneClip(int sceneIdx, double targetSec);
     QCoro::Task<StepResult> assembleFinalVideo(bool force3dOnly = false, int targetPartNumber = 0);
+    // Safe read-only preview merge of ONLY the contiguous [APPROVED] clips finished so far
+    // (does not mutate state or manifest, so it can be run live while Step 7 is in progress).
+    QCoro::Task<StepResult> assembleApprovedSoFar(int targetPartNumber = 0);
 
 signals:
     void logMessage(const QString &line);
@@ -159,11 +175,16 @@ private:
                                                          ::VideoGeneratorRouter &router,
                                                          World3dLearningJournal &journal,
                                                          bool *outQuotaExhaustedAll);
+    QCoro::Task<bool> _waitUntilResetOrCancel(const QDateTime &resumeAtUtc,
+                                              const QString &backendLabel,
+                                              int maxWaitSec,
+                                              int bufferSec);
     QCoro::Task<StepResult> _regenerateStyledFrames(const RunContext &ctx,
                                                     World3dScene &scene,
                                                     const QString &tweakGuidance,
                                                     bool needEndFrame,
-                                                    bool *outQuotaOrAuth = nullptr);
+                                                    bool *outQuotaOrAuth = nullptr,
+                                                    QDateTime *outEarliestResetUtc = nullptr);
     QCoro::Task<StepResult> _inspectClipWithQa(const RunContext &ctx,
                                                const World3dScene &scene,
                                                const QString &videoPath,
@@ -191,7 +212,13 @@ private:
     World3dProductionState m_state;
     bool m_cancelled = false;
     bool m_preferredFaceGenExhausted = false;
+    QDateTime m_preferredFaceGenResetAt;
     bool m_policyFallbackExhausted = false;
+    QDateTime m_policyFallbackResetAt;
+    bool m_imageCliExhausted = false;
+    QDateTime m_imageCliResetAt;
+    bool m_geminiWebImageExhausted = false;
+    QDateTime m_geminiWebImageResetAt;
 };
 
 } // namespace World3d

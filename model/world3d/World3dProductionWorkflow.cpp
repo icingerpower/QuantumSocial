@@ -6,6 +6,8 @@
 
 #include "Abstract3dRenderer.h"
 #include "AbstractCli.h"
+#include "model/imagegen/AbstractImageGenerator.h"
+#include "model/imagegen/ImageGeneratorGeminiWeb.h"
 #include "model/research/ResearchStore.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
@@ -41,6 +43,84 @@ namespace
 {
 
 const QString WORLD3D_MANIFEST = QStringLiteral("world_3d_production.json");
+
+bool isTransientCapacityError(const QString &text)
+{
+    static const char *const kCapacityNeedles[] = {
+        "HTTP 503",
+        "code 503",
+        "503",
+        "UNAVAILABLE",
+        "No capacity available",
+        "service unavailable",
+        "temporarily unavailable",
+        "overloaded",
+        "high traffic",
+        "server busy",
+    };
+    for (const char *needle : kCapacityNeedles)
+    {
+        if (text.contains(QLatin1String(needle), Qt::CaseInsensitive))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+QDateTime resolveQuotaResetUtc(const QString &isoStr,
+                               int retryAfterSec,
+                               const QString &fallbackText)
+{
+    if (!isoStr.trimmed().isEmpty())
+    {
+        const QDateTime dt = QDateTime::fromString(isoStr.trimmed(), Qt::ISODate);
+        if (dt.isValid())
+        {
+            return dt.toUTC();
+        }
+    }
+    if (retryAfterSec > 0)
+    {
+        return QDateTime::currentDateTimeUtc().addSecs(retryAfterSec);
+    }
+    if (!fallbackText.trimmed().isEmpty())
+    {
+        const QDateTime parsed = VideoGeneratorGrok::parseUsageResetTime(fallbackText);
+        if (parsed.isValid())
+        {
+            return parsed.toUTC();
+        }
+    }
+    return {};
+}
+
+QString formatResetLocalLabel(const QDateTime &utc)
+{
+    if (!utc.isValid())
+    {
+        return {};
+    }
+    const QDateTime local = utc.toLocalTime();
+    return local.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+}
+
+QString formatDurationFriendly(qint64 totalSec)
+{
+    const qint64 s = qMax<qint64>(0, totalSec);
+    const qint64 hours = s / 3600;
+    const qint64 mins = (s % 3600) / 60;
+    const qint64 secs = s % 60;
+    if (hours > 0)
+    {
+        return QStringLiteral("%1h %2m").arg(hours).arg(mins);
+    }
+    if (mins > 0)
+    {
+        return QStringLiteral("%1m %2s").arg(mins).arg(secs);
+    }
+    return QStringLiteral("%1s").arg(secs);
+}
 
 QJsonObject extractJsonObject(const QString &raw)
 {
@@ -1857,13 +1937,27 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
 
             if (changed && !newArr.isEmpty())
             {
+                QSet<QString> usedIds;
+                for (int i = prefixCount; i < m_state.scenes.size(); ++i)
+                {
+                    usedIds.insert(m_state.scenes[i].sceneId);
+                }
+
                 QList<World3dScene> optimized;
                 int sIdx = 0;
                 for (const QJsonValue &sv : newArr)
                 {
+                    QString candId = QStringLiteral("hook_%1").arg(sIdx + 1, 2, 10, QLatin1Char('0'));
+                    int suffix = 2;
+                    while (usedIds.contains(candId))
+                    {
+                        candId = QStringLiteral("hook_%1_%2").arg(sIdx + 1, 2, 10, QLatin1Char('0')).arg(suffix++);
+                    }
+                    usedIds.insert(candId);
+
                     World3dScene sc = sanitizeOpeningScene(
                         sv.toObject(),
-                        QStringLiteral("scene_%1").arg(sIdx + 1, 3, 10, QLatin1Char('0')),
+                        candId,
                         sIdx,
                         primaryLocationId,
                         allowedCharIds,
@@ -1882,7 +1976,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                     ++sIdx;
                 }
 
-                // Replace the opening prefix in m_state.scenes while keeping all continuation scenes intact
+                // Replace the opening prefix in m_state.scenes while keeping all continuation scenes
+                // and their IDs intact (never colliding with rewritten opening hook_XX IDs!).
                 QList<World3dScene> rebuilt = optimized;
                 for (int i = prefixCount; i < m_state.scenes.size(); ++i)
                 {
@@ -2327,22 +2422,35 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
         co_return StepResult{false, tr("Missing input video for audio composition: %1").arg(inputVideoPath), {}};
     }
 
-    // Slice matching segment from the full drama music bed so background music flows seamlessly across cuts
+    // Slice matching segment from the full drama music bed so background music flows seamlessly across cuts.
+    // Wrap start offset modulo the music bed length (drama score caps at 600s) so 10+ min videos never
+    // slice past EOF into an empty 78-byte WAV (which would hang `ffmpeg -stream_loop -1`).
     QString musicSlicePath;
     if (!m_state.musicBedPath.isEmpty() && QFileInfo::exists(m_state.musicBedPath))
     {
         musicSlicePath = QDir(_audioDir()).absoluteFilePath(
             QStringLiteral("%1_music_slice.wav").arg(scene.sceneId));
         const double dur = qMax(1.0, scene.actualDurationSec > 0.2 ? scene.actualDurationSec : scene.targetDurationSec);
+        const double bedDur = co_await VideoClipProcessing::durationSeconds(m_state.musicBedPath);
+        double sliceStart = qMax(0.0, sceneStartOffsetSec);
+        if (bedDur > dur + 1.0)
+        {
+            const double wrapWindow = qMax(1.0, bedDur - dur - 1.0);
+            sliceStart = std::fmod(sliceStart, wrapWindow);
+        }
+        else
+        {
+            sliceStart = 0.0;
+        }
         QStringList sliceArgs;
         sliceArgs << QStringLiteral("-y") << QStringLiteral("-v") << QStringLiteral("error")
-                  << QStringLiteral("-ss") << QString::number(qMax(0.0, sceneStartOffsetSec), 'f', 3)
+                  << QStringLiteral("-ss") << QString::number(sliceStart, 'f', 3)
                   << QStringLiteral("-t") << QString::number(dur + 0.5, 'f', 3)
                   << QStringLiteral("-i") << m_state.musicBedPath
                   << QStringLiteral("-c:a") << QStringLiteral("pcm_s16le")
                   << musicSlicePath;
         const QString sliceErr = co_await runFfmpeg(sliceArgs);
-        if (!sliceErr.isEmpty())
+        if (!sliceErr.isEmpty() || QFileInfo(musicSlicePath).size() <= 1024)
         {
             musicSlicePath.clear();
         }
@@ -2717,18 +2825,112 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     co_return StepResult{true, tr("3D World video rendered with locked character voices and music."), previewRes.outputPath};
 }
 
+QCoro::Task<bool> World3dProductionWorkflow::_waitUntilResetOrCancel(
+    const QDateTime &resumeAtUtc,
+    const QString &backendLabel,
+    int maxWaitSec,
+    int bufferSec)
+{
+    if (!resumeAtUtc.isValid())
+    {
+        co_return false;
+    }
+    const QDateTime targetUtc = resumeAtUtc.toUTC().addSecs(qMax(0, bufferSec));
+    const qint64 initialRemaining = QDateTime::currentDateTimeUtc().secsTo(targetUtc);
+    if (initialRemaining <= 0)
+    {
+        co_return !m_cancelled;
+    }
+    if (maxWaitSec <= 0 || initialRemaining > maxWaitSec)
+    {
+        emit logMessage(tr("[Step 7] %1 resets at %2 (%3 away, exceeds auto-wait cap of %4) — stopping so you can resume later.")
+                            .arg(backendLabel,
+                                 formatResetLocalLabel(targetUtc),
+                                 formatDurationFriendly(initialRemaining),
+                                 formatDurationFriendly(maxWaitSec)));
+        co_return false;
+    }
+
+    // Free idle Chrome/browser memory & profile locks while waiting for quota reset.
+    AbstractVideoGenerator::stopAllWorkers();
+    AbstractImageGenerator::stopAllWorkers();
+
+    emit logMessage(tr("[Step 7] All active generators hit quota. Auto-waiting until %1 resets at %2 (%3 remaining; Stop button stays active)…")
+                        .arg(backendLabel,
+                             formatResetLocalLabel(targetUtc),
+                             formatDurationFriendly(initialRemaining)));
+
+    qint64 lastLoggedRemaining = initialRemaining;
+    while (!m_cancelled)
+    {
+        const qint64 rem = QDateTime::currentDateTimeUtc().secsTo(targetUtc);
+        if (rem <= 0)
+        {
+            emit logMessage(tr("[Step 7] Quota reset time reached for %1 — resuming automatically!")
+                                .arg(backendLabel));
+            co_return true;
+        }
+        emit stageProgress(7, 9, tr("Waiting for %1 quota reset at %2 (%3 left)…")
+                                     .arg(backendLabel,
+                                          targetUtc.toLocalTime().toString(QStringLiteral("HH:mm")),
+                                          formatDurationFriendly(rem)));
+        const qint64 interval = (rem <= 120) ? 30 : 300;
+        if (lastLoggedRemaining - rem >= interval)
+        {
+            lastLoggedRemaining = rem;
+            emit logMessage(tr("[Step 7] Still waiting for %1 quota reset at %2 (%3 remaining)…")
+                                .arg(backendLabel,
+                                     formatResetLocalLabel(targetUtc),
+                                     formatDurationFriendly(rem)));
+        }
+        co_await QCoro::sleepFor(std::chrono::seconds(1));
+    }
+    co_return false;
+}
+
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_regenerateStyledFrames(
     const RunContext &ctx,
     World3dScene &scene,
     const QString &tweakGuidance,
     bool needEndFrame,
-    bool *outQuotaOrAuth)
+    bool *outQuotaOrAuth,
+    QDateTime *outEarliestResetUtc)
 {
     if (outQuotaOrAuth) *outQuotaOrAuth = false;
-    if (!ctx.imageRegenCli)
+    if (outEarliestResetUtc) *outEarliestResetUtc = QDateTime{};
+
+    AbstractImageGenerator *geminiWebGen = ctx.enableGeminiWebImageFallback
+        ? (ctx.geminiWebImageGeneratorOverride
+               ? ctx.geminiWebImageGeneratorOverride
+               : AbstractImageGenerator::ALL_IMAGE_GENERATORS().value(ImageGeneratorGeminiWeb::GENERATOR_ID))
+        : nullptr;
+
+    if (!ctx.imageRegenCli && !geminiWebGen)
     {
-        co_return StepResult{false, tr("No image regeneration CLI selected for Step 7."), {}};
+        co_return StepResult{false, tr("No image regeneration CLI or Gemini Web backend available for Step 7."), {}};
     }
+
+    // Automatically re-enable image pools whose reset clock has passed.
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+    if (m_imageCliExhausted && m_imageCliResetAt.isValid() && m_imageCliResetAt <= nowUtc)
+    {
+        m_imageCliExhausted = false;
+        m_imageCliResetAt = QDateTime{};
+        emit logMessage(tr("[Step 7] Primary image CLI quota reset reached — re-enabling."));
+    }
+    if (m_geminiWebImageExhausted && m_geminiWebImageResetAt.isValid() && m_geminiWebImageResetAt <= nowUtc)
+    {
+        m_geminiWebImageExhausted = false;
+        m_geminiWebImageResetAt = QDateTime{};
+        emit logMessage(tr("[Step 7] Gemini Web Ultra image quota reset reached — re-enabling."));
+    }
+    if (m_policyFallbackExhausted && m_policyFallbackResetAt.isValid() && m_policyFallbackResetAt <= nowUtc)
+    {
+        m_policyFallbackExhausted = false;
+        m_policyFallbackResetAt = QDateTime{};
+        emit logMessage(tr("[Step 7] Policy-fallback CLI quota reset reached — re-enabling."));
+    }
+
     const StyleSpec &style = styleById(m_state.config.styleId);
     const QDir fDir(_framesDir());
     const int maxImgRetries = qMax(1, m_state.config.imageRetryLimit);
@@ -2736,6 +2938,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
     // Build character consistency context (appearance + up to 2 previously approved anchor frames)
     QStringList charLines;
     QStringList anchorRefs;
+    QStringList anchorAbsPaths;
     for (const QString &cid : scene.characterIds)
     {
         if (const World3dCharacter *ch = m_state.findCharacter(cid))
@@ -2760,6 +2963,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                         if (QFileInfo::exists(anchorAbs) && !anchorRefs.contains(anchorFile))
                         {
                             anchorRefs << anchorFile;
+                            anchorAbsPaths << anchorAbs;
                         }
                         break;
                     }
@@ -2802,6 +3006,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
 
         // For the end frame, also provide the already-generated styled Start frame for 100% face/style consistency!
         QString startStyleRef;
+        QString startStyleRefAbs;
         if (ft.tag == QLatin1String("end")
             && !scene.styledStartImagePath.isEmpty()
             && QFileInfo::exists(scene.styledStartImagePath))
@@ -2812,108 +3017,232 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
             {
                 QFile::copy(scene.styledStartImagePath, startInDir);
             }
+            startStyleRefAbs = QFileInfo::exists(startInDir) ? startInDir : scene.styledStartImagePath;
         }
 
         const QString outFileName = QStringLiteral("%1_%2_%3_t%4.png")
             .arg(scene.sceneId, ft.tag, style.id).arg(scene.escalationTier);
 
-        bool produced = false;
-        QString lastAttemptErr;
-        QString lastPromptSent;
-        for (int attempt = 1; attempt <= maxImgRetries; ++attempt)
+        // Build base visual brief once so primary CLI, Gemini Web Ultra, and policy-fallback CLI share identical art direction.
+        QString visualBrief = QStringLiteral(
+            "Regenerate the EXACT composition, character positioning, camera angle, framing, and scene layout "
+            "from the attached 3D reference frame into a polished %1 image (%2).\n"
+            "- Scene context: %3\n"
+            "- Action (%4 frame): %5\n"
+            "- Strict consistency: preserve character placement, outfit colors, pose, and room geometry from the 3D reference.\n"
+            "- Output aspect ratio: STRICTLY 9:16 vertical portrait (720x1280). Fill the entire vertical canvas edge-to-edge — ZERO black bars, ZERO letterboxing, ZERO landscape framing.\n"
+            "- Zero text, watermarks, subtitles, or UI overlays.\n")
+            .arg(style.label, style.imageRegenPromptHint,
+                 scene.visualDescription, ft.tag, scene.actionSummary);
+        if (!charLines.isEmpty())
         {
-            if (m_cancelled)
-            {
-                co_return StepResult{false, tr("Cancelled during image regeneration."), {}};
-            }
-            ++scene.imageAttemptsUsed;
-            const QString marker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n");
-            QString prompt = marker + QStringLiteral(
-                "You are given the 3D rendered reference frame '%1' in the current working directory.\n"
-                "Regenerate this EXACT composition, character positioning, camera angle, framing, and scene layout "
-                "into a polished %2 image (%3).\n"
-                "- Scene context: %4\n"
-                "- Action (%5 frame): %6\n"
-                "- Strict consistency: preserve character placement, outfit colors, pose, and room geometry from '%1'.\n"
-                "- Output aspect ratio: STRICTLY 9:16 vertical portrait (720x1280). Fill the entire vertical canvas edge-to-edge — ZERO black bars, ZERO letterboxing, ZERO landscape framing.\n"
-                "- Zero text, watermarks, subtitles, or UI overlays.\n")
-                .arg(localRef, style.label, style.imageRegenPromptHint,
-                     scene.visualDescription, ft.tag, scene.actionSummary);
-            if (!charLines.isEmpty())
-            {
-                prompt += QStringLiteral("CHARACTER APPEARANCE LOCK (keep faces & outfits identical across scenes):\n%1\n")
-                    .arg(charLines.join(QLatin1Char('\n')));
-            }
-            if (!startStyleRef.isEmpty())
-            {
-                prompt += QStringLiteral(
-                    "- Consistency reference '%1': match the EXACT same character faces, outfits, art style, and lighting as '%1', "
-                    "transitioning cleanly to the ending pose shown in '%2'.\n")
-                    .arg(startStyleRef, localRef);
-            }
-            else if (!anchorRefs.isEmpty())
-            {
-                prompt += QStringLiteral(
-                    "- Character identity reference(s) in current working directory: %1 (keep the exact same character faces and hair!).\n")
-                    .arg(anchorRefs.join(QStringLiteral(", ")));
-            }
-            if (!scene.stylePromptNotes.trimmed().isEmpty())
-            {
-                prompt += QStringLiteral("- Style adjustment: %1\n").arg(scene.stylePromptNotes.trimmed());
-            }
-            if (!tweakGuidance.trimmed().isEmpty())
-            {
-                prompt += QStringLiteral("- Fix requirement: %1\n").arg(tweakGuidance.trimmed());
-            }
-            prompt += QStringLiteral(
-                "Save the result in the current working directory as exactly '%1'.\n"
-                "Do not modify the input reference files. Reply with just the output file name.")
-                .arg(outFileName);
-            lastPromptSent = prompt;
+            visualBrief += QStringLiteral("CHARACTER APPEARANCE LOCK (keep faces & outfits identical across scenes):\n%1\n")
+                .arg(charLines.join(QLatin1Char('\n')));
+        }
+        if (!scene.stylePromptNotes.trimmed().isEmpty())
+        {
+            visualBrief += QStringLiteral("- Style adjustment: %1\n").arg(scene.stylePromptNotes.trimmed());
+        }
+        if (!tweakGuidance.trimmed().isEmpty())
+        {
+            visualBrief += QStringLiteral("- Fix requirement: %1\n").arg(tweakGuidance.trimmed());
+        }
 
-            const QDateTime callStart = QDateTime::currentDateTime();
-            const CliRunResult res = co_await ctx.imageRegenCli->runPrompt(prompt, fDir.absolutePath());
-            if (res.processStarted && res.exitCode == 0)
+        const QString marker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n");
+        QString cliPrompt = marker
+            + QStringLiteral("You are given the 3D rendered reference frame '%1' in the current working directory.\n").arg(localRef)
+            + visualBrief;
+        if (!startStyleRef.isEmpty())
+        {
+            cliPrompt += QStringLiteral(
+                "- Consistency reference '%1': match the EXACT same character faces, outfits, art style, and lighting as '%1', "
+                "transitioning cleanly to the ending pose shown in '%2'.\n")
+                .arg(startStyleRef, localRef);
+        }
+        else if (!anchorRefs.isEmpty())
+        {
+            cliPrompt += QStringLiteral(
+                "- Character identity reference(s) in current working directory: %1 (keep the exact same character faces and hair!).\n")
+                .arg(anchorRefs.join(QStringLiteral(", ")));
+        }
+        cliPrompt += QStringLiteral(
+            "Save the result in the current working directory as exactly '%1'.\n"
+            "Do not modify the input reference files. Reply with just the output file name.")
+            .arg(outFileName);
+
+        bool produced = false;
+        bool primaryHitQuota = m_imageCliExhausted;
+        QString lastAttemptErr;
+
+        // Pool 1: Primary image CLI (e.g. Antigravity gemini-nano-banana-3) with 503 capacity backoff.
+        if (ctx.imageRegenCli && !m_imageCliExhausted)
+        {
+            for (int attempt = 1; attempt <= maxImgRetries; ++attempt)
             {
-                const QString found = findGeneratedOutputFile(
-                    fDir.absolutePath(), outFileName, ctx.imageRegenCli, callStart, res.output);
-                if (!found.isEmpty())
+                if (m_cancelled)
                 {
-                    if (ft.outStyledPath) *ft.outStyledPath = found;
-                    produced = true;
+                    co_return StepResult{false, tr("Cancelled during image regeneration."), {}};
+                }
+                ++scene.imageAttemptsUsed;
+                const QDateTime callStart = QDateTime::currentDateTime();
+                CliRunResult res;
+                res = co_await ctx.imageRegenCli->runPrompt(cliPrompt, fDir.absolutePath());
+                if (res.processStarted && res.exitCode == 0)
+                {
+                    const QString found = findGeneratedOutputFile(
+                        fDir.absolutePath(), outFileName, ctx.imageRegenCli, callStart, res.output);
+                    if (!found.isEmpty())
+                    {
+                        if (ft.outStyledPath) *ft.outStyledPath = found;
+                        produced = true;
+                        break;
+                    }
+                }
+
+                const QString combined = (res.errorOutput + QLatin1Char('\n') + res.output).trimmed();
+                lastAttemptErr = combined.right(450);
+                const bool isCapacity503 = isTransientCapacityError(combined);
+                const CliErrorKind errKind = ctx.imageRegenCli->classifyError(combined);
+                const bool isQuotaOrAuth = !isCapacity503
+                    && ((errKind == CliErrorKind::QuotaExceeded || errKind == CliErrorKind::AuthRequired)
+                        || combined.contains(QLatin1String("RESOURCE_EXHAUSTED"), Qt::CaseInsensitive)
+                        || combined.contains(QLatin1String("quota"), Qt::CaseInsensitive)
+                        || combined.contains(QLatin1String("Authentication required"), Qt::CaseInsensitive));
+
+                emit logMessage(tr("[Step 7] Image regen %1/%2 (%3 %4) did not produce file: %5")
+                                    .arg(attempt).arg(maxImgRetries).arg(scene.sceneId, ft.tag, lastAttemptErr));
+
+                if (isCapacity503 && attempt < maxImgRetries && ctx.capacityBackoffBaseSec > 0)
+                {
+                    const int waitSec = qBound(1, ctx.capacityBackoffBaseSec * attempt, 90);
+                    emit logMessage(tr("[Step 7] Image service returned 503 capacity spike — cooling down %1s before retry…")
+                                        .arg(waitSec));
+                    for (int s = 0; s < waitSec && !m_cancelled; ++s)
+                    {
+                        co_await QCoro::sleepFor(std::chrono::seconds(1));
+                    }
+                    continue;
+                }
+
+                if (isQuotaOrAuth)
+                {
+                    primaryHitQuota = true;
+                    m_imageCliExhausted = true;
+                    m_imageCliResetAt = resolveQuotaResetUtc({}, -1, combined);
+                    emit logMessage(tr("[Step 7] Primary image CLI (%1) hit quota/auth limit — checking Gemini Web Ultra extra image quota…")
+                                        .arg(ctx.imageRegenCli->getName()));
                     break;
                 }
             }
+        }
 
-            const QString combined = (res.errorOutput + QLatin1Char('\n') + res.output).trimmed();
-            lastAttemptErr = combined.right(450);
-            const CliErrorKind errKind = ctx.imageRegenCli->classifyError(combined);
-            const bool isQuotaOrAuth = (errKind == CliErrorKind::QuotaExceeded || errKind == CliErrorKind::AuthRequired)
-                || combined.contains(QLatin1String("RESOURCE_EXHAUSTED"), Qt::CaseInsensitive)
-                || combined.contains(QLatin1String("quota"), Qt::CaseInsensitive)
-                || combined.contains(QLatin1String("Authentication required"), Qt::CaseInsensitive);
-            emit logMessage(tr("[Step 7] Image regen %1/%2 (%3 %4) did not produce file: %5")
-                                .arg(attempt).arg(maxImgRetries).arg(scene.sceneId, ft.tag, lastAttemptErr));
-            if (isQuotaOrAuth)
+        // Pool 2: Extra Gemini Web Ultra image quota (cbettingerpro@gmail.com) when primary CLI hits 503/quota/failure.
+        if (!produced
+            && !m_cancelled
+            && geminiWebGen
+            && !m_geminiWebImageExhausted)
+        {
+            emit logMessage(tr("[Step 7] Trying extra Gemini Web Ultra image quota (cbettingerpro@gmail.com) for %1 %2…")
+                                .arg(scene.sceneId, ft.tag));
+            ++scene.imageAttemptsUsed;
+
+            QStringList webRefs{localRefAbs};
+            QString webPrompt = QStringLiteral("Generate ONE photorealistic 9:16 vertical portrait image.\n") + visualBrief;
+            if (!startStyleRefAbs.isEmpty() && QFileInfo::exists(startStyleRefAbs))
             {
-                if (outQuotaOrAuth) *outQuotaOrAuth = true;
-                co_return StepResult{false, tr("Image CLI hit quota/auth limit: %1").arg(lastAttemptErr), {}};
+                webRefs << startStyleRefAbs;
+                webPrompt += QStringLiteral(
+                    "- Match the EXACT same character faces, outfits, art style, and lighting as the attached styled Start frame, "
+                    "transitioning cleanly to the ending pose shown in the 3D reference.\n");
+            }
+            else if (!anchorAbsPaths.isEmpty())
+            {
+                for (const QString &ap : anchorAbsPaths)
+                {
+                    if (QFileInfo::exists(ap))
+                    {
+                        webRefs << ap;
+                    }
+                }
+                webPrompt += QStringLiteral(
+                    "- Match the exact same character faces and hairstyles as the attached character anchor reference photo(s).\n");
+            }
+
+            QVariantMap webSettings;
+            if (ctx.generationSettings)
+            {
+                webSettings = ctx.generationSettings->settingsFor(geminiWebGen->getId());
+            }
+            if (!webSettings.contains(QStringLiteral("accountEmail")))
+            {
+                webSettings.insert(QStringLiteral("accountEmail"), QStringLiteral("cbettingerpro@gmail.com"));
+            }
+            if (!webSettings.contains(QStringLiteral("requireUltra")))
+            {
+                webSettings.insert(QStringLiteral("requireUltra"), true);
+            }
+            webSettings.insert(QStringLiteral("deleteChatOnFinish"), true);
+            webSettings.insert(QStringLiteral("outputFileName"), outFileName);
+
+            AbstractImageGenerator::Result webRes;
+            webRes = co_await geminiWebGen->generate(
+                webPrompt, webRefs, 1, fDir.absolutePath(), webSettings, nullptr);
+
+            if (!webRes.imagePaths.isEmpty() && QFileInfo::exists(webRes.imagePaths.first()))
+            {
+                QString savedPath = webRes.imagePaths.first();
+                const QString desiredAbs = fDir.absoluteFilePath(outFileName);
+                if (QFileInfo(savedPath).canonicalFilePath() != QFileInfo(desiredAbs).canonicalFilePath())
+                {
+                    QFile::remove(desiredAbs);
+                    if (QFile::copy(savedPath, desiredAbs))
+                    {
+                        savedPath = desiredAbs;
+                    }
+                }
+                if (ft.outStyledPath) *ft.outStyledPath = savedPath;
+                produced = true;
+                emit logMessage(tr("[Step 7] Generated %1 %2 image via Gemini Web Ultra (%3).")
+                                    .arg(scene.sceneId, ft.tag,
+                                         webSettings.value(QStringLiteral("accountEmail")).toString()));
+            }
+            else if (webRes.quotaExceeded)
+            {
+                m_geminiWebImageExhausted = true;
+                m_geminiWebImageResetAt = resolveQuotaResetUtc(
+                    webRes.quotaResetAtIso, webRes.retryAfterSec, webRes.errorMessage);
+                const QString resetHint = m_geminiWebImageResetAt.isValid()
+                    ? tr(" (resets at %1)").arg(formatResetLocalLabel(m_geminiWebImageResetAt))
+                    : QString{};
+                emit logMessage(tr("[Step 7] Gemini Web Ultra image quota reached%1: %2")
+                                    .arg(resetHint, webRes.errorMessage.left(240)));
+                lastAttemptErr = webRes.errorMessage;
+            }
+            else
+            {
+                emit logMessage(tr("[Step 7] Gemini Web Ultra image attempt failed: %1")
+                                    .arg(webRes.errorMessage.left(260)));
+                if (!webRes.errorMessage.isEmpty())
+                {
+                    lastAttemptErr = webRes.errorMessage;
+                }
             }
         }
-        // Permissive policy-fallback image retry (e.g. Grok) before failing or burning a tweak
+
+        // Pool 3: Permissive policy-fallback image retry (e.g. Grok) before failing or burning a tweak
         if (!produced
             && !m_cancelled
             && ctx.policyFallbackCli
             && ctx.policyFallbackCli != ctx.imageRegenCli
             && ctx.policyFallbackCli->canGenImages()
-            && !m_policyFallbackExhausted
-            && !lastPromptSent.isEmpty())
+            && !m_policyFallbackExhausted)
         {
-            emit logMessage(tr("[Step 7] %1 %2 image blocked/failed after %3 attempts — trying 1 permissive fallback retry via %4…")
-                                .arg(scene.sceneId, ft.tag).arg(maxImgRetries).arg(ctx.policyFallbackCli->getName()));
+            emit logMessage(tr("[Step 7] %1 %2 image blocked/failed — trying 1 permissive fallback retry via %3…")
+                                .arg(scene.sceneId, ft.tag, ctx.policyFallbackCli->getName()));
             ++scene.imageAttemptsUsed;
             const QDateTime fbStart = QDateTime::currentDateTime();
-            const CliRunResult fbRes = co_await ctx.policyFallbackCli->runPrompt(lastPromptSent, fDir.absolutePath());
+            CliRunResult fbRes;
+            fbRes = co_await ctx.policyFallbackCli->runPrompt(cliPrompt, fDir.absolutePath());
             if (fbRes.processStarted && fbRes.exitCode == 0)
             {
                 const QString found = findGeneratedOutputFile(
@@ -2933,13 +3262,21 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 if (fbErrKind == CliErrorKind::QuotaExceeded || fbErrKind == CliErrorKind::AuthRequired)
                 {
                     m_policyFallbackExhausted = true;
+                    QDateTime fbReset = VideoGeneratorGrok::parseUsageResetTime(fbCombined);
+                    if (!fbReset.isValid() && isGrokCliInstance(ctx.policyFallbackCli))
+                    {
+                        fbReset = VideoGeneratorGrok::queryUsageResetTime(ctx.policyFallbackCli);
+                    }
+                    m_policyFallbackResetAt = fbReset;
                     if (m_state.config.preferredFaceVideoGeneratorId == VideoGeneratorGrok::GENERATOR_ID
                         && isGrokCliInstance(ctx.policyFallbackCli))
                     {
                         m_preferredFaceGenExhausted = true;
+                        m_preferredFaceGenResetAt = fbReset;
                     }
-                    emit logMessage(tr("[Step 7] Policy-fallback CLI (%1) reached its limit — skipping fallback for remaining clips.")
-                                        .arg(ctx.policyFallbackCli->getName()));
+                    emit logMessage(tr("[Step 7] Policy-fallback CLI (%1) reached its limit%2 — skipping fallback for remaining clips.")
+                                        .arg(ctx.policyFallbackCli->getName(),
+                                             fbReset.isValid() ? tr(" (resets at %1)").arg(formatResetLocalLabel(fbReset)) : QString{}));
                 }
                 else
                 {
@@ -2950,6 +3287,24 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         }
         if (!produced)
         {
+            const bool allImagePoolsQuotaExhausted = primaryHitQuota
+                && (!geminiWebGen || m_geminiWebImageExhausted);
+            if (allImagePoolsQuotaExhausted)
+            {
+                if (outQuotaOrAuth) *outQuotaOrAuth = true;
+                if (outEarliestResetUtc)
+                {
+                    QDateTime earliest;
+                    if (m_imageCliResetAt.isValid()) earliest = m_imageCliResetAt;
+                    if (m_geminiWebImageResetAt.isValid()
+                        && (!earliest.isValid() || m_geminiWebImageResetAt < earliest))
+                    {
+                        earliest = m_geminiWebImageResetAt;
+                    }
+                    *outEarliestResetUtc = earliest;
+                }
+                co_return StepResult{false, tr("All image generation pools hit quota/auth limit: %1").arg(lastAttemptErr), {}};
+            }
             if (ft.optional)
             {
                 // Preserve valid styledStartImagePath and continue in ComposedStartFrame mode!
@@ -3253,13 +3608,18 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
     if (vres.quotaExceeded)
     {
         m_policyFallbackExhausted = true;
+        const QDateTime fbReset = resolveQuotaResetUtc(
+            vres.quotaResetAtIso, vres.retryAfterSec, vres.errorMessage);
+        m_policyFallbackResetAt = fbReset;
         if (m_state.config.preferredFaceVideoGeneratorId == VideoGeneratorGrok::GENERATOR_ID
             && (fbId == VideoGeneratorGrok::GENERATOR_ID || isGrokCliInstance(ctx.policyFallbackCli)))
         {
             m_preferredFaceGenExhausted = true;
+            m_preferredFaceGenResetAt = fbReset;
         }
-        emit logMessage(tr("[Step 7] Policy-fallback (%1) reached its limit — disabling policy fallback for remaining clips.")
-                            .arg(fbLabel));
+        emit logMessage(tr("[Step 7] Policy-fallback (%1) reached its limit%2 — disabling policy fallback until reset.")
+                            .arg(fbLabel,
+                                 fbReset.isValid() ? tr(" (resets at %1)").arg(formatResetLocalLabel(fbReset)) : QString{}));
         co_return false;
     }
 
@@ -3385,13 +3745,24 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         }
         else
         {
-            if (scene.styledStartImagePath.isEmpty() || !QFileInfo::exists(scene.styledStartImagePath))
+            while (scene.styledStartImagePath.isEmpty() || !QFileInfo::exists(scene.styledStartImagePath))
             {
                 bool imgQuota = false;
-                const StepResult imgRes = co_await _regenerateStyledFrames(
-                    ctx, scene, {}, /*needEndFrame=*/false, &imgQuota);
+                QDateTime imgResetUtc;
+                StepResult imgRes;
+                imgRes = co_await _regenerateStyledFrames(
+                    ctx, scene, {}, /*needEndFrame=*/false, &imgQuota, &imgResetUtc);
                 if (imgQuota)
                 {
+                    if (imgResetUtc.isValid() && ctx.maxQuotaAutoWaitSec > 0)
+                    {
+                        const bool waited = co_await _waitUntilResetOrCancel(
+                            imgResetUtc, tr("Image generation"), ctx.maxQuotaAutoWaitSec, ctx.quotaResetBufferSec);
+                        if (waited)
+                        {
+                            continue;
+                        }
+                    }
                     if (outQuotaExhaustedAll) *outQuotaExhaustedAll = true;
                     co_return imgRes;
                 }
@@ -3400,6 +3771,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                     emit logMessage(tr("[Step 7] %1 non-people image styling unavailable (%2) — falling back to 3D clip.")
                                         .arg(scene.sceneId, imgRes.message.left(200)));
                 }
+                break;
             }
             if (!scene.styledStartImagePath.isEmpty() && QFileInfo::exists(scene.styledStartImagePath))
             {
@@ -3465,10 +3837,21 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         if (scene.styledStartImagePath.isEmpty() || !QFileInfo::exists(scene.styledStartImagePath))
         {
             bool imgQuota = false;
-            const StepResult imgRes = co_await _regenerateStyledFrames(
-                ctx, scene, lastAppliedFix, /*needEndFrame=*/false, &imgQuota);
+            QDateTime imgResetUtc;
+            StepResult imgRes;
+            imgRes = co_await _regenerateStyledFrames(
+                ctx, scene, lastAppliedFix, /*needEndFrame=*/false, &imgQuota, &imgResetUtc);
             if (imgQuota)
             {
+                if (imgResetUtc.isValid() && ctx.maxQuotaAutoWaitSec > 0)
+                {
+                    const bool waited = co_await _waitUntilResetOrCancel(
+                        imgResetUtc, tr("Image generation"), ctx.maxQuotaAutoWaitSec, ctx.quotaResetBufferSec);
+                    if (waited)
+                    {
+                        continue;
+                    }
+                }
                 if (outQuotaExhaustedAll) *outQuotaExhaustedAll = true;
                 co_return imgRes;
             }
@@ -3513,6 +3896,30 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         for (int attempt = 1; attempt <= maxVideoTries && !scenePassed && !m_cancelled; ++attempt)
         {
             scene.currentPromptAttempts = attempt;
+            // Automatically re-enable any video generator whose quota reset time has passed mid-run!
+            const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+            const QStringList recoveredGenIds = router.refreshAvailable(nowUtc);
+            for (const QString &rid : recoveredGenIds)
+            {
+                AbstractVideoGenerator *rg = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(rid);
+                emit logMessage(tr("[Step 7] Quota reset reached — re-enabling %1 automatically!")
+                                    .arg(rg ? rg->getName() : rid));
+            }
+            if (m_preferredFaceGenExhausted && m_preferredFaceGenResetAt.isValid()
+                && m_preferredFaceGenResetAt <= nowUtc)
+            {
+                m_preferredFaceGenExhausted = false;
+                m_preferredFaceGenResetAt = QDateTime{};
+                emit logMessage(tr("[Step 7] Preferred face-expression generator quota reset reached — re-enabling."));
+            }
+            if (m_policyFallbackExhausted && m_policyFallbackResetAt.isValid()
+                && m_policyFallbackResetAt <= nowUtc)
+            {
+                m_policyFallbackExhausted = false;
+                m_policyFallbackResetAt = QDateTime{};
+                emit logMessage(tr("[Step 7] Policy-fallback generator quota reset reached — re-enabling."));
+            }
+
             bool usingPreferredFaceGen = false;
             QString genId;
             if (isFaceExpressionClip
@@ -3573,8 +3980,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 co_await _regenerateStyledFrames(ctx, scene, lastAppliedFix, /*needEndFrame=*/true, &endQuota);
                 if (endQuota)
                 {
-                    quotaExhaustedAll = true;
-                    break;
+                    emit logMessage(tr("[Step 7] Optional End frame skipped due to image quota — continuing with styled Start frame."));
                 }
                 saveManifest();
             }
@@ -3650,21 +4056,28 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
 
             if (vres.quotaExceeded || (usingPreferredFaceGen && !vres.retryable && vres.videoPath.isEmpty()))
             {
+                const QDateTime resetUtc = resolveQuotaResetUtc(
+                    vres.quotaResetAtIso, vres.retryAfterSec, vres.errorMessage);
+                const QString resetHint = resetUtc.isValid()
+                    ? tr(" (resets at %1)").arg(formatResetLocalLabel(resetUtc))
+                    : QString{};
                 if (usingPreferredFaceGen)
                 {
-                    emit logMessage(tr("[Step 7] Preferred face-expression generator (%1) reached its limit or is unavailable — skipping it for remaining clips and falling back to regular generators.")
-                                        .arg(gen->getName()));
+                    emit logMessage(tr("[Step 7] Preferred face-expression generator (%1) reached its limit or is unavailable%2 — skipping until reset and falling back to regular generators.")
+                                        .arg(gen->getName(), resetHint));
                     m_preferredFaceGenExhausted = true;
+                    m_preferredFaceGenResetAt = resetUtc;
                     if (genId == VideoGeneratorGrok::GENERATOR_ID && isGrokCliInstance(ctx.policyFallbackCli))
                     {
                         m_policyFallbackExhausted = true;
+                        m_policyFallbackResetAt = resetUtc;
                     }
                     --attempt;
                     continue;
                 }
-                emit logMessage(tr("[Step 7] %1 hit quota limit — failing over to next selected generator…")
-                                    .arg(gen->getName()));
-                router.markQuotaExceeded(genId);
+                emit logMessage(tr("[Step 7] %1 hit quota limit%2 — failing over to next selected generator…")
+                                    .arg(gen->getName(), resetHint));
+                router.markQuotaExceeded(genId, resetUtc);
                 if (!router.hasAvailable())
                 {
                     quotaExhaustedAll = true;
@@ -3839,8 +4252,28 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
 
         if (quotaExhaustedAll)
         {
+            QString waitGenId;
+            const QDateTime earliestReset = router.earliestResetAt(&waitGenId);
+            if (earliestReset.isValid() && ctx.maxQuotaAutoWaitSec > 0)
+            {
+                AbstractVideoGenerator *wg = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(waitGenId);
+                const QString waitLabel = wg ? wg->getName() : waitGenId;
+                const bool waited = co_await _waitUntilResetOrCancel(
+                    earliestReset, waitLabel, ctx.maxQuotaAutoWaitSec, ctx.quotaResetBufferSec);
+                if (waited)
+                {
+                    router.refreshAvailable(QDateTime::currentDateTimeUtc().addSecs(1));
+                    if (router.hasAvailable())
+                    {
+                        continue;
+                    }
+                }
+            }
             if (outQuotaExhaustedAll) *outQuotaExhaustedAll = true;
-            co_return StepResult{false, tr("All selected video generators reached quota limits."), {}};
+            const QString nextHint = earliestReset.isValid()
+                ? tr(" Next known reset: %1.").arg(formatResetLocalLabel(earliestReset))
+                : QString{};
+            co_return StepResult{false, tr("All selected video generators reached quota limits.%1").arg(nextHint), {}};
         }
         if (scenePassed || m_cancelled)
         {
@@ -3924,7 +4357,13 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     }
 
     m_preferredFaceGenExhausted = false;
+    m_preferredFaceGenResetAt = QDateTime{};
     m_policyFallbackExhausted = false;
+    m_policyFallbackResetAt = QDateTime{};
+    m_imageCliExhausted = false;
+    m_imageCliResetAt = QDateTime{};
+    m_geminiWebImageExhausted = false;
+    m_geminiWebImageResetAt = QDateTime{};
 
     QStringList genIds = m_state.config.videoGeneratorIds;
     if (genIds.isEmpty() && ctx.generationSettings)
@@ -4034,7 +4473,13 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     }
 
     m_preferredFaceGenExhausted = false;
+    m_preferredFaceGenResetAt = QDateTime{};
     m_policyFallbackExhausted = false;
+    m_policyFallbackResetAt = QDateTime{};
+    m_imageCliExhausted = false;
+    m_imageCliResetAt = QDateTime{};
+    m_geminiWebImageExhausted = false;
+    m_geminiWebImageResetAt = QDateTime{};
 
     QStringList genIds = m_state.config.videoGeneratorIds;
     if (genIds.isEmpty() && ctx.generationSettings)
@@ -4425,6 +4870,96 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::as
     saveManifest();
     emit stateChanged();
     co_return StepResult{true, tr("Assembled %1 clip(s) into %2.").arg(clips.size()).arg(outName), merged.path};
+}
+
+QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::assembleApprovedSoFar(
+    int targetPartNumber)
+{
+    auto pickApprovedClip = [](const World3dScene &sc) -> QString {
+        if (sc.state != QLatin1String("APPROVED"))
+        {
+            return {};
+        }
+        if (!sc.finalClipPath.isEmpty() && QFileInfo::exists(sc.finalClipPath))
+        {
+            return sc.finalClipPath;
+        }
+        if (!sc.voiced3dClipPath.isEmpty() && QFileInfo::exists(sc.voiced3dClipPath))
+        {
+            return sc.voiced3dClipPath;
+        }
+        return {};
+    };
+
+    // Snapshot clips synchronously on the calling thread so this never races with a live pipeline run.
+    QStringList clips;
+    double totalSec = 0.0;
+    const bool includesPart1Opening = (targetPartNumber <= 0 || targetPartNumber == 1);
+    const bool useSelectedBegin = includesPart1Opening
+                                  && !m_state.beginVariants.isEmpty()
+                                  && m_state.openingPrefixSceneCount > 0;
+    int startMainIdx = 0;
+    bool prefixFullyApproved = true;
+    if (useSelectedBegin)
+    {
+        const int selIdx = qBound(0, m_state.selectedBeginIndex, int(m_state.beginVariants.size()) - 1);
+        for (const auto &bsc : m_state.beginVariants[selIdx].scenes)
+        {
+            const QString c = pickApprovedClip(bsc);
+            if (c.isEmpty())
+            {
+                prefixFullyApproved = false;
+                break;
+            }
+            clips << c;
+            totalSec += (bsc.actualDurationSec > 0.2 ? bsc.actualDurationSec : bsc.targetDurationSec);
+        }
+        startMainIdx = qMin(m_state.openingPrefixSceneCount, int(m_state.scenes.size()));
+    }
+
+    if (prefixFullyApproved)
+    {
+        for (int i = startMainIdx; i < m_state.scenes.size(); ++i)
+        {
+            const auto &sc = m_state.scenes[i];
+            if (targetPartNumber > 0 && sc.partNumber != targetPartNumber)
+            {
+                continue;
+            }
+            const QString c = pickApprovedClip(sc);
+            if (c.isEmpty())
+            {
+                break; // Contiguous approved prefix only
+            }
+            clips << c;
+            totalSec += (sc.actualDurationSec > 0.2 ? sc.actualDurationSec : sc.targetDurationSec);
+        }
+    }
+
+    if (clips.isEmpty())
+    {
+        co_return StepResult{false, tr("No approved clips finished yet for this part/opening."), {}};
+    }
+
+    const QString partSuffix = (targetPartNumber > 0 && m_state.config.totalParts > 1)
+        ? QStringLiteral("_part%1").arg(targetPartNumber)
+        : QString{};
+    const QString beginSuffix = (useSelectedBegin && m_state.beginVariants.size() > 1)
+        ? QStringLiteral("_b%1").arg(qBound(0, m_state.selectedBeginIndex, int(m_state.beginVariants.size()) - 1) + 1)
+        : QString{};
+    const QString outName = QStringLiteral("preview_approved_so_far%1%2.mp4").arg(partSuffix, beginSuffix);
+    const QString outPath = QDir(_videosDir()).absoluteFilePath(outName);
+    const auto merged = co_await VideoClipProcessing::merge(clips, outPath);
+    if (!merged.error.isEmpty() || merged.path.isEmpty())
+    {
+        co_return StepResult{false, tr("Approved-so-far preview merge failed: %1").arg(merged.error), {}};
+    }
+    co_return StepResult{
+        true,
+        tr("Preview ready: %1 approved clip(s) (~%2s) merged into %3.")
+            .arg(clips.size()).arg(totalSec, 0, 'f', 1).arg(outName),
+        merged.path
+    };
 }
 
 } // namespace World3d

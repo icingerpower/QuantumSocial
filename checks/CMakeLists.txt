@@ -18,6 +18,7 @@ target_include_directories(generation_checks PRIVATE "${REPO}"
     "${REPO}/../common/aicli" "${REPO}/../common/gui/progress")
 target_compile_definitions(generation_checks PRIVATE
     SOCIAL_STATS_SCRIPT_DIR="${REPO}/model/accounts"
+    IMAGE_GEN_SCRIPT_DIR="${REPO}/model/imagegen"
     VIDEO_GEN_SCRIPT_DIR="${REPO}/model/videogen"
     WORLD3D_SCRIPT_DIR="${REPO}/model/world3d")
 target_link_libraries(generation_checks PRIVATE Qt6::Widgets Qt6::Multimedia
@@ -26,7 +27,7 @@ enable_testing()
 add_test(NAME generation_checks COMMAND generation_checks)
 add_test(NAME wardrobe_review_handoff COMMAND generation_checks --wardrobe-review-handoff)
 add_test(NAME overnight_story COMMAND generation_checks --overnight-story)
-add_test(NAME flow_recovery COMMAND python3 -m unittest -q test_flow_worker test_story_dialogue
+add_test(NAME flow_recovery COMMAND python3 -m unittest -q test_flow_worker test_story_dialogue test_quota_reset_parser
     WORKING_DIRECTORY "${REPO}/model/videogen")
 add_test(NAME story_template COMMAND generation_checks --story-template)
 add_test(NAME world3d COMMAND generation_checks --world3d)

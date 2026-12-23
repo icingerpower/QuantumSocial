@@ -1110,8 +1110,14 @@ QCoro::Task<UpgradeOverlayComposer::Result> UpgradeOverlayComposer::compose(Comp
         }
     }
 
-    const bool hasVoiceOver = !request.voiceOverAudioPath.isEmpty() && QFileInfo::exists(request.voiceOverAudioPath);
-    const bool hasMusic = !request.musicAudioPath.isEmpty() && QFileInfo::exists(request.musicAudioPath);
+    const bool hasVoiceOver = !request.voiceOverAudioPath.isEmpty()
+        && QFileInfo::exists(request.voiceOverAudioPath)
+        && QFileInfo(request.voiceOverAudioPath).size() > 256;
+    // Guard against empty header-only WAV files (44-78 bytes, 0 samples) which would
+    // cause `ffmpeg -stream_loop -1` to spin forever at 100% CPU.
+    const bool hasMusic = !request.musicAudioPath.isEmpty()
+        && QFileInfo::exists(request.musicAudioPath)
+        && QFileInfo(request.musicAudioPath).size() > 1024;
 
     QTemporaryDir tempDir(QFileInfo(request.outputVideoPath).absolutePath() + QStringLiteral("/.overlay-XXXXXX"));
     if (!tempDir.isValid())

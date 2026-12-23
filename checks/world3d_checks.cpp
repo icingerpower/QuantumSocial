@@ -8,6 +8,8 @@
 #include "model/PreferredHashtags.h"
 #include "model/TableAccounts.h"
 #include "model/TableProjects.h"
+#include "model/imagegen/AbstractImageGenerator.h"
+#include "model/imagegen/ImageGeneratorGeminiWeb.h"
 #include "model/research/ResearchStore.h"
 #include "model/videogen/AbstractGenerationMethod.h"
 #include "model/videogen/AbstractVideoGenerator.h"
@@ -15,6 +17,7 @@
 #include "model/videogen/UpgradeOverlayComposer.h"
 #include "model/videogen/VideoClipProcessing.h"
 #include "model/videogen/VideoGeneratorGrok.h"
+#include "model/videogen/VideoGeneratorRouter.h"
 #include "model/videos/TableVideos.h"
 #include "model/world3d/Abstract3dRenderer.h"
 #include "model/world3d/World3dLearningJournal.h"
@@ -36,6 +39,7 @@
 #include <QJsonObject>
 #include <QPlainTextEdit>
 #include <QProcess>
+#include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
 #include <QStandardPaths>
@@ -480,6 +484,9 @@ void checkWorld3dWorkflow(const QDir &root)
         auto *spinBegins = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dNumberOfBegins"));
         auto *spinMinBegin = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dMinSecBegin"));
         auto *chk3dOnly = studio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dOnly"));
+        auto *btnPrevApproved = studio.findChild<QPushButton *>(QStringLiteral("buttonWorld3dPreviewApprovedSoFar"));
+        requireW3d(btnPrevApproved && btnPrevApproved->isEnabled(),
+                   "Preview Approved So Far button exists and is enabled in Tab 4");
         auto *chkGrokGeneral = studio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dGen_grok-cli"));
         auto *chkGeminiGeneral = studio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dGen_gemini-browser"));
 
@@ -1169,6 +1176,7 @@ void checkWorld3dWorkflow(const QDir &root)
         polCtx.imageRegenCli = &cliRefusingImg;
         polCtx.policyFallbackCli = &cliGrokMock;
         polCtx.policyFallbackVideoGeneratorOverride = &fbGen;
+        polCtx.enableGeminiWebImageFallback = false;
 
         const auto polStep6 = awaitW3d(wfPol.runStep6Render3dWorld(polCtx));
         requireW3d(polStep6.ok, "Step 6 succeeded for policy-fallback test");
@@ -1321,6 +1329,256 @@ void checkWorld3dWorkflow(const QDir &root)
                 requireW3d(bv.totalDurationSec() > 10.0,
                            "Every Begin variant exceeds minSecBegin strictly with complete scenes");
             }
+        }
+
+        // 12. Verify assembleApprovedSoFar merges ONLY contiguous approved clips + empty 78-byte music WAV never hangs ffmpeg
+        {
+            const QDir apDir(workDir.absoluteFilePath(QStringLiteral("project_approved_so_far")));
+            apDir.mkpath(QStringLiteral("."));
+            const QString clipA = apDir.absoluteFilePath(QStringLiteral("a.mp4"));
+            const QString clipB = apDir.absoluteFilePath(QStringLiteral("b.mp4"));
+            const QString clipC = apDir.absoluteFilePath(QStringLiteral("c.mp4"));
+            requireW3d(makeSolidTestMp4(clipA, 1.5, QStringLiteral("navy"))
+                       && makeSolidTestMp4(clipB, 1.5, QStringLiteral("teal"))
+                       && makeSolidTestMp4(clipC, 1.5, QStringLiteral("orange")),
+                       "encode approved-so-far sample clips");
+
+            // Guard test: 78-byte empty WAV header must be skipped cleanly instead of hanging ffmpeg -stream_loop -1
+            const QString tinyWav = apDir.absoluteFilePath(QStringLiteral("empty_78b.wav"));
+            {
+                QFile tf(tinyWav);
+                requireW3d(tf.open(QIODevice::WriteOnly), "write tiny 78-byte wav");
+                tf.write(QByteArray(78, '\0'));
+            }
+            UpgradeOverlayComposer::ComposeRequest creq;
+            creq.inputVideoPath = clipA;
+            creq.outputVideoPath = apDir.absoluteFilePath(QStringLiteral("composed_safe.mp4"));
+            creq.musicAudioPath = tinyWav;
+            const auto cres = awaitW3d(UpgradeOverlayComposer::compose(creq));
+            requireW3d(cres.error.isEmpty() && QFileInfo::exists(cres.outputPath),
+                       "Empty 78-byte music WAV skipped cleanly without hanging ffmpeg");
+
+            World3d::World3dProductionWorkflow wfAp;
+            wfAp.setProjectDir(apDir.absolutePath());
+            auto &as = wfAp.mutableState();
+            World3d::World3dScene s1; s1.sceneId = QStringLiteral("s1"); s1.partNumber = 1; s1.state = QStringLiteral("APPROVED"); s1.finalClipPath = clipA; s1.actualDurationSec = 1.5;
+            World3d::World3dScene s2; s2.sceneId = QStringLiteral("s2"); s2.partNumber = 1; s2.state = QStringLiteral("APPROVED"); s2.finalClipPath = clipB; s2.actualDurationSec = 1.5;
+            World3d::World3dScene s3; s3.sceneId = QStringLiteral("s3"); s3.partNumber = 1; s3.state = QStringLiteral("3D_READY"); s3.voiced3dClipPath = clipC; s3.actualDurationSec = 1.5;
+            as.scenes << s1 << s2 << s3;
+
+            const auto apRes = awaitW3d(wfAp.assembleApprovedSoFar(1));
+            requireW3d(apRes.ok && QFileInfo::exists(apRes.outputPath),
+                       "assembleApprovedSoFar merged contiguous approved prefix cleanly");
+            const double apDur = awaitW3d(VideoClipProcessing::durationSeconds(apRes.outputPath));
+            requireW3d(apDur >= 2.7 && apDur <= 3.4,
+                       "assembleApprovedSoFar included ONLY the 2 approved clips (~3.0s) and excluded unapproved s3");
+            requireW3d(wfAp.state().assembledVideoPath.isEmpty(),
+                       "assembleApprovedSoFar did not mutate workflow assembledVideoPath");
+        }
+
+        // 13. Verify quota reset parsing, router auto-reenable, Gemini Web Ultra image failover, duplicate-ID fix & auto-wait resume
+        {
+            // 13a. Grok `usage` Next reset parser (+ Dec->Jan year rollover)
+            const QDateTime fakeNow(QDate(2026, 12, 23), QTime(16, 10, 0), QTimeZone::utc());
+            const QDateTime grokReset = VideoGeneratorGrok::parseUsageResetTime(
+                QStringLiteral("Plan: Premium\nWeekly limit: 100%\nNext reset: December 30, 11:25\n"),
+                fakeNow);
+            requireW3d(grokReset.isValid() && grokReset.date() == QDate(2026, 12, 30)
+                       && grokReset.time() == QTime(11, 25, 0),
+                       "VideoGeneratorGrok::parseUsageResetTime parses Next reset timestamp");
+
+            const QDateTime dec31(QDate(2026, 12, 31), QTime(22, 0, 0), QTimeZone::utc());
+            const QDateTime janReset = VideoGeneratorGrok::parseUsageResetTime(
+                QStringLiteral("Next reset: January 2, 09:00"), dec31);
+            requireW3d(janReset.isValid() && janReset.date() == QDate(2027, 1, 2),
+                       "VideoGeneratorGrok::parseUsageResetTime rolls over Dec -> Jan cleanly");
+
+            // 13b. VideoGeneratorRouter reset tracking + automatic mid-run recovery
+            VideoGeneratorRouter rReset = VideoGeneratorRouter::alternating({genGemini.getId(), genFlow.getId()});
+            const QDateTime t0 = QDateTime::currentDateTimeUtc();
+            rReset.markQuotaExceeded(genGemini.getId(), t0.addSecs(120));
+            rReset.markQuotaExceeded(genFlow.getId(), t0.addSecs(600));
+            requireW3d(!rReset.hasAvailable(t0), "Router reports unavailable while both generators are before reset");
+            QString earliestId;
+            const QDateTime earliest = rReset.earliestResetAt(&earliestId);
+            requireW3d(earliestId == genGemini.getId() && earliest == t0.addSecs(120),
+                       "Router reports earliest reset generator and timestamp accurately");
+            requireW3d(rReset.hasAvailable(t0.addSecs(125)), "Router detects availability after earliest reset passes");
+            const QStringList rec = rReset.refreshAvailable(t0.addSecs(125));
+            requireW3d(rec == QStringList{genGemini.getId()} && !rReset.isExhausted(genGemini.getId())
+                       && rReset.isExhausted(genFlow.getId()),
+                       "Router refreshAvailable re-enables ONLY the reset generator");
+
+            // 13c. ImageGeneratorGeminiWeb registered with cbettingerpro@gmail.com + Ultra defaults
+            AbstractImageGenerator *regWebImg = AbstractImageGenerator::ALL_IMAGE_GENERATORS().value(
+                ImageGeneratorGeminiWeb::GENERATOR_ID);
+            requireW3d(regWebImg != nullptr, "ImageGeneratorGeminiWeb registered in ALL_IMAGE_GENERATORS");
+            bool foundEmailDefault = false;
+            bool foundUltraDefault = false;
+            for (const auto &sp : regWebImg->availableSettings())
+            {
+                if (sp.key == QLatin1String("accountEmail")
+                    && sp.defaultValue.toString() == QLatin1String("cbettingerpro@gmail.com"))
+                {
+                    foundEmailDefault = true;
+                }
+                if (sp.key == QLatin1String("requireUltra") && sp.defaultValue.toBool())
+                {
+                    foundUltraDefault = true;
+                }
+            }
+            requireW3d(foundEmailDefault && foundUltraDefault,
+                       "ImageGeneratorGeminiWeb defaults to cbettingerpro@gmail.com with requireUltra=true");
+
+            // 13d. Duplicate-ID guard in runOpeningHookOptimization (expanding 3 -> 4 scenes before scene_004)
+            const QDir dupDir(workDir.absoluteFilePath(QStringLiteral("project_no_dup_id")));
+            dupDir.mkpath(QStringLiteral("."));
+            World3d::World3dProductionWorkflow wfDup;
+            wfDup.setProjectDir(dupDir.absolutePath());
+            auto &ds = wfDup.mutableState();
+            ds.config.idea = QStringLiteral("Duplicate ID regression check");
+            ds.config.numberOfBegins = 2;
+            ds.config.minSecBegin = 10;
+            ds.characters << fc;
+            ds.locations << fl;
+            World3d::World3dScene ds1 = makeScene(QStringLiteral("scene_001"), QStringLiteral("env_product"), {});
+            ds1.hasPeople = false; ds1.targetDurationSec = 4.0;
+            World3d::World3dScene ds2 = makeScene(QStringLiteral("scene_002"), QStringLiteral("dialogue"), QStringLiteral("Wait."));
+            ds2.targetDurationSec = 4.0;
+            World3d::World3dScene ds3 = makeScene(QStringLiteral("scene_003"), QStringLiteral("silent_emotion"), {});
+            ds3.targetDurationSec = 3.0;
+            World3d::World3dScene ds4 = makeScene(QStringLiteral("scene_004"), QStringLiteral("silent_emotion"), {});
+            ds4.targetDurationSec = 3.0;
+            ds.scenes << ds1 << ds2 << ds3 << ds4;
+            const auto dupRes = awaitW3d(wfDup.runOpeningHookOptimization(ctx));
+            requireW3d(dupRes.ok, "runOpeningHookOptimization succeeded for duplicate-ID regression");
+            QSet<QString> seenSceneIds;
+            for (const auto &sc : wfDup.state().scenes)
+            {
+                requireW3d(!seenSceneIds.contains(sc.sceneId),
+                           "runOpeningHookOptimization never produces duplicate sceneIds");
+                seenSceneIds.insert(sc.sceneId);
+            }
+            requireW3d(seenSceneIds.contains(QStringLiteral("scene_004")),
+                       "Continuation scene_004 kept intact without colliding with expanded opening");
+
+            // 13e. Image 503/quota failover to Gemini Web Ultra (cbettingerpro@gmail.com) + video all-exhausted auto-wait-and-resume!
+            class MockGeminiWebImgGen final : public AbstractImageGenerator
+            {
+            public:
+                mutable int callCount = 0;
+                mutable QString seenEmail;
+                mutable bool seenRequireUltra = false;
+                QString getId() const override { return QStringLiteral("mock-gemini-web-ultra"); }
+                QString getName() const override { return QStringLiteral("Mock Gemini Web Ultra"); }
+                QCoro::Task<Result> generate(const QString &, const QStringList &refs, int,
+                                             const QString &outputDir, const QVariantMap &settings,
+                                             AbstractCli *,
+                                             const std::function<void(const QString &)> &,
+                                             const std::function<void(const QString &)> &) const override
+                {
+                    co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+                    ++callCount;
+                    seenEmail = settings.value(QStringLiteral("accountEmail")).toString();
+                    seenRequireUltra = settings.value(QStringLiteral("requireUltra")).toBool();
+                    Result r;
+                    QDir(outputDir).mkpath(QStringLiteral("."));
+                    const QString fn = settings.value(QStringLiteral("outputFileName"), QStringLiteral("image.png")).toString();
+                    const QString out = QDir(outputDir).absoluteFilePath(fn);
+                    if (!refs.isEmpty() && QFileInfo::exists(refs.first()))
+                    {
+                        QFile::remove(out);
+                        QFile::copy(refs.first(), out);
+                    }
+                    else
+                    {
+                        QImage img(720, 1280, QImage::Format_RGB32);
+                        img.fill(Qt::darkBlue);
+                        img.save(out);
+                    }
+                    r.imagePaths << out;
+                    co_return r;
+                }
+            };
+
+            class MockResettingVideoGen final : public AbstractVideoGenerator
+            {
+            public:
+                mutable int callCount = 0;
+                QString getId() const override { return QStringLiteral("mock-resetting-vid"); }
+                QString getName() const override { return QStringLiteral("Mock Resetting Video"); }
+                int defaultUsageWeight() const override { return 0; }
+                QCoro::Task<Result> generate(const QString &, const QStringList &,
+                                             const QString &outputDir, const QVariantMap &) const override
+                {
+                    co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+                    ++callCount;
+                    Result r;
+                    if (callCount == 1)
+                    {
+                        r.quotaExceeded = true;
+                        r.retryable = false;
+                        r.retryAfterSec = 2;
+                        r.quotaResetAtIso = QDateTime::currentDateTimeUtc().addSecs(2).toString(Qt::ISODate);
+                        r.errorMessage = QStringLiteral("Mock daily quota reached; resets in 2s");
+                        co_return r;
+                    }
+                    QDir{}.mkpath(outputDir);
+                    const QString p = QDir(outputDir).absoluteFilePath(QStringLiteral("resumed_clip.mp4"));
+                    requireW3d(makeSolidTestMp4(p, 2.5, QStringLiteral("green")), "encode resumed_clip mp4");
+                    r.videoPath = p;
+                    r.promptSubmitted = true;
+                    co_return r;
+                }
+            };
+
+            const QString img503Script = workDir.absoluteFilePath(QStringLiteral("stub_img_503.py"));
+            {
+                QFile f(img503Script);
+                requireW3d(f.open(QIODevice::WriteOnly), "write stub_img_503.py");
+                const QByteArray py = "import sys\nprint('UNAVAILABLE (code 503): No capacity available for model gemini-nano-banana-3', file=sys.stderr)\nsys.exit(1)\n";
+                requireW3d(f.write(py) == py.size(), "write stub_img_503 bytes");
+            }
+            NamedStubCli cliImg503(QStringLiteral("503 Image CLI"), img503Script, true);
+            MockGeminiWebImgGen mockWebImg;
+            MockResettingVideoGen mockResetVid;
+            AbstractVideoGenerator::Recorder recResetVid(&mockResetVid);
+
+            const QDir autoDir(workDir.absoluteFilePath(QStringLiteral("project_auto_resume")));
+            autoDir.mkpath(QStringLiteral("."));
+            World3d::World3dProductionWorkflow wfAuto;
+            wfAuto.setProjectDir(autoDir.absolutePath());
+            auto &ars = wfAuto.mutableState();
+            ars.config.idea = QStringLiteral("Auto resume & Gemini Web Ultra image failover test");
+            ars.config.styleId = QStringLiteral("realistic");
+            ars.config.threeDOnly = false;
+            ars.config.imageRetryLimit = 2;
+            ars.config.videoGeneratorIds = {mockResetVid.getId()};
+            ars.config.preferredFaceVideoGeneratorId.clear();
+            ars.config.policyFallbackCliName.clear();
+            ars.characters << fc;
+            ars.locations << fl;
+            ars.scenes << makeScene(QStringLiteral("ar_s1"), QStringLiteral("dialogue"), QStringLiteral("We continue right on time."));
+
+            World3d::World3dProductionWorkflow::RunContext autoCtx = ctx;
+            autoCtx.imageRegenCli = &cliImg503;
+            autoCtx.policyFallbackCli = nullptr;
+            autoCtx.enableGeminiWebImageFallback = true;
+            autoCtx.geminiWebImageGeneratorOverride = &mockWebImg;
+            autoCtx.capacityBackoffBaseSec = 0; // fast test
+            autoCtx.quotaResetBufferSec = 0;    // fast test
+            autoCtx.maxQuotaAutoWaitSec = 30;
+
+            requireW3d(awaitW3d(wfAuto.runStep6Render3dWorld(autoCtx)).ok, "Step 6 ok for auto-resume test");
+            const auto autoRes = awaitW3d(wfAuto.runStep7To9StyledVideoAndQa(autoCtx));
+            requireW3d(autoRes.ok, "Step 7-9 auto-waited for 2s quota reset and resumed cleanly!");
+            requireW3d(mockWebImg.callCount == 1
+                       && mockWebImg.seenEmail == QLatin1String("cbettingerpro@gmail.com")
+                       && mockWebImg.seenRequireUltra,
+                       "Image 503 failover invoked Gemini Web Ultra (cbettingerpro@gmail.com, requireUltra=true)");
+            requireW3d(mockResetVid.callCount == 2
+                       && wfAuto.state().scenes[0].state == QLatin1String("APPROVED"),
+                       "All-exhausted video generator waited for reset timestamp and succeeded on 2nd call");
         }
     }
 
