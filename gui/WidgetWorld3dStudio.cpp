@@ -464,6 +464,11 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     m_chkThreeDOnly->setObjectName(QStringLiteral("checkWorld3dOnly"));
     styleForm->addRow(m_chkThreeDOnly);
 
+    m_chkAddSubtitles = new QCheckBox(tr("Add subtitles (burn timed spoken dialogue captions onto clips)"), styleBox);
+    m_chkAddSubtitles->setObjectName(QStringLiteral("checkWorld3dAddSubtitles"));
+    m_chkAddSubtitles->setChecked(true);
+    styleForm->addRow(m_chkAddSubtitles);
+
     m_chkFashionUpgrade = new QCheckBox(tr("Add Fashion Upgrade scenes when main woman changes clothes (highlights pradize.com)"), styleBox);
     m_chkFashionUpgrade->setObjectName(QStringLiteral("checkWorld3dFashionUpgrade"));
     styleForm->addRow(m_chkFashionUpgrade);
@@ -578,6 +583,8 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     });
     connect(m_chkThreeDOnly, &QCheckBox::toggled,
             this, &WidgetWorld3dStudio::_updateThreeDOnlyState);
+    connect(m_chkAddSubtitles, &QCheckBox::toggled,
+            this, &WidgetWorld3dStudio::_syncConfigFromUi);
     connect(m_chkFashionUpgrade, &QCheckBox::toggled, this, [this](bool on) {
         m_chkShowPradizePrice->setEnabled(on);
         m_listPradizeProducts->setEnabled(on);
@@ -743,9 +750,16 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     auto *leftBox = new QWidget(topSplit);
     auto *lLay = new QVBoxLayout(leftBox);
     lLay->setContentsMargins(0, 0, 0, 0);
+    auto *statsRow = new QHBoxLayout();
     m_labelTweaksCounter = new QLabel(tr("Tweaks used: 0 / 15"), leftBox);
     m_labelTweaksCounter->setStyleSheet(QStringLiteral("font-weight: 600;"));
-    lLay->addWidget(m_labelTweaksCounter);
+    m_labelApprovedDuration = new QLabel(tr("Approved: 0 / 0 clips • 0.0s"), leftBox);
+    m_labelApprovedDuration->setObjectName(QStringLiteral("labelWorld3dApprovedDuration"));
+    m_labelApprovedDuration->setStyleSheet(QStringLiteral("color: #22c55e; font-weight: 700;"));
+    statsRow->addWidget(m_labelTweaksCounter);
+    statsRow->addStretch(1);
+    statsRow->addWidget(m_labelApprovedDuration);
+    lLay->addLayout(statsRow);
 
     auto *partRow = new QHBoxLayout();
     partRow->addWidget(new QLabel(tr("Delivery part:"), leftBox));
@@ -877,7 +891,12 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     connect(btnPause, &QPushButton::clicked, m_player, &QMediaPlayer::pause);
     connect(m_btnPreviewApprovedSoFar, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onPreviewApprovedSoFar);
     connect(btnPreview3d, &QPushButton::clicked, this, [this]() {
-        _loadVideoIntoPlayer(m_workflow->state().preview3dVideoPath, tr("Full 3D Voiced Preview"));
+        const QString path = m_workflow->state().preview3dVideoPath;
+        _loadVideoIntoPlayer(path, tr("Full 3D Voiced Preview"));
+        if (m_player && !path.isEmpty() && QFileInfo::exists(path))
+        {
+            m_player->play();
+        }
     });
     connect(btnPreviewFinal, &QPushButton::clicked, this, [this]() {
         const int part = _selectedTargetPartNumber();
@@ -886,6 +905,10 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
             ? st.partAssembledVideoPaths.value(part)
             : st.assembledVideoPath;
         _loadVideoIntoPlayer(pPath, part > 0 ? tr("Assembled Part %1").arg(part) : tr("Assembled Final Video"));
+        if (m_player && !pPath.isEmpty() && QFileInfo::exists(pPath))
+        {
+            m_player->play();
+        }
     });
     connect(m_btnGenerateNextPart, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onRunNextUnrenderedPart);
     connect(m_comboSelectedBegin, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
@@ -902,7 +925,28 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
             const QString path = !vars[idx].assembledPath.isEmpty() && QFileInfo::exists(vars[idx].assembledPath)
                 ? vars[idx].assembledPath
                 : vars[idx].preview3dPath;
+            if (idx == 0 && (vars[idx].assembledPath.isEmpty() || !QFileInfo::exists(vars[idx].assembledPath)))
+            {
+                bool allApproved = !vars[idx].scenes.isEmpty();
+                for (const auto &sc : vars[idx].scenes)
+                {
+                    if (sc.state != QLatin1String("APPROVED"))
+                    {
+                        allApproved = false;
+                        break;
+                    }
+                }
+                if (allApproved)
+                {
+                    _onPreviewApprovedSoFar();
+                    return;
+                }
+            }
             _loadVideoIntoPlayer(path, vars[idx].label);
+            if (m_player && !path.isEmpty() && QFileInfo::exists(path))
+            {
+                m_player->play();
+            }
         }
     });
     connect(m_listFilmstrip, &QListWidget::currentRowChanged, this, [this](int row) {
@@ -1191,6 +1235,10 @@ void WidgetWorld3dStudio::_syncUiFromState()
         m_realisticThreeDOnlyPref = cfg.threeDOnly;
     }
     m_chkThreeDOnly->setChecked(cfg.effectiveThreeDOnly());
+    if (m_chkAddSubtitles)
+    {
+        m_chkAddSubtitles->setChecked(cfg.addSubtitles);
+    }
     m_chkFashionUpgrade->setChecked(cfg.fashionUpgradeEnabled);
     m_chkShowPradizePrice->setChecked(cfg.showPradizePrice);
     m_chkShowPradizePrice->setEnabled(cfg.fashionUpgradeEnabled);
@@ -1264,6 +1312,7 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
     cfg.threeDOnly = (cfg.styleId.trimmed().toLower() != QLatin1String("realistic"))
         ? true
         : m_chkThreeDOnly->isChecked();
+    cfg.addSubtitles = m_chkAddSubtitles ? m_chkAddSubtitles->isChecked() : true;
     cfg.fashionUpgradeEnabled = m_chkFashionUpgrade->isChecked();
     cfg.showPradizePrice = m_chkShowPradizePrice->isChecked();
     cfg.scriptCliName = m_comboScriptCli->currentText();
@@ -1592,6 +1641,8 @@ void WidgetWorld3dStudio::_refreshFilmstrip()
     const int prevRow = m_listFilmstrip->currentRow();
     m_listFilmstrip->clear();
     const auto &st = m_workflow->state();
+    int approvedCount = 0;
+    double approvedSec = 0.0;
     for (int i = 0; i < st.scenes.size(); ++i)
     {
         const auto &sc = st.scenes[i];
@@ -1619,8 +1670,24 @@ void WidgetWorld3dStudio::_refreshFilmstrip()
         {
             item->setBackground(QColor(QStringLiteral("#dcfce7")));
             item->setForeground(QColor(QStringLiteral("#166534")));
+            ++approvedCount;
+            approvedSec += dur;
         }
         m_listFilmstrip->addItem(item);
+    }
+    if (m_labelApprovedDuration)
+    {
+        const int wholeSec = int(std::floor(approvedSec));
+        const int mins = wholeSec / 60;
+        const int remSec = wholeSec % 60;
+        const QString minStr = mins > 0
+            ? QStringLiteral(" (%1m %2s)").arg(mins).arg(remSec, 2, 10, QLatin1Char('0'))
+            : QString{};
+        m_labelApprovedDuration->setText(
+            tr("Approved: %1 / %2 clips • %3s%4")
+                .arg(approvedCount).arg(st.scenes.size())
+                .arg(approvedSec, 0, 'f', 1)
+                .arg(minStr));
     }
     if (prevRow >= 0 && prevRow < m_listFilmstrip->count())
     {

@@ -520,6 +520,7 @@ QJsonObject World3dConfig::toJson() const
         {QStringLiteral("videoGeneratorIds"), fromStringList(videoGeneratorIds)},
         {QStringLiteral("preferredFaceVideoGeneratorId"), preferredFaceVideoGeneratorId},
         {QStringLiteral("threeDOnly"), effectiveThreeDOnly()},
+        {QStringLiteral("addSubtitles"), addSubtitles},
         {QStringLiteral("styleId"), styleId},
         {QStringLiteral("fashionUpgradeEnabled"), fashionUpgradeEnabled},
         {QStringLiteral("selectedProductIds"), fromStringList(selectedProductIds)},
@@ -565,6 +566,7 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
     c.threeDOnly = (c.styleId.trimmed().toLower() != QLatin1String("realistic"))
         ? true
         : obj.value(QStringLiteral("threeDOnly")).toBool(false);
+    c.addSubtitles = obj.value(QStringLiteral("addSubtitles")).toBool(true);
     c.fashionUpgradeEnabled = obj.value(QStringLiteral("fashionUpgradeEnabled")).toBool(false);
     c.selectedProductIds = toStringList(obj.value(QStringLiteral("selectedProductIds")).toArray());
     c.showPradizePrice = obj.value(QStringLiteral("showPradizePrice")).toBool(false);

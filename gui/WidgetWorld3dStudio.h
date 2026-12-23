@@ -175,6 +175,7 @@ private:
     QComboBox *m_comboStyle = nullptr;
     QLabel *m_labelStyleHint = nullptr;
     QCheckBox *m_chkThreeDOnly = nullptr;
+    QCheckBox *m_chkAddSubtitles = nullptr;
     QCheckBox *m_chkFashionUpgrade = nullptr;
     QCheckBox *m_chkShowPradizePrice = nullptr;
     QListWidget *m_listPradizeProducts = nullptr;
@@ -227,6 +228,7 @@ private:
     QComboBox *m_comboFixTier = nullptr;
     QDoubleSpinBox *m_spinTrimSec = nullptr;
     QLabel *m_labelTweaksCounter = nullptr;
+    QLabel *m_labelApprovedDuration = nullptr;
     QComboBox *m_comboActivePart = nullptr;
     QPushButton *m_btnGenerateNextPart = nullptr;
     QComboBox *m_comboSelectedBegin = nullptr;

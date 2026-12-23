@@ -122,6 +122,77 @@ QString formatDurationFriendly(qint64 totalSec)
     return QStringLiteral("%1s").arg(secs);
 }
 
+QList<UpgradeOverlayComposer::TextCue> buildTimedSubtitleCues(const QString &dialogueText,
+                                                              double startSec,
+                                                              double endSec)
+{
+    QList<UpgradeOverlayComposer::TextCue> cues;
+    const QString cleaned = dialogueText.simplified();
+    if (cleaned.isEmpty())
+    {
+        return cues;
+    }
+    const double t0 = qMax(0.0, startSec);
+    const double span = qMax(0.6, endSec - t0);
+
+    const QStringList words = cleaned.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    QStringList chunks;
+    QString current;
+    int wordCount = 0;
+    for (const QString &w : words)
+    {
+        const QString next = current.isEmpty() ? w : (current + QLatin1Char(' ') + w);
+        const bool punctBreak = !current.isEmpty()
+            && (current.endsWith(QLatin1Char('.')) || current.endsWith(QLatin1Char('?'))
+                || current.endsWith(QLatin1Char('!')) || current.endsWith(QLatin1Char(','))
+                || current.endsWith(QLatin1Char(';')) || current.endsWith(QChar(0x2014)));
+        if (!current.isEmpty() && (wordCount >= 5 || next.size() > 30 || (punctBreak && wordCount >= 2)))
+        {
+            chunks << current;
+            current = w;
+            wordCount = 1;
+        }
+        else
+        {
+            current = next;
+            ++wordCount;
+        }
+    }
+    if (!current.isEmpty())
+    {
+        if (!chunks.isEmpty() && wordCount == 1 && (chunks.last().size() + 1 + current.size()) <= 34)
+        {
+            chunks.last() += QLatin1Char(' ') + current;
+        }
+        else
+        {
+            chunks << current;
+        }
+    }
+
+    int totalChars = 0;
+    for (const QString &ch : chunks)
+    {
+        totalChars += qMax(1, int(ch.size()));
+    }
+    double cursor = t0;
+    for (int i = 0; i < chunks.size(); ++i)
+    {
+        const double weight = double(qMax(1, int(chunks[i].size()))) / double(qMax(1, totalChars));
+        const double dur = (i == chunks.size() - 1)
+            ? qMax(0.35, (t0 + span) - cursor)
+            : qMax(0.35, span * weight);
+        UpgradeOverlayComposer::TextCue cue;
+        cue.text = chunks[i];
+        cue.startSec = cursor;
+        cue.endSec = qMin(t0 + span, cursor + dur);
+        cue.placement = QStringLiteral("subtitle");
+        cues.append(cue);
+        cursor = cue.endSec;
+    }
+    return cues;
+}
+
 QJsonObject extractJsonObject(const QString &raw)
 {
     QString text = raw.trimmed();
@@ -2456,6 +2527,60 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
         }
     }
 
+    // Before stripping the video's native audio, align the locked Kokoro voice onset & tempo
+    // to the video actor's speech envelope (when composing an AI-generated video clip with dialogue)
+    // so lips and locked character voice start & finish together!
+    QString effectiveVoicePath = (!scene.voiceAudioPath.isEmpty() && QFileInfo::exists(scene.voiceAudioPath))
+        ? scene.voiceAudioPath : QString{};
+    double voiceStartSec = 0.0;
+    double voiceEndSec = qMax(0.8, scene.voiceDurationSec > 0.2 ? scene.voiceDurationSec : scene.targetDurationSec);
+    if (!effectiveVoicePath.isEmpty() && inputVideoPath != scene.rendered3dClipPath)
+    {
+        const QString py = QStandardPaths::findExecutable(QStringLiteral("python3"));
+        const QString script = QDir(QString::fromUtf8(VIDEO_GEN_SCRIPT_DIR))
+            .filePath(QStringLiteral("story_dialogue.py"));
+        if (!py.isEmpty() && QFileInfo::exists(script))
+        {
+            const QString alignedWav = QDir(_audioDir()).absoluteFilePath(
+                QStringLiteral("%1_voice_aligned.wav").arg(scene.sceneId));
+            const QJsonObject alignReq{
+                {QStringLiteral("videoPath"), inputVideoPath},
+                {QStringLiteral("voicePath"), effectiveVoicePath},
+                {QStringLiteral("outputPath"), alignedWav}
+            };
+            QProcess alignProc;
+            alignProc.setWorkingDirectory(_audioDir());
+            alignProc.start(py, {script, QStringLiteral("align_voice_to_video")});
+            if (alignProc.waitForStarted(4000))
+            {
+                alignProc.write(QJsonDocument(alignReq).toJson(QJsonDocument::Compact));
+                alignProc.closeWriteChannel();
+                QElapsedTimer aTimer;
+                aTimer.start();
+                while (alignProc.state() != QProcess::NotRunning && aTimer.elapsed() < 20000)
+                {
+                    co_await QCoro::sleepFor(std::chrono::milliseconds(40));
+                }
+                if (alignProc.state() == QProcess::NotRunning && alignProc.exitCode() == 0)
+                {
+                    const QJsonObject aOut = QJsonDocument::fromJson(alignProc.readAllStandardOutput()).object();
+                    const QString aPath = aOut.value(QStringLiteral("path")).toString();
+                    if (!aPath.isEmpty() && QFileInfo::exists(aPath))
+                    {
+                        effectiveVoicePath = aPath;
+                        voiceStartSec = aOut.value(QStringLiteral("voiceStartSec")).toDouble(0.0);
+                        voiceEndSec = aOut.value(QStringLiteral("voiceEndSec")).toDouble(voiceEndSec);
+                    }
+                }
+                else if (alignProc.state() != QProcess::NotRunning)
+                {
+                    alignProc.kill();
+                    alignProc.waitForFinished(1000);
+                }
+            }
+        }
+    }
+
     // Strip any provider-generated audio first so character voices ALWAYS come 100% from our locked Kokoro audio!
     // Also auto-normalize accidental landscape clips (e.g. Gemini 1280x720) to full-bleed 9:16 vertical 720x1280
     // so merging with 9:16 Flow/Grok clips never creates ugly black letterbox bars.
@@ -2490,11 +2615,19 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
     UpgradeOverlayComposer::ComposeRequest req;
     req.inputVideoPath = cleanVideo;
     req.outputVideoPath = outputVideoPath;
-    req.voiceOverAudioPath = (!scene.voiceAudioPath.isEmpty() && QFileInfo::exists(scene.voiceAudioPath))
-        ? scene.voiceAudioPath : QString{};
+    req.voiceOverAudioPath = effectiveVoicePath;
     req.musicAudioPath = musicSlicePath;
     req.musicVolume = req.voiceOverAudioPath.isEmpty() ? 0.28 : 0.14;
     req.duckMusicUnderDialogue = true;
+
+    if (m_state.config.addSubtitles && !scene.dialogueText.trimmed().isEmpty())
+    {
+        const double clipDur = co_await VideoClipProcessing::durationSeconds(cleanVideo);
+        const double subEnd = clipDur > 0.3
+            ? qMin(clipDur - 0.05, qMax(voiceStartSec + 0.5, voiceEndSec))
+            : qMax(voiceStartSec + 0.5, voiceEndSec);
+        req.textCues = buildTimedSubtitleCues(scene.dialogueText, voiceStartSec, subEnd);
+    }
 
     if (scene.isFashionUpgrade)
     {
@@ -3372,8 +3505,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_i
     const StyleSpec &style = styleById(m_state.config.styleId);
     const bool hasSpokenDialogue = !scene.dialogueText.trimmed().isEmpty();
     const QString audioQaRule = hasSpokenDialogue
-        ? QStringLiteral("Spoken dialogue scene (minimum voice length: %1s).")
+        ? QStringLiteral("Spoken dialogue scene (minimum voice length: %1s, exact spoken line: \"%2\"). The speaker should visibly speak naturally.")
               .arg(scene.voiceDurationSec, 0, 'f', 2)
+              .arg(scene.dialogueText.simplified())
         : QStringLiteral("SILENT SCENE (NO voiceover — zero dialogue). RETRY if any character visibly opens their mouth or moves their lips as if talking/speaking!");
     const QString prompt = QStringLiteral(
         "Inspect the extracted video frames (%1) in the current working directory for scene '%2' (duration %3s).\n"
@@ -4019,12 +4153,17 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 {
                     speakerLabel = spk->name;
                 }
+                QString cleanDialogue = scene.dialogueText.simplified();
+                cleanDialogue.replace(QLatin1Char('"'), QLatin1Char('\''));
                 videoPrompt += QStringLiteral(
                     "Vertical 9:16 full-frame portrait composition (fill the entire vertical frame, zero black bars or letterboxing). "
                     "Simple grounded movement only (no fighting or sudden cuts). "
-                    "Visual performance only: ONLY %1 speaks naturally with subtle lip movement while any listener keeps their mouth closed "
-                    "(final voice track is dubbed separately).")
-                    .arg(speakerLabel);
+                    "Spoken dialogue with exact lip-sync: ONLY %1 speaks clearly aloud in natural English "
+                    "(starting right away around 0.15s, duration ~%2s), saying the exact words: \"%3\". "
+                    "Match lip movements accurately to every syllable of those exact words while any listener keeps their mouth completely closed.")
+                    .arg(speakerLabel)
+                    .arg(qMax(1.0, scene.voiceDurationSec), 0, 'f', 1)
+                    .arg(cleanDialogue);
             }
             else
             {
@@ -4399,10 +4538,28 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
 
     World3dLearningJournal journal(_journalDir(ctx));
 
-    // Keep Begin 1 mirrored from main opening scenes
+    // Keep Begin 1 mirrored from main opening scenes and immediately assemble Begin 1's styled
+    // preview so clicking "Preview Begin" plays realistic Begin 1 while Begin 2..N are still generating!
+    QStringList b1Clips;
     for (int s = 0; s < m_state.beginVariants[0].scenes.size() && s < m_state.scenes.size(); ++s)
     {
         m_state.beginVariants[0].scenes[s] = m_state.scenes[s];
+        const auto &sc = m_state.beginVariants[0].scenes[s];
+        if (sc.state == QLatin1String("APPROVED") && !sc.finalClipPath.isEmpty() && QFileInfo::exists(sc.finalClipPath))
+        {
+            b1Clips << sc.finalClipPath;
+        }
+    }
+    if (b1Clips.size() == m_state.beginVariants[0].scenes.size() && !b1Clips.isEmpty())
+    {
+        const QString b1Out = QDir(_videosDir()).absoluteFilePath(QStringLiteral("assembled_begin_1.mp4"));
+        const auto bm1 = co_await VideoClipProcessing::merge(b1Clips, b1Out);
+        if (bm1.error.isEmpty() && !bm1.path.isEmpty())
+        {
+            m_state.beginVariants[0].assembledPath = bm1.path;
+            saveManifest();
+            emit stateChanged();
+        }
     }
 
     for (int v = 1; v < m_state.beginVariants.size(); ++v)

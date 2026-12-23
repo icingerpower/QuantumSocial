@@ -87,6 +87,7 @@ struct World3dConfig
 
     // Rendering / pipeline modes
     bool threeDOnly = false;
+    bool addSubtitles = true;                               // Burn timed TikTok-style dialogue subtitles (checked by default)
     QString styleId = QStringLiteral("realistic");          // "realistic" | "manga" | "cartoon"
     bool fashionUpgradeEnabled = false;
     QStringList selectedProductIds;                         // Optional Pradize catalog products

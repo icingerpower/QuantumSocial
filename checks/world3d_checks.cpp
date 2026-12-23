@@ -36,6 +36,7 @@
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLabel>
 #include <QJsonObject>
 #include <QPlainTextEdit>
 #include <QProcess>
@@ -652,7 +653,8 @@ void checkWorld3dWorkflow(const QDir &root)
         {
             sawSilentClosedMouthPrompt = true;
         }
-        if (vp.contains(QStringLiteral("speaks naturally with subtle lip movement")))
+        if (vp.contains(QStringLiteral("Spoken dialogue with exact lip-sync"))
+            && vp.contains(QStringLiteral("saying the exact words:")))
         {
             sawDialogueSpeakerPrompt = true;
         }
@@ -1579,6 +1581,23 @@ void checkWorld3dWorkflow(const QDir &root)
             requireW3d(mockResetVid.callCount == 2
                        && wfAuto.state().scenes[0].state == QLatin1String("APPROVED"),
                        "All-exhausted video generator waited for reset timestamp and succeeded on 2nd call");
+
+            // 13f. Verify Add Subtitles option defaults ON, persists in JSON, and checkbox defaults checked
+            World3d::World3dConfig defCfg;
+            requireW3d(defCfg.addSubtitles == true, "World3dConfig::addSubtitles defaults to true");
+            defCfg.addSubtitles = false;
+            const auto rtCfg = World3d::World3dConfig::fromJson(defCfg.toJson());
+            requireW3d(rtCfg.addSubtitles == false, "World3dConfig::addSubtitles persists false in JSON");
+            const auto legacyCfg = World3d::World3dConfig::fromJson(QJsonObject{});
+            requireW3d(legacyCfg.addSubtitles == true, "Legacy manifest without addSubtitles defaults to true");
+
+            WidgetWorld3dStudio subStudio({}, nullptr, nullptr, workDir.absolutePath(), nullptr);
+            auto *chkSubs = subStudio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dAddSubtitles"));
+            requireW3d(chkSubs != nullptr && chkSubs->isChecked(),
+                       "WidgetWorld3dStudio has 'Add subtitles' checkbox checked by default");
+            auto *lblApprovedDur = subStudio.findChild<QLabel *>(QStringLiteral("labelWorld3dApprovedDuration"));
+            requireW3d(lblApprovedDur != nullptr && lblApprovedDur->text().contains(QStringLiteral("Approved:")),
+                       "WidgetWorld3dStudio displays green Approved clips & seconds counter");
         }
     }
 

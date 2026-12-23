@@ -1,9 +1,11 @@
 """Local speech preflight and lossless video remux for off-camera story lines."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -158,6 +160,131 @@ def world3d_speak(request, home):
     return dict(path=str(out_path.resolve()), voice=voice, durationSec=round(duration(out_path), 3))
 
 
+def _detect_speech_window(wav_path):
+    """Return (start_sec, end_sec, total_sec, peak_rms) of active speech in a mono 16-bit PCM WAV."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        nch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        nframes = wf.getnframes()
+        raw = wf.readframes(nframes)
+    if sr <= 0 or sw != 2 or nframes <= 0:
+        return None, None, 0.0, 0.0
+    total_sec = nframes / float(sr)
+    frame_samples = max(1, int(sr * 0.02))  # 20ms windows
+    total_samples = nframes * nch
+    samples = struct.unpack(f"<{total_samples}h", raw[:total_samples * 2])
+    if nch > 1:
+        samples = samples[::nch]
+
+    rms_list = []
+    for pos in range(0, len(samples), frame_samples):
+        chunk = samples[pos:pos + frame_samples]
+        if not chunk:
+            break
+        sq = sum(s * s for s in chunk) / float(len(chunk))
+        rms_list.append(math.sqrt(sq) / 32768.0)
+
+    if not rms_list:
+        return None, None, total_sec, 0.0
+    peak = max(rms_list)
+    if peak < 0.015:
+        return None, None, total_sec, peak
+
+    thresh = max(0.015, peak * 0.20)
+    active = [idx for idx, val in enumerate(rms_list) if val >= thresh]
+    if not active:
+        return None, None, total_sec, peak
+
+    start_sec = max(0.0, active[0] * 0.02 - 0.02)
+    end_sec = min(total_sec, (active[-1] + 1) * 0.02 + 0.04)
+    return start_sec, end_sec, total_sec, peak
+
+
+def align_voice_to_video(request):
+    """Align locked Kokoro TTS voice onset & tempo to a generated video clip's native speech envelope.
+
+    Keeps 100% of the locked character voice identity while matching when the actor's
+    lips actually open and close in the generated video clip.
+    """
+    video_path = Path(request["videoPath"])
+    voice_path = Path(request["voicePath"])
+    out_path = Path(request["outputPath"])
+    if not voice_path.is_file():
+        raise ValueError(f"Voice WAV not found: {voice_path}")
+
+    tts_total = duration(voice_path)
+    fallback = dict(
+        path=str(voice_path.resolve()),
+        aligned=False,
+        voiceStartSec=0.0,
+        voiceEndSec=round(tts_total, 3),
+        atempo=1.0,
+    )
+    if not video_path.is_file():
+        return fallback
+
+    with tempfile.TemporaryDirectory(dir=str(out_path.parent)) as tmp:
+        vid_wav = Path(tmp) / "vid_speech.wav"
+        tts_mono = Path(tmp) / "tts_mono.wav"
+        try:
+            # Speech bandpass (200Hz-3400Hz) isolates spoken dialogue from room rumble/music
+            run("ffmpeg", "-y", "-v", "error", "-filter_threads", "1",
+                "-i", str(video_path), "-vn",
+                "-af", "highpass=f=200,lowpass=f=3400",
+                "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                "-threads", "1", str(vid_wav))
+        except Exception:
+            return fallback
+
+        if not vid_wav.is_file() or vid_wav.stat().st_size <= 256:
+            return fallback
+
+        v_start, v_end, v_total, v_peak = _detect_speech_window(vid_wav)
+        if v_start is None or v_end is None or (v_end - v_start) < 0.35:
+            return fallback
+
+        # Detect active speech window inside the Kokoro WAV so leading/trailing silence doesn't skew alignment
+        run("ffmpeg", "-y", "-v", "error", "-filter_threads", "1",
+            "-i", str(voice_path), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+            "-threads", "1", str(tts_mono))
+        t_start, t_end, _, _ = _detect_speech_window(tts_mono)
+        if t_start is None or t_end is None or (t_end - t_start) < 0.20:
+            t_start, t_end = 0.0, tts_total
+
+        vid_dur = max(0.35, v_end - v_start)
+        tts_dur = max(0.20, t_end - t_start)
+        # Keep tempo within a natural range so the locked Kokoro character voice never distorts
+        atempo = max(0.85, min(1.18, tts_dur / vid_dur))
+        aligned_dur = tts_dur / atempo
+
+        # Avoid pushing the end past the video clip if the actor started very late
+        max_start = max(0.0, v_total - aligned_dur - 0.08)
+        eff_start = min(v_start, max_start) if v_total > aligned_dur + 0.1 else 0.0
+        delay_ms = max(0, int(round(eff_start * 1000.0)))
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = Path(tmp) / "aligned.wav"
+        af = (
+            f"atrim=start={t_start:.3f}:end={t_end:.3f},asetpts=PTS-STARTPTS,"
+            f"atempo={atempo:.4f},aresample=48000,"
+            f"adelay={delay_ms}:all=1,apad=pad_dur=0.12"
+        )
+        run("ffmpeg", "-y", "-v", "error", "-filter_threads", "1",
+            "-i", str(voice_path), "-af", af, "-ac", "2", "-c:a", "pcm_s16le",
+            "-threads", "1", str(tmp_out))
+        tmp_out.replace(out_path)
+        return dict(
+            path=str(out_path.resolve()),
+            aligned=True,
+            voiceStartSec=round(eff_start, 3),
+            voiceEndSec=round(eff_start + aligned_dur, 3),
+            atempo=round(atempo, 4),
+            videoSpeechStart=round(v_start, 3),
+            videoSpeechEnd=round(v_end, 3),
+        )
+
+
 def main():
     home = Path(os.getenv("QS_STORY_VOICE_DIR") or
                 Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "quantumsocial/story-voice")
@@ -175,6 +302,8 @@ def main():
     request = json.load(sys.stdin)
     if sys.argv[1] == "advance":
         return advance_audio(request)
+    if sys.argv[1] == "align_voice_to_video":
+        return align_voice_to_video(request)
     return mux(request["source"], request["speech"])
 
 

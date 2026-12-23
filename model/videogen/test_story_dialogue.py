@@ -62,6 +62,42 @@ class DialogueTest(unittest.TestCase):
             run.assert_called_once()
         self.assertFalse(Path("take.retimed.mp4").exists())
 
+    def test_align_voice_to_video_matches_speech_onset_and_tempo(self):
+        import math
+        import struct
+        import subprocess
+
+        # Build a 3.5s video whose native speech tone starts at 0.60s and lasts 1.80s (0.60..2.40s)
+        vid_path = Path("actor.mp4")
+        subprocess.check_call([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=160x160:d=3.5:r=15",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1.8:sample_rate=16000",
+            "-filter_complex", "[1:a]adelay=600:all=1,apad=whole_dur=3.5[a]",
+            "-map", "0:v:0", "-map", "[a]",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(vid_path),
+        ])
+        # Build a 2.0s locked Kokoro voice WAV starting at 0.0s
+        voice_path = Path("kokoro.wav")
+        sr = 16000
+        samples = [int(14000 * math.sin(2.0 * math.pi * 300.0 * i / sr)) for i in range(int(sr * 2.0))]
+        with wave.open(str(voice_path), "wb") as wf:
+            wf.setparams((1, 2, sr, 0, "NONE", ""))
+            wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+
+        out_path = Path("aligned.wav")
+        res = dialogue.align_voice_to_video({
+            "videoPath": str(vid_path),
+            "voicePath": str(voice_path),
+            "outputPath": str(out_path),
+        })
+        self.assertTrue(res["aligned"])
+        self.assertTrue(out_path.is_file())
+        self.assertAlmostEqual(res["voiceStartSec"], 0.60, delta=0.12)
+        self.assertGreater(res["atempo"], 1.02)
+        self.assertLessEqual(res["atempo"], 1.18)
+
 
 if __name__ == "__main__":
     unittest.main()
