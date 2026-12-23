@@ -1,6 +1,7 @@
 #pragma GCC optimize("O1")
 
 #include "AbstractCli.h"
+#include "CliGrok.h"
 #include "gui/WidgetWorld3dStudio.h"
 #include "gui/panes/PanePublishing.h"
 #include "model/FavoriteHooks.h"
@@ -13,6 +14,7 @@
 #include "model/videogen/TableGenerationSettings.h"
 #include "model/videogen/UpgradeOverlayComposer.h"
 #include "model/videogen/VideoClipProcessing.h"
+#include "model/videogen/VideoGeneratorGrok.h"
 #include "model/videos/TableVideos.h"
 #include "model/world3d/Abstract3dRenderer.h"
 #include "model/world3d/World3dLearningJournal.h"
@@ -60,9 +62,17 @@ template <typename T>
 T awaitW3d(QCoro::Task<T> task)
 {
     bool done = false;
+    std::exception_ptr ep;
     T result{};
     auto run = [&]() -> QCoro::Task<void> {
-        result = co_await task;
+        try
+        {
+            result = co_await task;
+        }
+        catch (...)
+        {
+            ep = std::current_exception();
+        }
         done = true;
     };
     auto handle = run();
@@ -71,6 +81,10 @@ T awaitW3d(QCoro::Task<T> task)
     while (!done && timer.elapsed() < 90000)
     {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+    if (ep)
+    {
+        std::rethrow_exception(ep);
     }
     requireW3d(done, "coroutine timed out");
     return result;
@@ -361,22 +375,51 @@ void checkWorld3dWorkflow(const QDir &root)
             "         'speakerId': 'mara', 'listenerId': '', 'dialogueText': 'Check page ninety-two.', 'mood': 'tension',\n"
             "         'cameraShot': 'medium close-up', 'actionSummary': 'Mara places the binder on the desk', 'visualDescription': 'Courtroom beat'}\n"
             "    ]}))\n"
+            "elif 'FIRST-5-SECONDS HOOK DOCTOR' in prompt:\n"
+            "    if 'empty establishing' in prompt.lower() or 'has no people' in prompt.lower() or 'long (> 3.5s)' in prompt.lower():\n"
+            "        print(json.dumps({'changed': True, 'summary': 'Replaced slow opening with snappy 2-shot confrontation hook',\n"
+            "                          'scenes': [\n"
+            "                              {'clipType': 'dialogue', 'targetDurationSec': 2.4, 'locationId': 'gala', 'characterIds': ['claire', 'victor'], 'hasPeople': True,\n"
+            "                               'speakerId': 'claire', 'listenerId': 'victor', 'dialogueText': 'You stole my name on live television.',\n"
+            "                               'mood': 'tension', 'cameraShot': 'tight dramatic close-up', 'actionSummary': 'Claire locks eyes with Victor calmly',\n"
+            "                               'visualDescription': 'Tight confrontation close-up in Gala Hall'},\n"
+            "                              {'clipType': 'silent_emotion', 'targetDurationSec': 2.4, 'locationId': 'gala', 'characterIds': ['victor'], 'hasPeople': True,\n"
+            "                               'speakerId': '', 'listenerId': '', 'dialogueText': '', 'mood': 'humiliation',\n"
+            "                               'cameraShot': 'quick push-in reaction close-up', 'actionSummary': 'Victor freezes in stunned silence',\n"
+            "                               'visualDescription': 'Victor stunned reaction in Gala Hall'},\n"
+            "                              {'clipType': 'dialogue', 'targetDurationSec': 3.2, 'locationId': 'gala', 'characterIds': ['claire', 'victor'], 'hasPeople': True,\n"
+            "                               'speakerId': 'claire', 'listenerId': 'victor', 'dialogueText': 'Wait until they see page ninety-two.',\n"
+            "                               'mood': 'resolve', 'cameraShot': 'medium close-up', 'actionSummary': 'Claire raises a sealed folder',\n"
+            "                               'visualDescription': 'Claire holds folder calmly in Gala Hall'},\n"
+            "                              {'clipType': 'silent_emotion', 'targetDurationSec': 3.0, 'locationId': 'gala', 'characterIds': ['victor'], 'hasPeople': True,\n"
+            "                               'speakerId': '', 'listenerId': '', 'dialogueText': '', 'mood': 'tension',\n"
+            "                               'cameraShot': 'tight eyes close-up', 'actionSummary': 'Victor swallows nervously',\n"
+            "                               'visualDescription': 'Tension spikes in Gala Hall'}\n"
+            "                          ]}))\n"
+            "    else:\n"
+            "        print(json.dumps({'changed': False, 'summary': 'First 5 seconds already snappy and intense', 'scenes': []}))\n"
+            "elif 'REVIEW ALTERNATE OPENING FIRST 5 SECONDS' in prompt:\n"
+            "    print(json.dumps({'done': True, 'summary': 'Alternate opening first 5s verified sharp and distinct', 'scenes': []}))\n"
             "elif 'ALTERNATE OPENING VERSION' in prompt:\n"
             "    print(json.dumps({\n"
             "        'label': 'Begin Alt (Cold Confrontation)',\n"
             "        'hookAngle': 'Starts directly on sharp accusation with low push-in',\n"
             "        'scenes': [\n"
-            "            {'clipType': 'dialogue', 'targetDurationSec': 4.0, 'locationId': 'gala', 'characterIds': ['claire', 'victor'], 'hasPeople': True,\n"
+            "            {'clipType': 'dialogue', 'targetDurationSec': 2.5, 'locationId': 'gala', 'characterIds': ['claire', 'victor'], 'hasPeople': True,\n"
             "             'speakerId': 'claire', 'listenerId': 'victor', 'dialogueText': 'Check the date on the original patent, Victor.',\n"
             "             'mood': 'tension', 'cameraShot': 'tight push-in close-up', 'actionSummary': 'Claire places the leather folder on the marble table',\n"
             "             'visualDescription': 'Alternate opening confrontation in Gala Hall'},\n"
-            "            {'clipType': 'dialogue', 'targetDurationSec': 4.0, 'locationId': 'gala', 'characterIds': ['victor', 'claire'], 'hasPeople': True,\n"
-            "             'speakerId': 'victor', 'listenerId': 'claire', 'dialogueText': 'You brought a fake into my hall?',\n"
-            "             'mood': 'tension', 'cameraShot': 'low Dutch angle medium', 'actionSummary': 'Victor leans slightly forward with narrowed eyes',\n"
-            "             'visualDescription': 'Victor reacts sharply in Gala Hall'},\n"
-            "            {'clipType': 'silent_emotion', 'targetDurationSec': 3.5, 'locationId': 'gala', 'characterIds': ['claire'], 'hasPeople': True,\n"
+            "            {'clipType': 'silent_emotion', 'targetDurationSec': 2.4, 'locationId': 'gala', 'characterIds': ['victor'], 'hasPeople': True,\n"
             "             'speakerId': '', 'listenerId': '', 'dialogueText': '',\n"
-            "             'mood': 'resolve', 'cameraShot': 'slow orbital close-up', 'actionSummary': 'Claire smiles subtly and turns toward the spotlight',\n"
+            "             'mood': 'tension', 'cameraShot': 'tight reaction close-up', 'actionSummary': 'Victor stiffens in silent shock',\n"
+            "             'visualDescription': 'Victor reacts sharply in Gala Hall'},\n"
+            "            {'clipType': 'dialogue', 'targetDurationSec': 3.2, 'locationId': 'gala', 'characterIds': ['victor', 'claire'], 'hasPeople': True,\n"
+            "             'speakerId': 'victor', 'listenerId': 'claire', 'dialogueText': 'You brought a fake into my hall?',\n"
+            "             'mood': 'tension', 'cameraShot': 'low angle medium', 'actionSummary': 'Victor leans slightly forward with narrowed eyes',\n"
+            "             'visualDescription': 'Victor challenges Claire in Gala Hall'},\n"
+            "            {'clipType': 'silent_emotion', 'targetDurationSec': 3.2, 'locationId': 'gala', 'characterIds': ['claire'], 'hasPeople': True,\n"
+            "             'speakerId': '', 'listenerId': '', 'dialogueText': '',\n"
+            "             'mood': 'resolve', 'cameraShot': 'slow push-in close-up', 'actionSummary': 'Claire smiles subtly and turns toward the spotlight',\n"
             "             'visualDescription': 'Claire holds calm composure in Gala Hall'}\n"
             "        ]\n"
             "    }))\n"
@@ -411,7 +454,8 @@ void checkWorld3dWorkflow(const QDir &root)
     NamedStubCli cliAstra(QStringLiteral("Codex - GPT-6.3-Astra (High)"), mockCliScript, false);
     NamedStubCli cliNeon(QStringLiteral("Antigravity - Gemini Neon (XHigh)"), mockCliScript, true);
     NamedStubCli cliClaude(QStringLiteral("Claude - Sonnet 4.6"), mockCliScript, false);
-    const QList<AbstractCli *> clis{&cliClaude, &cliNeon, &cliAstra};
+    NamedStubCli cliGrokMock(QStringLiteral("Grok"), mockCliScript, true);
+    const QList<AbstractCli *> clis{&cliClaude, &cliNeon, &cliAstra, &cliGrokMock};
 
     {
         QSettings settings;
@@ -422,21 +466,37 @@ void checkWorld3dWorkflow(const QDir &root)
 
         auto *comboScript = studio.findChild<QComboBox *>(QStringLiteral("comboWorld3dScriptCli"));
         auto *comboScene = studio.findChild<QComboBox *>(QStringLiteral("comboWorld3dSceneCli"));
+        auto *comboPolicy = studio.findChild<QComboBox *>(QStringLiteral("comboWorld3dPolicyFallbackCli"));
+        auto *comboFaceGen = studio.findChild<QComboBox *>(QStringLiteral("comboWorld3dFaceExprGenerator"));
         auto *comboNeed = studio.findChild<QComboBox *>(QStringLiteral("comboWorld3dSocialNeed"));
         auto *comboMech = studio.findChild<QComboBox *>(QStringLiteral("comboWorld3dMechanism"));
         auto *editIdea = studio.findChild<QPlainTextEdit *>(QStringLiteral("plainTextWorld3dIdea"));
         auto *spinMin = studio.findChild<QDoubleSpinBox *>(QStringLiteral("spinWorld3dTargetMinutes"));
         auto *spinImg = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dImageRetries"));
         auto *spinVid = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dVideoRetries"));
+        auto *spinPolicyAfter = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dPolicyFallbackAfter"));
         auto *spinTwk = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dTotalTweaks"));
         auto *spinParts = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dTotalParts"));
         auto *spinBegins = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dNumberOfBegins"));
         auto *spinMinBegin = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dMinSecBegin"));
+        auto *chk3dOnly = studio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dOnly"));
+        auto *chkGrokGeneral = studio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dGen_grok-cli"));
+        auto *chkGeminiGeneral = studio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dGen_gemini-browser"));
 
         requireW3d(comboScript && comboScript->currentText() == cliAstra.getName(),
                    "Script CLI defaults to Astra High");
         requireW3d(comboScene && comboScene->currentText() == cliNeon.getName(),
                    "Scene Breakdown CLI defaults to Gemini Neon XHigh");
+        requireW3d(comboPolicy && comboPolicy->currentData().toString() == QStringLiteral("Grok"),
+                   "Policy-block fallback CLI defaults to Grok");
+        requireW3d(comboFaceGen && comboFaceGen->currentData().toString() == VideoGeneratorGrok::GENERATOR_ID,
+                   "Preferred facial-expression video generator defaults to Grok (CLI)");
+        requireW3d(spinPolicyAfter && spinPolicyAfter->value() == 2,
+                   "Policy fallback after failed attempts defaults to 2");
+        requireW3d(chkGrokGeneral && !chkGrokGeneral->isChecked(),
+                   "Grok (CLI) is NOT auto-checked in general video generator pool (protects tight limits)");
+        requireW3d(chkGeminiGeneral && chkGeminiGeneral->isChecked(),
+                   "Standard Gemini generator IS auto-checked in general video generator pool");
         requireW3d(comboNeed && comboNeed->count() == 6 && !comboNeed->itemData(0, Qt::ToolTipRole).toString().isEmpty(),
                    "6 Social Needs loaded with tooltips");
         requireW3d(comboMech && comboMech->count() == 8 && !comboMech->itemData(0, Qt::ToolTipRole).toString().isEmpty(),
@@ -458,11 +518,42 @@ void checkWorld3dWorkflow(const QDir &root)
         auto *comboStyle = studio.findChild<QComboBox *>(QStringLiteral("comboWorld3dStyle"));
         requireW3d(comboStyle && comboStyle->currentData().toString() == QStringLiteral("realistic"),
                    "Style defaults to realistic");
+        requireW3d(chk3dOnly && chk3dOnly->isEnabled() && !chk3dOnly->isChecked(),
+                   "3D generation only is enabled and unchecked by default in Realistic style");
         QWheelEvent wheelDown(QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, -120),
                               Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
         QCoreApplication::sendEvent(comboStyle, &wheelDown);
         requireW3d(comboStyle->currentData().toString() == QStringLiteral("realistic"),
                    "Wheel event on unfocused Style combo must not silently switch Realistic to Manga");
+
+        // Verify non-Realistic styles lock "3D generation only" CHECKED and DISABLED (unchangeable)
+        const int mangaIdx = comboStyle->findData(QStringLiteral("manga"));
+        const int cartoonIdx = comboStyle->findData(QStringLiteral("cartoon"));
+        const int realisticIdx = comboStyle->findData(QStringLiteral("realistic"));
+        requireW3d(mangaIdx >= 0 && cartoonIdx >= 0 && realisticIdx >= 0, "All styles present in combo");
+
+        comboStyle->setCurrentIndex(mangaIdx);
+        requireW3d(chk3dOnly->isChecked() && !chk3dOnly->isEnabled(),
+                   "Selecting Manga forces 3D generation only checked and disabled");
+        chk3dOnly->click();
+        requireW3d(chk3dOnly->isChecked() && !chk3dOnly->isEnabled(),
+                   "Clicking locked 3D-only checkbox in Manga style cannot uncheck it");
+
+        comboStyle->setCurrentIndex(cartoonIdx);
+        requireW3d(chk3dOnly->isChecked() && !chk3dOnly->isEnabled(),
+                   "Selecting Cartoon keeps 3D generation only checked and disabled");
+
+        comboStyle->setCurrentIndex(realisticIdx);
+        requireW3d(chk3dOnly->isEnabled() && !chk3dOnly->isChecked(),
+                   "Switching back to Realistic re-enables 3D generation only and restores Realistic preference");
+
+        // Model-level enforcement: non-Realistic style forces threeDOnly=true on JSON load
+        QJsonObject forcedObj;
+        forcedObj.insert(QStringLiteral("styleId"), QStringLiteral("manga"));
+        forcedObj.insert(QStringLiteral("threeDOnly"), false);
+        const auto parsedMangaCfg = World3d::World3dConfig::fromJson(forcedObj);
+        requireW3d(parsedMangaCfg.threeDOnly && parsedMangaCfg.effectiveThreeDOnly(),
+                   "World3dConfig::fromJson enforces threeDOnly=true for non-Realistic styles");
     }
 
     // 6. Full 9-Step Workflow end-to-end (mock 3D renderer + alternating Gemini/Flow + voice lock + TRIM_END + Tier 1 escalation + Learning Journal)
@@ -491,6 +582,9 @@ void checkWorld3dWorkflow(const QDir &root)
     st.config.threeDOnly = false;
     st.config.fashionUpgradeEnabled = true;
     st.config.videoGeneratorIds = {genGemini.getId(), genFlow.getId()};
+    // Disable live Grok preferred/fallback in Test 6 so Test 6 stays 100% offline & tests Gemini/Flow alternation cleanly
+    st.config.preferredFaceVideoGeneratorId.clear();
+    st.config.policyFallbackCliName.clear();
     st.config.imageRetryLimit = 2;
     st.config.videoRetryLimit = 3;
     st.config.totalRetryAfterTweakLimit = 15;
@@ -515,18 +609,51 @@ void checkWorld3dWorkflow(const QDir &root)
                && wf.state().characters[0].voiceId != wf.state().characters[1].voiceId,
                "Step 3 locked unique Kokoro voices per character");
 
-    // Verify Step 5 inserted the pradize.com fashion upgrade scene
+    // Verify Step 5 inserted the pradize.com fashion upgrade scene and Step 7 upgraded non-people scenes
+    // to styled 9:16 still-motion (zero raw blocky 3D shapes AND zero AI video-generator calls burned!)
     bool foundUpgrade = false;
+    bool foundEnvStyled = false;
     for (const auto &sc : wf.state().scenes)
     {
         if (sc.isFashionUpgrade)
         {
             foundUpgrade = true;
-            requireW3d(!sc.hasPeople && sc.voiced3dClipPath == sc.finalClipPath,
-                       "non-people upgrade scene stays crisp 3D + pradize.com overlay without burning video gen");
+            requireW3d(!sc.hasPeople
+                       && sc.usedVideoGeneratorId == QStringLiteral("styled-still-motion")
+                       && sc.finalClipPath != sc.voiced3dClipPath
+                       && QFileInfo::exists(sc.finalClipPath),
+                       "non-people upgrade scene upgraded to styled 9:16 still-motion + pradize.com overlay without burning video gen");
+        }
+        else if (!sc.hasPeople && sc.clipType == QLatin1String("env_product"))
+        {
+            foundEnvStyled = true;
+            requireW3d(sc.usedVideoGeneratorId == QStringLiteral("styled-still-motion")
+                       && sc.finalClipPath != sc.voiced3dClipPath
+                       && QFileInfo::exists(sc.finalClipPath),
+                       "non-people env_product scene upgraded to styled 9:16 still-motion (no raw placeholder 3D shapes)");
         }
     }
     requireW3d(foundUpgrade, "Step 5 inserted fashion upgrade scene");
+    requireW3d(foundEnvStyled, "Step 7 upgraded non-people env_product scene to styled still-motion");
+
+    // Verify silent scenes explicitly forbid lip movement while dialogue scenes allow speaker lip movement!
+    bool sawSilentClosedMouthPrompt = false;
+    bool sawDialogueSpeakerPrompt = false;
+    for (const QString &vp : genGemini.seenPrompts + genFlow.seenPrompts)
+    {
+        if (vp.contains(QStringLiteral("SILENT SHOT")) && vp.contains(QStringLiteral("ZERO lip movement")))
+        {
+            sawSilentClosedMouthPrompt = true;
+        }
+        if (vp.contains(QStringLiteral("speaks naturally with subtle lip movement")))
+        {
+            sawDialogueSpeakerPrompt = true;
+        }
+    }
+    requireW3d(sawSilentClosedMouthPrompt,
+               "Silent scenes explicitly instruct mouth closed / ZERO lip movement (prevents silent talking bug)");
+    requireW3d(sawDialogueSpeakerPrompt,
+               "Dialogue scenes explicitly instruct speaker lip movement");
 
     // Verify Step 7 alternated BOTH checked video generators & respected Start+End capability
     requireW3d(genGemini.callCount >= 1 && genFlow.callCount >= 1,
@@ -791,6 +918,412 @@ void checkWorld3dWorkflow(const QDir &root)
         requireW3d(foundWorld3d, "human-generated world_3d creative automatically joins PanePublishing eligible pool");
     }
 
+    // 10. Verify CliGrok + VideoGeneratorGrok + Preferred Face Expression (skip on limit) + Policy-Block Fallback (image & video)
+    {
+        // 10a. CliGrok registry, capabilities, flags, model parser, and error classification
+        AbstractCli *grokCli = AbstractCli::findByName(QStringLiteral("Grok"), false);
+        requireW3d(grokCli != nullptr, "CliGrok registered via DECLARE_CLI in common/aicli");
+        requireW3d(grokCli->getExecutable() == QStringLiteral("grok"), "CliGrok executable is 'grok'");
+        requireW3d(grokCli->canGenSvg() && grokCli->canGenImages()
+                   && !grokCli->canGenVideosFromText() && grokCli->canGenVideoFromImages()
+                   && grokCli->canWebSearch(),
+                   "CliGrok declares verified SVG, image, image-to-video, and web-search capabilities");
+        requireW3d(grokCli->promptViaStdin(), "CliGrok reads prompts via stdin");
+        const QStringList gArgs = grokCli->promptArgs();
+        requireW3d(!gArgs.isEmpty() && gArgs.last() == QStringLiteral("-p") && !gArgs.contains(QStringLiteral("-")),
+                   "CliGrok passes bare -p at end (no '-' literal) so stdin is read cleanly");
+        requireW3d(grokCli->classifyError(QStringLiteral("Weekly limit reached (429)")) == CliErrorKind::QuotaExceeded,
+                   "CliGrok classifies weekly/429 limit as QuotaExceeded");
+        requireW3d(grokCli->classifyError(QStringLiteral("Not logged in. Run grok login.")) == CliErrorKind::AuthRequired,
+                   "CliGrok classifies login errors as AuthRequired");
+
+        const auto parsedModels = CliGrok::parseModelsOutput(QStringLiteral(
+            "Available models:\n  - default\n  * grok-4.7 (default)\n  - grok-4.6\n  - claude-opus-5-6\n  - gemini-4-neon\n"));
+        requireW3d(parsedModels.size() == 4
+                   && parsedModels[0].slug == QStringLiteral("grok-4.7")
+                   && parsedModels[2].slug == QStringLiteral("grok-4.6"),
+                   "CliGrok::parseModelsOutput keeps only xAI grok-* models with Medium/High effort");
+
+        // 10b. VideoGeneratorGrok registration & conservative defaults
+        const auto &allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
+        requireW3d(allGens.contains(VideoGeneratorGrok::GENERATOR_ID), "VideoGeneratorGrok registered as 'grok-cli'");
+        auto *grokGen = allGens.value(VideoGeneratorGrok::GENERATOR_ID);
+        requireW3d(grokGen->defaultUsageWeight() == 0,
+                   "VideoGeneratorGrok defaultUsageWeight is 0 so normal auto-batches never waste Grok quota");
+        const auto grokCaps = grokGen->capabilities();
+        requireW3d(grokCaps.supportsSubjectReferenceImages && !grokCaps.supportsStartEndFrames
+                   && grokCaps.supportsStrictFirstFrameLock && grokCaps.maxDurationSec == 15,
+                   "VideoGeneratorGrok capabilities match private-inference image_to_video / reference_to_video");
+
+        // 10c. VideoGeneratorGrok::generateWithCli with offline stub CLI (success, quotaExceeded, policy rejected)
+        const QString stubGrokVidScript = workDir.absoluteFilePath(QStringLiteral("stub_grok_video_cli.py"));
+        const QString sampleMp4 = workDir.absoluteFilePath(QStringLiteral("stub_grok_sample.mp4"));
+        requireW3d(makeSolidTestMp4(sampleMp4, 2.5, QStringLiteral("orange")), "create sample mp4 for grok stub");
+        const QString sampleRefImg = workDir.absoluteFilePath(QStringLiteral("stub_grok_ref.png"));
+        {
+            QImage refImg(160, 288, QImage::Format_RGB32);
+            refImg.fill(Qt::darkCyan);
+            requireW3d(refImg.save(sampleRefImg), "save sample ref png");
+        }
+        {
+            QFile f(stubGrokVidScript);
+            requireW3d(f.open(QIODevice::WriteOnly), "write stub_grok_video_cli.py");
+            const QByteArray py =
+                "import os, shutil, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "mode = os.environ.get('QS_STUB_GROK_MODE', 'ok')\n"
+                "if mode == 'quota':\n"
+                "    print('Error: Weekly limit reached for video generation', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "if mode == 'policy':\n"
+                "    print('Error: Request blocked due to content safety policies', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "dst = os.path.join(os.getcwd(), 'grok_clip.mp4')\n"
+                "shutil.copyfile(" + QJsonDocument(QJsonArray{sampleMp4}).toJson(QJsonDocument::Compact).mid(1).chopped(1) + ", dst)\n"
+                "print(dst)\n";
+            requireW3d(f.write(py) == py.size(), "write stub_grok_video_cli bytes");
+        }
+        NamedStubCli stubGrokCli(QStringLiteral("Grok"), stubGrokVidScript, true);
+        const QString gTestOut = workDir.absoluteFilePath(QStringLiteral("grok_cli_gen_out"));
+        qputenv("QS_STUB_GROK_MODE", "ok");
+        const auto gOk = awaitW3d(VideoGeneratorGrok::generateWithCli(
+            &stubGrokCli, QStringLiteral("Subtle emotional glance"), {sampleRefImg}, gTestOut, {}));
+        requireW3d(!gOk.videoPath.isEmpty() && QFileInfo::exists(gOk.videoPath) && !gOk.quotaExceeded && !gOk.rejected,
+                   "VideoGeneratorGrok::generateWithCli succeeds and extracts produced MP4");
+        qputenv("QS_STUB_GROK_MODE", "quota");
+        const auto gQuota = awaitW3d(VideoGeneratorGrok::generateWithCli(
+            &stubGrokCli, QStringLiteral("Subtle emotional glance"), {sampleRefImg}, gTestOut, {}));
+        requireW3d(gQuota.videoPath.isEmpty() && gQuota.quotaExceeded,
+                   "VideoGeneratorGrok::generateWithCli maps weekly/rate limit to quotaExceeded=true");
+        qputenv("QS_STUB_GROK_MODE", "policy");
+        const auto gPol = awaitW3d(VideoGeneratorGrok::generateWithCli(
+            &stubGrokCli, QStringLiteral("Blocked prompt"), {sampleRefImg}, gTestOut, {}));
+        requireW3d(gPol.videoPath.isEmpty() && gPol.rejected && !gPol.quotaExceeded,
+                   "VideoGeneratorGrok::generateWithCli maps content safety refusal to rejected=true");
+        qunsetenv("QS_STUB_GROK_MODE");
+
+        // 10d. Preferred Face-Expression generator ('silent_emotion' ONLY) + seamless skip on quota limit
+        class MockQuotaAfterOneGen final : public AbstractVideoGenerator
+        {
+        public:
+            mutable int callCount = 0;
+            QString getId() const override { return QStringLiteral("mock-pref-face"); }
+            QString getName() const override { return QStringLiteral("Mock Preferred Face"); }
+            int defaultUsageWeight() const override { return 0; }
+            QCoro::Task<Result> generate(const QString &, const QStringList &,
+                                         const QString &outputDir, const QVariantMap &) const override
+            {
+                co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+                ++callCount;
+                Result r;
+                if (callCount == 1)
+                {
+                    QDir{}.mkpath(outputDir);
+                    const QString p = QDir(outputDir).absoluteFilePath(QStringLiteral("face_ok.mp4"));
+                    requireW3d(makeSolidTestMp4(p, 3.0, QStringLiteral("gold")), "encode face_ok mp4");
+                    r.videoPath = p;
+                    r.promptSubmitted = true;
+                }
+                else
+                {
+                    r.quotaExceeded = true;
+                    r.errorMessage = QStringLiteral("Weekly limit reached");
+                }
+                co_return r;
+            }
+        };
+
+        MockQuotaAfterOneGen prefFaceGen;
+        AbstractVideoGenerator::Recorder recPref(&prefFaceGen);
+
+        const QDir faceDir(workDir.absoluteFilePath(QStringLiteral("project_pref_face")));
+        faceDir.mkpath(QStringLiteral("."));
+        World3d::World3dProductionWorkflow wfFace;
+        wfFace.setProjectDir(faceDir.absolutePath());
+        auto &fs = wfFace.mutableState();
+        fs.config.idea = QStringLiteral("Preferred face generator test");
+        fs.config.styleId = QStringLiteral("realistic");
+        fs.config.threeDOnly = false;
+        fs.config.videoGeneratorIds = {genGemini.getId()};
+        fs.config.preferredFaceVideoGeneratorId = prefFaceGen.getId();
+        fs.config.policyFallbackCliName.clear();
+        World3d::World3dCharacter fc;
+        fc.id = QStringLiteral("claire"); fc.name = QStringLiteral("Claire"); fc.gender = QStringLiteral("female");
+        fs.characters << fc;
+        World3d::assignLockedCharacterVoices(fs.characters);
+        World3d::World3dLocation fl;
+        fl.id = QStringLiteral("hall"); fl.name = QStringLiteral("Hall");
+        fs.locations << fl;
+
+        auto makeScene = [](const QString &id, const QString &type, const QString &line) {
+            World3d::World3dScene sc;
+            sc.sceneId = id;
+            sc.partNumber = 1;
+            sc.clipType = type;
+            sc.targetDurationSec = 3.0;
+            sc.locationId = QStringLiteral("hall");
+            sc.characterIds = {QStringLiteral("claire")};
+            sc.hasPeople = true;
+            sc.speakerId = line.isEmpty() ? QString{} : QStringLiteral("claire");
+            sc.dialogueText = line;
+            sc.actionSummary = QStringLiteral("Claire holds calm eye contact");
+            sc.visualDescription = QStringLiteral("Close portrait in hall");
+            sc.videoPrompt = QStringLiteral("Close portrait in hall, subtle expression");
+            return sc;
+        };
+        fs.scenes << makeScene(QStringLiteral("f_dial_1"), QStringLiteral("dialogue"), QStringLiteral("I know the truth."));
+        fs.scenes << makeScene(QStringLiteral("f_emo_1"), QStringLiteral("silent_emotion"), {});
+        fs.scenes << makeScene(QStringLiteral("f_emo_2"), QStringLiteral("silent_emotion"), {});
+        fs.scenes << makeScene(QStringLiteral("f_emo_3"), QStringLiteral("silent_emotion"), {});
+
+        const auto fStep6 = awaitW3d(wfFace.runStep6Render3dWorld(ctx));
+        requireW3d(fStep6.ok, "Step 6 succeeded for preferred-face test");
+        const auto fStep7 = awaitW3d(wfFace.runStep7To9StyledVideoAndQa(ctx));
+        requireW3d(fStep7.ok, "Step 7-9 succeeded when preferred face generator hit quota on 2nd face clip");
+        requireW3d(wfFace.state().scenes[0].usedVideoGeneratorId == genGemini.getId(),
+                   "Dialogue clip did NOT waste preferred face-expression generator");
+        requireW3d(wfFace.state().scenes[1].usedVideoGeneratorId == prefFaceGen.getId(),
+                   "First silent_emotion clip used preferred face-expression generator");
+        requireW3d(wfFace.state().scenes[2].usedVideoGeneratorId == genGemini.getId()
+                   && wfFace.state().scenes[3].usedVideoGeneratorId == genGemini.getId(),
+                   "Subsequent silent_emotion clips seamlessly skipped exhausted preferred generator");
+        requireW3d(prefFaceGen.callCount == 2,
+                   "Exhausted preferred face generator was NOT called again on 3rd face clip (callCount == 2)");
+
+        // 10e. Policy-block fallback CLI rescues policy-blocked video AND blocked image regeneration
+        class MockPolicyBlockingGen final : public AbstractVideoGenerator
+        {
+        public:
+            mutable int callCount = 0;
+            QString getId() const override { return QStringLiteral("mock-policy-blocker"); }
+            QString getName() const override { return QStringLiteral("Mock Policy Blocker"); }
+            int defaultUsageWeight() const override { return 0; }
+            QCoro::Task<Result> generate(const QString &, const QStringList &,
+                                         const QString &, const QVariantMap &) const override
+            {
+                co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+                ++callCount;
+                Result r;
+                r.rejected = true;
+                r.errorMessage = QStringLiteral("Blocked due to content safety policy");
+                co_return r;
+            }
+        };
+
+        class MockPermissiveFallbackGen final : public AbstractVideoGenerator
+        {
+        public:
+            mutable int callCount = 0;
+            QString getId() const override { return QStringLiteral("mock-permissive-fb"); }
+            QString getName() const override { return QStringLiteral("Mock Permissive Grok"); }
+            int defaultUsageWeight() const override { return 0; }
+            QCoro::Task<Result> generate(const QString &, const QStringList &,
+                                         const QString &outputDir, const QVariantMap &) const override
+            {
+                co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+                ++callCount;
+                QDir{}.mkpath(outputDir);
+                const QString p = QDir(outputDir).absoluteFilePath(QStringLiteral("fb_rescued.mp4"));
+                requireW3d(makeSolidTestMp4(p, 3.0, QStringLiteral("green")), "encode fb_rescued mp4");
+                Result r;
+                r.videoPath = p;
+                r.promptSubmitted = true;
+                co_return r;
+            }
+        };
+
+        MockPolicyBlockingGen blockerGen;
+        MockPermissiveFallbackGen fbGen;
+        AbstractVideoGenerator::Recorder recBlk(&blockerGen);
+        AbstractVideoGenerator::Recorder recFb(&fbGen);
+
+        // Stub primary image CLI that refuses with policy error, while policyFallbackCli (cliGrokMock) writes the frame!
+        const QString imgRefuseScript = workDir.absoluteFilePath(QStringLiteral("stub_img_refuse.py"));
+        {
+            QFile f(imgRefuseScript);
+            requireW3d(f.open(QIODevice::WriteOnly), "write stub_img_refuse.py");
+            const QByteArray py = "import sys\nprint('Blocked due to content safety policy', file=sys.stderr)\nsys.exit(1)\n";
+            requireW3d(f.write(py) == py.size(), "write stub_img_refuse bytes");
+        }
+        NamedStubCli cliRefusingImg(QStringLiteral("Refusing Image CLI"), imgRefuseScript, true);
+
+        const QDir polDir(workDir.absoluteFilePath(QStringLiteral("project_policy_fallback")));
+        polDir.mkpath(QStringLiteral("."));
+        World3d::World3dProductionWorkflow wfPol;
+        wfPol.setProjectDir(polDir.absolutePath());
+        auto &ps = wfPol.mutableState();
+        ps.config.idea = QStringLiteral("Policy fallback test");
+        ps.config.styleId = QStringLiteral("realistic");
+        ps.config.threeDOnly = false;
+        ps.config.videoGeneratorIds = {blockerGen.getId()};
+        ps.config.preferredFaceVideoGeneratorId.clear();
+        ps.config.policyFallbackCliName = QStringLiteral("Grok");
+        ps.config.imageRetryLimit = 1;
+        ps.config.videoRetryLimit = 3;
+        ps.config.policyFallbackAfterAttempts = 2;
+        ps.characters << fc;
+        ps.locations << fl;
+        ps.scenes << makeScene(QStringLiteral("pol_scene_1"), QStringLiteral("dialogue"), QStringLiteral("Read this letter aloud."));
+
+        World3d::World3dProductionWorkflow::RunContext polCtx = ctx;
+        polCtx.imageRegenCli = &cliRefusingImg;
+        polCtx.policyFallbackCli = &cliGrokMock;
+        polCtx.policyFallbackVideoGeneratorOverride = &fbGen;
+
+        const auto polStep6 = awaitW3d(wfPol.runStep6Render3dWorld(polCtx));
+        requireW3d(polStep6.ok, "Step 6 succeeded for policy-fallback test");
+        const auto polStep7 = awaitW3d(wfPol.runStep7To9StyledVideoAndQa(polCtx));
+        requireW3d(polStep7.ok, "Step 7-9 rescued policy-blocked image & video via permissive fallback CLI");
+        requireW3d(blockerGen.callCount == 2,
+                   "Primary generator tried exactly policyFallbackAfterAttempts (2) times before fallback rescued clip");
+        requireW3d(fbGen.callCount == 1,
+                   "Permissive policy-fallback generator ran exactly 1 rescue attempt");
+        requireW3d(wfPol.state().scenes[0].state == QLatin1String("APPROVED")
+                   && wfPol.state().scenes[0].usedVideoGeneratorId == fbGen.getId()
+                   && QFileInfo::exists(wfPol.state().scenes[0].styledStartImagePath),
+                   "Policy-blocked scene salvaged both styled image and video clip and reached APPROVED");
+
+        // 10f. Verify landscape (16:9) backend video clips are auto center-cropped to 9:16 portrait (720x1280, zero black letterbox bars!)
+        class MockLandscapeGen final : public AbstractVideoGenerator
+        {
+        public:
+            QString getId() const override { return QStringLiteral("mock-landscape-16x9"); }
+            QString getName() const override { return QStringLiteral("Mock Landscape 16:9"); }
+            int defaultUsageWeight() const override { return 0; }
+            QCoro::Task<Result> generate(const QString &, const QStringList &,
+                                         const QString &outputDir, const QVariantMap &) const override
+            {
+                co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+                QDir{}.mkpath(outputDir);
+                const QString p = QDir(outputDir).absoluteFilePath(QStringLiteral("landscape_clip.mp4"));
+                const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+                QProcess proc;
+                proc.start(ffmpeg, {
+                    QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                    QStringLiteral("-f"), QStringLiteral("lavfi"),
+                    QStringLiteral("-i"), QStringLiteral("color=c=blue:s=320x180:d=2.2:r=15"),
+                    QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                    p
+                });
+                requireW3d(proc.waitForFinished(15000) && proc.exitCode() == 0 && QFileInfo::exists(p),
+                           "encode 16:9 landscape test clip");
+                Result r;
+                r.videoPath = p;
+                r.promptSubmitted = true;
+                co_return r;
+            }
+        };
+        MockLandscapeGen landGen;
+        AbstractVideoGenerator::Recorder recLand(&landGen);
+        const QDir landDir(workDir.absoluteFilePath(QStringLiteral("project_landscape_crop")));
+        landDir.mkpath(QStringLiteral("."));
+        World3d::World3dProductionWorkflow wfLand;
+        wfLand.setProjectDir(landDir.absolutePath());
+        auto &ls = wfLand.mutableState();
+        ls.config.idea = QStringLiteral("Anti-letterbox landscape crop test");
+        ls.config.styleId = QStringLiteral("realistic");
+        ls.config.threeDOnly = false;
+        ls.config.videoGeneratorIds = {landGen.getId()};
+        ls.config.preferredFaceVideoGeneratorId.clear();
+        ls.config.policyFallbackCliName.clear();
+        ls.characters << fc;
+        ls.locations << fl;
+        ls.scenes << makeScene(QStringLiteral("land_s1"), QStringLiteral("silent_emotion"), {});
+        requireW3d(awaitW3d(wfLand.runStep6Render3dWorld(ctx)).ok, "Step 6 ok for landscape test");
+        requireW3d(awaitW3d(wfLand.runStep7To9StyledVideoAndQa(ctx)).ok, "Step 7 ok for landscape test");
+        const auto landMeta = awaitW3d(VideoClipProcessing::probeMetadata(wfLand.state().scenes[0].finalClipPath));
+        requireW3d(landMeta.width == 720 && landMeta.height == 1280,
+                   "Landscape 16:9 clip auto center-cropped to full-bleed 720x1280 vertical portrait (no black bars)");
+
+        // 11. Verify First-5-Second Intense Hook Optimization & Multi-Begin Review step
+        {
+            // 11a. Deterministic validator catches slow empty-room Shot 1 & sluggish >3.5s Shot 1
+            World3d::World3dScene badEmpty;
+            badEmpty.sceneId = QStringLiteral("s1");
+            badEmpty.hasPeople = false;
+            badEmpty.targetDurationSec = 3.8;
+            World3d::World3dScene badLong;
+            badLong.sceneId = QStringLiteral("s2");
+            badLong.hasPeople = true;
+            badLong.targetDurationSec = 8.0;
+            requireW3d(World3d::validateOpeningFirst5Sec({badEmpty, badLong}).size() >= 2,
+                       "validateOpeningFirst5Sec flags empty Shot 1 (no people) and >3.5s Shot 1");
+
+            World3d::World3dScene good1;
+            good1.sceneId = QStringLiteral("g1");
+            good1.hasPeople = true;
+            good1.targetDurationSec = 2.4;
+            good1.actionSummary = QStringLiteral("Claire confronts Victor calmly");
+            World3d::World3dScene good2;
+            good2.sceneId = QStringLiteral("g2");
+            good2.hasPeople = true;
+            good2.targetDurationSec = 2.4;
+            good2.actionSummary = QStringLiteral("Victor freezes in silent shock");
+            requireW3d(World3d::validateOpeningFirst5Sec({good1, good2}).isEmpty(),
+                       "validateOpeningFirst5Sec passes snappy 2-shot human opening inside 0-5s");
+
+            // 11b. End-to-end First-5-Second Hook Doctor replaces boring empty podium Shot 1 + 8s monologue
+            const QDir hookDir(workDir.absoluteFilePath(QStringLiteral("project_hook_5s")));
+            hookDir.mkpath(QStringLiteral("."));
+            World3d::World3dProductionWorkflow wfHook;
+            wfHook.setProjectDir(hookDir.absolutePath());
+            auto &hs = wfHook.mutableState();
+            hs.config.idea = QStringLiteral("Public betrayal turned courtroom comeback");
+            hs.config.numberOfBegins = 2;
+            hs.config.minSecBegin = 10;
+            hs.config.styleId = QStringLiteral("realistic");
+            hs.config.threeDOnly = true;
+            World3d::World3dCharacter h1; h1.id = QStringLiteral("claire"); h1.name = QStringLiteral("Claire"); h1.gender = QStringLiteral("female");
+            World3d::World3dCharacter h2; h2.id = QStringLiteral("victor"); h2.name = QStringLiteral("Victor"); h2.gender = QStringLiteral("male");
+            hs.characters << h1 << h2;
+            World3d::assignLockedCharacterVoices(hs.characters);
+            World3d::World3dLocation hloc; hloc.id = QStringLiteral("gala"); hloc.name = QStringLiteral("Gala Hall");
+            hs.locations << hloc;
+
+            World3d::World3dScene slowEmpty;
+            slowEmpty.sceneId = QStringLiteral("orig_01"); slowEmpty.partNumber = 1;
+            slowEmpty.clipType = QStringLiteral("env_product"); slowEmpty.hasPeople = false;
+            slowEmpty.targetDurationSec = 3.8; slowEmpty.locationId = QStringLiteral("gala");
+            slowEmpty.actionSummary = QStringLiteral("Empty podium microphones");
+            World3d::World3dScene slowMono;
+            slowMono.sceneId = QStringLiteral("orig_02"); slowMono.partNumber = 1;
+            slowMono.clipType = QStringLiteral("dialogue"); slowMono.hasPeople = true;
+            slowMono.targetDurationSec = 8.0; slowMono.locationId = QStringLiteral("gala");
+            slowMono.characterIds = {QStringLiteral("victor"), QStringLiteral("claire")};
+            slowMono.speakerId = QStringLiteral("victor");
+            slowMono.dialogueText = QStringLiteral("Long slow opening speech.");
+            slowMono.actionSummary = QStringLiteral("Victor speaks slowly");
+            World3d::World3dScene sharedCont;
+            sharedCont.sceneId = QStringLiteral("orig_03_shared"); sharedCont.partNumber = 1;
+            sharedCont.clipType = QStringLiteral("dialogue"); sharedCont.hasPeople = true;
+            sharedCont.targetDurationSec = 3.5; sharedCont.locationId = QStringLiteral("gala");
+            sharedCont.characterIds = {QStringLiteral("claire")};
+            sharedCont.speakerId = QStringLiteral("claire");
+            sharedCont.dialogueText = QStringLiteral("Shared continuation stays untouched.");
+            sharedCont.actionSummary = QStringLiteral("Claire turns calmly");
+            hs.scenes << slowEmpty << slowMono << sharedCont;
+
+            const auto hookRes = awaitW3d(wfHook.runOpeningHookOptimization(ctx));
+            requireW3d(hookRes.ok && wfHook.state().openingHooksOptimized,
+                       "runOpeningHookOptimization succeeded and marked openingHooksOptimized=true");
+            requireW3d(World3d::validateOpeningFirst5Sec(wfHook.state().scenes).isEmpty(),
+                       "Optimized Begin 1 opening passes all First-5-Seconds scroll-stop rules");
+            requireW3d(wfHook.state().scenes.last().sceneId == QStringLiteral("orig_03_shared"),
+                       "Shared continuation scene preserved intact after opening hook rewrite");
+
+            const auto bvRes = awaitW3d(wfHook.generateBeginVariants(ctx));
+            requireW3d(bvRes.ok && wfHook.state().beginVariants.size() == 2,
+                       "generateBeginVariants built and reviewed 2 intense opening variants");
+            for (const auto &bv : wfHook.state().beginVariants)
+            {
+                requireW3d(World3d::validateOpeningFirst5Sec(bv.scenes).isEmpty(),
+                           "Every Begin variant passes First-5-Seconds intensity rules (human Shot 1, <=3.5s, 2+ beats in 0-5s)");
+                requireW3d(bv.totalDurationSec() > 10.0,
+                           "Every Begin variant exceeds minSecBegin strictly with complete scenes");
+            }
+        }
+    }
+
     qunsetenv("QS_WORLD3D_ALLOW_SYNTH_VOICE_FALLBACK");
-    std::cout << "World3d checks passed: PDF psychology, voice lock, 9-step workflow, alternation, QA TRIM_END, escalation journal, 3D-only, scene insert & publishing.\n";
+    std::cout << "World3d checks passed: PDF psychology, voice lock, 9-step workflow, alternation, QA TRIM_END, escalation journal, 3D-only lock, Grok CLI + preferred face + policy fallback, scene insert & publishing.\n";
 }

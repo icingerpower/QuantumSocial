@@ -17,21 +17,31 @@
 
 namespace
 {
+AbstractCli *resolveOptionalCli(const QString &name, const QList<AbstractCli *> &allClis)
+{
+    if (name.trimmed().isEmpty())
+    {
+        return nullptr;
+    }
+    if (AbstractCli *found = AbstractCli::findByName(name.trimmed(), true))
+    {
+        return found;
+    }
+    for (AbstractCli *c : allClis)
+    {
+        if (c && c->getName().compare(name.trimmed(), Qt::CaseInsensitive) == 0)
+        {
+            return c;
+        }
+    }
+    return nullptr;
+}
+
 AbstractCli *resolveCliOrFallback(const QString &name, const QList<AbstractCli *> &allClis)
 {
-    if (!name.trimmed().isEmpty())
+    if (AbstractCli *found = resolveOptionalCli(name, allClis))
     {
-        if (AbstractCli *found = AbstractCli::findByName(name.trimmed(), true))
-        {
-            return found;
-        }
-        for (AbstractCli *c : allClis)
-        {
-            if (c && c->getName().compare(name.trimmed(), Qt::CaseInsensitive) == 0)
-            {
-                return c;
-            }
-        }
+        return found;
     }
     return allClis.isEmpty() ? nullptr : allClis.first();
 }
@@ -102,6 +112,7 @@ int World3dCommand::run(const QStringList &arguments)
     ctx.threeDGenCli = resolveCliOrFallback(cfg.threeDGenCliName, allClis);
     ctx.imageRegenCli = resolveCliOrFallback(cfg.imageRegenCliName, allClis);
     ctx.qaCli = resolveCliOrFallback(cfg.qaCliName, allClis);
+    ctx.policyFallbackCli = resolveOptionalCli(cfg.policyFallbackCliName, allClis);
     ctx.generationSettings = &genSettings;
     ctx.researchStore = &researchStore;
     ctx.workingDirPath = workingDir;
@@ -116,6 +127,8 @@ int World3dCommand::run(const QStringList &arguments)
               << "\n  reviewCli  : " << (ctx.reviewCli ? ctx.reviewCli->getName().toStdString() : "<none>")
               << "\n  imageCli   : " << (ctx.imageRegenCli ? ctx.imageRegenCli->getName().toStdString() : "<none>")
               << "\n  qaCli      : " << (ctx.qaCli ? ctx.qaCli->getName().toStdString() : "<none>")
+              << "\n  policyCli  : " << (ctx.policyFallbackCli ? ctx.policyFallbackCli->getName().toStdString() : "<disabled>")
+              << "\n  faceGenId  : " << (cfg.preferredFaceVideoGeneratorId.isEmpty() ? "<none>" : cfg.preferredFaceVideoGeneratorId.toStdString())
               << std::endl;
 
     QObject::connect(&workflow, &World3d::World3dProductionWorkflow::logMessage,

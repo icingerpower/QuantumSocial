@@ -461,9 +461,12 @@ void PaneSettings::_buildRoutingUi()
         }
         m_generationSettings->setRoutingMode(
             TableGenerationSettings::RoutingMode::SequentialFailover);
+        const auto &allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
         for (const QString &id : m_generationSettings->registeredGeneratorIds())
         {
-            m_generationSettings->setUsageWeight(id, 100);
+            const auto *gen = allGens.value(id);
+            const int defaultWeight = gen ? gen->defaultUsageWeight() : 100;
+            m_generationSettings->setUsageWeight(id, defaultWeight > 0 ? 100 : 0);
         }
     });
 
@@ -474,11 +477,21 @@ void PaneSettings::_buildRoutingUi()
         }
         m_generationSettings->setRoutingMode(
             TableGenerationSettings::RoutingMode::WeightedSplit);
+        const auto &allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
         const QStringList ids = m_generationSettings->registeredGeneratorIds();
-        const int each = ids.isEmpty() ? 50 : qMax(1, 100 / ids.size());
+        QStringList standardIds;
         for (const QString &id : ids)
         {
-            m_generationSettings->setUsageWeight(id, each);
+            const auto *gen = allGens.value(id);
+            if (!gen || gen->defaultUsageWeight() > 0)
+            {
+                standardIds << id;
+            }
+        }
+        const int each = standardIds.isEmpty() ? 50 : qMax(1, 100 / standardIds.size());
+        for (const QString &id : ids)
+        {
+            m_generationSettings->setUsageWeight(id, standardIds.contains(id) ? each : 0);
         }
     });
 }

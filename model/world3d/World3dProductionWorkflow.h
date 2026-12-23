@@ -9,6 +9,7 @@
 #include <QString>
 
 class AbstractCli;
+class AbstractVideoGenerator;
 class ResearchStore;
 class TableGenerationSettings;
 class VideoGeneratorRouter;
@@ -45,6 +46,12 @@ public:
         AbstractCli *threeDGenCli = nullptr;
         AbstractCli *imageRegenCli = nullptr;
         AbstractCli *qaCli = nullptr;
+        // Permissive fallback CLI used on policy/safety blocks (images & video)
+        // after primary attempts fail, before giving up (default: Grok; nullptr = disabled).
+        AbstractCli *policyFallbackCli = nullptr;
+        // Optional explicit video generator override for policy-fallback video retries
+        // (mainly for deterministic testing; when null, invokes VideoGeneratorGrok::generateWithCli).
+        AbstractVideoGenerator *policyFallbackVideoGeneratorOverride = nullptr;
         TableGenerationSettings *generationSettings = nullptr;
         ResearchStore *researchStore = nullptr;
         QString workingDirPath;
@@ -85,6 +92,9 @@ public:
     QCoro::Task<StepResult> runStep3SceneBreakdown(RunContext ctx);
     QCoro::Task<StepResult> runStep4SceneReviewLoop(RunContext ctx);
     QCoro::Task<StepResult> runStep5FashionUpgradePass(RunContext ctx);
+    // Dedicated scroll-stop hook pass: rewrites/splits/inserts the opening prefix so the very
+    // first 5 seconds deliver intense human stakes & at least 2 snappy visual beats (even when numberOfBegins == 1).
+    QCoro::Task<StepResult> runOpeningHookOptimization(RunContext ctx);
     QCoro::Task<StepResult> generateBeginVariants(RunContext ctx);
     QCoro::Task<StepResult> runStep6Render3dWorld(RunContext ctx, int onlySceneIdx = -1, int targetPartNumber = 0);
     QCoro::Task<StepResult> runStep7To9StyledVideoAndQa(RunContext ctx, int onlySceneIdx = -1, int targetPartNumber = 0);
@@ -118,6 +128,11 @@ private:
     QString _framesDir() const;
     QString _videosDir() const;
 
+    QCoro::Task<void> _reviewAndPolishBeginVariant(const RunContext &ctx,
+                                                   World3dBeginVariant &variant,
+                                                   const QString &primaryLocationId,
+                                                   const QString &handoffDesc,
+                                                   const QString &begin1Summary);
     QCoro::Task<StepResult> _synthesizeSceneVoice(World3dScene &scene, const World3dCharacter &speaker);
     QCoro::Task<StepResult> _composeSceneAudioAndOverlay(const World3dScene &scene,
                                                          double sceneStartOffsetSec,
@@ -127,6 +142,17 @@ private:
                                                  World3dScene &scene,
                                                  double startOffsetSec);
     QCoro::Task<StepResult> _renderOne3dScene(const RunContext &ctx, int sceneIdx, double startOffsetSec);
+    QCoro::Task<bool> _runPolicyFallbackVideoAttempt(const RunContext &ctx,
+                                                     World3dScene &scene,
+                                                     double startOffsetSec,
+                                                     const QString &videoPrompt,
+                                                     const QString &startImagePath,
+                                                     const QVariantMap &baseSettings,
+                                                     World3dLearningJournal &journal,
+                                                     const QString &priorFailureCategory,
+                                                     const QString &priorFailureReason,
+                                                     QString *outErrorReason,
+                                                     QString *outErrorCategory);
     QCoro::Task<StepResult> _runStyledVideoAndQaForScene(const RunContext &ctx,
                                                          World3dScene &scene,
                                                          double startOffsetSec,
@@ -164,6 +190,8 @@ private:
     QString m_manifestPath;
     World3dProductionState m_state;
     bool m_cancelled = false;
+    bool m_preferredFaceGenExhausted = false;
+    bool m_policyFallbackExhausted = false;
 };
 
 } // namespace World3d

@@ -104,6 +104,7 @@ private:
     void _appendLog(const QString &line);
 
     AbstractCli *_cliFromCombo(QComboBox *combo) const;
+    AbstractCli *_optionalCliFromCombo(QComboBox *combo) const;
     World3d::World3dProductionWorkflow::RunContext _buildRunContext() const;
 
     void _onRunFullPipeline();
@@ -141,6 +142,7 @@ private:
     std::unique_ptr<QCoro::Task<void>> m_activeTask;
     bool m_updatingUi = false;
     bool m_busy = false;
+    bool m_realisticThreeDOnlyPref = false;
 
     // Header & status
     QLabel *m_labelStage = nullptr;
@@ -180,12 +182,15 @@ private:
     QComboBox *m_comboThreeDCli = nullptr;
     QComboBox *m_comboImageCli = nullptr;
     QComboBox *m_comboQaCli = nullptr;
+    QComboBox *m_comboPolicyFallbackCli = nullptr;
 
     QWidget *m_videoGeneratorsContainer = nullptr;
     QMap<QString, QCheckBox *> m_videoGenChecks;
+    QComboBox *m_comboFaceExprGenerator = nullptr;
 
     QSpinBox *m_spinImageRetries = nullptr;
     QSpinBox *m_spinVideoRetries = nullptr;
+    QSpinBox *m_spinPolicyFallbackAfter = nullptr;
     QSpinBox *m_spinTotalTweaks = nullptr;
 
     // Tab 2: Script & Scenes

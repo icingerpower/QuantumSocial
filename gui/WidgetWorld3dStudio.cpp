@@ -8,6 +8,7 @@
 #include "model/research/ResearchStore.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
+#include "model/videogen/VideoGeneratorGrok.h"
 #include "model/world3d/Abstract3dRenderer.h"
 #include "model/world3d/World3dLearningJournal.h"
 
@@ -284,6 +285,13 @@ QString WidgetWorld3dStudio::pickDefaultCliName(const QList<AbstractCli *> &clis
         if (const QString m = findTokens({QStringLiteral("antigravity")}, true); !m.isEmpty()) return m;
         if (const QString m = findTokens({}, true); !m.isEmpty()) return m;
     }
+    else if (roleKey == QLatin1String("policyFallback"))
+    {
+        // Default: Grok (base "Grok" first, then any "Grok - ...")
+        if (const QString m = findExact(QStringLiteral("Grok")); !m.isEmpty()) return m;
+        if (const QString m = findTokens({QStringLiteral("grok")}); !m.isEmpty()) return m;
+        return {};
+    }
 
     return clis.isEmpty() || !clis.first() ? QString{} : clis.first()->getName();
 }
@@ -486,6 +494,11 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     m_comboImageCli->setObjectName(QStringLiteral("comboWorld3dImageCli"));
     m_comboQaCli = new QComboBox(cliBox);
     m_comboQaCli->setObjectName(QStringLiteral("comboWorld3dQaCli"));
+    m_comboPolicyFallbackCli = new QComboBox(cliBox);
+    m_comboPolicyFallbackCli->setObjectName(QStringLiteral("comboWorld3dPolicyFallbackCli"));
+    m_comboPolicyFallbackCli->setToolTip(tr(
+        "More permissive CLI (default: Grok) used ONLY as an extra fallback retry for policy-blocked "
+        "image or video generation after primary attempts fail, before giving up. Conserves tight limits."));
 
     cliForm->addRow(tr("CLI for first Script (default Astra High):"), m_comboScriptCli);
     cliForm->addRow(tr("CLI for Scene Breakdown (default Gemini Neon XHigh):"), m_comboSceneCli);
@@ -493,6 +506,7 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     cliForm->addRow(tr("CLI for 3D Generation:"), m_comboThreeDCli);
     cliForm->addRow(tr("CLI for Image Regeneration (Step 7):"), m_comboImageCli);
     cliForm->addRow(tr("CLI for QA Frame Check (Step 9):"), m_comboQaCli);
+    cliForm->addRow(tr("Fallback CLI for policy/block retry (default Grok):"), m_comboPolicyFallbackCli);
 
     m_videoGeneratorsContainer = new QWidget(cliBox);
     auto *vgLay = new QHBoxLayout(m_videoGeneratorsContainer);
@@ -500,6 +514,15 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     vgLay->setSpacing(12);
     cliForm->addRow(tr("Video clip generators (check multiple to alternate & maximize credits; voice stays locked):"),
                     m_videoGeneratorsContainer);
+
+    m_comboFaceExprGenerator = new QComboBox(cliBox);
+    m_comboFaceExprGenerator->setObjectName(QStringLiteral("comboWorld3dFaceExprGenerator"));
+    m_comboFaceExprGenerator->setToolTip(tr(
+        "Preferred video generator for facial-expression ('silent_emotion') clips (default: Grok CLI). "
+        "Used for at most 1 attempt on emotional reaction clips and automatically skipped for the rest "
+        "of the run if its quota/limit is reached."));
+    cliForm->addRow(tr("Preferred video generator for facial expression clips (default Grok):"),
+                    m_comboFaceExprGenerator);
     lay->addWidget(cliBox);
 
     // 5. Retry & Escalation Budgets
@@ -516,6 +539,14 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     m_spinVideoRetries->setRange(1, 10);
     m_spinVideoRetries->setValue(3);
 
+    m_spinPolicyFallbackAfter = new QSpinBox(retryBox);
+    m_spinPolicyFallbackAfter->setObjectName(QStringLiteral("spinWorld3dPolicyFallbackAfter"));
+    m_spinPolicyFallbackAfter->setRange(1, 10);
+    m_spinPolicyFallbackAfter->setValue(2);
+    m_spinPolicyFallbackAfter->setToolTip(tr(
+        "Number of failed primary attempts after which the permissive policy-fallback CLI (e.g. Grok) "
+        "runs 1 extra retry before escalating or giving up."));
+
     m_spinTotalTweaks = new QSpinBox(retryBox);
     m_spinTotalTweaks->setObjectName(QStringLiteral("spinWorld3dTotalTweaks"));
     m_spinTotalTweaks->setRange(0, 100);
@@ -528,8 +559,10 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     retryGrid->addWidget(m_spinImageRetries, 0, 1);
     retryGrid->addWidget(new QLabel(tr("Video retry on failure:"), retryBox), 0, 2);
     retryGrid->addWidget(m_spinVideoRetries, 0, 3);
-    retryGrid->addWidget(new QLabel(tr("Total retry after tweak:"), retryBox), 0, 4);
-    retryGrid->addWidget(m_spinTotalTweaks, 0, 5);
+    retryGrid->addWidget(new QLabel(tr("Policy fallback after fails:"), retryBox), 1, 0);
+    retryGrid->addWidget(m_spinPolicyFallbackAfter, 1, 1);
+    retryGrid->addWidget(new QLabel(tr("Total retry after tweak:"), retryBox), 1, 2);
+    retryGrid->addWidget(m_spinTotalTweaks, 1, 3);
     lay->addWidget(retryBox);
 
     lay->addStretch(1);
@@ -539,8 +572,10 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
             this, &WidgetWorld3dStudio::_updatePsychologyTooltips);
     connect(m_comboMechanism, qOverload<int>(&QComboBox::currentIndexChanged),
             this, &WidgetWorld3dStudio::_updatePsychologyTooltips);
-    connect(m_comboStyle, qOverload<int>(&QComboBox::currentIndexChanged),
-            this, &WidgetWorld3dStudio::_updatePsychologyTooltips);
+    connect(m_comboStyle, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
+        _updatePsychologyTooltips();
+        _updateThreeDOnlyState();
+    });
     connect(m_chkThreeDOnly, &QCheckBox::toggled,
             this, &WidgetWorld3dStudio::_updateThreeDOnlyState);
     connect(m_chkFashionUpgrade, &QCheckBox::toggled, this, [this](bool on) {
@@ -984,6 +1019,35 @@ void WidgetWorld3dStudio::_populateCliCombos()
     fillCombo(m_comboThreeDCli, QStringLiteral("threeD"), cfg.threeDGenCliName);
     fillCombo(m_comboImageCli, QStringLiteral("image"), cfg.imageRegenCliName);
     fillCombo(m_comboQaCli, QStringLiteral("qa"), cfg.qaCliName);
+
+    if (m_comboPolicyFallbackCli)
+    {
+        const bool hasSavedKey = settings.contains(QStringLiteral("policyFallback"));
+        const QString saved = !cfg.policyFallbackCliName.isEmpty()
+            ? cfg.policyFallbackCliName
+            : (hasSavedKey ? settings.value(QStringLiteral("policyFallback")).toString()
+                           : QStringLiteral("Grok"));
+        const QString preferred = saved.isEmpty()
+            ? QString{}
+            : pickDefaultCliName(m_clis, QStringLiteral("policyFallback"), saved);
+
+        m_comboPolicyFallbackCli->blockSignals(true);
+        m_comboPolicyFallbackCli->clear();
+        m_comboPolicyFallbackCli->addItem(tr("(Disabled)"), QString{});
+        for (AbstractCli *c : m_clis)
+        {
+            if (c)
+            {
+                m_comboPolicyFallbackCli->addItem(c->getName(), c->getName());
+            }
+        }
+        int idx = preferred.isEmpty()
+            ? 0
+            : m_comboPolicyFallbackCli->findData(preferred, Qt::UserRole, Qt::MatchFixedString);
+        if (idx < 0) idx = 0;
+        m_comboPolicyFallbackCli->setCurrentIndex(idx);
+        m_comboPolicyFallbackCli->blockSignals(false);
+    }
     settings.endGroup();
 }
 
@@ -1011,11 +1075,48 @@ void WidgetWorld3dStudio::_populateVideoGeneratorCheckboxes()
     {
         auto *chk = new QCheckBox(it.value()->getName(), m_videoGeneratorsContainer);
         chk->setObjectName(QStringLiteral("checkWorld3dGen_%1").arg(it.key()));
-        chk->setChecked(selectedIds.isEmpty() || selectedIds.contains(it.key()));
+        // By default, only auto-check standard generators with positive defaultUsageWeight
+        // (keeps tight-quota backends like Grok CLI out of the general alternating pool unless opted in).
+        const bool defaultChecked = it.value()->defaultUsageWeight() > 0;
+        chk->setChecked(selectedIds.isEmpty() ? defaultChecked : selectedIds.contains(it.key()));
         lay->addWidget(chk);
         m_videoGenChecks.insert(it.key(), chk);
     }
     lay->addStretch(1);
+
+    if (m_comboFaceExprGenerator)
+    {
+        QSettings settings;
+        settings.beginGroup(SETTINGS_GROUP);
+        const QString stateFaceId = m_workflow->state().config.preferredFaceVideoGeneratorId;
+        const bool hasSavedFace = settings.contains(QStringLiteral("preferredFaceGen"));
+        const QString wantedFaceId = !stateFaceId.isEmpty()
+            ? stateFaceId
+            : (hasSavedFace ? settings.value(QStringLiteral("preferredFaceGen")).toString()
+                            : VideoGeneratorGrok::GENERATOR_ID);
+        settings.endGroup();
+
+        m_comboFaceExprGenerator->blockSignals(true);
+        m_comboFaceExprGenerator->clear();
+        m_comboFaceExprGenerator->addItem(tr("(None — use normal generators)"), QString{});
+        for (auto it = allGens.cbegin(); it != allGens.cend(); ++it)
+        {
+            if (it.value())
+            {
+                m_comboFaceExprGenerator->addItem(it.value()->getName(), it.key());
+            }
+        }
+        int idx = wantedFaceId.isEmpty()
+            ? 0
+            : m_comboFaceExprGenerator->findData(wantedFaceId);
+        if (idx < 0 && !wantedFaceId.isEmpty())
+        {
+            idx = m_comboFaceExprGenerator->findData(VideoGeneratorGrok::GENERATOR_ID);
+        }
+        if (idx < 0) idx = 0;
+        m_comboFaceExprGenerator->setCurrentIndex(idx);
+        m_comboFaceExprGenerator->blockSignals(false);
+    }
 }
 
 void WidgetWorld3dStudio::_populatePradizeProducts()
@@ -1078,7 +1179,11 @@ void WidgetWorld3dStudio::_syncUiFromState()
     {
         m_comboStyle->setCurrentIndex(idx);
     }
-    m_chkThreeDOnly->setChecked(cfg.threeDOnly);
+    if (cfg.styleId.trimmed().toLower() == QLatin1String("realistic"))
+    {
+        m_realisticThreeDOnlyPref = cfg.threeDOnly;
+    }
+    m_chkThreeDOnly->setChecked(cfg.effectiveThreeDOnly());
     m_chkFashionUpgrade->setChecked(cfg.fashionUpgradeEnabled);
     m_chkShowPradizePrice->setChecked(cfg.showPradizePrice);
     m_chkShowPradizePrice->setEnabled(cfg.fashionUpgradeEnabled);
@@ -1086,12 +1191,26 @@ void WidgetWorld3dStudio::_syncUiFromState()
 
     m_spinImageRetries->setValue(cfg.imageRetryLimit);
     m_spinVideoRetries->setValue(cfg.videoRetryLimit);
+    if (m_spinPolicyFallbackAfter)
+    {
+        m_spinPolicyFallbackAfter->setValue(cfg.policyFallbackAfterAttempts);
+    }
     m_spinTotalTweaks->setValue(cfg.totalRetryAfterTweakLimit);
 
     _populateCliCombos();
+    const auto &allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
     for (auto it = m_videoGenChecks.cbegin(); it != m_videoGenChecks.cend(); ++it)
     {
-        it.value()->setChecked(cfg.videoGeneratorIds.isEmpty() || cfg.videoGeneratorIds.contains(it.key()));
+        const bool defOn = allGens.value(it.key()) && allGens.value(it.key())->defaultUsageWeight() > 0;
+        it.value()->setChecked(cfg.videoGeneratorIds.isEmpty() ? defOn : cfg.videoGeneratorIds.contains(it.key()));
+    }
+    if (m_comboFaceExprGenerator)
+    {
+        int idx = cfg.preferredFaceVideoGeneratorId.isEmpty()
+            ? 0
+            : m_comboFaceExprGenerator->findData(cfg.preferredFaceVideoGeneratorId);
+        if (idx < 0) idx = 0;
+        m_comboFaceExprGenerator->setCurrentIndex(idx);
     }
     for (int i = 0; i < m_listPradizeProducts->count(); ++i)
     {
@@ -1135,7 +1254,9 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
     cfg.environmentDetailPct = m_spinEnvProductPct->value();
     cfg.otherActionPct = m_spinOtherActionPct->value();
     cfg.styleId = m_comboStyle->currentData().toString();
-    cfg.threeDOnly = m_chkThreeDOnly->isChecked();
+    cfg.threeDOnly = (cfg.styleId.trimmed().toLower() != QLatin1String("realistic"))
+        ? true
+        : m_chkThreeDOnly->isChecked();
     cfg.fashionUpgradeEnabled = m_chkFashionUpgrade->isChecked();
     cfg.showPradizePrice = m_chkShowPradizePrice->isChecked();
     cfg.scriptCliName = m_comboScriptCli->currentText();
@@ -1144,8 +1265,17 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
     cfg.threeDGenCliName = m_comboThreeDCli->currentText();
     cfg.imageRegenCliName = m_comboImageCli->currentText();
     cfg.qaCliName = m_comboQaCli->currentText();
+    cfg.policyFallbackCliName = m_comboPolicyFallbackCli
+        ? m_comboPolicyFallbackCli->currentData().toString()
+        : QString{};
+    cfg.preferredFaceVideoGeneratorId = m_comboFaceExprGenerator
+        ? m_comboFaceExprGenerator->currentData().toString()
+        : QString{};
     cfg.imageRetryLimit = m_spinImageRetries->value();
     cfg.videoRetryLimit = m_spinVideoRetries->value();
+    cfg.policyFallbackAfterAttempts = m_spinPolicyFallbackAfter
+        ? m_spinPolicyFallbackAfter->value()
+        : 2;
     cfg.totalRetryAfterTweakLimit = m_spinTotalTweaks->value();
 
     cfg.videoGeneratorIds.clear();
@@ -1176,6 +1306,8 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
     settings.setValue(QStringLiteral("threeD"), cfg.threeDGenCliName);
     settings.setValue(QStringLiteral("image"), cfg.imageRegenCliName);
     settings.setValue(QStringLiteral("qa"), cfg.qaCliName);
+    settings.setValue(QStringLiteral("policyFallback"), cfg.policyFallbackCliName);
+    settings.setValue(QStringLiteral("preferredFaceGen"), cfg.preferredFaceVideoGeneratorId);
     settings.endGroup();
 
     const QString editedScript = m_editScript->toPlainText().trimmed();
@@ -1220,11 +1352,51 @@ void WidgetWorld3dStudio::_updateProportionBadge()
 
 void WidgetWorld3dStudio::_updateThreeDOnlyState()
 {
+    const QString styleId = m_comboStyle
+        ? m_comboStyle->currentData().toString().trimmed().toLower()
+        : QStringLiteral("realistic");
+    const bool isRealistic = (styleId == QLatin1String("realistic"));
+
+    if (!isRealistic)
+    {
+        if (m_chkThreeDOnly->isEnabled())
+        {
+            m_realisticThreeDOnlyPref = m_chkThreeDOnly->isChecked();
+        }
+        m_chkThreeDOnly->blockSignals(true);
+        m_chkThreeDOnly->setChecked(true);
+        m_chkThreeDOnly->blockSignals(false);
+        m_chkThreeDOnly->setEnabled(false);
+        m_chkThreeDOnly->setToolTip(tr(
+            "Locked ON for non-Realistic styles (only 'Realistic' supports Step 7 image & video regeneration)."));
+    }
+    else
+    {
+        const bool wasLocked = !m_chkThreeDOnly->isEnabled();
+        m_chkThreeDOnly->setEnabled(true);
+        if (wasLocked)
+        {
+            m_chkThreeDOnly->blockSignals(true);
+            m_chkThreeDOnly->setChecked(m_realisticThreeDOnlyPref);
+            m_chkThreeDOnly->blockSignals(false);
+        }
+        else if (!m_updatingUi)
+        {
+            m_realisticThreeDOnlyPref = m_chkThreeDOnly->isChecked();
+        }
+        m_chkThreeDOnly->setToolTip(tr(
+            "Skip Step 7 realistic image & video regeneration and keep the Step 6 3D voiced video."));
+    }
+
     const bool only3d = m_chkThreeDOnly->isChecked();
     m_videoGeneratorsContainer->setEnabled(!only3d);
     m_comboImageCli->setEnabled(!only3d);
+    if (m_comboPolicyFallbackCli) m_comboPolicyFallbackCli->setEnabled(!only3d);
+    if (m_comboFaceExprGenerator) m_comboFaceExprGenerator->setEnabled(!only3d);
     m_spinImageRetries->setEnabled(!only3d);
     m_spinVideoRetries->setEnabled(!only3d);
+    if (m_spinPolicyFallbackAfter) m_spinPolicyFallbackAfter->setEnabled(!only3d);
+    m_spinTotalTweaks->setEnabled(!only3d);
 }
 
 void WidgetWorld3dStudio::_updateBeginAndPartControls()
@@ -1505,6 +1677,24 @@ AbstractCli *WidgetWorld3dStudio::_cliFromCombo(QComboBox *combo) const
     return m_clis.isEmpty() ? nullptr : m_clis.first();
 }
 
+AbstractCli *WidgetWorld3dStudio::_optionalCliFromCombo(QComboBox *combo) const
+{
+    if (!combo) return nullptr;
+    const QString name = combo->currentData().toString().trimmed();
+    if (name.isEmpty())
+    {
+        return nullptr;
+    }
+    for (AbstractCli *c : m_clis)
+    {
+        if (c && c->getName().compare(name, Qt::CaseInsensitive) == 0)
+        {
+            return c;
+        }
+    }
+    return nullptr;
+}
+
 World3d::World3dProductionWorkflow::RunContext WidgetWorld3dStudio::_buildRunContext() const
 {
     World3d::World3dProductionWorkflow::RunContext ctx;
@@ -1514,6 +1704,7 @@ World3d::World3dProductionWorkflow::RunContext WidgetWorld3dStudio::_buildRunCon
     ctx.threeDGenCli = _cliFromCombo(m_comboThreeDCli);
     ctx.imageRegenCli = _cliFromCombo(m_comboImageCli);
     ctx.qaCli = _cliFromCombo(m_comboQaCli);
+    ctx.policyFallbackCli = _optionalCliFromCombo(m_comboPolicyFallbackCli);
     ctx.generationSettings = m_generationSettings;
     ctx.researchStore = m_researchStore;
     ctx.workingDirPath = m_workingDirPath;
@@ -1744,6 +1935,10 @@ QCoro::Task<void> WidgetWorld3dStudio::_taskRunStep3To5()
     if (res.ok && !m_workflow->isCancelled() && m_workflow->state().config.fashionUpgradeEnabled)
     {
         res = co_await m_workflow->runStep5FashionUpgradePass(ctx);
+    }
+    if (res.ok && !m_workflow->isCancelled())
+    {
+        res = co_await m_workflow->runOpeningHookOptimization(ctx);
     }
     if (res.ok && !m_workflow->isCancelled() && m_workflow->state().config.numberOfBegins > 1)
     {

@@ -17,6 +17,8 @@ set(VIDEOGEN_FILES
     ${CMAKE_CURRENT_LIST_DIR}/VideoGeneratorGemini.cpp
     ${CMAKE_CURRENT_LIST_DIR}/VideoGeneratorGoogleFlow.h
     ${CMAKE_CURRENT_LIST_DIR}/VideoGeneratorGoogleFlow.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/VideoGeneratorGrok.h
+    ${CMAKE_CURRENT_LIST_DIR}/VideoGeneratorGrok.cpp
     ${CMAKE_CURRENT_LIST_DIR}/TableGenerationSettings.h
     ${CMAKE_CURRENT_LIST_DIR}/TableGenerationSettings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/VideoGeneratorRouter.h

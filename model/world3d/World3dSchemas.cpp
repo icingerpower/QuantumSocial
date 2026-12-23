@@ -516,8 +516,10 @@ QJsonObject World3dConfig::toJson() const
         {QStringLiteral("threeDGenCliName"), threeDGenCliName},
         {QStringLiteral("imageRegenCliName"), imageRegenCliName},
         {QStringLiteral("qaCliName"), qaCliName},
+        {QStringLiteral("policyFallbackCliName"), policyFallbackCliName},
         {QStringLiteral("videoGeneratorIds"), fromStringList(videoGeneratorIds)},
-        {QStringLiteral("threeDOnly"), threeDOnly},
+        {QStringLiteral("preferredFaceVideoGeneratorId"), preferredFaceVideoGeneratorId},
+        {QStringLiteral("threeDOnly"), effectiveThreeDOnly()},
         {QStringLiteral("styleId"), styleId},
         {QStringLiteral("fashionUpgradeEnabled"), fashionUpgradeEnabled},
         {QStringLiteral("selectedProductIds"), fromStringList(selectedProductIds)},
@@ -525,6 +527,7 @@ QJsonObject World3dConfig::toJson() const
         {QStringLiteral("pradizeDomain"), pradizeDomain},
         {QStringLiteral("imageRetryLimit"), imageRetryLimit},
         {QStringLiteral("videoRetryLimit"), videoRetryLimit},
+        {QStringLiteral("policyFallbackAfterAttempts"), policyFallbackAfterAttempts},
         {QStringLiteral("totalRetryAfterTweakLimit"), totalRetryAfterTweakLimit},
         {QStringLiteral("maxScriptReviewRounds"), maxScriptReviewRounds},
         {QStringLiteral("maxSceneReviewRounds"), maxSceneReviewRounds}
@@ -551,9 +554,17 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
     c.threeDGenCliName = obj.value(QStringLiteral("threeDGenCliName")).toString();
     c.imageRegenCliName = obj.value(QStringLiteral("imageRegenCliName")).toString();
     c.qaCliName = obj.value(QStringLiteral("qaCliName")).toString();
+    c.policyFallbackCliName = obj.contains(QStringLiteral("policyFallbackCliName"))
+        ? obj.value(QStringLiteral("policyFallbackCliName")).toString()
+        : QStringLiteral("Grok");
     c.videoGeneratorIds = toStringList(obj.value(QStringLiteral("videoGeneratorIds")).toArray());
-    c.threeDOnly = obj.value(QStringLiteral("threeDOnly")).toBool(false);
+    c.preferredFaceVideoGeneratorId = obj.contains(QStringLiteral("preferredFaceVideoGeneratorId"))
+        ? obj.value(QStringLiteral("preferredFaceVideoGeneratorId")).toString().trimmed()
+        : QStringLiteral("grok-cli");
     c.styleId = obj.value(QStringLiteral("styleId")).toString(QStringLiteral("realistic"));
+    c.threeDOnly = (c.styleId.trimmed().toLower() != QLatin1String("realistic"))
+        ? true
+        : obj.value(QStringLiteral("threeDOnly")).toBool(false);
     c.fashionUpgradeEnabled = obj.value(QStringLiteral("fashionUpgradeEnabled")).toBool(false);
     c.selectedProductIds = toStringList(obj.value(QStringLiteral("selectedProductIds")).toArray());
     c.showPradizePrice = obj.value(QStringLiteral("showPradizePrice")).toBool(false);
@@ -564,6 +575,7 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
     }
     c.imageRetryLimit = qMax(1, obj.value(QStringLiteral("imageRetryLimit")).toInt(2));
     c.videoRetryLimit = qMax(1, obj.value(QStringLiteral("videoRetryLimit")).toInt(3));
+    c.policyFallbackAfterAttempts = qBound(1, obj.value(QStringLiteral("policyFallbackAfterAttempts")).toInt(2), 10);
     c.totalRetryAfterTweakLimit = qMax(0, obj.value(QStringLiteral("totalRetryAfterTweakLimit")).toInt(15));
     c.maxScriptReviewRounds = qBound(1, obj.value(QStringLiteral("maxScriptReviewRounds")).toInt(5), 10);
     c.maxSceneReviewRounds = qBound(1, obj.value(QStringLiteral("maxSceneReviewRounds")).toInt(4), 10);
@@ -894,6 +906,7 @@ QJsonObject World3dProductionState::toJson() const
         {QStringLiteral("completedScriptBlockCount"), completedScriptBlockCount},
         {QStringLiteral("sceneReviewHistory"), sceneRevArr},
         {QStringLiteral("world3dSceneSpec"), world3dSceneSpec},
+        {QStringLiteral("openingHooksOptimized"), openingHooksOptimized},
         {QStringLiteral("openingPrefixSceneCount"), openingPrefixSceneCount},
         {QStringLiteral("beginVariants"), beginVarArr},
         {QStringLiteral("selectedBeginIndex"), selectedBeginIndex},
@@ -948,6 +961,7 @@ World3dProductionState World3dProductionState::fromJson(const QJsonObject &obj)
         st.sceneReviewHistory << World3dReviewRound::fromJson(v.toObject());
     }
     st.world3dSceneSpec = obj.value(QStringLiteral("world3dSceneSpec")).toObject();
+    st.openingHooksOptimized = obj.value(QStringLiteral("openingHooksOptimized")).toBool(false);
     st.openingPrefixSceneCount = qMax(0, obj.value(QStringLiteral("openingPrefixSceneCount")).toInt(0));
     for (const QJsonValue &v : obj.value(QStringLiteral("beginVariants")).toArray())
     {
@@ -1152,7 +1166,7 @@ QStringList validateConfig(const World3dConfig &config)
     {
         issues << QObject::tr("Clip type proportions must sum to 100% (currently %1%).").arg(sumPct);
     }
-    if (!config.threeDOnly && config.videoGeneratorIds.isEmpty())
+    if (!config.effectiveThreeDOnly() && config.videoGeneratorIds.isEmpty())
     {
         issues << QObject::tr("Select at least one video clip generator, or enable '3D generation only'.");
     }
@@ -1263,6 +1277,50 @@ QStringList validateScenePlan(const World3dProductionState &state, double propor
         {
             issues << QObject::tr("%1: spoken dialogue scene is missing dialogueText.").arg(tag);
         }
+    }
+    return issues;
+}
+
+QStringList validateOpeningFirst5Sec(const QList<World3dScene> &scenes)
+{
+    QStringList issues;
+    if (scenes.isEmpty())
+    {
+        issues << QObject::tr("Opening has no scenes.");
+        return issues;
+    }
+
+    const World3dScene &first = scenes.first();
+    const double firstDur = first.actualDurationSec > 0.2 ? first.actualDurationSec : first.targetDurationSec;
+    if (!first.hasPeople)
+    {
+        issues << QObject::tr(
+            "Shot 1 (%1) has no people (empty establishing/prop shot) — the first 2 seconds must open "
+            "immediately on human conflict, shock, or an intense facial expression.")
+                      .arg(first.sceneId);
+    }
+    if (firstDur > 3.55)
+    {
+        issues << QObject::tr(
+            "Shot 1 (%1) is %2s long (> 3.5s) — split the opening into punchier 1.8-3.2s beats so there is "
+            "a dynamic visual/emotional cut inside the first 5 seconds.")
+                      .arg(first.sceneId).arg(firstDur, 0, 'f', 1);
+    }
+    if (scenes.size() < 2)
+    {
+        issues << QObject::tr("Opening needs at least 2 rapid beats inside the first 5 seconds.");
+    }
+
+    double accum = 0.0;
+    for (int i = 0; i < scenes.size() && accum < 5.0; ++i)
+    {
+        const auto &sc = scenes[i];
+        const QString risk = validateSimpleAction(sc.actionSummary + QLatin1Char(' ') + sc.visualDescription);
+        if (!risk.isEmpty())
+        {
+            issues << QObject::tr("Opening shot %1 fails simple-action guard: %2").arg(sc.sceneId, risk);
+        }
+        accum += qMax(0.5, sc.actualDurationSec > 0.2 ? sc.actualDurationSec : sc.targetDurationSec);
     }
     return issues;
 }

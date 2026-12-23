@@ -199,7 +199,8 @@ static void checkPlan(SavedPrompts &saved)
         auto *section = dynamic_cast<GenerationPlanSection *>(group);
         if (!section) continue;
         const bool selected = !section->title().contains("Gemini")
-            && !section->title().contains("Google Flow");
+            && !section->title().contains("Google Flow")
+            && !section->title().contains("Grok");
         section->setChecked(selected);
         section->setGenerationCount(section->title().startsWith("One") ? 3
             : section->title().startsWith("Several") ? 2 : 4);
