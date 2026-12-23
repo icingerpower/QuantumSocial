@@ -32,6 +32,10 @@ public:
     static VideoGeneratorRouter fromSettings(const TableGenerationSettings *settings,
                                              const QStringList &restrictToIds = {});
     static VideoGeneratorRouter pinned(const QString &generatorId);
+    // Alternates smoothly (WeightedSplit) across all explicitly selected generator IDs
+    // regardless of the global routingMode, with automatic quota failover.
+    static VideoGeneratorRouter alternating(const QStringList &generatorIds,
+                                            const TableGenerationSettings *settings = nullptr);
 
     // Selects the next non-exhausted generator ID (advancing smooth-weighted
     // state when in WeightedSplit mode). Returns empty if all candidates are

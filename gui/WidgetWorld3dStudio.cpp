@@ -1,0 +1,1822 @@
+// GCC 13 miscompiles some coroutine call shapes at -O2/-O3 — force -O1 for
+// this translation unit, same workaround used elsewhere for QCoro-based code.
+#pragma GCC optimize("O1")
+
+#include "WidgetWorld3dStudio.h"
+
+#include "AbstractCli.h"
+#include "model/research/ResearchStore.h"
+#include "model/videogen/AbstractVideoGenerator.h"
+#include "model/videogen/TableGenerationSettings.h"
+#include "model/world3d/Abstract3dRenderer.h"
+#include "model/world3d/World3dLearningJournal.h"
+
+#include <QAudioOutput>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QEvent>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QHideEvent>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMediaPlayer>
+#include <QMessageBox>
+#include <QPixmap>
+#include <QPlainTextEdit>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSettings>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QTabWidget>
+#include <QTableWidget>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QVideoWidget>
+
+#include <cmath>
+
+namespace
+{
+
+const QString SETTINGS_GROUP = QStringLiteral("World3dStudio");
+
+// Prevents accidental mouse-wheel value changes on QComboBox / QSpinBox /
+// QDoubleSpinBox widgets when scrolling Tab 1's QScrollArea.
+class NoWheelUnlessFocusedFilter final : public QObject
+{
+public:
+    using QObject::QObject;
+
+protected:
+    bool eventFilter(QObject *obj, QEvent *event) override
+    {
+        if (event && event->type() == QEvent::Wheel)
+        {
+            if (auto *w = qobject_cast<QWidget *>(obj))
+            {
+                if (!w->hasFocus())
+                {
+                    event->ignore();
+                    return true;
+                }
+            }
+        }
+        return QObject::eventFilter(obj, event);
+    }
+};
+
+void setPixmapFit(QLabel *label, const QString &imagePath, const QString &emptyPlaceholder)
+{
+    if (!label)
+    {
+        return;
+    }
+    if (!imagePath.isEmpty() && QFileInfo::exists(imagePath))
+    {
+        QPixmap pm(imagePath);
+        if (!pm.isNull())
+        {
+            label->setPixmap(pm.scaled(220, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            label->setToolTip(imagePath);
+            return;
+        }
+    }
+    label->setPixmap(QPixmap{});
+    label->setText(emptyPlaceholder);
+    label->setToolTip({});
+}
+
+} // namespace
+
+WidgetWorld3dStudio::WidgetWorld3dStudio(const QList<AbstractCli *> &availableClis,
+                                         TableGenerationSettings *generationSettings,
+                                         ResearchStore *researchStore,
+                                         const QString &workingDirPath,
+                                         QWidget *parent)
+    : QWidget(parent)
+    , m_workingDirPath(workingDirPath)
+    , m_clis(availableClis)
+    , m_generationSettings(generationSettings)
+    , m_researchStore(researchStore)
+    , m_workflow(new World3d::World3dProductionWorkflow(this))
+{
+    auto *rootLay = new QVBoxLayout(this);
+    rootLay->setContentsMargins(6, 6, 6, 6);
+    rootLay->setSpacing(6);
+
+    // Header bar
+    auto *hdr = new QHBoxLayout();
+    m_labelStage = new QLabel(tr("3D World Studio — Ready"), this);
+    m_labelStage->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 13px;"));
+    hdr->addWidget(m_labelStage, 1);
+
+    m_labelRendererStatus = new QLabel(this);
+    QString rendErr;
+    if (World3d::Abstract3dRenderer::activeRenderer()->isAvailable(&rendErr))
+    {
+        m_labelRendererStatus->setText(tr("Blender 3D: Ready"));
+        m_labelRendererStatus->setStyleSheet(QStringLiteral("color: #15803d; font-weight: 600;"));
+    }
+    else
+    {
+        m_labelRendererStatus->setText(tr("Blender 3D: Install required"));
+        m_labelRendererStatus->setStyleSheet(QStringLiteral("color: #b45309; font-weight: 600;"));
+        m_labelRendererStatus->setToolTip(rendErr);
+    }
+    hdr->addWidget(m_labelRendererStatus);
+
+    m_btnRunAll = new QPushButton(tr("▶ Run / Resume 9-Step Pipeline"), this);
+    m_btnRunAll->setObjectName(QStringLiteral("buttonWorld3dRunAll"));
+    m_btnRunAll->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #0f766e; color: white; font-weight: 700; padding: 5px 12px; border-radius: 5px; }"));
+    hdr->addWidget(m_btnRunAll);
+
+    m_btnStop = new QPushButton(tr("■ Stop"), this);
+    m_btnStop->setObjectName(QStringLiteral("buttonWorld3dStop"));
+    m_btnStop->setEnabled(false);
+    hdr->addWidget(m_btnStop);
+    rootLay->addLayout(hdr);
+
+    m_progressBar = new QProgressBar(this);
+    m_progressBar->setRange(0, 9);
+    m_progressBar->setValue(0);
+    m_progressBar->setFormat(tr("Idle"));
+    rootLay->addWidget(m_progressBar);
+
+    auto *mainSplit = new QSplitter(Qt::Vertical, this);
+    m_tabs = new QTabWidget(mainSplit);
+    m_tabs->setObjectName(QStringLiteral("tabWidgetWorld3dStudio"));
+    m_tabs->addTab(_buildSetupTab(), tr("1. Setup & Inputs"));
+    m_tabs->addTab(_buildScriptScenesTab(), tr("2. Script & Scenes"));
+    m_tabs->addTab(_buildSnapshotsTab(), tr("3. 3D World & Snapshots"));
+    m_tabs->addTab(_buildFilmstripTab(), tr("4. Filmstrip, QA & Save"));
+    mainSplit->addWidget(m_tabs);
+
+    m_logConsole = new QPlainTextEdit(mainSplit);
+    m_logConsole->setObjectName(QStringLiteral("plainTextWorld3dLog"));
+    m_logConsole->setReadOnly(true);
+    m_logConsole->setMaximumBlockCount(400);
+    m_logConsole->setPlaceholderText(tr("3D World workflow progress logs appear here…"));
+    mainSplit->addWidget(m_logConsole);
+    mainSplit->setStretchFactor(0, 5);
+    mainSplit->setStretchFactor(1, 1);
+    rootLay->addWidget(mainSplit, 1);
+
+    connect(m_btnRunAll, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onRunFullPipeline);
+    connect(m_btnStop, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onStopClicked);
+
+    connect(m_workflow, &World3d::World3dProductionWorkflow::logMessage,
+            this, &WidgetWorld3dStudio::_appendLog);
+    connect(m_workflow, &World3d::World3dProductionWorkflow::stageProgress,
+            this, [this](int cur, int total, const QString &label) {
+        m_progressBar->setRange(0, qMax(1, total));
+        m_progressBar->setValue(cur);
+        m_progressBar->setFormat(label);
+        m_labelStage->setText(label);
+    });
+    connect(m_workflow, &World3d::World3dProductionWorkflow::stateChanged, this, [this]() {
+        _syncUiFromState();
+        const auto &st = m_workflow->state();
+        if (!st.title.trimmed().isEmpty() || !st.hookText.trimmed().isEmpty())
+        {
+            emit metadataChanged(st.title, st.hookText);
+        }
+    });
+    connect(m_workflow, &World3d::World3dProductionWorkflow::sceneUpdated, this, [this](int idx) {
+        _refreshCharactersAndScenesTables();
+        _refreshFilmstrip();
+        _refreshSnapshotsInspector(idx);
+        _refreshLearningJournalView();
+    });
+
+    _populateCliCombos();
+    _populateVideoGeneratorCheckboxes();
+    _populatePradizeProducts();
+    _updatePsychologyTooltips();
+    _updateProportionBadge();
+    _updateThreeDOnlyState();
+    _updateBeginAndPartControls();
+    _refreshLearningJournalView();
+}
+
+WidgetWorld3dStudio::~WidgetWorld3dStudio()
+{
+    m_workflow->cancel();
+    stopPlayback();
+}
+
+QString WidgetWorld3dStudio::pickDefaultCliName(const QList<AbstractCli *> &clis,
+                                                const QString &roleKey,
+                                                const QString &savedName)
+{
+    auto findExact = [&](const QString &name) -> QString {
+        if (name.trimmed().isEmpty()) return {};
+        for (AbstractCli *c : clis)
+        {
+            if (c && c->getName().compare(name.trimmed(), Qt::CaseInsensitive) == 0)
+            {
+                return c->getName();
+            }
+        }
+        return {};
+    };
+
+    if (const QString saved = findExact(savedName); !saved.isEmpty())
+    {
+        return saved;
+    }
+
+    auto findTokens = [&](const QStringList &requiredTokens, bool needImage = false) -> QString {
+        for (AbstractCli *c : clis)
+        {
+            if (!c) continue;
+            if (needImage && !c->canGenImages()) continue;
+            const QString low = c->getName().toLower();
+            bool allOk = true;
+            for (const QString &tok : requiredTokens)
+            {
+                if (!low.contains(tok))
+                {
+                    allOk = false;
+                    break;
+                }
+            }
+            if (allOk)
+            {
+                return c->getName();
+            }
+        }
+        return {};
+    };
+
+    if (roleKey == QLatin1String("script") || roleKey == QLatin1String("threeD"))
+    {
+        // Default: Astra High (e.g. "Codex - GPT-6.3-Astra (High)")
+        if (const QString m = findTokens({QStringLiteral("astra"), QStringLiteral("high")}); !m.isEmpty()) return m;
+        if (const QString m = findTokens({QStringLiteral("astra")}); !m.isEmpty()) return m;
+        if (const QString m = findTokens({QStringLiteral("codex")}); !m.isEmpty()) return m;
+    }
+    else if (roleKey == QLatin1String("scenes"))
+    {
+        // Default: Gemini Neon XHigh (e.g. "Antigravity - Gemini Neon (XHigh)")
+        if (const QString m = findTokens({QStringLiteral("neon"), QStringLiteral("xhigh")}); !m.isEmpty()) return m;
+        if (const QString m = findTokens({QStringLiteral("gemini"), QStringLiteral("neon")}); !m.isEmpty()) return m;
+        if (const QString m = findTokens({QStringLiteral("antigravity")}); !m.isEmpty()) return m;
+    }
+    else if (roleKey == QLatin1String("review") || roleKey == QLatin1String("qa"))
+    {
+        if (const QString m = findTokens({QStringLiteral("claude")}); !m.isEmpty()) return m;
+        if (const QString m = findTokens({QStringLiteral("neon"), QStringLiteral("high")}); !m.isEmpty()) return m;
+        if (const QString m = findTokens({QStringLiteral("gemini")}); !m.isEmpty()) return m;
+    }
+    else if (roleKey == QLatin1String("image"))
+    {
+        if (const QString m = findTokens({QStringLiteral("antigravity")}, true); !m.isEmpty()) return m;
+        if (const QString m = findTokens({}, true); !m.isEmpty()) return m;
+    }
+
+    return clis.isEmpty() || !clis.first() ? QString{} : clis.first()->getName();
+}
+
+QWidget *WidgetWorld3dStudio::_buildSetupTab()
+{
+    auto *scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    auto *body = new QWidget(scroll);
+    auto *lay = new QVBoxLayout(body);
+    lay->setSpacing(10);
+
+    // 1. Story Core & Psychology (PDF)
+    auto *storyBox = new QGroupBox(tr("Story Core & Storytelling Psychology"), body);
+    auto *storyForm = new QFormLayout(storyBox);
+
+    m_editIdea = new QPlainTextEdit(storyBox);
+    m_editIdea->setObjectName(QStringLiteral("plainTextWorld3dIdea"));
+    m_editIdea->setFixedHeight(78);
+    m_editIdea->setPlaceholderText(tr("Mandatory: enter your story idea (e.g. an underestimated designer reveals her secret creation at a gala)…"));
+    storyForm->addRow(tr("Idea (*mandatory):"), m_editIdea);
+
+    m_comboSocialNeed = new QComboBox(storyBox);
+    m_comboSocialNeed->setObjectName(QStringLiteral("comboWorld3dSocialNeed"));
+    for (const auto &need : World3d::socialNeeds())
+    {
+        const int idx = m_comboSocialNeed->count();
+        m_comboSocialNeed->addItem(need.label, need.id);
+        m_comboSocialNeed->setItemData(idx, need.toolTip, Qt::ToolTipRole);
+    }
+    storyForm->addRow(tr("Main social need:"), m_comboSocialNeed);
+
+    m_labelSocialNeedHint = new QLabel(storyBox);
+    m_labelSocialNeedHint->setWordWrap(true);
+    m_labelSocialNeedHint->setStyleSheet(QStringLiteral("color: #475569; font-size: 11px;"));
+    storyForm->addRow(QString{}, m_labelSocialNeedHint);
+
+    m_comboMechanism = new QComboBox(storyBox);
+    m_comboMechanism->setObjectName(QStringLiteral("comboWorld3dMechanism"));
+    for (const auto &mech : World3d::narrativeMechanisms())
+    {
+        const int idx = m_comboMechanism->count();
+        m_comboMechanism->addItem(mech.label, mech.id);
+        m_comboMechanism->setItemData(idx, mech.toolTip, Qt::ToolTipRole);
+    }
+    storyForm->addRow(tr("Narrative mechanism:"), m_comboMechanism);
+
+    m_labelMechanismHint = new QLabel(storyBox);
+    m_labelMechanismHint->setWordWrap(true);
+    m_labelMechanismHint->setStyleSheet(QStringLiteral("color: #475569; font-size: 11px;"));
+    storyForm->addRow(QString{}, m_labelMechanismHint);
+
+    m_spinTargetMinutes = new QDoubleSpinBox(storyBox);
+    m_spinTargetMinutes->setObjectName(QStringLiteral("spinWorld3dTargetMinutes"));
+    m_spinTargetMinutes->setRange(5.0, 30.0);
+    m_spinTargetMinutes->setSingleStep(0.5);
+    m_spinTargetMinutes->setDecimals(1);
+    m_spinTargetMinutes->setValue(5.0);
+    m_spinTargetMinutes->setSuffix(tr(" min (min 5.0 min)"));
+    storyForm->addRow(tr("Target duration:"), m_spinTargetMinutes);
+
+    auto *partsBeginsRow = new QWidget(storyBox);
+    auto *pbLay = new QHBoxLayout(partsBeginsRow);
+    pbLay->setContentsMargins(0, 0, 0, 0);
+    pbLay->setSpacing(10);
+
+    m_spinTotalParts = new QSpinBox(partsBeginsRow);
+    m_spinTotalParts->setObjectName(QStringLiteral("spinWorld3dTotalParts"));
+    m_spinTotalParts->setRange(1, 10);
+    m_spinTotalParts->setValue(1);
+    m_spinTotalParts->setToolTip(tr(
+        "Split long videos across sequential parts (e.g. 9 min with 3 parts). "
+        "Part 1 is generated first so you can publish it and only generate Parts 2+ if viewers ask for the next part."));
+
+    m_spinNumberOfBegins = new QSpinBox(partsBeginsRow);
+    m_spinNumberOfBegins->setObjectName(QStringLiteral("spinWorld3dNumberOfBegins"));
+    m_spinNumberOfBegins->setRange(1, 5);
+    m_spinNumberOfBegins->setValue(1);
+    m_spinNumberOfBegins->setToolTip(tr(
+        "Number of alternate opening versions to generate (>1 enables Min sec begin). "
+        "Each version varies script, camera, and actions while keeping character faces & background consistent so you can pick the best begin."));
+
+    m_spinMinSecBegin = new QSpinBox(partsBeginsRow);
+    m_spinMinSecBegin->setObjectName(QStringLiteral("spinWorld3dMinSecBegin"));
+    m_spinMinSecBegin->setRange(3, 60);
+    m_spinMinSecBegin->setValue(10);
+    m_spinMinSecBegin->setSuffix(tr(" s"));
+    m_spinMinSecBegin->setEnabled(false);
+    m_spinMinSecBegin->setToolTip(tr(
+        "Minimum opening duration in seconds (enabled when Number of begins > 1). "
+        "Complete small scenes are accumulated until strictly > this duration (never cut mid-scene)."));
+
+    pbLay->addWidget(new QLabel(tr("Total parts:"), partsBeginsRow));
+    pbLay->addWidget(m_spinTotalParts);
+    pbLay->addWidget(new QLabel(tr("Number of begins:"), partsBeginsRow));
+    pbLay->addWidget(m_spinNumberOfBegins);
+    pbLay->addWidget(new QLabel(tr("Min sec begin:"), partsBeginsRow));
+    pbLay->addWidget(m_spinMinSecBegin);
+    pbLay->addStretch(1);
+    storyForm->addRow(tr("Parts & Alternate Begins:"), partsBeginsRow);
+
+    connect(m_spinNumberOfBegins, qOverload<int>(&QSpinBox::valueChanged),
+            this, &WidgetWorld3dStudio::_updateBeginAndPartControls);
+    connect(m_spinTotalParts, qOverload<int>(&QSpinBox::valueChanged),
+            this, &WidgetWorld3dStudio::_updateBeginAndPartControls);
+
+    lay->addWidget(storyBox);
+
+    // 2. Clip Type Proportions (55 / 25 / 15 / 5)
+    auto *propBox = new QGroupBox(tr("Clip Type Proportions (must sum to 100%)"), body);
+    auto *propGrid = new QGridLayout(propBox);
+
+    auto makePctSpin = [&](const QString &objName, int defVal, const QString &tip) {
+        auto *sp = new QSpinBox(propBox);
+        sp->setObjectName(objName);
+        sp->setRange(0, 100);
+        sp->setValue(defVal);
+        sp->setSuffix(QStringLiteral("%"));
+        sp->setToolTip(tip);
+        connect(sp, qOverload<int>(&QSpinBox::valueChanged), this, &WidgetWorld3dStudio::_updateProportionBadge);
+        return sp;
+    };
+
+    m_spinDialoguePct = makePctSpin(
+        QStringLiteral("spinWorld3dDialoguePct"), 55,
+        tr("2-5 sec clip: Advance conflict; alternate speaker and listener."));
+    m_spinSilentEmotionPct = makePctSpin(
+        QStringLiteral("spinWorld3dSilentEmotionPct"), 25,
+        tr("3-6 sec clip: Reveal an emotional change without words."));
+    m_spinEnvProductPct = makePctSpin(
+        QStringLiteral("spinWorld3dEnvProductPct"), 15,
+        tr("1-3 sec clip: Establish place, shoes and context."));
+    m_spinOtherActionPct = makePctSpin(
+        QStringLiteral("spinWorld3dOtherActionPct"), 5,
+        tr("2-5 sec clip: Show a decision or meaningful movement."));
+
+    propGrid->addWidget(new QLabel(tr("Spoken dialogue / narration (2-5s):"), propBox), 0, 0);
+    propGrid->addWidget(m_spinDialoguePct, 0, 1);
+    propGrid->addWidget(new QLabel(tr("Silent emotional reaction (3-6s):"), propBox), 0, 2);
+    propGrid->addWidget(m_spinSilentEmotionPct, 0, 3);
+    propGrid->addWidget(new QLabel(tr("Environment / product detail (1-3s):"), propBox), 1, 0);
+    propGrid->addWidget(m_spinEnvProductPct, 1, 1);
+    propGrid->addWidget(new QLabel(tr("Other silent action (2-5s):"), propBox), 1, 2);
+    propGrid->addWidget(m_spinOtherActionPct, 1, 3);
+
+    m_labelProportionSum = new QLabel(propBox);
+    propGrid->addWidget(m_labelProportionSum, 2, 0, 1, 4);
+    lay->addWidget(propBox);
+
+    // 3. Visual Style, 3D-Only & Pradize Fashion Upgrade
+    auto *styleBox = new QGroupBox(tr("Visual Style, 3D Mode & Fashion Upgrade"), body);
+    auto *styleForm = new QFormLayout(styleBox);
+
+    m_comboStyle = new QComboBox(styleBox);
+    m_comboStyle->setObjectName(QStringLiteral("comboWorld3dStyle"));
+    for (const auto &st : World3d::styles())
+    {
+        const int idx = m_comboStyle->count();
+        m_comboStyle->addItem(st.label, st.id);
+        m_comboStyle->setItemData(idx, st.toolTip, Qt::ToolTipRole);
+    }
+    styleForm->addRow(tr("Style (Step 6 3D + Step 7 Video):"), m_comboStyle);
+
+    m_labelStyleHint = new QLabel(styleBox);
+    m_labelStyleHint->setWordWrap(true);
+    m_labelStyleHint->setStyleSheet(QStringLiteral("color: #475569; font-size: 11px;"));
+    styleForm->addRow(QString{}, m_labelStyleHint);
+
+    m_chkThreeDOnly = new QCheckBox(tr("3D generation only (skip Step 7 realistic/styled image & video regeneration)"), styleBox);
+    m_chkThreeDOnly->setObjectName(QStringLiteral("checkWorld3dOnly"));
+    styleForm->addRow(m_chkThreeDOnly);
+
+    m_chkFashionUpgrade = new QCheckBox(tr("Add Fashion Upgrade scenes when main woman changes clothes (highlights pradize.com)"), styleBox);
+    m_chkFashionUpgrade->setObjectName(QStringLiteral("checkWorld3dFashionUpgrade"));
+    styleForm->addRow(m_chkFashionUpgrade);
+
+    m_chkShowPradizePrice = new QCheckBox(tr("Show product price on pradize.com upgrade card"), styleBox);
+    m_chkShowPradizePrice->setObjectName(QStringLiteral("checkWorld3dShowPrice"));
+    styleForm->addRow(m_chkShowPradizePrice);
+
+    m_listPradizeProducts = new QListWidget(styleBox);
+    m_listPradizeProducts->setObjectName(QStringLiteral("listWorld3dPradizeProducts"));
+    m_listPradizeProducts->setMaximumHeight(96);
+    styleForm->addRow(tr("Pradize catalog products:"), m_listPradizeProducts);
+    lay->addWidget(styleBox);
+
+    // 4. CLIs & Video Generators
+    auto *cliBox = new QGroupBox(tr("AI CLIs & Video Clip Generators"), body);
+    auto *cliForm = new QFormLayout(cliBox);
+
+    m_comboScriptCli = new QComboBox(cliBox);
+    m_comboScriptCli->setObjectName(QStringLiteral("comboWorld3dScriptCli"));
+    m_comboSceneCli = new QComboBox(cliBox);
+    m_comboSceneCli->setObjectName(QStringLiteral("comboWorld3dSceneCli"));
+    m_comboReviewCli = new QComboBox(cliBox);
+    m_comboReviewCli->setObjectName(QStringLiteral("comboWorld3dReviewCli"));
+    m_comboThreeDCli = new QComboBox(cliBox);
+    m_comboThreeDCli->setObjectName(QStringLiteral("comboWorld3dThreeDCli"));
+    m_comboImageCli = new QComboBox(cliBox);
+    m_comboImageCli->setObjectName(QStringLiteral("comboWorld3dImageCli"));
+    m_comboQaCli = new QComboBox(cliBox);
+    m_comboQaCli->setObjectName(QStringLiteral("comboWorld3dQaCli"));
+
+    cliForm->addRow(tr("CLI for first Script (default Astra High):"), m_comboScriptCli);
+    cliForm->addRow(tr("CLI for Scene Breakdown (default Gemini Neon XHigh):"), m_comboSceneCli);
+    cliForm->addRow(tr("CLI for Review / Improve:"), m_comboReviewCli);
+    cliForm->addRow(tr("CLI for 3D Generation:"), m_comboThreeDCli);
+    cliForm->addRow(tr("CLI for Image Regeneration (Step 7):"), m_comboImageCli);
+    cliForm->addRow(tr("CLI for QA Frame Check (Step 9):"), m_comboQaCli);
+
+    m_videoGeneratorsContainer = new QWidget(cliBox);
+    auto *vgLay = new QHBoxLayout(m_videoGeneratorsContainer);
+    vgLay->setContentsMargins(0, 0, 0, 0);
+    vgLay->setSpacing(12);
+    cliForm->addRow(tr("Video clip generators (check multiple to alternate & maximize credits; voice stays locked):"),
+                    m_videoGeneratorsContainer);
+    lay->addWidget(cliBox);
+
+    // 5. Retry & Escalation Budgets
+    auto *retryBox = new QGroupBox(tr("Retry & Escalation Limits (Steps 7-9)"), body);
+    auto *retryGrid = new QGridLayout(retryBox);
+
+    m_spinImageRetries = new QSpinBox(retryBox);
+    m_spinImageRetries->setObjectName(QStringLiteral("spinWorld3dImageRetries"));
+    m_spinImageRetries->setRange(1, 10);
+    m_spinImageRetries->setValue(2);
+
+    m_spinVideoRetries = new QSpinBox(retryBox);
+    m_spinVideoRetries->setObjectName(QStringLiteral("spinWorld3dVideoRetries"));
+    m_spinVideoRetries->setRange(1, 10);
+    m_spinVideoRetries->setValue(3);
+
+    m_spinTotalTweaks = new QSpinBox(retryBox);
+    m_spinTotalTweaks->setObjectName(QStringLiteral("spinWorld3dTotalTweaks"));
+    m_spinTotalTweaks->setRange(0, 100);
+    m_spinTotalTweaks->setValue(15);
+    m_spinTotalTweaks->setToolTip(tr(
+        "If 3 video attempts fail for the same prompt, starting 3 new attempts on a tweaked "
+        "prompt/image/scene counts as 1 retry after tweak."));
+
+    retryGrid->addWidget(new QLabel(tr("Image retry on failure:"), retryBox), 0, 0);
+    retryGrid->addWidget(m_spinImageRetries, 0, 1);
+    retryGrid->addWidget(new QLabel(tr("Video retry on failure:"), retryBox), 0, 2);
+    retryGrid->addWidget(m_spinVideoRetries, 0, 3);
+    retryGrid->addWidget(new QLabel(tr("Total retry after tweak:"), retryBox), 0, 4);
+    retryGrid->addWidget(m_spinTotalTweaks, 0, 5);
+    lay->addWidget(retryBox);
+
+    lay->addStretch(1);
+    scroll->setWidget(body);
+
+    connect(m_comboSocialNeed, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, &WidgetWorld3dStudio::_updatePsychologyTooltips);
+    connect(m_comboMechanism, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, &WidgetWorld3dStudio::_updatePsychologyTooltips);
+    connect(m_comboStyle, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, &WidgetWorld3dStudio::_updatePsychologyTooltips);
+    connect(m_chkThreeDOnly, &QCheckBox::toggled,
+            this, &WidgetWorld3dStudio::_updateThreeDOnlyState);
+    connect(m_chkFashionUpgrade, &QCheckBox::toggled, this, [this](bool on) {
+        m_chkShowPradizePrice->setEnabled(on);
+        m_listPradizeProducts->setEnabled(on);
+    });
+    m_chkShowPradizePrice->setEnabled(false);
+    m_listPradizeProducts->setEnabled(false);
+
+    // Protect all combos and spinboxes inside the scrollable Setup tab from
+    // accidental mouse-wheel edits while scrolling the form.
+    auto *wheelGuard = new NoWheelUnlessFocusedFilter(body);
+    for (QComboBox *cb : body->findChildren<QComboBox *>())
+    {
+        cb->setFocusPolicy(Qt::StrongFocus);
+        cb->installEventFilter(wheelGuard);
+    }
+    for (QSpinBox *sb : body->findChildren<QSpinBox *>())
+    {
+        sb->setFocusPolicy(Qt::StrongFocus);
+        sb->installEventFilter(wheelGuard);
+    }
+    for (QDoubleSpinBox *dsb : body->findChildren<QDoubleSpinBox *>())
+    {
+        dsb->setFocusPolicy(Qt::StrongFocus);
+        dsb->installEventFilter(wheelGuard);
+    }
+
+    return scroll;
+}
+
+QWidget *WidgetWorld3dStudio::_buildScriptScenesTab()
+{
+    auto *w = new QWidget(this);
+    auto *lay = new QVBoxLayout(w);
+
+    auto *bar = new QHBoxLayout();
+    m_btnRunStep1To2 = new QPushButton(tr("Steps 1-2: Script + Review"), w);
+    m_btnRunStep3To5 = new QPushButton(tr("Steps 3-5: Scenes + Review + Upgrade"), w);
+    m_btnRunStep6 = new QPushButton(tr("Step 6: Render 3D + Voices + Music"), w);
+    m_btnInsertSceneTab2 = new QPushButton(tr("➕ Insert Scene with AI…"), w);
+    bar->addWidget(m_btnRunStep1To2);
+    bar->addWidget(m_btnRunStep3To5);
+    bar->addWidget(m_btnRunStep6);
+    bar->addWidget(m_btnInsertSceneTab2);
+    bar->addStretch(1);
+    lay->addLayout(bar);
+
+    auto *split = new QSplitter(Qt::Vertical, w);
+
+    auto *scriptWrap = new QWidget(split);
+    auto *sLay = new QVBoxLayout(scriptWrap);
+    sLay->setContentsMargins(0, 0, 0, 0);
+    m_labelScriptReviews = new QLabel(tr("Script (Steps 1-2)"), scriptWrap);
+    m_editScript = new QPlainTextEdit(scriptWrap);
+    m_editScript->setPlaceholderText(tr("Generated speech-focused script appears here…"));
+    sLay->addWidget(m_labelScriptReviews);
+    sLay->addWidget(m_editScript);
+    split->addWidget(scriptWrap);
+
+    auto *charWrap = new QWidget(split);
+    auto *cLay = new QVBoxLayout(charWrap);
+    cLay->setContentsMargins(0, 0, 0, 0);
+    cLay->addWidget(new QLabel(tr("Characters & Locked Kokoro Voices (consistent across every scene and video backend):"), charWrap));
+    m_tableCharacters = new QTableWidget(0, 5, charWrap);
+    m_tableCharacters->setHorizontalHeaderLabels({
+        tr("ID"), tr("Name"), tr("Role"), tr("Locked Kokoro Voice"), tr("Outfit / Notes")
+    });
+    m_tableCharacters->horizontalHeader()->setStretchLastSection(true);
+    m_tableCharacters->setMaximumHeight(130);
+    cLay->addWidget(m_tableCharacters);
+    split->addWidget(charWrap);
+
+    auto *sceneWrap = new QWidget(split);
+    auto *scLay = new QVBoxLayout(sceneWrap);
+    scLay->setContentsMargins(0, 0, 0, 0);
+    m_labelActualProportions = new QLabel(tr("Scene Breakdown: (no scenes yet)"), sceneWrap);
+    scLay->addWidget(m_labelActualProportions);
+    m_tableScenes = new QTableWidget(0, 9, sceneWrap);
+    m_tableScenes->setObjectName(QStringLiteral("tableWorld3dScenes"));
+    m_tableScenes->setHorizontalHeaderLabels({
+        tr("#"), tr("Part"), tr("Scene ID"), tr("Type"), tr("Dur (s)"), tr("Speaker → Listener"),
+        tr("People"), tr("Dialogue / Action"), tr("State")
+    });
+    m_tableScenes->horizontalHeader()->setStretchLastSection(true);
+    m_tableScenes->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_tableScenes->setSelectionMode(QAbstractItemView::SingleSelection);
+    scLay->addWidget(m_tableScenes);
+    split->addWidget(sceneWrap);
+
+    lay->addWidget(split, 1);
+
+    connect(m_btnRunStep1To2, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onRunStep1To2);
+    connect(m_btnRunStep3To5, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onRunStep3To5);
+    connect(m_btnRunStep6, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onRunStep6);
+    connect(m_btnInsertSceneTab2, &QPushButton::clicked, this, [this]() { _onInsertSceneWithAi(true); });
+
+    return w;
+}
+
+QWidget *WidgetWorld3dStudio::_buildSnapshotsTab()
+{
+    auto *w = new QWidget(this);
+    auto *lay = new QHBoxLayout(w);
+
+    m_listSnapshotScenes = new QListWidget(w);
+    m_listSnapshotScenes->setMaximumWidth(230);
+    lay->addWidget(m_listSnapshotScenes);
+
+    auto *right = new QWidget(w);
+    auto *rLay = new QVBoxLayout(right);
+    auto *topBtns = new QHBoxLayout();
+    m_btnRerender3dScene = new QPushButton(tr("Re-render Selected 3D Scene"), right);
+    m_btnRunStep7To9 = new QPushButton(tr("Steps 7-9: Styled Images + Video + QA"), right);
+    topBtns->addWidget(m_btnRerender3dScene);
+    topBtns->addWidget(m_btnRunStep7To9);
+    topBtns->addStretch(1);
+    rLay->addLayout(topBtns);
+
+    m_lblSnapshotMeta = new QLabel(tr("Select a scene to inspect 3D first/last frames vs styled frames."), right);
+    m_lblSnapshotMeta->setWordWrap(true);
+    rLay->addWidget(m_lblSnapshotMeta);
+
+    auto *grid = new QGridLayout();
+    auto makeFrameBox = [&](const QString &title, QLabel **outLbl) {
+        auto *gb = new QGroupBox(title, right);
+        auto *v = new QVBoxLayout(gb);
+        auto *l = new QLabel(tr("(not rendered yet)"), gb);
+        l->setAlignment(Qt::AlignCenter);
+        l->setMinimumSize(210, 260);
+        l->setStyleSheet(QStringLiteral("background: #0f172a; color: #94a3b8; border-radius: 4px;"));
+        v->addWidget(l);
+        *outLbl = l;
+        return gb;
+    };
+    grid->addWidget(makeFrameBox(tr("3D First Frame (Step 6)"), &m_lblImg3dStart), 0, 0);
+    grid->addWidget(makeFrameBox(tr("3D Last Frame (Step 6)"), &m_lblImg3dEnd), 0, 1);
+    grid->addWidget(makeFrameBox(tr("Styled First Frame (Step 7)"), &m_lblImgStyledStart), 1, 0);
+    grid->addWidget(makeFrameBox(tr("Styled Last Frame (Step 7)"), &m_lblImgStyledEnd), 1, 1);
+    rLay->addLayout(grid, 1);
+    lay->addWidget(right, 1);
+
+    connect(m_listSnapshotScenes, &QListWidget::currentRowChanged,
+            this, &WidgetWorld3dStudio::_refreshSnapshotsInspector);
+    connect(m_btnRerender3dScene, &QPushButton::clicked, this, [this]() {
+        const int idx = m_listSnapshotScenes->currentRow();
+        if (idx >= 0)
+        {
+            _syncConfigFromUi();
+            m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep6(idx, _selectedTargetPartNumber()));
+        }
+    });
+    connect(m_btnRunStep7To9, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onRunStep7To9);
+    return w;
+}
+
+QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
+{
+    auto *w = new QWidget(this);
+    auto *lay = new QVBoxLayout(w);
+
+    auto *topSplit = new QSplitter(Qt::Horizontal, w);
+
+    // Left: Filmstrip + scene controls + Part / Begin selectors
+    auto *leftBox = new QWidget(topSplit);
+    auto *lLay = new QVBoxLayout(leftBox);
+    lLay->setContentsMargins(0, 0, 0, 0);
+    m_labelTweaksCounter = new QLabel(tr("Tweaks used: 0 / 15"), leftBox);
+    m_labelTweaksCounter->setStyleSheet(QStringLiteral("font-weight: 600;"));
+    lLay->addWidget(m_labelTweaksCounter);
+
+    auto *partRow = new QHBoxLayout();
+    partRow->addWidget(new QLabel(tr("Delivery part:"), leftBox));
+    m_comboActivePart = new QComboBox(leftBox);
+    m_comboActivePart->setObjectName(QStringLiteral("comboWorld3dActivePart"));
+    m_comboActivePart->addItem(tr("Full Video"), 0);
+    partRow->addWidget(m_comboActivePart, 1);
+    m_btnGenerateNextPart = new QPushButton(tr("▶ Generate Next Part"), leftBox);
+    m_btnGenerateNextPart->setObjectName(QStringLiteral("buttonWorld3dGenerateNextPart"));
+    m_btnGenerateNextPart->setVisible(false);
+    partRow->addWidget(m_btnGenerateNextPart);
+    lLay->addLayout(partRow);
+
+    auto *beginRow = new QHBoxLayout();
+    beginRow->addWidget(new QLabel(tr("Opening begin:"), leftBox));
+    m_comboSelectedBegin = new QComboBox(leftBox);
+    m_comboSelectedBegin->setObjectName(QStringLiteral("comboWorld3dSelectedBegin"));
+    m_comboSelectedBegin->setEnabled(false);
+    beginRow->addWidget(m_comboSelectedBegin, 1);
+    m_btnPreviewBegin = new QPushButton(tr("▶ Preview Begin"), leftBox);
+    m_btnPreviewBegin->setObjectName(QStringLiteral("buttonWorld3dPreviewBegin"));
+    m_btnPreviewBegin->setEnabled(false);
+    beginRow->addWidget(m_btnPreviewBegin);
+    lLay->addLayout(beginRow);
+
+    m_listFilmstrip = new QListWidget(leftBox);
+    m_listFilmstrip->setObjectName(QStringLiteral("listWorld3dFilmstrip"));
+    lLay->addWidget(m_listFilmstrip, 1);
+
+    auto *insRow = new QHBoxLayout();
+    auto *btnInsBefore = new QPushButton(tr("+ Insert Before"), leftBox);
+    auto *btnInsAfter = new QPushButton(tr("+ Insert After"), leftBox);
+    auto *btnDelScene = new QPushButton(tr("Delete Scene"), leftBox);
+    insRow->addWidget(btnInsBefore);
+    insRow->addWidget(btnInsAfter);
+    insRow->addWidget(btnDelScene);
+    lLay->addLayout(insRow);
+    topSplit->addWidget(leftBox);
+
+    // Right: Player + Human Review & Fix + Learning Journal
+    auto *rightBox = new QWidget(topSplit);
+    auto *rLay = new QVBoxLayout(rightBox);
+    rLay->setContentsMargins(0, 0, 0, 0);
+
+    m_labelPlayerCaption = new QLabel(tr("No clip loaded"), rightBox);
+    rLay->addWidget(m_labelPlayerCaption);
+
+    m_videoWidget = new QVideoWidget(rightBox);
+    m_videoWidget->setMinimumHeight(210);
+    m_player = new QMediaPlayer(this);
+    m_audioOutput = new QAudioOutput(this);
+    m_player->setAudioOutput(m_audioOutput);
+    m_player->setVideoOutput(m_videoWidget);
+    rLay->addWidget(m_videoWidget, 1);
+
+    auto *playBtns = new QHBoxLayout();
+    auto *btnPlay = new QPushButton(tr("▶ Play"), rightBox);
+    auto *btnPause = new QPushButton(tr("⏸ Pause"), rightBox);
+    auto *btnPreview3d = new QPushButton(tr("Preview Full 3D"), rightBox);
+    auto *btnPreviewFinal = new QPushButton(tr("Preview Final"), rightBox);
+    playBtns->addWidget(btnPlay);
+    playBtns->addWidget(btnPause);
+    playBtns->addWidget(btnPreview3d);
+    playBtns->addWidget(btnPreviewFinal);
+    playBtns->addStretch(1);
+    rLay->addLayout(playBtns);
+
+    // Human surgical clip controls (matching Method 3 workflow)
+    auto *fixBox = new QGroupBox(tr("Per-Clip Review, Fix & Escalation"), rightBox);
+    auto *fixGrid = new QGridLayout(fixBox);
+    m_editHumanFeedback = new QLineEdit(fixBox);
+    m_editHumanFeedback->setPlaceholderText(tr("Describe what to fix in this clip (prompt / framing / action)…"));
+    m_comboFixTier = new QComboBox(fixBox);
+    m_comboFixTier->addItem(tr("Tier 1: Tweak video prompt"), 1);
+    m_comboFixTier->addItem(tr("Tier 2: Regenerate styled images"), 2);
+    m_comboFixTier->addItem(tr("Tier 3: Redesign scene & 3D"), 3);
+
+    auto *btnApprove = new QPushButton(tr("✓ Approve"), fixBox);
+    auto *btnQueueFix = new QPushButton(tr("🟠 Queue Fix"), fixBox);
+    auto *btnRegenNow = new QPushButton(tr("🔄 Re-ask CLI & Regen Clip"), fixBox);
+
+    m_spinTrimSec = new QDoubleSpinBox(fixBox);
+    m_spinTrimSec->setRange(0.8, 12.0);
+    m_spinTrimSec->setSingleStep(0.2);
+    m_spinTrimSec->setValue(3.5);
+    m_spinTrimSec->setSuffix(QStringLiteral(" s"));
+    auto *btnTrim = new QPushButton(tr("✂ Trim Clip"), fixBox);
+
+    fixGrid->addWidget(m_editHumanFeedback, 0, 0, 1, 3);
+    fixGrid->addWidget(m_comboFixTier, 1, 0);
+    fixGrid->addWidget(btnApprove, 1, 1);
+    fixGrid->addWidget(btnQueueFix, 1, 2);
+    fixGrid->addWidget(btnRegenNow, 2, 0);
+    fixGrid->addWidget(m_spinTrimSec, 2, 1);
+    fixGrid->addWidget(btnTrim, 2, 2);
+    rLay->addWidget(fixBox);
+
+    // Learning Journal inspector
+    rLay->addWidget(new QLabel(tr("Working-Directory Learning Journal (world3d_learning_journal.json):"), rightBox));
+    m_editJournalView = new QPlainTextEdit(rightBox);
+    m_editJournalView->setReadOnly(true);
+    m_editJournalView->setMaximumHeight(95);
+    rLay->addWidget(m_editJournalView);
+
+    topSplit->addWidget(rightBox);
+    topSplit->setStretchFactor(0, 2);
+    topSplit->setStretchFactor(1, 3);
+    lay->addWidget(topSplit, 1);
+
+    // Bottom assembly & save bar
+    auto *saveBar = new QHBoxLayout();
+    auto *btnAssemble = new QPushButton(tr("🎞 Assemble Preview"), w);
+    m_btnSaveFinal = new QPushButton(tr("✅ Save Final Creative (Ready for Auto-Publish)"), w);
+    m_btnSaveFinal->setObjectName(QStringLiteral("buttonWorld3dSaveFinal"));
+    m_btnSaveFinal->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #16a34a; color: white; font-weight: 700; padding: 6px 14px; border-radius: 5px; }"));
+    saveBar->addWidget(btnAssemble);
+    saveBar->addStretch(1);
+    saveBar->addWidget(m_btnSaveFinal);
+    lay->addLayout(saveBar);
+
+    connect(btnPlay, &QPushButton::clicked, m_player, &QMediaPlayer::play);
+    connect(btnPause, &QPushButton::clicked, m_player, &QMediaPlayer::pause);
+    connect(btnPreview3d, &QPushButton::clicked, this, [this]() {
+        _loadVideoIntoPlayer(m_workflow->state().preview3dVideoPath, tr("Full 3D Voiced Preview"));
+    });
+    connect(btnPreviewFinal, &QPushButton::clicked, this, [this]() {
+        const int part = _selectedTargetPartNumber();
+        const auto &st = m_workflow->state();
+        const QString pPath = (part > 0 && st.partAssembledVideoPaths.contains(part))
+            ? st.partAssembledVideoPaths.value(part)
+            : st.assembledVideoPath;
+        _loadVideoIntoPlayer(pPath, part > 0 ? tr("Assembled Part %1").arg(part) : tr("Assembled Final Video"));
+    });
+    connect(m_btnGenerateNextPart, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onRunNextUnrenderedPart);
+    connect(m_comboSelectedBegin, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (!m_updatingUi && idx >= 0)
+        {
+            m_workflow->selectBeginVariant(idx);
+        }
+    });
+    connect(m_btnPreviewBegin, &QPushButton::clicked, this, [this]() {
+        const int idx = m_comboSelectedBegin->currentIndex();
+        const auto &vars = m_workflow->state().beginVariants;
+        if (idx >= 0 && idx < vars.size())
+        {
+            const QString path = !vars[idx].assembledPath.isEmpty() && QFileInfo::exists(vars[idx].assembledPath)
+                ? vars[idx].assembledPath
+                : vars[idx].preview3dPath;
+            _loadVideoIntoPlayer(path, vars[idx].label);
+        }
+    });
+    connect(m_listFilmstrip, &QListWidget::currentRowChanged, this, [this](int row) {
+        const auto &scenes = m_workflow->state().scenes;
+        if (row >= 0 && row < scenes.size())
+        {
+            const auto &sc = scenes[row];
+            m_editHumanFeedback->setText(sc.humanFeedback);
+            const QString clip = !sc.finalClipPath.isEmpty() && QFileInfo::exists(sc.finalClipPath)
+                ? sc.finalClipPath
+                : sc.voiced3dClipPath;
+            _loadVideoIntoPlayer(clip, QStringLiteral("%1 (%2)").arg(sc.sceneId, sc.clipType));
+            if (sc.actualDurationSec > 0.8)
+            {
+                m_spinTrimSec->setValue(sc.actualDurationSec);
+            }
+        }
+    });
+    connect(btnInsBefore, &QPushButton::clicked, this, [this]() { _onInsertSceneWithAi(false); });
+    connect(btnInsAfter, &QPushButton::clicked, this, [this]() { _onInsertSceneWithAi(true); });
+    connect(btnDelScene, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onDeleteSelectedScene);
+    connect(btnApprove, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onApproveSelectedScene);
+    connect(btnQueueFix, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onQueueFixSelectedScene);
+    connect(btnRegenNow, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onRegenerateSelectedScene);
+    connect(btnTrim, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onTrimSelectedScene);
+    connect(btnAssemble, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onAssemblePreview);
+    connect(m_btnSaveFinal, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onSaveFinalCreative);
+
+    return w;
+}
+
+void WidgetWorld3dStudio::setProjectDir(const QString &projectDir)
+{
+    m_projectDir = projectDir;
+    m_workflow->setProjectDir(projectDir);
+    _syncUiFromState();
+    _refreshLearningJournalView();
+}
+
+void WidgetWorld3dStudio::setAvailableClis(const QList<AbstractCli *> &clis)
+{
+    m_clis = clis;
+    _populateCliCombos();
+}
+
+void WidgetWorld3dStudio::setSelectedPromptCli(const QString &cliName)
+{
+    Q_UNUSED(cliName);
+}
+
+void WidgetWorld3dStudio::refreshCatalogProducts()
+{
+    _populatePradizeProducts();
+}
+
+void WidgetWorld3dStudio::stopPlayback()
+{
+    if (m_player)
+    {
+        m_player->stop();
+    }
+}
+
+void WidgetWorld3dStudio::openFilmstripTab()
+{
+    if (m_tabs)
+    {
+        m_tabs->setCurrentIndex(3);
+    }
+}
+
+World3d::World3dProductionState WidgetWorld3dStudio::currentState() const
+{
+    return m_workflow->state();
+}
+
+void WidgetWorld3dStudio::saveManifestNow()
+{
+    _syncConfigFromUi();
+    m_workflow->saveManifest();
+}
+
+void WidgetWorld3dStudio::hideEvent(QHideEvent *event)
+{
+    stopPlayback();
+    QWidget::hideEvent(event);
+}
+
+void WidgetWorld3dStudio::_populateCliCombos()
+{
+    QSettings settings;
+    settings.beginGroup(SETTINGS_GROUP);
+
+    auto fillCombo = [&](QComboBox *combo, const QString &roleKey, const QString &stateName) {
+        if (!combo) return;
+        const QString saved = !stateName.isEmpty()
+            ? stateName
+            : settings.value(roleKey).toString();
+        const QString preferred = pickDefaultCliName(m_clis, roleKey, saved);
+        combo->blockSignals(true);
+        combo->clear();
+        for (AbstractCli *c : m_clis)
+        {
+            if (c)
+            {
+                combo->addItem(c->getName());
+            }
+        }
+        const int idx = combo->findText(preferred, Qt::MatchFixedString);
+        if (idx >= 0)
+        {
+            combo->setCurrentIndex(idx);
+        }
+        combo->blockSignals(false);
+    };
+
+    const auto &cfg = m_workflow->state().config;
+    fillCombo(m_comboScriptCli, QStringLiteral("script"), cfg.scriptCliName);
+    fillCombo(m_comboSceneCli, QStringLiteral("scenes"), cfg.sceneBreakdownCliName);
+    fillCombo(m_comboReviewCli, QStringLiteral("review"), cfg.reviewCliName);
+    fillCombo(m_comboThreeDCli, QStringLiteral("threeD"), cfg.threeDGenCliName);
+    fillCombo(m_comboImageCli, QStringLiteral("image"), cfg.imageRegenCliName);
+    fillCombo(m_comboQaCli, QStringLiteral("qa"), cfg.qaCliName);
+    settings.endGroup();
+}
+
+void WidgetWorld3dStudio::_populateVideoGeneratorCheckboxes()
+{
+    if (!m_videoGeneratorsContainer)
+    {
+        return;
+    }
+    auto *lay = qobject_cast<QHBoxLayout *>(m_videoGeneratorsContainer->layout());
+    if (!lay)
+    {
+        return;
+    }
+    for (auto *chk : m_videoGenChecks)
+    {
+        lay->removeWidget(chk);
+        chk->deleteLater();
+    }
+    m_videoGenChecks.clear();
+
+    const auto &allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
+    const QStringList selectedIds = m_workflow->state().config.videoGeneratorIds;
+    for (auto it = allGens.cbegin(); it != allGens.cend(); ++it)
+    {
+        auto *chk = new QCheckBox(it.value()->getName(), m_videoGeneratorsContainer);
+        chk->setObjectName(QStringLiteral("checkWorld3dGen_%1").arg(it.key()));
+        chk->setChecked(selectedIds.isEmpty() || selectedIds.contains(it.key()));
+        lay->addWidget(chk);
+        m_videoGenChecks.insert(it.key(), chk);
+    }
+    lay->addStretch(1);
+}
+
+void WidgetWorld3dStudio::_populatePradizeProducts()
+{
+    if (!m_listPradizeProducts)
+    {
+        return;
+    }
+    m_listPradizeProducts->clear();
+    if (!m_researchStore)
+    {
+        return;
+    }
+    const QStringList selected = m_workflow->state().config.selectedProductIds;
+    const QJsonArray prods = m_researchStore->allProductsWithManual();
+    for (const QJsonValue &v : prods)
+    {
+        const QJsonObject p = v.toObject();
+        const QString pid = p.value(QStringLiteral("id")).toString();
+        const QString title = ResearchStore::productDisplayName(p);
+        const QString type = ResearchStore::productEffectiveType(p);
+        const QString price = ResearchStore::productFormattedPrice(p);
+        auto *item = new QListWidgetItem(
+            QStringLiteral("%1 (%2%3)").arg(title, type, price.isEmpty() ? QString{} : QStringLiteral(" • %1").arg(price)));
+        item->setData(Qt::UserRole, pid);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setCheckState(selected.contains(pid) ? Qt::Checked : Qt::Unchecked);
+        m_listPradizeProducts->addItem(item);
+    }
+}
+
+void WidgetWorld3dStudio::_syncUiFromState()
+{
+    m_updatingUi = true;
+    const auto &st = m_workflow->state();
+    const auto &cfg = st.config;
+
+    if (m_editIdea->toPlainText() != cfg.idea)
+    {
+        m_editIdea->setPlainText(cfg.idea);
+    }
+    if (const int idx = m_comboSocialNeed->findData(cfg.socialNeedId); idx >= 0)
+    {
+        m_comboSocialNeed->setCurrentIndex(idx);
+    }
+    if (const int idx = m_comboMechanism->findData(cfg.narrativeMechanismId); idx >= 0)
+    {
+        m_comboMechanism->setCurrentIndex(idx);
+    }
+    m_spinTargetMinutes->setValue(qMax(5.0, cfg.targetDurationSec / 60.0));
+    m_spinTotalParts->setValue(qBound(1, cfg.totalParts, 10));
+    m_spinNumberOfBegins->setValue(qBound(1, cfg.numberOfBegins, 5));
+    m_spinMinSecBegin->setValue(qBound(3, cfg.minSecBegin, 60));
+    m_spinDialoguePct->setValue(cfg.dialoguePct);
+    m_spinSilentEmotionPct->setValue(cfg.silentEmotionPct);
+    m_spinEnvProductPct->setValue(cfg.environmentDetailPct);
+    m_spinOtherActionPct->setValue(cfg.otherActionPct);
+
+    if (const int idx = m_comboStyle->findData(cfg.styleId); idx >= 0)
+    {
+        m_comboStyle->setCurrentIndex(idx);
+    }
+    m_chkThreeDOnly->setChecked(cfg.threeDOnly);
+    m_chkFashionUpgrade->setChecked(cfg.fashionUpgradeEnabled);
+    m_chkShowPradizePrice->setChecked(cfg.showPradizePrice);
+    m_chkShowPradizePrice->setEnabled(cfg.fashionUpgradeEnabled);
+    m_listPradizeProducts->setEnabled(cfg.fashionUpgradeEnabled);
+
+    m_spinImageRetries->setValue(cfg.imageRetryLimit);
+    m_spinVideoRetries->setValue(cfg.videoRetryLimit);
+    m_spinTotalTweaks->setValue(cfg.totalRetryAfterTweakLimit);
+
+    _populateCliCombos();
+    for (auto it = m_videoGenChecks.cbegin(); it != m_videoGenChecks.cend(); ++it)
+    {
+        it.value()->setChecked(cfg.videoGeneratorIds.isEmpty() || cfg.videoGeneratorIds.contains(it.key()));
+    }
+    for (int i = 0; i < m_listPradizeProducts->count(); ++i)
+    {
+        auto *item = m_listPradizeProducts->item(i);
+        item->setCheckState(cfg.selectedProductIds.contains(item->data(Qt::UserRole).toString())
+                                ? Qt::Checked : Qt::Unchecked);
+    }
+
+    m_editScript->setPlainText(st.refinedScript.isEmpty() ? st.initialScript : st.refinedScript);
+    m_labelScriptReviews->setText(tr("Script (Steps 1-2 — %1 review round(s))")
+                                      .arg(st.scriptReviewHistory.size()));
+    m_labelTweaksCounter->setText(tr("Retries after tweak: %1 / %2")
+                                      .arg(st.totalTweaksUsed).arg(cfg.totalRetryAfterTweakLimit));
+
+    m_updatingUi = false;
+    _updatePsychologyTooltips();
+    _updateProportionBadge();
+    _updateThreeDOnlyState();
+    _updateBeginAndPartControls();
+    _refreshCharactersAndScenesTables();
+    _refreshFilmstrip();
+}
+
+void WidgetWorld3dStudio::_syncConfigFromUi()
+{
+    if (m_updatingUi)
+    {
+        return;
+    }
+    auto &st = m_workflow->mutableState();
+    auto &cfg = st.config;
+    cfg.idea = m_editIdea->toPlainText().trimmed();
+    cfg.socialNeedId = m_comboSocialNeed->currentData().toString();
+    cfg.narrativeMechanismId = m_comboMechanism->currentData().toString();
+    cfg.targetDurationSec = qMax(300, int(std::lround(m_spinTargetMinutes->value() * 60.0)));
+    cfg.totalParts = m_spinTotalParts->value();
+    cfg.numberOfBegins = m_spinNumberOfBegins->value();
+    cfg.minSecBegin = m_spinMinSecBegin->value();
+    cfg.dialoguePct = m_spinDialoguePct->value();
+    cfg.silentEmotionPct = m_spinSilentEmotionPct->value();
+    cfg.environmentDetailPct = m_spinEnvProductPct->value();
+    cfg.otherActionPct = m_spinOtherActionPct->value();
+    cfg.styleId = m_comboStyle->currentData().toString();
+    cfg.threeDOnly = m_chkThreeDOnly->isChecked();
+    cfg.fashionUpgradeEnabled = m_chkFashionUpgrade->isChecked();
+    cfg.showPradizePrice = m_chkShowPradizePrice->isChecked();
+    cfg.scriptCliName = m_comboScriptCli->currentText();
+    cfg.sceneBreakdownCliName = m_comboSceneCli->currentText();
+    cfg.reviewCliName = m_comboReviewCli->currentText();
+    cfg.threeDGenCliName = m_comboThreeDCli->currentText();
+    cfg.imageRegenCliName = m_comboImageCli->currentText();
+    cfg.qaCliName = m_comboQaCli->currentText();
+    cfg.imageRetryLimit = m_spinImageRetries->value();
+    cfg.videoRetryLimit = m_spinVideoRetries->value();
+    cfg.totalRetryAfterTweakLimit = m_spinTotalTweaks->value();
+
+    cfg.videoGeneratorIds.clear();
+    for (auto it = m_videoGenChecks.cbegin(); it != m_videoGenChecks.cend(); ++it)
+    {
+        if (it.value()->isChecked())
+        {
+            cfg.videoGeneratorIds << it.key();
+        }
+    }
+
+    cfg.selectedProductIds.clear();
+    for (int i = 0; i < m_listPradizeProducts->count(); ++i)
+    {
+        auto *item = m_listPradizeProducts->item(i);
+        if (item->checkState() == Qt::Checked)
+        {
+            cfg.selectedProductIds << item->data(Qt::UserRole).toString();
+        }
+    }
+
+    // Persist CLI preferences in QSettings
+    QSettings settings;
+    settings.beginGroup(SETTINGS_GROUP);
+    settings.setValue(QStringLiteral("script"), cfg.scriptCliName);
+    settings.setValue(QStringLiteral("scenes"), cfg.sceneBreakdownCliName);
+    settings.setValue(QStringLiteral("review"), cfg.reviewCliName);
+    settings.setValue(QStringLiteral("threeD"), cfg.threeDGenCliName);
+    settings.setValue(QStringLiteral("image"), cfg.imageRegenCliName);
+    settings.setValue(QStringLiteral("qa"), cfg.qaCliName);
+    settings.endGroup();
+
+    const QString editedScript = m_editScript->toPlainText().trimmed();
+    if (!editedScript.isEmpty() && editedScript != st.refinedScript)
+    {
+        st.refinedScript = editedScript;
+    }
+}
+
+void WidgetWorld3dStudio::_updatePsychologyTooltips()
+{
+    const auto &need = World3d::socialNeedById(m_comboSocialNeed->currentData().toString());
+    m_comboSocialNeed->setToolTip(need.toolTip);
+    m_labelSocialNeedHint->setText(tr("Fear: %1  |  Arc: %2  |  Reward: %3")
+                                       .arg(need.underlyingFear, need.emotionalArc, need.reward));
+
+    const auto &mech = World3d::narrativeMechanismById(m_comboMechanism->currentData().toString());
+    m_comboMechanism->setToolTip(mech.toolTip);
+    m_labelMechanismHint->setText(tr("%1  |  Needs: %2  |  Angle: %3")
+                                      .arg(mech.drivesEngagement, mech.primaryNeeds, mech.femaleAudienceAngle));
+
+    const auto &style = World3d::styleById(m_comboStyle->currentData().toString());
+    m_comboStyle->setToolTip(style.toolTip);
+    m_labelStyleHint->setText(style.toolTip);
+}
+
+void WidgetWorld3dStudio::_updateProportionBadge()
+{
+    const int total = m_spinDialoguePct->value() + m_spinSilentEmotionPct->value()
+                      + m_spinEnvProductPct->value() + m_spinOtherActionPct->value();
+    if (total == 100)
+    {
+        m_labelProportionSum->setText(tr("Total: 100% ✓"));
+        m_labelProportionSum->setStyleSheet(QStringLiteral("color: #15803d; font-weight: 700;"));
+    }
+    else
+    {
+        m_labelProportionSum->setText(tr("Total: %1% (adjust to equal 100%)").arg(total));
+        m_labelProportionSum->setStyleSheet(QStringLiteral("color: #dc2626; font-weight: 700;"));
+    }
+}
+
+void WidgetWorld3dStudio::_updateThreeDOnlyState()
+{
+    const bool only3d = m_chkThreeDOnly->isChecked();
+    m_videoGeneratorsContainer->setEnabled(!only3d);
+    m_comboImageCli->setEnabled(!only3d);
+    m_spinImageRetries->setEnabled(!only3d);
+    m_spinVideoRetries->setEnabled(!only3d);
+}
+
+void WidgetWorld3dStudio::_updateBeginAndPartControls()
+{
+    if (m_spinMinSecBegin && m_spinNumberOfBegins)
+    {
+        m_spinMinSecBegin->setEnabled(m_spinNumberOfBegins->value() > 1);
+    }
+
+    const auto &st = m_workflow->state();
+    const int parts = qMax(1, m_spinTotalParts ? m_spinTotalParts->value() : st.config.totalParts);
+
+    if (m_comboActivePart)
+    {
+        const int prevData = m_comboActivePart->currentData().toInt();
+        m_comboActivePart->blockSignals(true);
+        m_comboActivePart->clear();
+        if (parts <= 1)
+        {
+            m_comboActivePart->addItem(tr("Full Video"), 0);
+        }
+        else
+        {
+            for (int p = 1; p <= parts; ++p)
+            {
+                const bool ready = st.isPartRendered(p);
+                const QString sc = st.partFinalizedShortCodes.value(p);
+                QString lbl = tr("Part %1 / %2").arg(p).arg(parts);
+                if (!sc.isEmpty()) lbl += tr(" (Saved: %1)").arg(sc);
+                else if (ready) lbl += tr(" (Ready)");
+                else lbl += tr(" (Not rendered)");
+                m_comboActivePart->addItem(lbl, p);
+            }
+            m_comboActivePart->addItem(tr("Full Combined (Parts 1-%1)").arg(parts), 0);
+        }
+        int idx = m_comboActivePart->findData(prevData);
+        if (idx < 0) idx = 0; // Default to Part 1 when parts > 1
+        m_comboActivePart->setCurrentIndex(idx);
+        m_comboActivePart->blockSignals(false);
+    }
+
+    if (m_btnGenerateNextPart)
+    {
+        int nextPart = 0;
+        if (parts > 1 && !st.scenes.isEmpty())
+        {
+            for (int p = 1; p <= parts; ++p)
+            {
+                if (!st.isPartRendered(p))
+                {
+                    nextPart = p;
+                    break;
+                }
+            }
+        }
+        m_btnGenerateNextPart->setVisible(nextPart > 0);
+        if (nextPart > 0)
+        {
+            m_btnGenerateNextPart->setText(tr("▶ Generate Part %1/%2").arg(nextPart).arg(parts));
+            m_btnGenerateNextPart->setProperty("nextPartNumber", nextPart);
+        }
+    }
+
+    if (m_comboSelectedBegin && m_btnPreviewBegin)
+    {
+        m_comboSelectedBegin->blockSignals(true);
+        m_comboSelectedBegin->clear();
+        const bool hasMultiBegin = st.beginVariants.size() > 1;
+        for (const auto &bv : st.beginVariants)
+        {
+            m_comboSelectedBegin->addItem(
+                tr("%1 (%2s — %3 scenes)%4")
+                    .arg(bv.label)
+                    .arg(bv.totalDurationSec(), 0, 'f', 1)
+                    .arg(bv.scenes.size())
+                    .arg(bv.hookAngle.isEmpty() ? QString{} : QStringLiteral(" • %1").arg(bv.hookAngle.left(40))));
+        }
+        if (hasMultiBegin)
+        {
+            m_comboSelectedBegin->setCurrentIndex(qBound(0, st.selectedBeginIndex, int(st.beginVariants.size()) - 1));
+        }
+        m_comboSelectedBegin->setEnabled(hasMultiBegin);
+        m_btnPreviewBegin->setEnabled(hasMultiBegin);
+        m_comboSelectedBegin->blockSignals(false);
+    }
+}
+
+int WidgetWorld3dStudio::_selectedTargetPartNumber() const
+{
+    if (!m_comboActivePart)
+    {
+        return (m_spinTotalParts && m_spinTotalParts->value() > 1) ? 1 : 0;
+    }
+    return m_comboActivePart->currentData().toInt();
+}
+
+void WidgetWorld3dStudio::_refreshCharactersAndScenesTables()
+{
+    const auto &st = m_workflow->state();
+
+    m_tableCharacters->setRowCount(int(st.characters.size()));
+    for (int i = 0; i < st.characters.size(); ++i)
+    {
+        const auto &ch = st.characters[i];
+        m_tableCharacters->setItem(i, 0, new QTableWidgetItem(ch.id));
+        m_tableCharacters->setItem(i, 1, new QTableWidgetItem(ch.name));
+        m_tableCharacters->setItem(i, 2, new QTableWidgetItem(ch.role));
+
+        auto *voiceCombo = new QComboBox(m_tableCharacters);
+        for (const auto &opt : World3d::voiceOptions())
+        {
+            voiceCombo->addItem(opt.label, opt.voiceId);
+        }
+        if (const int vIdx = voiceCombo->findData(ch.voiceId); vIdx >= 0)
+        {
+            voiceCombo->setCurrentIndex(vIdx);
+        }
+        connect(voiceCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, i, voiceCombo]() {
+            auto &chars = m_workflow->mutableState().characters;
+            if (i >= 0 && i < chars.size())
+            {
+                const QString vid = voiceCombo->currentData().toString();
+                chars[i].voiceId = vid;
+                chars[i].voiceLang = World3d::voiceOptionById(vid).lang;
+                m_workflow->saveManifest();
+            }
+        });
+        m_tableCharacters->setCellWidget(i, 3, voiceCombo);
+        m_tableCharacters->setItem(i, 4, new QTableWidgetItem(ch.baseOutfit));
+    }
+
+    const World3d::ClipProportions props = World3d::computeClipProportions(st.scenes);
+    m_labelActualProportions->setText(
+        tr("Scenes: %1 | Runtime: %2s (%3 min) | Dialogue %4% • Silent Emotion %5% • Env/Product %6% • Other Action %7%")
+            .arg(st.scenes.size())
+            .arg(props.totalDurationSec, 0, 'f', 1)
+            .arg(props.totalDurationSec / 60.0, 0, 'f', 2)
+            .arg(props.dialoguePct(), 0, 'f', 0)
+            .arg(props.silentEmotionPct(), 0, 'f', 0)
+            .arg(props.environmentDetailPct(), 0, 'f', 0)
+            .arg(props.otherActionPct(), 0, 'f', 0));
+
+    m_tableScenes->setRowCount(int(st.scenes.size()));
+    m_listSnapshotScenes->clear();
+    for (int i = 0; i < st.scenes.size(); ++i)
+    {
+        const auto &sc = st.scenes[i];
+        const double dur = sc.actualDurationSec > 0.2 ? sc.actualDurationSec : sc.targetDurationSec;
+        m_tableScenes->setItem(i, 0, new QTableWidgetItem(QString::number(i + 1)));
+        m_tableScenes->setItem(i, 1, new QTableWidgetItem(QStringLiteral("P%1").arg(sc.partNumber)));
+        m_tableScenes->setItem(i, 2, new QTableWidgetItem(sc.sceneId));
+        m_tableScenes->setItem(i, 3, new QTableWidgetItem(sc.isFashionUpgrade ? tr("Upgrade (pradize.com)") : sc.clipType));
+        m_tableScenes->setItem(i, 4, new QTableWidgetItem(QString::number(dur, 'f', 1)));
+        const QString spk = sc.speakerId.isEmpty() ? QStringLiteral("—")
+            : (sc.listenerId.isEmpty() ? sc.speakerId : QStringLiteral("%1 → %2").arg(sc.speakerId, sc.listenerId));
+        m_tableScenes->setItem(i, 5, new QTableWidgetItem(spk));
+        m_tableScenes->setItem(i, 6, new QTableWidgetItem(sc.hasPeople ? tr("Yes") : tr("No")));
+        m_tableScenes->setItem(i, 7, new QTableWidgetItem(sc.dialogueText.isEmpty() ? sc.actionSummary : sc.dialogueText));
+        m_tableScenes->setItem(i, 8, new QTableWidgetItem(sc.state));
+
+        m_listSnapshotScenes->addItem(QStringLiteral("%1. [P%2] %3 [%4]").arg(i + 1).arg(sc.partNumber).arg(sc.sceneId, sc.state));
+    }
+}
+
+void WidgetWorld3dStudio::_refreshSnapshotsInspector(int sceneIndex)
+{
+    const auto &scenes = m_workflow->state().scenes;
+    if (sceneIndex < 0 || sceneIndex >= scenes.size())
+    {
+        return;
+    }
+    const auto &sc = scenes[sceneIndex];
+    m_lblSnapshotMeta->setText(tr("%1 (%2) | Style: %3 | Generator: %4 | Tier: %5\n%6")
+                                   .arg(sc.sceneId, sc.clipType, m_workflow->state().config.styleId,
+                                        sc.usedVideoGeneratorId.isEmpty() ? tr("3D") : sc.usedVideoGeneratorId)
+                                   .arg(sc.escalationTier)
+                                   .arg(sc.visualDescription));
+    setPixmapFit(m_lblImg3dStart, sc.startFrame3dPath, tr("(no 3D start frame)"));
+    setPixmapFit(m_lblImg3dEnd, sc.endFrame3dPath, tr("(no 3D end frame)"));
+    setPixmapFit(m_lblImgStyledStart, sc.styledStartImagePath, tr("(no styled start frame)"));
+    setPixmapFit(m_lblImgStyledEnd, sc.styledEndImagePath, tr("(no styled end frame)"));
+}
+
+void WidgetWorld3dStudio::_refreshFilmstrip()
+{
+    const int prevRow = m_listFilmstrip->currentRow();
+    m_listFilmstrip->clear();
+    const auto &st = m_workflow->state();
+    for (int i = 0; i < st.scenes.size(); ++i)
+    {
+        const auto &sc = st.scenes[i];
+        const double dur = sc.actualDurationSec > 0.2 ? sc.actualDurationSec : sc.targetDurationSec;
+        const QString genTag = sc.usedVideoGeneratorId.isEmpty() ? QStringLiteral("3D") : sc.usedVideoGeneratorId;
+        QString label = QStringLiteral("%1. %2 [%3] (%4s | %5 | %6)")
+                            .arg(i + 1).arg(sc.sceneId, sc.state)
+                            .arg(dur, 0, 'f', 1).arg(sc.clipType, genTag);
+        if (sc.queuedForFix)
+        {
+            label = QStringLiteral("🟠 FIX QUEUED • ") + label;
+        }
+        auto *item = new QListWidgetItem(label);
+        if (sc.queuedForFix)
+        {
+            item->setBackground(QColor(QStringLiteral("#ffedd5")));
+            item->setForeground(QColor(QStringLiteral("#9a3412")));
+        }
+        else if (sc.state == QLatin1String("FAILED"))
+        {
+            item->setBackground(QColor(QStringLiteral("#fee2e2")));
+            item->setForeground(QColor(QStringLiteral("#991b1b")));
+        }
+        else if (sc.state == QLatin1String("APPROVED"))
+        {
+            item->setBackground(QColor(QStringLiteral("#dcfce7")));
+            item->setForeground(QColor(QStringLiteral("#166534")));
+        }
+        m_listFilmstrip->addItem(item);
+    }
+    if (prevRow >= 0 && prevRow < m_listFilmstrip->count())
+    {
+        m_listFilmstrip->setCurrentRow(prevRow);
+    }
+}
+
+void WidgetWorld3dStudio::_refreshLearningJournalView()
+{
+    const QString dir = m_workingDirPath.isEmpty() ? m_projectDir : m_workingDirPath;
+    if (dir.isEmpty())
+    {
+        m_editJournalView->setPlainText(tr("(No learning notes yet)"));
+        return;
+    }
+    World3d::World3dLearningJournal journal(dir);
+    const QString txt = journal.buildPromptGuidance({}, {}, 20);
+    m_editJournalView->setPlainText(txt.isEmpty() ? tr("(No learning notes recorded yet)") : txt);
+}
+
+void WidgetWorld3dStudio::_loadVideoIntoPlayer(const QString &videoPath, const QString &labelText)
+{
+    if (videoPath.isEmpty() || !QFileInfo::exists(videoPath))
+    {
+        m_labelPlayerCaption->setText(tr("%1 — file not generated yet").arg(labelText));
+        return;
+    }
+    m_labelPlayerCaption->setText(QStringLiteral("%1 — %2").arg(labelText, QFileInfo(videoPath).fileName()));
+    m_player->setSource(QUrl::fromLocalFile(videoPath));
+}
+
+void WidgetWorld3dStudio::_setBusy(bool busy)
+{
+    m_busy = busy;
+    m_btnRunAll->setEnabled(!busy);
+    m_btnStop->setEnabled(busy);
+    m_btnRunStep1To2->setEnabled(!busy);
+    m_btnRunStep3To5->setEnabled(!busy);
+    m_btnRunStep6->setEnabled(!busy);
+    m_btnRunStep7To9->setEnabled(!busy);
+    m_btnRerender3dScene->setEnabled(!busy);
+    m_btnSaveFinal->setEnabled(!busy);
+}
+
+void WidgetWorld3dStudio::_appendLog(const QString &line)
+{
+    m_logConsole->appendPlainText(line);
+}
+
+AbstractCli *WidgetWorld3dStudio::_cliFromCombo(QComboBox *combo) const
+{
+    if (!combo) return nullptr;
+    const QString name = combo->currentText();
+    for (AbstractCli *c : m_clis)
+    {
+        if (c && c->getName().compare(name, Qt::CaseInsensitive) == 0)
+        {
+            return c;
+        }
+    }
+    return m_clis.isEmpty() ? nullptr : m_clis.first();
+}
+
+World3d::World3dProductionWorkflow::RunContext WidgetWorld3dStudio::_buildRunContext() const
+{
+    World3d::World3dProductionWorkflow::RunContext ctx;
+    ctx.scriptCli = _cliFromCombo(m_comboScriptCli);
+    ctx.sceneBreakdownCli = _cliFromCombo(m_comboSceneCli);
+    ctx.reviewCli = _cliFromCombo(m_comboReviewCli);
+    ctx.threeDGenCli = _cliFromCombo(m_comboThreeDCli);
+    ctx.imageRegenCli = _cliFromCombo(m_comboImageCli);
+    ctx.qaCli = _cliFromCombo(m_comboQaCli);
+    ctx.generationSettings = m_generationSettings;
+    ctx.researchStore = m_researchStore;
+    ctx.workingDirPath = m_workingDirPath;
+    return ctx;
+}
+
+void WidgetWorld3dStudio::_onRunFullPipeline()
+{
+    _syncConfigFromUi();
+    const QStringList issues = World3d::validateConfig(m_workflow->state().config);
+    if (!issues.isEmpty())
+    {
+        QMessageBox::warning(this, tr("Check 3D World Inputs"), issues.join(QStringLiteral("\n")));
+        return;
+    }
+    m_workflow->saveManifest();
+    const int targetPart = (m_workflow->state().config.totalParts > 1)
+        ? qMax(1, _selectedTargetPartNumber())
+        : 0;
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunFullPipeline(targetPart));
+}
+
+void WidgetWorld3dStudio::_onRunNextUnrenderedPart()
+{
+    _syncConfigFromUi();
+    const int nextPart = m_btnGenerateNextPart ? m_btnGenerateNextPart->property("nextPartNumber").toInt() : 1;
+    if (nextPart > 0)
+    {
+        if (m_comboActivePart)
+        {
+            const int idx = m_comboActivePart->findData(nextPart);
+            if (idx >= 0) m_comboActivePart->setCurrentIndex(idx);
+        }
+        m_workflow->saveManifest();
+        m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunFullPipeline(nextPart));
+    }
+}
+
+void WidgetWorld3dStudio::_onRunStep1To2()
+{
+    _syncConfigFromUi();
+    m_workflow->saveManifest();
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep1To2());
+}
+
+void WidgetWorld3dStudio::_onRunStep3To5()
+{
+    _syncConfigFromUi();
+    m_workflow->saveManifest();
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep3To5());
+}
+
+void WidgetWorld3dStudio::_onRunStep6()
+{
+    _syncConfigFromUi();
+    m_workflow->saveManifest();
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep6(-1, _selectedTargetPartNumber()));
+}
+
+void WidgetWorld3dStudio::_onRunStep7To9()
+{
+    _syncConfigFromUi();
+    m_workflow->saveManifest();
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep7To9(-1, _selectedTargetPartNumber()));
+}
+
+void WidgetWorld3dStudio::_onStopClicked()
+{
+    m_workflow->cancel();
+    _appendLog(tr("Stop requested — finishing current subprocess cleanly…"));
+}
+
+void WidgetWorld3dStudio::_onInsertSceneWithAi(bool afterSelected)
+{
+    _syncConfigFromUi();
+    bool ok = false;
+    const QString req = QInputDialog::getMultiLineText(
+        this,
+        tr("Insert Scene with AI"),
+        tr("Describe the scene to insert (existing characters keep their locked Kokoro voices; simple grounded actions only):"),
+        {},
+        &ok);
+    if (!ok || req.trimmed().isEmpty())
+    {
+        return;
+    }
+    int sel = m_tabs->currentIndex() == 3 ? m_listFilmstrip->currentRow() : m_tableScenes->currentRow();
+    if (sel < 0) sel = int(m_workflow->state().scenes.size()) - 1;
+    const int insertPos = afterSelected ? (sel + 1) : qMax(0, sel);
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskInsertScene(insertPos, req.trimmed()));
+}
+
+void WidgetWorld3dStudio::_onRegenerateSelectedScene()
+{
+    const int idx = m_listFilmstrip->currentRow();
+    if (idx < 0) return;
+    _syncConfigFromUi();
+    const int tier = m_comboFixTier->currentData().toInt();
+    m_activeTask = std::make_unique<QCoro::Task<void>>(
+        _taskRegenerateScene(idx, m_editHumanFeedback->text().trimmed(), tier));
+}
+
+void WidgetWorld3dStudio::_onQueueFixSelectedScene()
+{
+    const int idx = m_listFilmstrip->currentRow();
+    auto &scenes = m_workflow->mutableState().scenes;
+    if (idx < 0 || idx >= scenes.size()) return;
+    scenes[idx].queuedForFix = !scenes[idx].queuedForFix;
+    scenes[idx].humanFeedback = m_editHumanFeedback->text().trimmed();
+    m_workflow->saveManifest();
+    _refreshFilmstrip();
+}
+
+void WidgetWorld3dStudio::_onApproveSelectedScene()
+{
+    const int idx = m_listFilmstrip->currentRow();
+    auto &scenes = m_workflow->mutableState().scenes;
+    if (idx < 0 || idx >= scenes.size()) return;
+    scenes[idx].state = QStringLiteral("APPROVED");
+    scenes[idx].queuedForFix = false;
+    m_workflow->saveManifest();
+    _refreshFilmstrip();
+}
+
+void WidgetWorld3dStudio::_onTrimSelectedScene()
+{
+    const int idx = m_listFilmstrip->currentRow();
+    if (idx < 0) return;
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskTrimScene(idx, m_spinTrimSec->value()));
+}
+
+void WidgetWorld3dStudio::_onDeleteSelectedScene()
+{
+    const int idx = m_listFilmstrip->currentRow();
+    auto &scenes = m_workflow->mutableState().scenes;
+    if (idx < 0 || idx >= scenes.size()) return;
+    scenes.removeAt(idx);
+    for (int i = 0; i < scenes.size(); ++i) scenes[i].orderIndex = i;
+    m_workflow->saveManifest();
+    _syncUiFromState();
+}
+
+void WidgetWorld3dStudio::_onAssemblePreview()
+{
+    _syncConfigFromUi();
+    m_activeTask = std::make_unique<QCoro::Task<void>>(
+        _taskAssemble(m_workflow->state().config.threeDOnly, _selectedTargetPartNumber()));
+}
+
+void WidgetWorld3dStudio::_onSaveFinalCreative()
+{
+    _syncConfigFromUi();
+    const auto &st = m_workflow->state();
+    const int part = _selectedTargetPartNumber();
+    QString videoPath;
+    if (part > 0)
+    {
+        videoPath = st.partAssembledVideoPaths.value(part);
+        if (videoPath.isEmpty() || !QFileInfo::exists(videoPath))
+        {
+            videoPath = st.partPreview3dPaths.value(part);
+        }
+    }
+    if (videoPath.isEmpty() || !QFileInfo::exists(videoPath))
+    {
+        videoPath = !st.assembledVideoPath.isEmpty() && QFileInfo::exists(st.assembledVideoPath)
+            ? st.assembledVideoPath
+            : st.preview3dVideoPath;
+    }
+    if (videoPath.isEmpty() || !QFileInfo::exists(videoPath))
+    {
+        QMessageBox::information(this, tr("No Assembled Video Yet"),
+                                 tr("Assemble or complete the 3D World video before saving it as a final creative."));
+        return;
+    }
+    m_workflow->saveManifest();
+    const QString deliveryPart = (part > 0 && st.config.totalParts > 1)
+        ? QStringLiteral("part%1").arg(part)
+        : QStringLiteral("full");
+    emit assembledVideoReady(videoPath, m_workflow->state(), deliveryPart);
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskRunFullPipeline(int targetPartNumber)
+{
+    _setBusy(true);
+    const auto res = co_await m_workflow->runFullPipeline(_buildRunContext(), targetPartNumber);
+    _setBusy(false);
+    _syncUiFromState();
+    _refreshLearningJournalView();
+    if (!res.ok)
+    {
+        _appendLog(tr("Pipeline stopped: %1").arg(res.message));
+    }
+    else
+    {
+        _appendLog(tr("Pipeline complete: %1").arg(res.message));
+        m_tabs->setCurrentIndex(3);
+        _loadVideoIntoPlayer(res.outputPath,
+                             targetPartNumber > 0
+                                 ? tr("Assembled Part %1").arg(targetPartNumber)
+                                 : tr("Assembled 3D World Video"));
+    }
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskRunStep1To2()
+{
+    _setBusy(true);
+    const auto ctx = _buildRunContext();
+    auto res = co_await m_workflow->runStep1InitialScript(ctx);
+    if (res.ok && !m_workflow->isCancelled())
+    {
+        res = co_await m_workflow->runStep2ScriptReviewLoop(ctx);
+    }
+    _setBusy(false);
+    _syncUiFromState();
+    _appendLog(res.ok ? tr("Steps 1-2 finished.") : tr("Steps 1-2 failed: %1").arg(res.message));
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskRunStep3To5()
+{
+    _setBusy(true);
+    const auto ctx = _buildRunContext();
+    auto res = co_await m_workflow->runStep3SceneBreakdown(ctx);
+    if (res.ok && !m_workflow->isCancelled())
+    {
+        res = co_await m_workflow->runStep4SceneReviewLoop(ctx);
+    }
+    if (res.ok && !m_workflow->isCancelled() && m_workflow->state().config.fashionUpgradeEnabled)
+    {
+        res = co_await m_workflow->runStep5FashionUpgradePass(ctx);
+    }
+    if (res.ok && !m_workflow->isCancelled() && m_workflow->state().config.numberOfBegins > 1)
+    {
+        res = co_await m_workflow->generateBeginVariants(ctx);
+    }
+    _setBusy(false);
+    _syncUiFromState();
+    _appendLog(res.ok ? tr("Steps 3-5 finished.") : tr("Steps 3-5 failed: %1").arg(res.message));
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskRunStep6(int onlySceneIdx, int targetPartNumber)
+{
+    _setBusy(true);
+    const auto res = co_await m_workflow->runStep6Render3dWorld(_buildRunContext(), onlySceneIdx, targetPartNumber);
+    _setBusy(false);
+    _syncUiFromState();
+    _appendLog(res.ok ? tr("Step 6 finished: %1").arg(res.message)
+                      : tr("Step 6 failed: %1").arg(res.message));
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskRunStep7To9(int onlySceneIdx, int targetPartNumber)
+{
+    _setBusy(true);
+    const auto res = co_await m_workflow->runStep7To9StyledVideoAndQa(_buildRunContext(), onlySceneIdx, targetPartNumber);
+    _setBusy(false);
+    _syncUiFromState();
+    _refreshLearningJournalView();
+    _appendLog(res.ok ? tr("Steps 7-9 finished: %1").arg(res.message)
+                      : tr("Steps 7-9 stopped: %1").arg(res.message));
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskInsertScene(int insertAt, QString requestText)
+{
+    _setBusy(true);
+    const bool alreadyRendered = !m_workflow->state().preview3dVideoPath.isEmpty();
+    const auto res = co_await m_workflow->insertSceneWithAi(
+        _buildRunContext(), insertAt, requestText, alreadyRendered);
+    _setBusy(false);
+    _syncUiFromState();
+    _appendLog(res.ok ? tr("Scene inserted: %1").arg(res.message)
+                      : tr("Scene insertion failed: %1").arg(res.message));
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskRegenerateScene(int sceneIdx, QString feedback, int tier)
+{
+    _setBusy(true);
+    const auto res = co_await m_workflow->regenerateSingleScene(_buildRunContext(), sceneIdx, feedback, tier);
+    _setBusy(false);
+    _syncUiFromState();
+    _refreshLearningJournalView();
+    _appendLog(res.ok ? tr("Clip regenerated: %1").arg(res.message)
+                      : tr("Clip regeneration failed: %1").arg(res.message));
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskTrimScene(int sceneIdx, double targetSec)
+{
+    _setBusy(true);
+    const auto res = co_await m_workflow->trimSceneClip(sceneIdx, targetSec);
+    _setBusy(false);
+    _syncUiFromState();
+    _appendLog(res.ok ? res.message : tr("Trim failed: %1").arg(res.message));
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskAssemble(bool force3dOnly, int targetPartNumber)
+{
+    _setBusy(true);
+    const auto res = co_await m_workflow->assembleFinalVideo(force3dOnly, targetPartNumber);
+    _setBusy(false);
+    _syncUiFromState();
+    if (res.ok)
+    {
+        _loadVideoIntoPlayer(res.outputPath,
+                             targetPartNumber > 0 ? tr("Assembled Part %1").arg(targetPartNumber) : tr("Assembled Preview"));
+    }
+    _appendLog(res.ok ? res.message : tr("Assembly failed: %1").arg(res.message));
+}

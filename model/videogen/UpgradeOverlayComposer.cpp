@@ -229,6 +229,7 @@ QJsonObject UpgradeOverlayComposer::UpgradeOverlaySpec::toJson() const
         {QStringLiteral("visualStyle"), visualStyle},
         {QStringLiteral("eyebrow"), eyebrow},
         {QStringLiteral("brandName"), brandName},
+        {QStringLiteral("websiteDomain"), websiteDomain},
         {QStringLiteral("productName"), productName},
         {QStringLiteral("productType"), productType},
         {QStringLiteral("showPrice"), showPrice},
@@ -253,6 +254,7 @@ UpgradeOverlayComposer::UpgradeOverlaySpec UpgradeOverlayComposer::UpgradeOverla
     if (s.visualStyle.isEmpty()) s.visualStyle = QStringLiteral("luxury_gaming");
     s.eyebrow = obj.value(QStringLiteral("eyebrow")).toString(QStringLiteral("STYLE UPGRADE / ITEM UNLOCKED"));
     s.brandName = obj.value(QStringLiteral("brandName")).toString(QStringLiteral("PRADIZE"));
+    s.websiteDomain = obj.value(QStringLiteral("websiteDomain")).toString().trimmed();
     s.productName = obj.value(QStringLiteral("productName")).toString().trimmed();
     s.productType = obj.value(QStringLiteral("productType")).toString().trimmed();
     s.showPrice = obj.value(QStringLiteral("showPrice")).toBool(false);
@@ -669,10 +671,14 @@ QImage UpgradeOverlayComposer::renderCardLayer(const UpgradeOverlaySpec &spec, i
     const QString statusTxt = spec.statusLabel.trimmed().isEmpty()
         ? QStringLiteral("EQUIPPED")
         : spec.statusLabel.trimmed().toUpper();
+    const QString domainTxt = spec.websiteDomain.trimmed().toUpper();
+    const QString leftFooterTxt = domainTxt.isEmpty()
+        ? (isRpg ? (QStringLiteral("★ ") + statusTxt) : statusTxt)
+        : QStringLiteral("%1 • %2").arg(isRpg ? (QStringLiteral("★ ") + statusTxt) : statusTxt, domainTxt);
     p.setPen(isLuxury ? QColor(235, 205, 140) : QColor(248, 250, 252));
-    p.drawText(QRectF(contentLeft, bottomY, textW * 0.6, bottomH),
+    p.drawText(QRectF(contentLeft, bottomY, domainTxt.isEmpty() ? textW * 0.6 : textW * 0.72, bottomH),
                Qt::AlignLeft | Qt::AlignVCenter,
-               isRpg ? (QStringLiteral("★ ") + statusTxt) : statusTxt);
+               leftFooterTxt);
 
     if (spec.showPrice && !spec.priceText.trimmed().isEmpty())
     {
@@ -686,6 +692,20 @@ QImage UpgradeOverlayComposer::renderCardLayer(const UpgradeOverlaySpec &spec, i
         p.drawRoundedRect(pRect, bottomH / 2.0, bottomH / 2.0);
         p.setPen(QColor(255, 255, 255));
         p.drawText(pRect, Qt::AlignCenter, pTxt);
+        p.restore();
+    }
+    else if (!domainTxt.isEmpty())
+    {
+        const QString webPill = QStringLiteral("🌐 ") + domainTxt;
+        const QFontMetrics wfm(statusFont);
+        const qreal ww = wfm.horizontalAdvance(webPill) + 18.0;
+        const QRectF wRect(contentRight - ww, bottomY, ww, bottomH);
+        p.save();
+        p.setPen(QPen(accent, 1.4));
+        p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 68));
+        p.drawRoundedRect(wRect, bottomH / 2.0, bottomH / 2.0);
+        p.setPen(QColor(255, 255, 255));
+        p.drawText(wRect, Qt::AlignCenter, webPill);
         p.restore();
     }
 

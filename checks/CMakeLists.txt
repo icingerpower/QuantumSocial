@@ -12,13 +12,14 @@ include("${REPO}/../common/gui/progress/progress.cmake")
 include("${REPO}/../common/workingdirectory/workingdirectory.cmake")
 include("${REPO}/gui/gui.cmake")
 include("${REPO}/model/model.cmake")
-add_executable(generation_checks generation_checks.cpp research_checks.cpp story_template_checks.cpp ${GUI_FILES} ${MODEL_FILES}
+add_executable(generation_checks generation_checks.cpp research_checks.cpp story_template_checks.cpp world3d_checks.cpp ${GUI_FILES} ${MODEL_FILES}
     ${AICLI_FILES} ${PROGRESS_DIALOG_FILES} ${WORKING_DIR_FILES})
 target_include_directories(generation_checks PRIVATE "${REPO}"
     "${REPO}/../common/aicli" "${REPO}/../common/gui/progress")
 target_compile_definitions(generation_checks PRIVATE
     SOCIAL_STATS_SCRIPT_DIR="${REPO}/model/accounts"
-    VIDEO_GEN_SCRIPT_DIR="${REPO}/model/videogen")
+    VIDEO_GEN_SCRIPT_DIR="${REPO}/model/videogen"
+    WORLD3D_SCRIPT_DIR="${REPO}/model/world3d")
 target_link_libraries(generation_checks PRIVATE Qt6::Widgets Qt6::Multimedia
     Qt6::MultimediaWidgets QCoro::Core)
 enable_testing()
@@ -28,4 +29,5 @@ add_test(NAME overnight_story COMMAND generation_checks --overnight-story)
 add_test(NAME flow_recovery COMMAND python3 -m unittest -q test_flow_worker test_story_dialogue
     WORKING_DIRECTORY "${REPO}/model/videogen")
 add_test(NAME story_template COMMAND generation_checks --story-template)
-set_tests_properties(generation_checks wardrobe_review_handoff overnight_story story_template PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+add_test(NAME world3d COMMAND generation_checks --world3d)
+set_tests_properties(generation_checks wardrobe_review_handoff overnight_story story_template world3d PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

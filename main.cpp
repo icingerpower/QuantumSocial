@@ -6,6 +6,7 @@
 #include "model/PreferredHashtags.h"
 #include "model/research/AutopilotCommand.h"
 #include "model/research/ResearchCommand.h"
+#include "model/world3d/World3dCommand.h"
 
 #include <QApplication>
 #include <QDialog>
@@ -204,6 +205,11 @@ int main(int argc, char *argv[])
     {
         QCoreApplication app(argc, argv);
         return AutopilotCommand::run(app.arguments());
+    }
+    if (argc > 1 && QString::fromLocal8Bit(argv[1]) == QLatin1String("world3d"))
+    {
+        QApplication app(argc, argv);
+        return World3dCommand::run(app.arguments());
     }
 #ifdef Q_OS_LINUX
     // Qt 6.8's FFmpeg backend enables VA-API hardware decoding by default, but

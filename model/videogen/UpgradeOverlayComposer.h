@@ -23,6 +23,7 @@ public:
         QString visualStyle = QStringLiteral("luxury_gaming");
         QString eyebrow = QStringLiteral("STYLE UPGRADE / ITEM UNLOCKED");
         QString brandName = QStringLiteral("PRADIZE");
+        QString websiteDomain;     // Optional prominent site badge (e.g. "pradize.com")
         QString productName;       // Custom short name, e.g. "Savina"
         QString productType;       // e.g. "Heels", "Boots", "Sandals"
         bool showPrice = false;    // Optional A/B toggle for showing product price

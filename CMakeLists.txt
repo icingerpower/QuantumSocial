@@ -67,7 +67,8 @@ target_include_directories(QuantumSocial PRIVATE ../common/aicli ../common/gui/p
 # launch it via QProcess with zero configuration in a source build.
 target_compile_definitions(QuantumSocial PRIVATE
     SOCIAL_STATS_SCRIPT_DIR="${CMAKE_SOURCE_DIR}/model/accounts"
-    VIDEO_GEN_SCRIPT_DIR="${CMAKE_SOURCE_DIR}/model/videogen")
+    VIDEO_GEN_SCRIPT_DIR="${CMAKE_SOURCE_DIR}/model/videogen"
+    WORLD3D_SCRIPT_DIR="${CMAKE_SOURCE_DIR}/model/world3d")
 
 set_target_properties(QuantumSocial PROPERTIES
     MACOSX_BUNDLE_GUI_IDENTIFIER my.example.com

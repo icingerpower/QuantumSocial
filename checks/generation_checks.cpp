@@ -1953,6 +1953,7 @@ static void checkLastUpdateColumn(const QDir &root)
 
 void checkResearch(const QDir &root);
 void checkVideoStoryTemplates(const QDir &root);
+void checkWorld3dWorkflow(const QDir &root);
 
 static void checkMultiGeneratorRoutingAndFlow(const QDir &root)
 {
@@ -7293,6 +7294,11 @@ int main(int argc, char **argv)
             checkVideoStoryTemplates(root);
             return 0;
         }
+        if (app.arguments().contains("--world3d"))
+        {
+            checkWorld3dWorkflow(root);
+            return 0;
+        }
         if (qEnvironmentVariableIsSet("QS_STORIES_ONLY"))
         {
             checkPradizeStorytellingAndProducts(root);
@@ -7537,12 +7543,16 @@ int main(int argc, char **argv)
                     "multi_video method registered");
             require(AbstractGenerationMethod::methodById(QStringLiteral("story")) != nullptr,
                     "story method registered");
+            require(AbstractGenerationMethod::methodById(QStringLiteral("world_3d")) != nullptr,
+                    "world_3d 4th method registered");
             require(AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("single")),
                     "single supports automatic batch generation");
             require(AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("multi_video")),
                     "multi_video supports automatic batch generation");
             require(!AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story")),
                     "story long video workflow is excluded from automatic batch generation");
+            require(!AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("world_3d")),
+                    "world_3d long video workflow is excluded from automatic batch generation");
 
             const QString sampleImg = regDir.filePath(QStringLiteral("sample_shoe.png"));
             {
@@ -7632,110 +7642,73 @@ int main(int argc, char **argv)
                         "Storytelling checkbox disabled and hidden in PaneWorkflow automatic generation");
             }
 
-            // 2. Dynamic 4th Method ("world_3d") & 5th Overflow Method adaptation via scoped Recorder
+            // 2. Built-in 4th Method ("world_3d") & dynamic 5th Overflow Method adaptation via scoped Recorder
             require(rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAdd")) != nullptr,
                     "Single Add button dynamically created");
             require(rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAddMultiVideo")) != nullptr,
                     "Multi-video Add button dynamically created");
             require(rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAddStory")) != nullptr,
                     "Story Video Add button dynamically created");
+            auto *btnBuiltInWorld3d = rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAddWorld3d"));
+            auto *studioBuiltInWorld3d = rPane.findChild<QWidget *>(QStringLiteral("widgetEmbeddedWorld3dStudio"));
+            require(btnBuiltInWorld3d != nullptr, "Built-in 4th method (world_3d) Add button dynamically created");
+            require(studioBuiltInWorld3d != nullptr, "Built-in 4th method (world_3d) embedded studio mounted dynamically");
+            require(TableProjects::formatTypeLabel(QStringLiteral("world_3d")) == QStringLiteral("3D World"),
+                    "TableProjects resolves built-in 4th method display name");
+
+            btnBuiltInWorld3d->click();
+            const int wBuiltInRow = rPane.currentProjectRow();
+            require(wBuiltInRow >= 0 && rPane.projectsModel()->projectType(wBuiltInRow) == QStringLiteral("world_3d"),
+                    "clicking built-in 4th method Add button creates world_3d project");
+            auto *rightStackBuiltIn = rPane.findChild<QStackedWidget *>(QStringLiteral("stackedGenerationRightMode"));
+            require(rightStackBuiltIn && rightStackBuiltIn->currentWidget() == studioBuiltInWorld3d,
+                    "selecting built-in world_3d project activates its embedded studio workspace");
+            rPane.projectsModel()->removeProject(wBuiltInRow);
 
             {
-                class DummyWorld3dMethod final : public AbstractGenerationMethod
+                // Test >4 methods overflow menu & dynamic removal with a scoped 5th method
+                class DummyFifthMethod final : public AbstractGenerationMethod
                 {
                 public:
-                    QString getId() const override { return QStringLiteral("world_3d"); }
-                    QString getDisplayName() const override { return QStringLiteral("3D World"); }
-                    int sortOrder() const override { return 40; }
-                    QString defaultProjectNamePrefix() const override { return QStringLiteral("3D World"); }
+                    QString getId() const override { return QStringLiteral("fifth_extra"); }
+                    QString getDisplayName() const override { return QStringLiteral("Fifth Extra"); }
+                    int sortOrder() const override { return 50; }
+                    QString defaultProjectNamePrefix() const override { return QStringLiteral("Fifth Extra"); }
                     bool supportsAutoGeneration() const override { return false; }
-                    QStringList manifestFileNames() const override { return {QStringLiteral("world_3d_production.json")}; }
                 };
 
-                class DummyWorld3dMethodUi final : public AbstractGenerationMethodUi
-                {
-                public:
-                    QString methodId() const override { return QStringLiteral("world_3d"); }
-                    QString addButtonLabel() const override { return QStringLiteral("🌐 3D World Video"); }
-                    QString addButtonObjectName() const override { return QStringLiteral("buttonProjectAddWorld3d"); }
-                    void onAddProjectClicked(GenerationPaneHost &host) override
-                    {
-                        const int r = host.projectsModel()->addProjectForMethod(methodId(), QStringLiteral("My 3D World"));
-                        host.selectProjectRow(r);
-                        host.setWorkspaceViewActive(true);
-                    }
-                    bool hasCustomWorkspace() const override { return true; }
-                    QString workspaceButtonLabel() const override { return QStringLiteral("🌐 3D World Studio"); }
-                    QWidget *createWorkspaceWidget(GenerationPaneHost &, QWidget *parent) override
-                    {
-                        auto *w = new QWidget(parent);
-                        w->setObjectName(QStringLiteral("widgetEmbeddedWorld3dStudio"));
-                        return w;
-                    }
-                    QWidget *createProjectToolbarWidget(GenerationPaneHost &, QWidget *parent) override
-                    {
-                        auto *w = new QWidget(parent);
-                        auto *b = new QPushButton(QStringLiteral("Render 3D"), w);
-                        b->setObjectName(QStringLiteral("buttonWorld3dRender"));
-                        return w;
-                    }
-                    void onGenerateClicked(GenerationPaneHost &host, int) override
-                    {
-                        host.setWorkspaceViewActive(true);
-                    }
-                };
-
-                DummyWorld3dMethod m4;
-                AbstractGenerationMethod::Recorder recM4(&m4);
-                DummyWorld3dMethodUi ui4;
-                AbstractGenerationMethodUi::Recorder recUi4(&ui4);
-
-                require(!AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("world_3d")),
-                        "4th long 3D world method reports supportsAutoGeneration() == false");
-                require(TableProjects::formatTypeLabel(QStringLiteral("world_3d")) == QStringLiteral("3D World"),
-                        "TableProjects resolves dynamic 4th method display name");
-
-                rPane.rebuildGenerationMethodUi();
-                auto *btnWorld3d = rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAddWorld3d"));
-                auto *studioWorld3d = rPane.findChild<QWidget *>(QStringLiteral("widgetEmbeddedWorld3dStudio"));
-                auto *btnRender3d = rPane.findChild<QPushButton *>(QStringLiteral("buttonWorld3dRender"));
-                require(btnWorld3d != nullptr, "4th method creation button added dynamically");
-                require(studioWorld3d != nullptr, "4th method custom studio mounted dynamically");
-                require(btnRender3d != nullptr, "4th method custom toolbar mounted dynamically");
-
-                btnWorld3d->click();
-                const int wRow = rPane.currentProjectRow();
-                require(wRow >= 0 && rPane.projectsModel()->projectType(wRow) == QStringLiteral("world_3d"),
-                        "clicking 4th method Add button creates world_3d project");
-                auto *rightStack = rPane.findChild<QStackedWidget *>(QStringLiteral("stackedGenerationRightMode"));
-                require(rightStack && rightStack->currentWidget() == studioWorld3d,
-                        "selecting 4th method project activates its embedded studio workspace");
-
-                // Test >4 methods overflow menu
                 class DummyFifthUi final : public AbstractGenerationMethodUi
                 {
                 public:
                     QString methodId() const override { return QStringLiteral("fifth_extra"); }
                     QString addButtonLabel() const override { return QStringLiteral("Fifth Extra"); }
                     QString addButtonObjectName() const override { return QStringLiteral("buttonProjectAddFifth"); }
+                    bool hasCustomWorkspace() const override { return true; }
+                    QString workspaceButtonLabel() const override { return QStringLiteral("Fifth Studio"); }
+                    QWidget *createWorkspaceWidget(GenerationPaneHost &, QWidget *parent) override
+                    {
+                        auto *w = new QWidget(parent);
+                        w->setObjectName(QStringLiteral("widgetEmbeddedFifthStudio"));
+                        return w;
+                    }
                     void onAddProjectClicked(GenerationPaneHost &) override {}
                     void onGenerateClicked(GenerationPaneHost &, int) override {}
                 };
+                DummyFifthMethod m5;
+                AbstractGenerationMethod::Recorder recM5(&m5);
                 DummyFifthUi ui5;
                 AbstractGenerationMethodUi::Recorder recUi5(&ui5);
                 rPane.rebuildGenerationMethodUi();
                 require(rPane.findChild<QToolButton *>(QStringLiteral("buttonProjectAddMoreMenu")) != nullptr,
                         "5th method automatically creates compact 'Add more' overflow menu");
-
-                rPane.projectsModel()->removeProject(wRow);
+                require(rPane.findChild<QWidget *>(QStringLiteral("widgetEmbeddedFifthStudio")) != nullptr,
+                        "5th method custom studio mounted dynamically");
             }
 
-            // Leaving scope unregistered m4/ui4/ui5 — rebuild UI and verify clean removal!
+            // Leaving scope unregistered m5/ui5 — rebuild UI and verify clean removal!
             rPane.rebuildGenerationMethodUi();
-            require(rPane.findChild<QPushButton *>(QStringLiteral("buttonProjectAddWorld3d")) == nullptr,
-                    "unregistering 4th method removes its creation button");
-            require(rPane.findChild<QWidget *>(QStringLiteral("widgetEmbeddedWorld3dStudio")) == nullptr,
-                    "unregistering 4th method prunes its workspace widget");
+            require(rPane.findChild<QWidget *>(QStringLiteral("widgetEmbeddedFifthStudio")) == nullptr,
+                    "unregistering 5th method prunes its workspace widget");
             require(rPane.findChild<QToolButton *>(QStringLiteral("buttonProjectAddMoreMenu")) == nullptr,
                     "overflow menu disappears once method count returns to <= 4");
 

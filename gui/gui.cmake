@@ -8,6 +8,8 @@ SET(GUI_FILES
     ${CMAKE_CURRENT_LIST_DIR}/generation/MultiVideoGenerationMethodUi.cpp
     ${CMAKE_CURRENT_LIST_DIR}/generation/StoryVideoGenerationMethodUi.h
     ${CMAKE_CURRENT_LIST_DIR}/generation/StoryVideoGenerationMethodUi.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/generation/World3dGenerationMethodUi.h
+    ${CMAKE_CURRENT_LIST_DIR}/generation/World3dGenerationMethodUi.cpp
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneResearch.h
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneResearch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/DialogEditProductDetails.cpp
@@ -54,6 +56,8 @@ SET(GUI_FILES
     ${CMAKE_CURRENT_LIST_DIR}/DialogStoryGeneration.h
     ${CMAKE_CURRENT_LIST_DIR}/WidgetStoryStudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WidgetStoryStudio.h
+    ${CMAKE_CURRENT_LIST_DIR}/WidgetWorld3dStudio.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/WidgetWorld3dStudio.h
     ${CMAKE_CURRENT_LIST_DIR}/DialogValidateIdea.cpp
     ${CMAKE_CURRENT_LIST_DIR}/DialogValidateIdea.h
     ${CMAKE_CURRENT_LIST_DIR}/WidgetCreativeReview.cpp

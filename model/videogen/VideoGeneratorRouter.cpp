@@ -109,6 +109,39 @@ VideoGeneratorRouter VideoGeneratorRouter::pinned(const QString &generatorId)
     return router;
 }
 
+VideoGeneratorRouter VideoGeneratorRouter::alternating(
+    const QStringList &generatorIds,
+    const TableGenerationSettings *settings)
+{
+    VideoGeneratorRouter router;
+    router.m_mode = TableGenerationSettings::RoutingMode::WeightedSplit;
+    const auto &allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
+    for (const QString &id : generatorIds)
+    {
+        AbstractVideoGenerator *gen = allGens.value(id);
+        if (!gen)
+        {
+            continue;
+        }
+        Candidate c;
+        c.id = id;
+        c.name = gen->getName();
+        c.priority = gen->defaultPriority();
+        const int configuredWeight = settings ? settings->usageWeight(id) : 100;
+        c.weight = configuredWeight > 0 ? configuredWeight : 100;
+        router.m_candidates << c;
+    }
+    std::sort(router.m_candidates.begin(), router.m_candidates.end(),
+              [](const Candidate &a, const Candidate &b) {
+        if (a.priority != b.priority)
+        {
+            return a.priority < b.priority;
+        }
+        return a.id < b.id;
+    });
+    return router;
+}
+
 QString VideoGeneratorRouter::pickNext()
 {
     QList<int> availableIndices;

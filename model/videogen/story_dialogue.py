@@ -127,17 +127,51 @@ def advance_audio(request):
     return dict(path=str(output.resolve()))
 
 
+def world3d_speak(request, home):
+    """Synthesize one character line using an explicit locked Kokoro voiceId."""
+    text = (request.get("text") or "").strip()
+    if not text:
+        raise ValueError("Missing dialogue text for world3d_speak.")
+    voice = (request.get("voiceId") or "af_heart").strip()
+    lang = (request.get("lang") or ("en-gb" if voice.startswith("b") else "en-us")).strip()
+    pitch = float(request.get("pitch") or 1.0)
+    speed = float(request.get("speed") or 1.0)
+    out_path = Path(request["outputPath"])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(
+        json.dumps([text, voice, lang, round(pitch, 3), round(speed, 3)], sort_keys=True).encode()
+    ).hexdigest()[:20]
+    cache_marker = out_path.with_suffix(".key")
+    if out_path.is_file() and cache_marker.is_file() and cache_marker.read_text(encoding="utf-8").strip() == key:
+        return dict(path=str(out_path.resolve()), voice=voice, durationSec=round(duration(out_path), 3))
+
+    with tempfile.TemporaryDirectory(dir=str(out_path.parent)) as tmp:
+        raw = Path(tmp) / "raw.wav"
+        fitted = Path(tmp) / "fitted.wav"
+        synthesize(home, text, voice, lang, pitch, raw)
+        atempo = max(0.75, min(1.35, speed))
+        run("ffmpeg", "-y", "-v", "error", "-filter_threads", "1", "-i", str(raw),
+            "-af", f"atempo={atempo},aresample=48000,apad=pad_dur=0.18",
+            "-ac", "2", "-threads", "1", str(fitted))
+        fitted.replace(out_path)
+    cache_marker.write_text(key, encoding="utf-8")
+    return dict(path=str(out_path.resolve()), voice=voice, durationSec=round(duration(out_path), 3))
+
+
 def main():
     home = Path(os.getenv("QS_STORY_VOICE_DIR") or
                 Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "quantumsocial/story-voice")
-    if sys.argv[1] == "prepare":
+    if sys.argv[1] in ("prepare", "world3d_speak"):
         python = home / "env/bin/python"
         if not python.is_file():
             raise ValueError("Install local English voices with model/videogen/install_story_voice.sh.")
         if Path(sys.prefix) != python.parent.parent:
             os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
             os.execv(python, [str(python), *sys.argv])
-        return prepare(json.load(sys.stdin), home)
+        req = json.load(sys.stdin)
+        if sys.argv[1] == "world3d_speak":
+            return world3d_speak(req, home)
+        return prepare(req, home)
     request = json.load(sys.stdin)
     if sys.argv[1] == "advance":
         return advance_audio(request)

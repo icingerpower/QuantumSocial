@@ -1,0 +1,139 @@
+#pragma GCC optimize("O1")
+
+#include "World3dCommand.h"
+
+#include "AbstractCli.h"
+#include "World3dProductionWorkflow.h"
+#include "model/research/ResearchStore.h"
+#include "model/videogen/TableGenerationSettings.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QTimer>
+
+#include <iostream>
+#include <memory>
+
+namespace
+{
+AbstractCli *resolveCliOrFallback(const QString &name, const QList<AbstractCli *> &allClis)
+{
+    if (!name.trimmed().isEmpty())
+    {
+        if (AbstractCli *found = AbstractCli::findByName(name.trimmed(), true))
+        {
+            return found;
+        }
+        for (AbstractCli *c : allClis)
+        {
+            if (c && c->getName().compare(name.trimmed(), Qt::CaseInsensitive) == 0)
+            {
+                return c;
+            }
+        }
+    }
+    return allClis.isEmpty() ? nullptr : allClis.first();
+}
+
+QCoro::Task<void> runWorld3dTask(World3d::World3dProductionWorkflow *workflow,
+                                 World3d::World3dProductionWorkflow::RunContext ctx,
+                                 int partNumber,
+                                 bool beginsOnly,
+                                 int *outExitCode)
+{
+    const auto res = beginsOnly
+        ? co_await workflow->runStep7To9BeginVariantsOnly(ctx)
+        : co_await workflow->runFullPipeline(ctx, partNumber);
+    if (res.ok)
+    {
+        std::cout << "SUCCESS: " << res.message.toStdString()
+                  << "\nOUTPUT: " << res.outputPath.toStdString() << std::endl;
+        if (outExitCode) *outExitCode = 0;
+    }
+    else
+    {
+        std::cerr << "FAILED: " << res.message.toStdString() << std::endl;
+        if (outExitCode) *outExitCode = 1;
+    }
+    QCoreApplication::exit(outExitCode ? *outExitCode : 1);
+}
+} // namespace
+
+int World3dCommand::run(const QStringList &arguments)
+{
+    if (arguments.size() < 4)
+    {
+        std::cerr << "Usage: QuantumSocial world3d <projectDir> <workingDir> [partNumber]\n";
+        return 2;
+    }
+
+    const QString projectDir = QDir(arguments.at(2)).absolutePath();
+    const QString workingDir = QDir(arguments.at(3)).absolutePath();
+    int partNumber = 1;
+    if (arguments.size() >= 5)
+    {
+        bool ok = false;
+        const int parsed = arguments.at(4).toInt(&ok);
+        if (ok && parsed >= 0)
+        {
+            partNumber = parsed;
+        }
+    }
+
+    if (!QFileInfo::exists(QDir(projectDir).absoluteFilePath(QStringLiteral("world_3d_production.json"))))
+    {
+        std::cerr << "No world_3d_production.json found in " << projectDir.toStdString() << '\n';
+        return 1;
+    }
+
+    TableGenerationSettings genSettings(workingDir);
+    ResearchStore researchStore(workingDir);
+    World3d::World3dProductionWorkflow workflow;
+    workflow.setProjectDir(projectDir);
+
+    const auto &cfg = workflow.state().config;
+    const QList<AbstractCli *> allClis = AbstractCli::ALL_CLIS();
+
+    World3d::World3dProductionWorkflow::RunContext ctx;
+    ctx.scriptCli = resolveCliOrFallback(cfg.scriptCliName, allClis);
+    ctx.sceneBreakdownCli = resolveCliOrFallback(cfg.sceneBreakdownCliName, allClis);
+    ctx.reviewCli = resolveCliOrFallback(cfg.reviewCliName, allClis);
+    ctx.threeDGenCli = resolveCliOrFallback(cfg.threeDGenCliName, allClis);
+    ctx.imageRegenCli = resolveCliOrFallback(cfg.imageRegenCliName, allClis);
+    ctx.qaCli = resolveCliOrFallback(cfg.qaCliName, allClis);
+    ctx.generationSettings = &genSettings;
+    ctx.researchStore = &researchStore;
+    ctx.workingDirPath = workingDir;
+
+    std::cout << "World3D CLI runner starting:"
+              << "\n  projectDir : " << projectDir.toStdString()
+              << "\n  workingDir : " << workingDir.toStdString()
+              << "\n  targetPart : " << partNumber
+              << "\n  stage      : " << workflow.state().stage.toStdString()
+              << "\n  scriptCli  : " << (ctx.scriptCli ? ctx.scriptCli->getName().toStdString() : "<none>")
+              << "\n  scenesCli  : " << (ctx.sceneBreakdownCli ? ctx.sceneBreakdownCli->getName().toStdString() : "<none>")
+              << "\n  reviewCli  : " << (ctx.reviewCli ? ctx.reviewCli->getName().toStdString() : "<none>")
+              << "\n  imageCli   : " << (ctx.imageRegenCli ? ctx.imageRegenCli->getName().toStdString() : "<none>")
+              << "\n  qaCli      : " << (ctx.qaCli ? ctx.qaCli->getName().toStdString() : "<none>")
+              << std::endl;
+
+    QObject::connect(&workflow, &World3d::World3dProductionWorkflow::logMessage,
+                     [](const QString &msg) {
+        std::cout << msg.toStdString() << std::endl;
+    });
+    QObject::connect(&workflow, &World3d::World3dProductionWorkflow::stageProgress,
+                     [](int cur, int tot, const QString &label) {
+        std::cout << "[Progress " << cur << "/" << tot << "] " << label.toStdString() << std::endl;
+    });
+
+    int exitCode = 1;
+    const bool beginsOnly = arguments.contains(QStringLiteral("--begins-only"));
+    std::unique_ptr<QCoro::Task<void>> activeTask;
+    QTimer::singleShot(0, [&]() {
+        activeTask = std::make_unique<QCoro::Task<void>>(
+            runWorld3dTask(&workflow, ctx, partNumber, beginsOnly, &exitCode));
+    });
+
+    return QCoreApplication::exec();
+}

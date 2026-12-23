@@ -5,6 +5,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/storytelling/storytelling.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/storytemplates/storytemplates.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/videogen/videogen.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/videos/videos.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/world3d/world3d.cmake)
 
 SET(MODEL_FILES
     ${CMAKE_CURRENT_LIST_DIR}/research/ResearchCommand.h
@@ -50,4 +51,5 @@ SET(MODEL_FILES
     ${STORYTEMPLATES_FILES}
     ${VIDEOGEN_FILES}
     ${VIDEOS_FILES}
+    ${WORLD3D_FILES}
 )

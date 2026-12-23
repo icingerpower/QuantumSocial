@@ -1,0 +1,171 @@
+#ifndef WORLD3DPRODUCTIONWORKFLOW_H
+#define WORLD3DPRODUCTIONWORKFLOW_H
+
+#include "World3dLearningJournal.h"
+#include "World3dSchemas.h"
+
+#include <QCoro/QCoroTask>
+#include <QObject>
+#include <QString>
+
+class AbstractCli;
+class ResearchStore;
+class TableGenerationSettings;
+class VideoGeneratorRouter;
+
+namespace World3d
+{
+
+// Resumable 9-step orchestrator for the 3D World long-video generation method:
+//   1. Speech-focused initial script (grounded in selected Social Need + Narrative Mechanism)
+//   2. Review/improve loop for maximum emotion & curiosity until done (bounded safety cap)
+//   3. Scene breakdown (characters w/ locked Kokoro voices, places, scenes hitting 55/25/15/5
+//      proportions, >= 5 min duration, strictly simple grounded actions)
+//   4. Scene breakdown review/improve loop until done
+//   5. Optional Fashion Upgrade pass (Pradize outfit-change scenes highlighting pradize.com)
+//   6. Audio-first locked Kokoro TTS + 3D world CLI spec + Blender 3D render (exact first/last
+//      3D frames per scene) + mood-reactive music bed + Pradize upgrade cards/SFX
+//   7. Optional realistic/manga/cartoon image regeneration + alternating multi-backend video
+//      generation for scenes with people, ALWAYS remuxing locked Step 6 character voices
+//   8. 3-tier escalation ladder (1: text prompt -> 2: image regen -> 3: scene redesign)
+//      tracked by exact totalRetryAfterTweak accounting & persistent Learning Journal
+//   9. Per-clip Vision QA (frame extraction + TRIM_END fast path + retry/escalate)
+// Plus interactive human review actions: regenerate single scene, insert scene via CLI,
+// trim clip, and re-assemble final video.
+class World3dProductionWorkflow : public QObject
+{
+    Q_OBJECT
+
+public:
+    struct RunContext
+    {
+        AbstractCli *scriptCli = nullptr;
+        AbstractCli *sceneBreakdownCli = nullptr;
+        AbstractCli *reviewCli = nullptr;
+        AbstractCli *threeDGenCli = nullptr;
+        AbstractCli *imageRegenCli = nullptr;
+        AbstractCli *qaCli = nullptr;
+        TableGenerationSettings *generationSettings = nullptr;
+        ResearchStore *researchStore = nullptr;
+        QString workingDirPath;
+    };
+
+    struct StepResult
+    {
+        bool ok = false;
+        QString message;
+        QString outputPath;
+    };
+
+    explicit World3dProductionWorkflow(QObject *parent = nullptr);
+
+    void setProjectDir(const QString &projectDir);
+    QString projectDir() const { return m_projectDir; }
+    QString manifestPath() const { return m_manifestPath; }
+
+    const World3dProductionState &state() const { return m_state; }
+    World3dProductionState &mutableState() { return m_state; }
+    void setState(const World3dProductionState &state);
+    bool loadManifest();
+    bool saveManifest() const;
+
+    void cancel();
+    void resetCancel();
+    bool isCancelled() const { return m_cancelled; }
+
+    // Full resumable pipeline (Steps 1 -> 9).
+    // When config.totalParts > 1, pass targetPartNumber = 1 first so Part 1 renders/generates
+    // before spending render/video budget on Parts 2..N; later invoke with targetPartNumber = 2, 3...
+    // Pass targetPartNumber = 0 to render all parts.
+    QCoro::Task<StepResult> runFullPipeline(RunContext ctx, int targetPartNumber = 1);
+
+    // Individual stages (can also be triggered directly from Studio tabs)
+    QCoro::Task<StepResult> runStep1InitialScript(RunContext ctx);
+    QCoro::Task<StepResult> runStep2ScriptReviewLoop(RunContext ctx);
+    QCoro::Task<StepResult> runStep3SceneBreakdown(RunContext ctx);
+    QCoro::Task<StepResult> runStep4SceneReviewLoop(RunContext ctx);
+    QCoro::Task<StepResult> runStep5FashionUpgradePass(RunContext ctx);
+    QCoro::Task<StepResult> generateBeginVariants(RunContext ctx);
+    QCoro::Task<StepResult> runStep6Render3dWorld(RunContext ctx, int onlySceneIdx = -1, int targetPartNumber = 0);
+    QCoro::Task<StepResult> runStep7To9StyledVideoAndQa(RunContext ctx, int onlySceneIdx = -1, int targetPartNumber = 0);
+    // Runs Step 7-9 only for alternate opening Begin variants (Begin 2..N) and assembles each Begin preview.
+    QCoro::Task<StepResult> runStep7To9BeginVariantsOnly(RunContext ctx);
+
+    void selectBeginVariant(int variantIndex);
+
+    // Human-in-the-loop surgical actions (like Method 3)
+    QCoro::Task<StepResult> regenerateSingleScene(RunContext ctx,
+                                                  int sceneIdx,
+                                                  const QString &humanInstruction,
+                                                  int startTier = 1);
+    QCoro::Task<StepResult> insertSceneWithAi(RunContext ctx,
+                                              int insertAtIndex,
+                                              const QString &humanRequest,
+                                              bool renderImmediately = true);
+    QCoro::Task<StepResult> trimSceneClip(int sceneIdx, double targetSec);
+    QCoro::Task<StepResult> assembleFinalVideo(bool force3dOnly = false, int targetPartNumber = 0);
+
+signals:
+    void logMessage(const QString &line);
+    void stageProgress(int current, int total, const QString &label);
+    void stateChanged();
+    void sceneUpdated(int sceneIndex);
+
+private:
+    QString _journalDir(const RunContext &ctx) const;
+    QString _scenesDir() const;
+    QString _audioDir() const;
+    QString _framesDir() const;
+    QString _videosDir() const;
+
+    QCoro::Task<StepResult> _synthesizeSceneVoice(World3dScene &scene, const World3dCharacter &speaker);
+    QCoro::Task<StepResult> _composeSceneAudioAndOverlay(const World3dScene &scene,
+                                                         double sceneStartOffsetSec,
+                                                         const QString &inputVideoPath,
+                                                         const QString &outputVideoPath);
+    QCoro::Task<StepResult> _render3dSceneObject(const RunContext &ctx,
+                                                 World3dScene &scene,
+                                                 double startOffsetSec);
+    QCoro::Task<StepResult> _renderOne3dScene(const RunContext &ctx, int sceneIdx, double startOffsetSec);
+    QCoro::Task<StepResult> _runStyledVideoAndQaForScene(const RunContext &ctx,
+                                                         World3dScene &scene,
+                                                         double startOffsetSec,
+                                                         ::VideoGeneratorRouter &router,
+                                                         World3dLearningJournal &journal,
+                                                         bool *outQuotaExhaustedAll);
+    QCoro::Task<StepResult> _regenerateStyledFrames(const RunContext &ctx,
+                                                    World3dScene &scene,
+                                                    const QString &tweakGuidance,
+                                                    bool needEndFrame,
+                                                    bool *outQuotaOrAuth = nullptr);
+    QCoro::Task<StepResult> _inspectClipWithQa(const RunContext &ctx,
+                                               const World3dScene &scene,
+                                               const QString &videoPath,
+                                               QString *outVerdict,
+                                               double *outTrimSec,
+                                               QString *outReason,
+                                               QString *outCategory);
+    QCoro::Task<bool> _applyEscalationTierOnScene(const RunContext &ctx,
+                                                  World3dScene &scene,
+                                                  int tier,
+                                                  const QString &failureReason,
+                                                  const QString &failureCategory,
+                                                  const World3dLearningJournal &journal,
+                                                  QString *outAppliedSummary);
+    QCoro::Task<bool> _applyEscalationTier(const RunContext &ctx,
+                                           int sceneIdx,
+                                           int tier,
+                                           const QString &failureReason,
+                                           const QString &failureCategory,
+                                           const World3dLearningJournal &journal,
+                                           QString *outAppliedSummary);
+
+    QString m_projectDir;
+    QString m_manifestPath;
+    World3dProductionState m_state;
+    bool m_cancelled = false;
+};
+
+} // namespace World3d
+
+#endif // WORLD3DPRODUCTIONWORKFLOW_H

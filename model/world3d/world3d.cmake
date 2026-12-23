@@ -1,0 +1,14 @@
+SET(WORLD3D_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/World3dSchemas.h
+    ${CMAKE_CURRENT_LIST_DIR}/World3dSchemas.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/World3dLearningJournal.h
+    ${CMAKE_CURRENT_LIST_DIR}/World3dLearningJournal.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/Abstract3dRenderer.h
+    ${CMAKE_CURRENT_LIST_DIR}/Abstract3dRenderer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/World3dGenerationMethod.h
+    ${CMAKE_CURRENT_LIST_DIR}/World3dGenerationMethod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/World3dProductionWorkflow.h
+    ${CMAKE_CURRENT_LIST_DIR}/World3dProductionWorkflow.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/World3dCommand.h
+    ${CMAKE_CURRENT_LIST_DIR}/World3dCommand.cpp
+)
