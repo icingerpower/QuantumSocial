@@ -74,7 +74,7 @@ int World3dCommand::run(const QStringList &arguments)
 {
     if (arguments.size() < 4)
     {
-        std::cerr << "Usage: QuantumSocial world3d <projectDir> <workingDir> [partNumber]\n";
+        std::cerr << "Usage: QuantumSocial world3d <projectDir> <workingDir> [partNumber] [--approve-3d | --begins-only]\n";
         return 2;
     }
 
@@ -97,12 +97,26 @@ int World3dCommand::run(const QStringList &arguments)
         return 1;
     }
 
-    TableGenerationSettings genSettings(workingDir);
-    ResearchStore researchStore(workingDir);
     World3d::World3dProductionWorkflow workflow;
     workflow.setProjectDir(projectDir);
 
     const auto &cfg = workflow.state().config;
+    const bool beginsOnly = arguments.contains(QStringLiteral("--begins-only"));
+    if (arguments.contains(QStringLiteral("--approve-3d")))
+    {
+        if (beginsOnly || partNumber > cfg.totalParts || !cfg.humanValidate3dFirst || cfg.effectiveThreeDOnly())
+        {
+            std::cerr << "Approval requires a valid part and a realistic project with manual 3D review enabled.\n";
+            return 2;
+        }
+        const auto result = workflow.approve3dPart(cfg.totalParts == 1 ? 1 : partNumber);
+        auto &stream = result.ok ? std::cout : std::cerr;
+        stream << result.message.toStdString() << std::endl;
+        return result.ok ? 0 : 1;
+    }
+
+    TableGenerationSettings genSettings(workingDir);
+    ResearchStore researchStore(workingDir);
     const QList<AbstractCli *> allClis = AbstractCli::ALL_CLIS();
 
     World3d::World3dProductionWorkflow::RunContext ctx;
@@ -141,7 +155,6 @@ int World3dCommand::run(const QStringList &arguments)
     });
 
     int exitCode = 1;
-    const bool beginsOnly = arguments.contains(QStringLiteral("--begins-only"));
     std::unique_ptr<QCoro::Task<void>> activeTask;
     QTimer::singleShot(0, [&]() {
         activeTask = std::make_unique<QCoro::Task<void>>(
