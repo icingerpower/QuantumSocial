@@ -1,4 +1,8 @@
 SET(WORLD3D_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/World3dStage.h
+    ${CMAKE_CURRENT_LIST_DIR}/World3dStage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/render_stage.py
+    ${CMAKE_CURRENT_LIST_DIR}/stage.js
     ${CMAKE_CURRENT_LIST_DIR}/World3dSchemas.h
     ${CMAKE_CURRENT_LIST_DIR}/World3dSchemas.cpp
     ${CMAKE_CURRENT_LIST_DIR}/World3dLearningJournal.h

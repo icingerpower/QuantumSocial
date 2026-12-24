@@ -10,16 +10,14 @@
 namespace World3d
 {
 
-// Abstract 3D scene renderer for Step 6 of the 3D World generation workflow.
-// Default implementation drives headless Blender 4.x via xvfb-run +
-// model/world3d/render_world_3d.py. Tests can install a scoped override
-// without launching Blender.
+// Step 6 scene renderer. Tests can install a scoped override.
 class Abstract3dRenderer
 {
 public:
     struct RenderRequest
     {
         QString sceneSpecJsonPath;
+        QJsonObject staging;
         QString sceneId;
         QString styleId = QStringLiteral("realistic");
         double durationSec = 4.0;
@@ -48,7 +46,7 @@ public:
     virtual QString installCommand() const = 0;
     virtual QCoro::Task<RenderResult> renderScene(RenderRequest request) const = 0;
 
-    // Active renderer used by World3dProductionWorkflow (defaults to Blender3dRenderer).
+    // Active renderer used by World3dProductionWorkflow (defaults to StageRenderer).
     static const Abstract3dRenderer *activeRenderer();
 
     // RAII override for unit tests or alternative engines.
@@ -63,7 +61,7 @@ public:
     };
 };
 
-class Blender3dRenderer final : public Abstract3dRenderer
+class StageRenderer final : public Abstract3dRenderer
 {
 public:
     QString name() const override;

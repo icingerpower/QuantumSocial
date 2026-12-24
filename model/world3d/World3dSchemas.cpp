@@ -520,6 +520,7 @@ QJsonObject World3dConfig::toJson() const
         {QStringLiteral("videoGeneratorIds"), fromStringList(videoGeneratorIds)},
         {QStringLiteral("preferredFaceVideoGeneratorId"), preferredFaceVideoGeneratorId},
         {QStringLiteral("threeDOnly"), effectiveThreeDOnly()},
+        {QStringLiteral("humanValidate3dFirst"), humanValidate3dFirst},
         {QStringLiteral("addSubtitles"), addSubtitles},
         {QStringLiteral("styleId"), styleId},
         {QStringLiteral("fashionUpgradeEnabled"), fashionUpgradeEnabled},
@@ -563,6 +564,7 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
         ? obj.value(QStringLiteral("preferredFaceVideoGeneratorId")).toString().trimmed()
         : QStringLiteral("grok-cli");
     c.styleId = obj.value(QStringLiteral("styleId")).toString(QStringLiteral("realistic"));
+    c.humanValidate3dFirst = obj.value(QStringLiteral("humanValidate3dFirst")).toBool();
     c.threeDOnly = (c.styleId.trimmed().toLower() != QLatin1String("realistic"))
         ? true
         : obj.value(QStringLiteral("threeDOnly")).toBool(false);
@@ -696,6 +698,7 @@ QJsonObject World3dScene::toJson() const
         {QStringLiteral("endFrame3dPath"), endFrame3dPath},
         {QStringLiteral("rendered3dClipPath"), rendered3dClipPath},
         {QStringLiteral("voiced3dClipPath"), voiced3dClipPath},
+        {QStringLiteral("renderRevision"), renderRevision},
         {QStringLiteral("styledStartImagePath"), styledStartImagePath},
         {QStringLiteral("styledEndImagePath"), styledEndImagePath},
         {QStringLiteral("rawVideoClipPath"), rawVideoClipPath},
@@ -759,6 +762,7 @@ World3dScene World3dScene::fromJson(const QJsonObject &obj)
     s.endFrame3dPath = obj.value(QStringLiteral("endFrame3dPath")).toString();
     s.rendered3dClipPath = obj.value(QStringLiteral("rendered3dClipPath")).toString();
     s.voiced3dClipPath = obj.value(QStringLiteral("voiced3dClipPath")).toString();
+    s.renderRevision = obj.value(QStringLiteral("renderRevision")).toString();
     s.styledStartImagePath = obj.value(QStringLiteral("styledStartImagePath")).toString();
     s.styledEndImagePath = obj.value(QStringLiteral("styledEndImagePath")).toString();
     s.rawVideoClipPath = obj.value(QStringLiteral("rawVideoClipPath")).toString();
@@ -918,6 +922,8 @@ QJsonObject World3dProductionState::toJson() const
         {QStringLiteral("assembledVideoPath"), assembledVideoPath},
         {QStringLiteral("finalizedShortCode"), finalizedShortCode},
         {QStringLiteral("partPreview3dPaths"), mapToJson(partPreview3dPaths)},
+        {QStringLiteral("approved3dRevisions"), mapToJson(approved3dRevisions)},
+        {QStringLiteral("previewRevisions"), mapToJson(previewRevisions)},
         {QStringLiteral("partAssembledVideoPaths"), mapToJson(partAssembledVideoPaths)},
         {QStringLiteral("partFinalizedShortCodes"), mapToJson(partFinalizedShortCodes)}
     };
@@ -990,6 +996,8 @@ World3dProductionState World3dProductionState::fromJson(const QJsonObject &obj)
         return m;
     };
     st.partPreview3dPaths = jsonToMap(obj.value(QStringLiteral("partPreview3dPaths")).toObject());
+    st.approved3dRevisions = jsonToMap(obj.value(QStringLiteral("approved3dRevisions")).toObject());
+    st.previewRevisions = jsonToMap(obj.value(QStringLiteral("previewRevisions")).toObject());
     st.partAssembledVideoPaths = jsonToMap(obj.value(QStringLiteral("partAssembledVideoPaths")).toObject());
     st.partFinalizedShortCodes = jsonToMap(obj.value(QStringLiteral("partFinalizedShortCodes")).toObject());
     return st;

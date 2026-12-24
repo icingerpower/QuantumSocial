@@ -125,12 +125,13 @@ WidgetWorld3dStudio::WidgetWorld3dStudio(const QList<AbstractCli *> &availableCl
     QString rendErr;
     if (World3d::Abstract3dRenderer::activeRenderer()->isAvailable(&rendErr))
     {
-        m_labelRendererStatus->setText(tr("Blender 3D: Ready"));
+        m_labelRendererStatus->setText(World3d::Abstract3dRenderer::activeRenderer()->name());
+        m_labelRendererStatus->setToolTip(tr("The first render downloads and caches character models, lighting and Three.js."));
         m_labelRendererStatus->setStyleSheet(QStringLiteral("color: #15803d; font-weight: 600;"));
     }
     else
     {
-        m_labelRendererStatus->setText(tr("Blender 3D: Install required"));
+        m_labelRendererStatus->setText(tr("World3D setup required"));
         m_labelRendererStatus->setStyleSheet(QStringLiteral("color: #b45309; font-weight: 600;"));
         m_labelRendererStatus->setToolTip(rendErr);
     }
@@ -463,6 +464,19 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     m_chkThreeDOnly = new QCheckBox(tr("3D generation only (skip Step 7 realistic/styled image & video regeneration)"), styleBox);
     m_chkThreeDOnly->setObjectName(QStringLiteral("checkWorld3dOnly"));
     styleForm->addRow(m_chkThreeDOnly);
+    m_chkHumanValidate = new QCheckBox(tr("Human validate 3D first"), styleBox);
+    m_chkHumanValidate->setObjectName(QStringLiteral("checkWorld3dHumanValidate"));
+    m_chkHumanValidate->setToolTip(tr("Pause before generating realistic video. "
+                                      "In Filmstrip, approve the selected part or all parts together."));
+    styleForm->addRow(m_chkHumanValidate);
+    connect(m_chkHumanValidate, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_updatingUi)
+        {
+            m_workflow->mutableState().config.humanValidate3dFirst = checked;
+            m_workflow->saveManifest();
+        }
+        if (m_btnApprove3d) m_btnApprove3d->setVisible(checked && !m_chkThreeDOnly->isChecked());
+    });
 
     m_chkAddSubtitles = new QCheckBox(tr("Add subtitles (burn timed spoken dialogue captions onto clips)"), styleBox);
     m_chkAddSubtitles->setObjectName(QStringLiteral("checkWorld3dAddSubtitles"));
@@ -823,7 +837,7 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     m_btnPreviewApprovedSoFar->setToolTip(tr(
         "Merges ONLY the contiguous [APPROVED] clips finished so far into a temporary preview MP4 and plays it "
         "(safe to click even while Step 7 generation is still running!)."));
-    auto *btnPreview3d = new QPushButton(tr("Preview Full 3D"), rightBox);
+    auto *btnPreview3d = new QPushButton(tr("Preview 3D"), rightBox);
     auto *btnPreviewFinal = new QPushButton(tr("Preview Final"), rightBox);
     playBtns->addWidget(btnPlay);
     playBtns->addWidget(btnPause);
@@ -832,6 +846,32 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     playBtns->addWidget(btnPreviewFinal);
     playBtns->addStretch(1);
     rLay->addLayout(playBtns);
+    m_btnApprove3d = new QPushButton(tr("Approve selected 3D preview"), rightBox);
+    m_btnApprove3d->setObjectName(QStringLiteral("buttonWorld3dApprovePart"));
+    m_btnApprove3d->hide();
+    rLay->addWidget(m_btnApprove3d);
+    connect(m_btnApprove3d, &QPushButton::clicked, this, [this]() {
+        const auto &state = m_workflow->state();
+        const int part = state.config.totalParts == 1 ? 1 : _selectedTargetPartNumber();
+        const auto path = state.partPreview3dPaths.value(part);
+        if (path.isEmpty() || m_player->source() != QUrl::fromLocalFile(path))
+        {
+            QMessageBox::information(this, tr("Review 3D"), tr("Open the selected 3D preview first."));
+            return;
+        }
+        QString prompt;
+        if (part == 0)
+            prompt = tr("Approve all %1 parts for realistic generation?").arg(state.config.totalParts);
+        else
+            prompt = tr("Approve Part %1 for realistic generation?").arg(part);
+        if (part <= 1 && state.beginVariants.size() > 1)
+            prompt += tr("\nThis includes all %1 opening variants.").arg(state.beginVariants.size());
+        if (QMessageBox::question(this, tr("Approve 3D"), prompt) != QMessageBox::Yes) return;
+        const auto result = m_workflow->approve3dPart(part);
+        _appendLog(result.message);
+        m_labelStage->setText(result.message);
+        _updateBeginAndPartControls();
+    });
 
     // Human surgical clip controls (matching Method 3 workflow)
     auto *fixBox = new QGroupBox(tr("Per-Clip Review, Fix & Escalation"), rightBox);
@@ -891,8 +931,16 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     connect(btnPause, &QPushButton::clicked, m_player, &QMediaPlayer::pause);
     connect(m_btnPreviewApprovedSoFar, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onPreviewApprovedSoFar);
     connect(btnPreview3d, &QPushButton::clicked, this, [this]() {
-        const QString path = m_workflow->state().preview3dVideoPath;
-        _loadVideoIntoPlayer(path, tr("Full 3D Voiced Preview"));
+        const auto &state = m_workflow->state();
+        const int part = _selectedTargetPartNumber();
+        if (part == 1 && state.config.humanValidate3dFirst && state.previewRevisions.value(1).isEmpty()
+            && !state.partPreview3dPaths.value(1).isEmpty() && !m_busy)
+        {
+            m_activeTask = std::make_unique<QCoro::Task<void>>(_taskAssemble(true, 1));
+            return;
+        }
+        const QString path = state.partPreview3dPaths.value(state.config.totalParts == 1 ? 1 : part);
+        _loadVideoIntoPlayer(path, part > 0 ? tr("Part %1 • 3D preview").arg(part) : tr("Full 3D preview"));
         if (m_player && !path.isEmpty() && QFileInfo::exists(path))
         {
             m_player->play();
@@ -901,9 +949,9 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     connect(btnPreviewFinal, &QPushButton::clicked, this, [this]() {
         const int part = _selectedTargetPartNumber();
         const auto &st = m_workflow->state();
-        const QString pPath = (part > 0 && st.partAssembledVideoPaths.contains(part))
-            ? st.partAssembledVideoPaths.value(part)
-            : st.assembledVideoPath;
+        const QString pPath = st.config.effectiveThreeDOnly()
+            ? st.partPreview3dPaths.value(st.config.totalParts == 1 ? 1 : part)
+            : st.partAssembledVideoPaths.value(part, st.config.totalParts == 1 ? st.assembledVideoPath : QString{});
         _loadVideoIntoPlayer(pPath, part > 0 ? tr("Assembled Part %1").arg(part) : tr("Assembled Final Video"));
         if (m_player && !pPath.isEmpty() && QFileInfo::exists(pPath))
         {
@@ -1235,6 +1283,7 @@ void WidgetWorld3dStudio::_syncUiFromState()
         m_realisticThreeDOnlyPref = cfg.threeDOnly;
     }
     m_chkThreeDOnly->setChecked(cfg.effectiveThreeDOnly());
+    m_chkHumanValidate->setChecked(cfg.humanValidate3dFirst);
     if (m_chkAddSubtitles)
     {
         m_chkAddSubtitles->setChecked(cfg.addSubtitles);
@@ -1312,6 +1361,7 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
     cfg.threeDOnly = (cfg.styleId.trimmed().toLower() != QLatin1String("realistic"))
         ? true
         : m_chkThreeDOnly->isChecked();
+    cfg.humanValidate3dFirst = m_chkHumanValidate->isChecked();
     cfg.addSubtitles = m_chkAddSubtitles ? m_chkAddSubtitles->isChecked() : true;
     cfg.fashionUpgradeEnabled = m_chkFashionUpgrade->isChecked();
     cfg.showPradizePrice = m_chkShowPradizePrice->isChecked();
@@ -1445,6 +1495,8 @@ void WidgetWorld3dStudio::_updateThreeDOnlyState()
     }
 
     const bool only3d = m_chkThreeDOnly->isChecked();
+    m_chkHumanValidate->setEnabled(!only3d && !m_busy);
+    m_btnApprove3d->setVisible(!only3d && m_chkHumanValidate->isChecked());
     m_videoGeneratorsContainer->setEnabled(!only3d);
     m_comboImageCli->setEnabled(!only3d);
     if (m_comboPolicyFallbackCli) m_comboPolicyFallbackCli->setEnabled(!only3d);
@@ -1482,6 +1534,10 @@ void WidgetWorld3dStudio::_updateBeginAndPartControls()
                 const QString sc = st.partFinalizedShortCodes.value(p);
                 QString lbl = tr("Part %1 / %2").arg(p).arg(parts);
                 if (!sc.isEmpty()) lbl += tr(" (Saved: %1)").arg(sc);
+                else if (st.config.humanValidate3dFirst && !st.config.effectiveThreeDOnly()
+                         && !st.previewRevisions.value(p).isEmpty())
+                    lbl += st.approved3dRevisions.value(p) == st.previewRevisions.value(p)
+                        ? tr(" (3D approved)") : tr(" (Review 3D)");
                 else if (ready) lbl += tr(" (Ready)");
                 else lbl += tr(" (Not rendered)");
                 m_comboActivePart->addItem(lbl, p);
@@ -1534,7 +1590,7 @@ void WidgetWorld3dStudio::_updateBeginAndPartControls()
         {
             m_comboSelectedBegin->setCurrentIndex(qBound(0, st.selectedBeginIndex, int(st.beginVariants.size()) - 1));
         }
-        m_comboSelectedBegin->setEnabled(hasMultiBegin);
+        m_comboSelectedBegin->setEnabled(hasMultiBegin && !m_busy);
         m_btnPreviewBegin->setEnabled(hasMultiBegin);
         m_comboSelectedBegin->blockSignals(false);
     }
@@ -1723,6 +1779,10 @@ void WidgetWorld3dStudio::_setBusy(bool busy)
 {
     m_busy = busy;
     m_btnRunAll->setEnabled(!busy);
+    m_btnApprove3d->setEnabled(!busy);
+    m_btnGenerateNextPart->setEnabled(!busy);
+    m_comboSelectedBegin->setEnabled(!busy && m_workflow->state().beginVariants.size() > 1);
+    m_chkHumanValidate->setEnabled(!busy && !m_chkThreeDOnly->isChecked());
     m_btnStop->setEnabled(busy);
     m_btnRunStep1To2->setEnabled(!busy);
     m_btnRunStep3To5->setEnabled(!busy);
@@ -1795,9 +1855,7 @@ void WidgetWorld3dStudio::_onRunFullPipeline()
         return;
     }
     m_workflow->saveManifest();
-    const int targetPart = (m_workflow->state().config.totalParts > 1)
-        ? qMax(1, _selectedTargetPartNumber())
-        : 0;
+    const int targetPart = _selectedTargetPartNumber();
     m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunFullPipeline(targetPart));
 }
 
@@ -1853,6 +1911,7 @@ void WidgetWorld3dStudio::_onStopClicked()
 
 void WidgetWorld3dStudio::_onInsertSceneWithAi(bool afterSelected)
 {
+    if (m_busy) return;
     _syncConfigFromUi();
     bool ok = false;
     const QString req = QInputDialog::getMultiLineText(
@@ -1873,6 +1932,7 @@ void WidgetWorld3dStudio::_onInsertSceneWithAi(bool afterSelected)
 
 void WidgetWorld3dStudio::_onRegenerateSelectedScene()
 {
+    if (m_busy) return;
     const int idx = m_listFilmstrip->currentRow();
     if (idx < 0) return;
     _syncConfigFromUi();
@@ -1894,6 +1954,7 @@ void WidgetWorld3dStudio::_onQueueFixSelectedScene()
 
 void WidgetWorld3dStudio::_onApproveSelectedScene()
 {
+    if (m_busy) return;
     const int idx = m_listFilmstrip->currentRow();
     auto &scenes = m_workflow->mutableState().scenes;
     if (idx < 0 || idx >= scenes.size()) return;
@@ -1905,6 +1966,7 @@ void WidgetWorld3dStudio::_onApproveSelectedScene()
 
 void WidgetWorld3dStudio::_onTrimSelectedScene()
 {
+    if (m_busy) return;
     const int idx = m_listFilmstrip->currentRow();
     if (idx < 0) return;
     m_activeTask = std::make_unique<QCoro::Task<void>>(_taskTrimScene(idx, m_spinTrimSec->value()));
@@ -1912,9 +1974,13 @@ void WidgetWorld3dStudio::_onTrimSelectedScene()
 
 void WidgetWorld3dStudio::_onDeleteSelectedScene()
 {
+    if (m_busy) return;
     const int idx = m_listFilmstrip->currentRow();
     auto &scenes = m_workflow->mutableState().scenes;
     if (idx < 0 || idx >= scenes.size()) return;
+    const int part = scenes[idx].partNumber;
+    m_workflow->mutableState().approved3dRevisions.remove(part);
+    m_workflow->mutableState().previewRevisions.remove(part);
     scenes.removeAt(idx);
     for (int i = 0; i < scenes.size(); ++i) scenes[i].orderIndex = i;
     m_workflow->saveManifest();
@@ -1923,9 +1989,12 @@ void WidgetWorld3dStudio::_onDeleteSelectedScene()
 
 void WidgetWorld3dStudio::_onAssemblePreview()
 {
+    if (m_busy) return;
     _syncConfigFromUi();
     m_activeTask = std::make_unique<QCoro::Task<void>>(
-        _taskAssemble(m_workflow->state().config.threeDOnly, _selectedTargetPartNumber()));
+        _taskAssemble(m_workflow->state().config.effectiveThreeDOnly()
+                      || !m_workflow->check3dApproval(_selectedTargetPartNumber()).ok,
+                      _selectedTargetPartNumber()));
 }
 
 void WidgetWorld3dStudio::_onPreviewApprovedSoFar()
@@ -1940,21 +2009,10 @@ void WidgetWorld3dStudio::_onSaveFinalCreative()
     _syncConfigFromUi();
     const auto &st = m_workflow->state();
     const int part = _selectedTargetPartNumber();
-    QString videoPath;
-    if (part > 0)
-    {
-        videoPath = st.partAssembledVideoPaths.value(part);
-        if (videoPath.isEmpty() || !QFileInfo::exists(videoPath))
-        {
-            videoPath = st.partPreview3dPaths.value(part);
-        }
-    }
-    if (videoPath.isEmpty() || !QFileInfo::exists(videoPath))
-    {
-        videoPath = !st.assembledVideoPath.isEmpty() && QFileInfo::exists(st.assembledVideoPath)
-            ? st.assembledVideoPath
-            : st.preview3dVideoPath;
-    }
+    const QString videoPath = st.config.effectiveThreeDOnly()
+        ? st.partPreview3dPaths.value(st.config.totalParts == 1 ? 1 : part, st.config.totalParts == 1
+            ? st.preview3dVideoPath : QString{})
+        : st.partAssembledVideoPaths.value(part, st.config.totalParts == 1 ? st.assembledVideoPath : QString{});
     if (videoPath.isEmpty() || !QFileInfo::exists(videoPath))
     {
         QMessageBox::information(this, tr("No Assembled Video Yet"),
@@ -1981,10 +2039,18 @@ QCoro::Task<void> WidgetWorld3dStudio::_taskRunFullPipeline(int targetPartNumber
     }
     else
     {
-        _appendLog(tr("Pipeline complete: %1").arg(res.message));
+        const bool waiting = m_workflow->state().stage == QLatin1String("AWAITING_3D_APPROVAL");
+        if (waiting)
+        {
+            m_labelStage->setText(tr("Review 3D before realistic generation"));
+            m_comboActivePart->setCurrentIndex(m_comboActivePart->findData(targetPartNumber));
+        }
+        _appendLog(res.message);
         m_tabs->setCurrentIndex(3);
         _loadVideoIntoPlayer(res.outputPath,
-                             targetPartNumber > 0
+                             waiting ? (targetPartNumber > 0 ? tr("Review 3D • Part %1").arg(targetPartNumber)
+                                                             : tr("Review full 3D preview"))
+                             : targetPartNumber > 0
                                  ? tr("Assembled Part %1").arg(targetPartNumber)
                                  : tr("Assembled 3D World Video"));
     }

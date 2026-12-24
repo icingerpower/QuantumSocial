@@ -20,6 +20,7 @@
 #include "model/videogen/VideoGeneratorRouter.h"
 #include "model/videos/TableVideos.h"
 #include "model/world3d/Abstract3dRenderer.h"
+#include "model/world3d/World3dStage.h"
 #include "model/world3d/World3dLearningJournal.h"
 #include "model/world3d/World3dProductionWorkflow.h"
 #include "model/world3d/World3dSchemas.h"
@@ -485,6 +486,13 @@ void checkWorld3dWorkflow(const QDir &root)
         auto *spinBegins = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dNumberOfBegins"));
         auto *spinMinBegin = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dMinSecBegin"));
         auto *chk3dOnly = studio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dOnly"));
+        auto *humanReview = studio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dHumanValidate"));
+        auto *approvePart = studio.findChild<QPushButton *>(QStringLiteral("buttonWorld3dApprovePart"));
+        requireW3d(humanReview && approvePart && !humanReview->isChecked() && approvePart->isHidden(),
+                   "Part approval is optional for existing projects");
+        humanReview->setChecked(true);
+        requireW3d(!approvePart->isHidden(), "Filmstrip offers 3D approval when requested");
+        humanReview->setChecked(false);
         auto *btnPrevApproved = studio.findChild<QPushButton *>(QStringLiteral("buttonWorld3dPreviewApprovedSoFar"));
         requireW3d(btnPrevApproved && btnPrevApproved->isEnabled(),
                    "Preview Approved So Far button exists and is enabled in Tab 4");
@@ -608,7 +616,16 @@ void checkWorld3dWorkflow(const QDir &root)
     ctx.researchStore = &rStore;
     ctx.workingDirPath = workDir.absolutePath();
 
+    st.config.humanValidate3dFirst = true;
+    const auto paused = awaitW3d(wf.runFullPipeline(ctx));
+    requireW3d(paused.ok && st.stage == QLatin1String("AWAITING_3D_APPROVAL")
+               && QFileInfo::exists(paused.outputPath) && !genGemini.callCount && !genFlow.callCount,
+               "Full pipeline pauses before spending generation quota");
+    const auto renderedCount = mockRenderer.renderedScenes.size();
+    requireW3d(wf.approve3dPart(1).ok, "Human can approve the complete preview");
     const auto fullRes = awaitW3d(wf.runFullPipeline(ctx));
+    requireW3d(mockRenderer.renderedScenes.size() == renderedCount, "Approved 3D reused on resume");
+    st.config.humanValidate3dFirst = false;
     requireW3d(fullRes.ok, std::string("Full 9-step workflow failed: ") + fullRes.message.toStdString());
     requireW3d(QFileInfo::exists(fullRes.outputPath), "assembled final MP4 exists");
     requireW3d(wf.state().scriptReviewHistory.size() == 2 && wf.state().scriptReviewHistory.last().done,
@@ -617,8 +634,7 @@ void checkWorld3dWorkflow(const QDir &root)
                && wf.state().characters[0].voiceId != wf.state().characters[1].voiceId,
                "Step 3 locked unique Kokoro voices per character");
 
-    // Verify Step 5 inserted the pradize.com fashion upgrade scene and Step 7 upgraded non-people scenes
-    // to styled 9:16 still-motion (zero raw blocky 3D shapes AND zero AI video-generator calls burned!)
+    // Product and environment inserts must use the same video pass as dialogue.
     bool foundUpgrade = false;
     bool foundEnvStyled = false;
     for (const auto &sc : wf.state().scenes)
@@ -627,22 +643,22 @@ void checkWorld3dWorkflow(const QDir &root)
         {
             foundUpgrade = true;
             requireW3d(!sc.hasPeople
-                       && sc.usedVideoGeneratorId == QStringLiteral("styled-still-motion")
+                       && st.config.videoGeneratorIds.contains(sc.usedVideoGeneratorId)
                        && sc.finalClipPath != sc.voiced3dClipPath
                        && QFileInfo::exists(sc.finalClipPath),
-                       "non-people upgrade scene upgraded to styled 9:16 still-motion + pradize.com overlay without burning video gen");
+                       "Product insert uses realistic video with the Pradize overlay");
         }
         else if (!sc.hasPeople && sc.clipType == QLatin1String("env_product"))
         {
             foundEnvStyled = true;
-            requireW3d(sc.usedVideoGeneratorId == QStringLiteral("styled-still-motion")
+            requireW3d(st.config.videoGeneratorIds.contains(sc.usedVideoGeneratorId)
                        && sc.finalClipPath != sc.voiced3dClipPath
                        && QFileInfo::exists(sc.finalClipPath),
-                       "non-people env_product scene upgraded to styled 9:16 still-motion (no raw placeholder 3D shapes)");
+                       "Environment insert uses realistic video");
         }
     }
     requireW3d(foundUpgrade, "Step 5 inserted fashion upgrade scene");
-    requireW3d(foundEnvStyled, "Step 7 upgraded non-people env_product scene to styled still-motion");
+    requireW3d(foundEnvStyled, "Step 7 generated video for an environment insert");
 
     // Verify silent scenes explicitly forbid lip movement while dialogue scenes allow speaker lip movement!
     bool sawSilentClosedMouthPrompt = false;
@@ -836,9 +852,59 @@ void checkWorld3dWorkflow(const QDir &root)
         requireW3d(p2Res.ok && QFileInfo::exists(p2Res.outputPath), "Part 2 generated cleanly on demand");
         requireW3d(wfMp.state().isPartRendered(2) && !wfMp.state().isPartRendered(3),
                    "Part 2 rendered while Part 3 still waits until requested");
+
+        smp.config.threeDOnly = false;
+        smp.config.humanValidate3dFirst = true;
+        smp.config.videoGeneratorIds = st.config.videoGeneratorIds;
+        smp.config.preferredFaceVideoGeneratorId.clear();
+        const auto blocked = awaitW3d(wfMp.runStep7To9StyledVideoAndQa(ctx, -1, 1));
+        requireW3d(!blocked.ok && blocked.message.contains("human approval"),
+                   "Direct Step 7 waits for part approval");
+        requireW3d(!awaitW3d(wfMp.runStep7To9BeginVariantsOnly(ctx)).ok,
+                   "Alternate opening generation also waits for approval");
+        requireW3d(wfMp.approve3dPart(1).ok && wfMp.loadManifest()
+                   && wfMp.check3dApproval(1).ok && !wfMp.check3dApproval(2).ok,
+                   "Approval survives reload and applies only to the reviewed part");
+        const auto &opening = wfMp.state().scenes.first();
+        const auto forward = World3d::stageShot(wfMp.state(), opening);
+        auto reverseScene = opening;
+        std::reverse(reverseScene.characterIds.begin(), reverseScene.characterIds.end());
+        std::swap(reverseScene.speakerId, reverseScene.listenerId);
+        const auto reverse = World3d::stageShot(wfMp.state(), reverseScene);
+        requireW3d(forward["set"] == reverse["set"] && forward["set"].toObject()["marks"].toObject().size() == 2,
+                   "Changing speakers retains both world positions");
+        wfMp.mutableState().scenes[0].cameraShot = QStringLiteral("changed after approval");
+        requireW3d(!wfMp.check3dApproval(1).ok && !wfMp.approve3dPart(1).ok,
+                   "Changing the reviewed shot requires a fresh preview");
+        const int beforeUpgrade = genGemini.callCount + genFlow.callCount;
+        requireW3d(wfMp.approve3dPart(2).ok, "Part 2 preview can be reviewed independently");
+        const auto upgrade = awaitW3d(wfMp.runStep7To9StyledVideoAndQa(ctx, -1, 2));
+        requireW3d(upgrade.ok && genGemini.callCount + genFlow.callCount > beforeUpgrade
+                   && !wfMp.check3dApproval(1).ok,
+                   "Switching from 3D-only to Realistic upgrades the approved part only");
+
+        auto offlineCtx = ctx;
+        offlineCtx.enableGeminiWebImageFallback = false;
+        const int beforeFull = genGemini.callCount + genFlow.callCount;
+        requireW3d(!wfMp.approve3dPart(0).ok, "Combined approval requires a current full preview");
+        requireW3d(!awaitW3d(wfMp.assembleFinalVideo(false, 0)).ok,
+                   "Realistic assembly refuses to substitute 3D clips");
+        const auto fullPreview = awaitW3d(wfMp.runFullPipeline(offlineCtx, 0));
+        requireW3d(fullPreview.ok && fullPreview.outputPath == smp.partPreview3dPaths.value(0)
+                   && QFileInfo::exists(fullPreview.outputPath)
+                   && genGemini.callCount + genFlow.callCount == beforeFull,
+                   "Full run returns the combined preview before making backend calls");
+        const auto beforeResume = mockRenderer.renderedScenes.size();
+        requireW3d(wfMp.approve3dPart(0).ok && wfMp.loadManifest() && wfMp.check3dApproval(0).ok,
+                   "One approval persists for all parts");
+        const auto allParts = awaitW3d(wfMp.runFullPipeline(offlineCtx, 0));
+        requireW3d(allParts.ok && QFileInfo::exists(smp.partAssembledVideoPaths.value(0))
+                   && QFileInfo::exists(smp.partAssembledVideoPaths.value(3))
+                   && mockRenderer.renderedScenes.size() == beforeResume,
+                   "Full resume reuses the 3D preview and generates the remaining parts");
     }
 
-    // 8c. Verify Chunked Step 3a+3b (long multi-block script) AND real built-in software 3D renderer (manga style)
+    // 8c. Verify Chunked Step 3a+3b (long multi-block script) AND WebGL stage renderer (manga style)
     {
         const QDir chunkDir(workDir.absoluteFilePath(QStringLiteral("project_chunked_step3")));
         chunkDir.mkpath(QStringLiteral("."));
@@ -867,11 +933,11 @@ void checkWorld3dWorkflow(const QDir &root)
                    "Chunked Step 3a+3b splits long scripts across multiple small resumable blocks");
     }
 
-    // Test built-in Python 3D perspective software renderer directly (no mock override)
+    // Test the rigged WebGL stage directly (no mock override)
     {
         World3d::Abstract3dRenderer::ScopedOverride clearOverride(nullptr);
         const auto *realRenderer = World3d::Abstract3dRenderer::activeRenderer();
-        requireW3d(realRenderer->isAvailable(), "Real 3D renderer (Blender or built-in software fallback) is available");
+        requireW3d(realRenderer->isAvailable(), "World3D stage renderer is available");
         World3d::Abstract3dRenderer::RenderRequest rr;
         rr.sceneId = QStringLiteral("soft_manga_smoke");
         rr.styleId = QStringLiteral("manga");

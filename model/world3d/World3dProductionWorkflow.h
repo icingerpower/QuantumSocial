@@ -26,7 +26,7 @@ namespace World3d
 //      proportions, >= 5 min duration, strictly simple grounded actions)
 //   4. Scene breakdown review/improve loop until done
 //   5. Optional Fashion Upgrade pass (Pradize outfit-change scenes highlighting pradize.com)
-//   6. Audio-first locked Kokoro TTS + 3D world CLI spec + Blender 3D render (exact first/last
+//   6. Audio-first locked Kokoro TTS + 3D world CLI spec + rigged 3D render (exact first/last
 //      3D frames per scene) + mood-reactive music bed + Pradize upgrade cards/SFX
 //   7. Optional realistic/manga/cartoon image regeneration + alternating multi-backend video
 //      generation for scenes with people, ALWAYS remuxing locked Step 6 character voices
@@ -114,6 +114,9 @@ public:
     // Runs Step 7-9 only for alternate opening Begin variants (Begin 2..N) and assembles each Begin preview.
     QCoro::Task<StepResult> runStep7To9BeginVariantsOnly(RunContext ctx);
 
+    StepResult approve3dPart(int part);
+    QString previewRevision(int part) const;
+    StepResult check3dApproval(int part) const;
     void selectBeginVariant(int variantIndex);
 
     // Human-in-the-loop surgical actions (like Method 3)

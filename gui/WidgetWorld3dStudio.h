@@ -174,6 +174,8 @@ private:
 
     QComboBox *m_comboStyle = nullptr;
     QLabel *m_labelStyleHint = nullptr;
+    QCheckBox *m_chkHumanValidate = nullptr;
+    QPushButton *m_btnApprove3d = nullptr;
     QCheckBox *m_chkThreeDOnly = nullptr;
     QCheckBox *m_chkAddSubtitles = nullptr;
     QCheckBox *m_chkFashionUpgrade = nullptr;
