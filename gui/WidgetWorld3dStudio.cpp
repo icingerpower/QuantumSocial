@@ -2195,7 +2195,7 @@ QCoro::Task<void> WidgetWorld3dStudio::_taskRunStep3To5()
     {
         res = co_await m_workflow->runOpeningHookOptimization(ctx);
     }
-    if (res.ok && !m_workflow->isCancelled() && m_workflow->state().config.numberOfBegins > 1)
+    if (res.ok && !m_workflow->isCancelled())
     {
         res = co_await m_workflow->generateBeginVariants(ctx);
     }
@@ -2235,6 +2235,7 @@ QCoro::Task<void> WidgetWorld3dStudio::_taskGenerateExtraBegins(int count)
     _appendLog(result.message);
     if (!m_workflow->isCancelled() && m_workflow->state().beginVariants.size() > previousCount)
     {
+        m_comboSelectedBegin->setCurrentIndex(int(m_workflow->state().beginVariants.size()) - 1);
         const auto preview = co_await m_workflow->runStep6Render3dWorld(ctx, -1, 1);
         if (preview.ok)
         {

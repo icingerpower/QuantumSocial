@@ -863,12 +863,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
         if (!rh.ok || m_cancelled) co_return rh;
     }
 
-    // Multi-begin hook variants for Part 1 (when numberOfBegins > 1)
+    // Register the original opening for review, then fill any remaining slots.
     if ((effectivePart == 0 || effectivePart == 1)
-        && m_state.config.numberOfBegins > 1
         && m_state.beginVariants.size() < m_state.config.numberOfBegins)
     {
-        const StepResult rb = co_await generateBeginVariants(ctx);
+        const int missing = m_state.config.numberOfBegins - int(m_state.beginVariants.size());
+        const StepResult rb = co_await generateBeginVariants(ctx, m_state.beginVariants.isEmpty() ? 0 : missing);
         if (!rb.ok || m_cancelled) co_return rb;
     }
 
@@ -2408,12 +2408,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
     {
         co_return StepResult{false, tr("Extra openings require a scene breakdown and a writing CLI."), {}};
     }
-    if (!append && (m_state.config.numberOfBegins <= 1 || m_state.scenes.isEmpty()))
+    if (!append && m_state.scenes.isEmpty())
     {
         m_state.beginVariants.clear();
         m_state.openingPrefixSceneCount = 0;
         m_state.selectedBeginIndex = 0;
-        co_return StepResult{true, tr("Single opening configured."), {}};
+        co_return StepResult{false, tr("Create a scene breakdown before generating openings."), {}};
     }
 
     // Ensure Begin 1 itself has gone through intense first-5-second optimization before branching variants
@@ -2452,6 +2452,16 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
         m_state.openingPrefixSceneCount = prefixCount;
         m_state.beginVariants = {v1};
         m_state.selectedBeginIndex = 0;
+    }
+
+    if (v1.scenes.isEmpty())
+        co_return StepResult{false, tr("The saved first opening has no scenes."), {}};
+    if (!append && m_state.config.numberOfBegins == 1)
+    {
+        if (!saveManifest())
+            co_return StepResult{false, tr("Could not save the opening for review."), {}};
+        emit stateChanged();
+        co_return StepResult{true, tr("Opening ready for 3D rendering."), {}};
     }
 
     const QString primaryLocationId = v1.scenes.first().locationId;
@@ -4801,7 +4811,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::runStep7To9BeginVariantsOnly(
     RunContext ctx)
 {
-    if (m_state.config.effectiveThreeDOnly() || m_state.beginVariants.size() <= 1)
+    if (m_state.config.effectiveThreeDOnly() || m_state.beginVariants.isEmpty())
     {
         co_return StepResult{true, tr("No alternate Begin variants require Step 7 video generation."), {}};
     }
@@ -5002,7 +5012,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
 
     bool beginVariantsProcessed = false;
     const int beginTriggerIdx = (onlySceneIdx < 0 && (targetPartNumber <= 0 || targetPartNumber == 1)
-                                 && m_state.beginVariants.size() > 1 && m_state.openingPrefixSceneCount > 0)
+                                 && !m_state.beginVariants.isEmpty() && m_state.openingPrefixSceneCount > 0)
         ? (m_state.openingPrefixSceneCount - 1)
         : -1;
 
@@ -5063,7 +5073,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     }
 
     if (!beginVariantsProcessed && onlySceneIdx < 0 && (targetPartNumber <= 0 || targetPartNumber == 1)
-        && m_state.beginVariants.size() > 1)
+        && !m_state.beginVariants.isEmpty())
     {
         const StepResult bvRes = co_await runStep7To9BeginVariantsOnly(ctx);
         if (!bvRes.ok)
