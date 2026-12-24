@@ -33,7 +33,9 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -629,6 +631,22 @@ const QString STAGING_DIRECTION = QStringLiteral(
     "For an insert identify the revealing prop (keys, door lock, phone screen or signed document) "
     "in actionSummary. Avoid vacant room filler and repeated frontal portraits.\n");
 
+QString openingIdeaBrief(const World3dConfig &config)
+{
+    const QString openingIdea = config.openingIdea.trimmed();
+    if (openingIdea.isEmpty())
+    {
+        return {};
+    }
+    const auto &need = socialNeedById(config.socialNeedId);
+    const auto &mechanism = narrativeMechanismById(config.narrativeMechanismId);
+    return QStringLiteral("\nOPENING DIRECTION FOR THIS STORY:\n%1\n"
+                          "Make the stakes specific to the selected main social need, %2, and its underlying fear: %3. "
+                          "Set up the selected narrative mechanism, %4, through the protagonist's choice and the viewer's hope for what happens next. "
+                          "Apply this to Part 1 and its alternate openings. Adapt examples to the story and keep lines short enough for their shots.\n")
+        .arg(openingIdea, need.label, need.underlyingFear, mechanism.label);
+}
+
 QString formatCharactersAndLocationsForPrompt(const World3dProductionState &state)
 {
     QJsonArray chars;
@@ -952,7 +970,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
              need.label, need.tier, need.underlyingFear, need.emotionalArc, need.reward,
              mech.label, mech.drivesEngagement, mech.femaleAudienceAngle,
              fashionDirective)
-        .arg(minWords);
+        .arg(minWords) + openingIdeaBrief(m_state.config);
 
     const CliRunResult res = co_await ctx.scriptCli->runPrompt(prompt, m_projectDir);
     if (m_cancelled)
@@ -1043,7 +1061,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             .arg(need.label, need.underlyingFear, need.emotionalArc, need.reward,
                  mech.label, mech.drivesEngagement)
             .arg(round).arg(maxRounds)
-            .arg(m_state.refinedScript);
+            .arg(m_state.refinedScript) + openingIdeaBrief(m_state.config);
 
         const CliRunResult res = co_await reviewer->runPrompt(prompt, m_projectDir);
         if (m_cancelled)
@@ -1169,7 +1187,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 .arg(m_state.config.environmentDetailPct)
                 .arg(m_state.config.otherActionPct)
                 .arg(repairBlock, m_state.refinedScript)
-                .arg(m_state.config.totalParts) + STAGING_DIRECTION;
+                .arg(m_state.config.totalParts) + STAGING_DIRECTION + openingIdeaBrief(m_state.config);
 
             CliRunResult res;
             for (AbstractCli *cand : cliFallbackOrder)
@@ -1394,7 +1412,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 .arg(m_state.config.environmentDetailPct)
                 .arg(m_state.config.otherActionPct)
                 .arg(startSceneNum, 2, 10, QLatin1Char('0'))
-                .arg(bibleCompact, blk.text) + STAGING_DIRECTION;
+                .arg(bibleCompact, blk.text) + STAGING_DIRECTION
+                + (b == 0 ? openingIdeaBrief(m_state.config) : QString{});
 
             QJsonArray blockScenes;
             QString blockErr;
@@ -1533,7 +1552,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             .arg(valIssues.isEmpty() ? QStringLiteral("None") : valIssues.join(QStringLiteral("; ")))
             .arg(formatCharactersAndLocationsForPrompt(m_state))
             .arg(m_state.scenes.size())
-            .arg(sceneOutline);
+            .arg(sceneOutline) + openingIdeaBrief(m_state.config);
 
         CliRunResult res;
         for (AbstractCli *cand : reviewFallbacks)
@@ -1874,13 +1893,20 @@ QString World3dProductionWorkflow::previewRevision(int part) const
                && includeFile(scene.endFrame3dPath);
     };
     for (int i : indices)
-        if (!includeScene(m_state.scenes[i])) return {};
+    {
+        const bool rejectedPrefix = !m_state.beginVariants.isEmpty()
+            && m_state.beginVariants.first().decision == OpeningDecision::Rejected
+            && i < m_state.openingPrefixSceneCount;
+        if (!rejectedPrefix && !includeScene(m_state.scenes[i])) return {};
+    }
     if (part == 1)
     {
-        hash.addData(QByteArray::number(m_state.selectedBeginIndex));
+        if (!m_state.beginVariants.isEmpty() && m_state.activeBeginIndex() < 0) return {};
+        hash.addData(QByteArray::number(qMax(0, m_state.activeBeginIndex())));
         for (int v = 1; v < m_state.beginVariants.size(); ++v)
         {
             const auto &variant = m_state.beginVariants[v];
+            if (variant.decision == OpeningDecision::Rejected) continue;
             for (const auto &scene : variant.scenes)
                 if (!includeScene(scene)) return {};
             if (!includeFile(variant.preview3dPath)) return {};
@@ -1935,17 +1961,58 @@ World3dProductionWorkflow::StepResult World3dProductionWorkflow::check3dApproval
 
 void World3dProductionWorkflow::selectBeginVariant(int variantIndex)
 {
-    if (m_state.beginVariants.isEmpty())
-    {
+    if (variantIndex < 0 || variantIndex >= m_state.beginVariants.size()
+        || m_state.beginVariants[variantIndex].decision == OpeningDecision::Rejected
+        || m_state.selectedBeginIndex == variantIndex)
         return;
-    }
-    const int selected = qBound(0, variantIndex, int(m_state.beginVariants.size()) - 1);
-    if (m_state.selectedBeginIndex == selected) return;
-    m_state.selectedBeginIndex = selected;
-    m_state.previewRevisions.remove(1);
-    m_state.approved3dRevisions.remove(1);
+    m_state.selectedBeginIndex = variantIndex;
+    invalidateOpeningPreviews(true);
     saveManifest();
     emit stateChanged();
+}
+
+void World3dProductionWorkflow::invalidateOpeningPreviews(bool selectionChanged)
+{
+    m_state.previewRevisions.remove(1);
+    m_state.previewRevisions.remove(0);
+    m_state.approved3dRevisions.remove(1);
+    if (selectionChanged)
+    {
+        for (const int part : {0, 1})
+        {
+            const auto priorVideo = m_state.partAssembledVideoPaths.take(part);
+            if (m_state.assembledVideoPath == priorVideo || m_state.config.totalParts == 1)
+                m_state.assembledVideoPath.clear();
+        }
+    }
+}
+
+World3dProductionWorkflow::StepResult World3dProductionWorkflow::setOpeningDecision(
+    int variantIndex, OpeningDecision decision)
+{
+    if (variantIndex < 0 || variantIndex >= m_state.beginVariants.size())
+        return {false, tr("Select an opening first."), {}};
+    const auto previous = m_state;
+    const int oldActive = m_state.activeBeginIndex();
+    auto &opening = m_state.beginVariants[variantIndex];
+    const bool eligibilityChanged = (opening.decision == OpeningDecision::Rejected)
+        != (decision == OpeningDecision::Rejected);
+    opening.decision = decision;
+    if (eligibilityChanged)
+    {
+        const int active = m_state.activeBeginIndex();
+        if (active >= 0) m_state.selectedBeginIndex = active;
+        invalidateOpeningPreviews(active != oldActive);
+    }
+    if (!saveManifest())
+    {
+        m_state = previous;
+        return {false, tr("Could not save the opening decision."), {}};
+    }
+    emit stateChanged();
+    return {true, decision == OpeningDecision::Rejected ? tr("Opening rejected.")
+        : decision == OpeningDecision::Approved ? tr("Opening approved for export.")
+                                                : tr("Opening marked for review."), {}};
 }
 
 namespace
@@ -1971,6 +2038,20 @@ QString hookArchetypeForBeginVariant(int variantNumber)
             "- Shot 1 (0.0s-2.5s, hasPeople=true): Open from the opposing character's tense close-up perspective (2.0-2.8s).\n"
             "- Shot 2 (2.5s-5.0s, hasPeople=true): Rapid reverse-angle reaction or counter-line (2.0-2.8s) creating immediate emotional friction.");
     }
+}
+
+QString openingBeat(const QList<World3dScene> &scenes)
+{
+    QStringList beats;
+    double time = 0.0;
+    for (const auto &scene : scenes)
+    {
+        if (time >= 5.0) break;
+        const QString dialogue = scene.dialogueText.simplified();
+        beats << (dialogue.isEmpty() ? scene.actionSummary.simplified() : dialogue);
+        time += scene.targetDurationSec;
+    }
+    return beats.join(QLatin1Char('\n')).toCaseFolded();
 }
 
 World3dScene sanitizeOpeningScene(const QJsonObject &rawObj,
@@ -2114,7 +2195,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             .arg(minWindowSec)
             .arg(primaryLocationId, handoffDesc,
                  formatScenesForPrompt(currentOpening),
-                 formatCharactersAndLocationsForPrompt(m_state));
+                 formatCharactersAndLocationsForPrompt(m_state)) + openingIdeaBrief(m_state.config);
 
         const CliRunResult res = co_await hookCli->runPrompt(prompt, m_projectDir);
         if (m_cancelled)
@@ -2267,7 +2348,7 @@ QCoro::Task<void> World3dProductionWorkflow::_reviewAndPolishBeginVariant(
              begin1Summary,
              primaryLocationId)
         .arg(targetMinSec)
-        .arg(handoffDesc, formatScenesForPrompt(variant.scenes));
+        .arg(handoffDesc, formatScenesForPrompt(variant.scenes)) + openingIdeaBrief(m_state.config);
 
     const CliRunResult res = co_await reviewer->runPrompt(prompt, m_projectDir);
     if (!res.processStarted || res.exitCode != 0)
@@ -2318,9 +2399,16 @@ QCoro::Task<void> World3dProductionWorkflow::_reviewAndPolishBeginVariant(
     }
 }
 
-QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::generateBeginVariants(RunContext ctx)
+QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::generateBeginVariants(
+    RunContext ctx, int extraCount)
 {
-    if (m_state.config.numberOfBegins <= 1 || m_state.scenes.isEmpty())
+    const bool append = extraCount > 0;
+    AbstractCli *cli = ctx.sceneBreakdownCli ? ctx.sceneBreakdownCli : ctx.scriptCli;
+    if (append && (m_state.scenes.isEmpty() || !cli))
+    {
+        co_return StepResult{false, tr("Extra openings require a scene breakdown and a writing CLI."), {}};
+    }
+    if (!append && (m_state.config.numberOfBegins <= 1 || m_state.scenes.isEmpty()))
     {
         m_state.beginVariants.clear();
         m_state.openingPrefixSceneCount = 0;
@@ -2329,7 +2417,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
     }
 
     // Ensure Begin 1 itself has gone through intense first-5-second optimization before branching variants
-    if (!m_state.openingHooksOptimized)
+    if (!append && !m_state.openingHooksOptimized)
     {
         const StepResult optRes = co_await runOpeningHookOptimization(ctx);
         if (!optRes.ok || m_cancelled)
@@ -2339,25 +2427,32 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
     }
 
     ensurePartAssignments(m_state.scenes, m_state.config.totalParts);
-    const int prefixCount = computeOpeningPrefixCount(m_state.scenes, m_state.config.minSecBegin);
-    if (prefixCount <= 0)
+    const bool hasSavedOpenings = append && !m_state.beginVariants.isEmpty();
+    const int prefixCount = hasSavedOpenings ? m_state.openingPrefixSceneCount
+        : computeOpeningPrefixCount(m_state.scenes, m_state.config.minSecBegin);
+    if (prefixCount <= 0 || prefixCount > m_state.scenes.size())
     {
         co_return StepResult{false, tr("Cannot compute opening prefix scenes for Begin variants."), {}};
     }
 
-    m_state.openingPrefixSceneCount = prefixCount;
-    m_state.beginVariants.clear();
-
-    // Begin 1: hook-optimized complete leading scenes from Part 1 (strictly > minSecBegin)
     World3dBeginVariant v1;
-    v1.variantIndex = 1;
-    v1.label = tr("Begin 1 (Intense Cold Open)");
-    v1.hookAngle = tr("Hook-optimized opening sequence");
-    for (int i = 0; i < prefixCount; ++i)
+    if (hasSavedOpenings)
     {
-        v1.scenes << m_state.scenes[i];
+        v1 = m_state.beginVariants.first();
     }
-    m_state.beginVariants << v1;
+    else
+    {
+        v1.variantIndex = 1;
+        v1.label = tr("Begin 1 (Intense Cold Open)");
+        v1.hookAngle = tr("Hook-optimized opening sequence");
+        v1.scenes = m_state.scenes.mid(0, prefixCount);
+    }
+    if (!append)
+    {
+        m_state.openingPrefixSceneCount = prefixCount;
+        m_state.beginVariants = {v1};
+        m_state.selectedBeginIndex = 0;
+    }
 
     const QString primaryLocationId = v1.scenes.first().locationId;
     QSet<QString> allowedCharIds;
@@ -2374,19 +2469,20 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
     const QString begin1Brief = QStringLiteral("%1 — %2")
         .arg(v1.scenes.first().actionSummary, v1.scenes.first().dialogueText).left(180);
 
-    AbstractCli *cli = ctx.sceneBreakdownCli ? ctx.sceneBreakdownCli : ctx.scriptCli;
     const int targetMinSec = m_state.config.minSecBegin;
+    const int firstExtra = hasSavedOpenings ? m_state.beginVariants.last().variantIndex + 1 : 2;
+    const int lastBegin = append ? firstExtra + extraCount - 1 : m_state.config.numberOfBegins;
 
-    for (int v = 2; v <= m_state.config.numberOfBegins; ++v)
+    for (int v = firstExtra; v <= lastBegin; ++v)
     {
         if (m_cancelled)
         {
             co_return StepResult{false, tr("Cancelled while generating Begin variants."), {}};
         }
         emit stageProgress(5, 9, tr("Generating intense opening Begin variant %1/%2 (> %3s, complete scenes)…")
-                                     .arg(v).arg(m_state.config.numberOfBegins).arg(targetMinSec));
+                                     .arg(v).arg(lastBegin).arg(targetMinSec));
         emit logMessage(tr("[Begins] Generating alternate Begin %1/%2 (> %3s, intense first 5s + consistent faces & background)…")
-                            .arg(v).arg(m_state.config.numberOfBegins).arg(targetMinSec));
+                            .arg(v).arg(lastBegin).arg(targetMinSec));
 
         World3dBeginVariant alt;
         alt.variantIndex = v;
@@ -2394,7 +2490,20 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
 
         if (cli)
         {
-            const QString archetype = hookArchetypeForBeginVariant(v);
+            QString direction = hookArchetypeForBeginVariant(v);
+            if (append)
+            {
+                direction = QStringLiteral("Write a fresh hook with different dialogue and a different dramatic beat. "
+                                           "Keep the underlying conflict and shared continuation. "
+                                           "Avoid repeating these existing alternate openings:\n");
+                for (const auto &existing : m_state.beginVariants.mid(1))
+                {
+                    if (existing.scenes.isEmpty()) continue;
+                    const auto &first = existing.scenes.first();
+                    direction += QStringLiteral("- %1: %2 / %3\n")
+                        .arg(existing.hookAngle, first.dialogueText, first.actionSummary);
+                }
+            }
             const QString prompt = QStringLiteral(
                 "DO NOT call any tools, DO NOT inspect files, and DO NOT run shell commands. Output ONLY raw JSON.\n\n"
                 "Create ALTERNATE OPENING VERSION #%1 of %2 engineered for MAXIMUM FIRST-5-SECONDS RETENTION.\n"
@@ -2419,12 +2528,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
                 "\"locationId\":\"%6\",\"characterIds\":[\"...\"],\"hasPeople\":true,\"speakerId\":\"...\",\"listenerId\":\"...\","
                 "\"dialogueText\":\"...\",\"emotionalBeat\":\"...\",\"mood\":\"tension\",\"cameraShot\":\"...\","
                 "\"actionSummary\":\"...\",\"visualDescription\":\"...\",\"videoPrompt\":\"...\"}]}\n")
-                .arg(v).arg(m_state.config.numberOfBegins)
+                .arg(v).arg(lastBegin)
                 .arg(targetMinSec).arg(targetMinSec + 1).arg(targetMinSec + 4)
                 .arg(primaryLocationId, handoffDesc,
                      formatScenesForPrompt(v1.scenes),
                      formatCharactersAndLocationsForPrompt(m_state),
-                     archetype);
+                     direction) + openingIdeaBrief(m_state.config);
 
             const CliRunResult res = co_await cli->runPrompt(prompt, m_projectDir);
             if (res.processStarted && res.exitCode == 0)
@@ -2462,11 +2571,14 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
         // Fallback if CLI failed or returned empty: clone Begin 1 with varied tight close-up opening framing
         if (alt.scenes.isEmpty())
         {
+            if (append)
+                co_return StepResult{false, tr("Could not write Begin %1. Any earlier openings from this batch were kept.").arg(v), {}};
             alt.hookAngle = tr("Alternate tight close-up opening framing #%1").arg(v);
             for (int i = 0; i < v1.scenes.size(); ++i)
             {
                 World3dScene sc = v1.scenes[i];
                 sc.sceneId = QStringLiteral("begin%1_s%2").arg(v).arg(i + 1, 2, 10, QLatin1Char('0'));
+                sc.renderRevision.clear();
                 if (i == 0)
                 {
                     sc.targetDurationSec = qBound(1.8, sc.targetDurationSec, 3.0);
@@ -2479,6 +2591,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
 
         // Dedicated Review & Polish pass on this Begin variant's first 5 seconds
         co_await _reviewAndPolishBeginVariant(ctx, alt, primaryLocationId, handoffDesc, begin1Brief);
+        if (m_cancelled)
+            co_return StepResult{false, tr("Cancelled while reviewing Begin %1.").arg(v), {}};
 
         // Guarantee complete small scenes exceed minSecBegin strictly (> targetMinSec)
         int padIdx = 0;
@@ -2505,16 +2619,38 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
             ++padIdx;
         }
 
+        if (append)
+        {
+            if (alt.totalDurationSec() <= double(targetMinSec) || !validateOpeningFirst5Sec(alt.scenes).isEmpty())
+                co_return StepResult{false, tr("Begin %1 did not meet the opening timing rules.").arg(v), {}};
+            const QString proposedBeat = openingBeat(alt.scenes);
+            if (proposedBeat == openingBeat(v1.scenes)
+                || std::any_of(m_state.beginVariants.cbegin(), m_state.beginVariants.cend(), [&](const auto &existing) {
+                    return proposedBeat == openingBeat(existing.scenes);
+                }))
+            {
+                co_return StepResult{false, tr("Begin %1 repeated an existing hook. Earlier openings were kept.").arg(v), {}};
+            }
+        }
+        if (m_state.beginVariants.isEmpty())
+        {
+            m_state.openingPrefixSceneCount = prefixCount;
+            m_state.beginVariants << v1;
+        }
         m_state.beginVariants << alt;
+        m_state.approved3dRevisions.remove(1);
+        m_state.previewRevisions.remove(1);
+        m_state.previewRevisions.remove(0);
+        saveManifest();
+        emit stateChanged();
         emit logMessage(tr("[Begins] Ready: %1 (%2 complete scenes, %3s > %4s).")
                             .arg(alt.label).arg(alt.scenes.size())
                             .arg(alt.totalDurationSec(), 0, 'f', 1).arg(targetMinSec));
     }
 
-    m_state.selectedBeginIndex = 0;
-    saveManifest();
-    emit stateChanged();
-    co_return StepResult{true, tr("Generated and reviewed %1 intense opening begin variant(s).").arg(m_state.beginVariants.size()), {}};
+    co_return StepResult{true, append
+        ? tr("Added %1 new opening(s).").arg(extraCount)
+        : tr("Generated and reviewed %1 intense opening begin variant(s).").arg(m_state.beginVariants.size()), {}};
 }
 
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_synthesizeSceneVoice(
@@ -2981,6 +3117,10 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     prepareStage(m_state);
     if (onlySceneIdx >= 0 && onlySceneIdx < m_state.scenes.size())
         targetPartNumber = m_state.scenes[onlySceneIdx].partNumber;
+    if (targetPartNumber <= 1 && !m_state.beginVariants.isEmpty() && m_state.activeBeginIndex() < 0)
+        co_return StepResult{false, tr("Restore an opening or generate a new one for Part 1."), {}};
+    const bool skipOriginalOpening = !m_state.beginVariants.isEmpty()
+        && m_state.beginVariants.first().decision == OpeningDecision::Rejected;
     auto needsRender = [&](const World3dScene &scene) {
         return !QFileInfo::exists(scene.voiced3dClipPath) || !QFileInfo::exists(scene.startFrame3dPath)
                || !QFileInfo::exists(scene.endFrame3dPath) || scene.renderRevision != renderRevision(m_state, scene);
@@ -3043,8 +3183,13 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
         const bool shouldRun = (onlySceneIdx < 0)
             ? (partMatches && needsRender(m_state.scenes[i]))
             : (i == onlySceneIdx);
-        if (shouldRun)
+        if (shouldRun && !(skipOriginalOpening && i < m_state.openingPrefixSceneCount))
         {
+            if (!m_state.beginVariants.isEmpty() && i < m_state.beginVariants.first().scenes.size())
+            {
+                m_state.beginVariants.first().preview3dPath.clear();
+                m_state.beginVariants.first().assembledPath.clear();
+            }
             emit stageProgress(6, 9, tr("Step 6/9: Rendering 3D scene %1/%2 (%3, Part %4)…")
                                          .arg(i + 1).arg(m_state.scenes.size())
                                          .arg(m_state.scenes[i].sceneId).arg(m_state.scenes[i].partNumber));
@@ -3072,6 +3217,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
         for (int v = 1; v < m_state.beginVariants.size(); ++v)
         {
             auto &variant = m_state.beginVariants[v];
+            if (variant.decision == OpeningDecision::Rejected) continue;
             double bOff = 0.0;
             for (int s = 0; s < variant.scenes.size(); ++s)
             {
@@ -3082,6 +3228,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 auto &bsc = variant.scenes[s];
                 if (needsRender(bsc))
                 {
+                    variant.preview3dPath.clear();
+                    variant.assembledPath.clear();
                     emit logMessage(tr("[Step 6] Rendering Begin %1 scene %2/%3 (%4)…")
                                         .arg(variant.variantIndex).arg(s + 1).arg(variant.scenes.size()).arg(bsc.sceneId));
                     const StepResult br = co_await _render3dSceneObject(ctx, bsc, bOff);
@@ -3096,8 +3244,11 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
         }
         for (int v = 0; v < m_state.beginVariants.size(); ++v)
         {
+            auto &variant = m_state.beginVariants[v];
+            if (variant.decision == OpeningDecision::Rejected) continue;
+            if (QFileInfo::exists(variant.preview3dPath)) continue;
             QStringList bClips;
-            for (const auto &bsc : m_state.beginVariants[v].scenes)
+            for (const auto &bsc : variant.scenes)
             {
                 if (!bsc.voiced3dClipPath.isEmpty() && QFileInfo::exists(bsc.voiced3dClipPath))
                 {
@@ -3107,17 +3258,16 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             if (!bClips.isEmpty())
             {
                 const QString bOut = QDir(_videosDir()).absoluteFilePath(
-                    QStringLiteral("preview_3d_begin_%1.mp4").arg(m_state.beginVariants[v].variantIndex));
+                    QStringLiteral("preview_3d_begin_%1.mp4").arg(variant.variantIndex));
                 const auto bm = co_await VideoClipProcessing::merge(bClips, bOut);
                 if (!bm.error.isEmpty() || bm.path.isEmpty())
                 {
-                    m_state.beginVariants[v].preview3dPath.clear();
                     co_return StepResult{false, tr("Failed to assemble opening %1. %2").arg(v + 1).arg(bm.error), {}};
                 }
-                m_state.beginVariants[v].preview3dPath = bm.path;
+                variant.preview3dPath = bm.path;
                 if (m_state.config.effectiveThreeDOnly())
                 {
-                    m_state.beginVariants[v].assembledPath = bm.path;
+                    variant.assembledPath = bm.path;
                 }
             }
         }
@@ -4709,7 +4859,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     {
         m_state.beginVariants[0].scenes[s] = m_state.scenes[s];
         const auto &sc = m_state.beginVariants[0].scenes[s];
-        if (!needsStyledPass(sc))
+        if (m_state.beginVariants[0].decision != OpeningDecision::Rejected && !needsStyledPass(sc))
         {
             b1Clips << sc.finalClipPath;
         }
@@ -4729,6 +4879,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     for (int v = 1; v < m_state.beginVariants.size(); ++v)
     {
         auto &variant = m_state.beginVariants[v];
+        if (variant.decision == OpeningDecision::Rejected) continue;
         double bOff = 0.0;
         for (int s = 0; s < variant.scenes.size(); ++s)
         {
@@ -4739,6 +4890,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             auto &bsc = variant.scenes[s];
             if (needsStyledPass(bsc))
             {
+                variant.assembledPath.clear();
                 emit stageProgress(7, 9, tr("Step 7-9: Begin %1 scene %2/%3 (%4)…")
                                              .arg(variant.variantIndex).arg(s + 1)
                                              .arg(variant.scenes.size()).arg(bsc.sceneId));
@@ -4759,6 +4911,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
 
     for (int v = 1; v < m_state.beginVariants.size(); ++v)
     {
+        if (m_state.beginVariants[v].decision == OpeningDecision::Rejected) continue;
+        if (QFileInfo::exists(m_state.beginVariants[v].assembledPath)) continue;
         QStringList bClips;
         for (const auto &bsc : m_state.beginVariants[v].scenes)
         {
@@ -4781,8 +4935,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     }
     saveManifest();
     emit stateChanged();
-    co_return StepResult{true, tr("All Begin opening variants styled and assembled."),
-                         m_state.beginVariants.last().assembledPath};
+    const int active = m_state.activeBeginIndex();
+    co_return StepResult{true, tr("Kept opening variants styled and assembled."),
+                         active >= 0 ? m_state.beginVariants[active].assembledPath : QString{}};
 }
 
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::runStep7To9StyledVideoAndQa(
@@ -4795,6 +4950,10 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
 
     const int approvalPart = onlySceneIdx >= 0 && onlySceneIdx < m_state.scenes.size()
         ? m_state.scenes[onlySceneIdx].partNumber : targetPartNumber;
+    if (approvalPart <= 1 && !m_state.beginVariants.isEmpty() && m_state.activeBeginIndex() < 0)
+        co_return StepResult{false, tr("Restore an opening or generate a new one for Part 1."), {}};
+    const bool skipOriginalOpening = !m_state.beginVariants.isEmpty()
+        && m_state.beginVariants.first().decision == OpeningDecision::Rejected;
     const auto approval = check3dApproval(approvalPart);
     if (!approval.ok) co_return approval;
 
@@ -4864,7 +5023,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             ? (partMatches && needsStyledPass(scene))
             : (i == onlySceneIdx);
 
-        if (targetThisScene)
+        if (targetThisScene && !(skipOriginalOpening && i < m_state.openingPrefixSceneCount))
         {
             emit stageProgress(7, 9, tr("Step 7-9: Styled frames, video & QA for %1 (Part %2)…")
                                          .arg(scene.sceneId).arg(scene.partNumber));
@@ -5121,67 +5280,63 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::tr
     co_return StepResult{true, tr("Trimmed %1 to %2s.").arg(scene.sceneId).arg(cleanTarget, 0, 'f', 2), outPath};
 }
 
-QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::assembleFinalVideo(
-    bool force3dOnly, int targetPartNumber)
+QString World3dProductionWorkflow::deliveryClips(
+    QStringList &clips, bool force3dOnly, int part, int openingIndex) const
 {
-    const bool requireRealistic = !force3dOnly && !m_state.config.effectiveThreeDOnly();
-    auto pickClip = [&](const World3dScene &sc) -> QString {
-        if (force3dOnly || m_state.config.effectiveThreeDOnly())
+    auto addClip = [&](const World3dScene &scene) {
+        const QString path = force3dOnly || m_state.config.effectiveThreeDOnly()
+            ? scene.voiced3dClipPath : needsStyledPass(scene) ? QString{} : scene.finalClipPath;
+        if (QFileInfo::exists(path))
         {
-            return sc.voiced3dClipPath;
+            clips << path;
+            return QString{};
         }
-        return needsStyledPass(sc) ? QString{} : sc.finalClipPath;
+        return force3dOnly ? QString{} : tr("Shot %1 in Part %2 still needs a finished clip.")
+            .arg(scene.sceneId).arg(scene.partNumber);
     };
 
-    QStringList clips;
-    const bool includesPart1Opening = (targetPartNumber <= 0 || targetPartNumber == 1);
-    const bool useSelectedBegin = includesPart1Opening
-                                  && !m_state.beginVariants.isEmpty()
-                                  && m_state.openingPrefixSceneCount > 0;
     int startMainIdx = 0;
-    if (useSelectedBegin)
+    if (part <= 1 && !m_state.beginVariants.isEmpty() && m_state.openingPrefixSceneCount > 0)
     {
-        const int selIdx = qBound(0, m_state.selectedBeginIndex, int(m_state.beginVariants.size()) - 1);
-        for (const auto &bsc : m_state.beginVariants[selIdx].scenes)
-        {
-            const QString c = pickClip(bsc);
-            if (requireRealistic && c.isEmpty())
-                co_return StepResult{false, tr("Opening shot %1 still needs realistic video.").arg(bsc.sceneId), {}};
-            if (!c.isEmpty() && QFileInfo::exists(c))
-            {
-                clips << c;
-            }
-        }
+        if (openingIndex < 0 || openingIndex >= m_state.beginVariants.size()
+            || m_state.beginVariants[openingIndex].decision == OpeningDecision::Rejected)
+            return tr("Restore an opening or generate a new one for Part 1.");
         startMainIdx = qMin(m_state.openingPrefixSceneCount, int(m_state.scenes.size()));
+        const auto opening = openingIndex == 0 ? m_state.scenes.mid(0, startMainIdx)
+            : m_state.beginVariants[openingIndex].scenes;
+        if (opening.isEmpty()) return tr("This opening has no shots.");
+        for (const auto &scene : opening)
+        {
+            const QString error = addClip(scene);
+            if (!error.isEmpty()) return error;
+        }
     }
 
     for (int i = startMainIdx; i < m_state.scenes.size(); ++i)
     {
-        const auto &sc = m_state.scenes[i];
-        if (targetPartNumber > 0 && sc.partNumber != targetPartNumber)
-        {
-            continue;
-        }
-        const QString c = pickClip(sc);
-        if (requireRealistic && c.isEmpty())
-            co_return StepResult{false, tr("Shot %1 in Part %2 still needs realistic video.")
-                .arg(sc.sceneId).arg(sc.partNumber), {}};
-        if (!c.isEmpty() && QFileInfo::exists(c))
-        {
-            clips << c;
-        }
+        const auto &scene = m_state.scenes[i];
+        if (part > 0 && scene.partNumber != part) continue;
+        const QString error = addClip(scene);
+        if (!error.isEmpty()) return error;
     }
-    if (clips.isEmpty())
-    {
-        co_return StepResult{false, tr("No rendered scene clips available to assemble."), {}};
-    }
+    return clips.isEmpty() ? tr("No rendered scene clips available to assemble.") : QString{};
+}
 
+QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::assembleFinalVideo(
+    bool force3dOnly, int targetPartNumber)
+{
+    const int openingIndex = m_state.activeBeginIndex();
+    QStringList clips;
+    const auto error = deliveryClips(clips, force3dOnly, targetPartNumber, openingIndex);
+    if (!error.isEmpty()) co_return StepResult{false, error, {}};
+
+    const bool useSelectedBegin = targetPartNumber <= 1 && openingIndex >= 0
+        && m_state.openingPrefixSceneCount > 0;
     const QString partSuffix = (targetPartNumber > 0 && m_state.config.totalParts > 1)
         ? QStringLiteral("_part%1").arg(targetPartNumber)
         : QString{};
     const QString beginSuffix = (useSelectedBegin && m_state.beginVariants.size() > 1)
-        ? QStringLiteral("_b%1").arg(qBound(0, m_state.selectedBeginIndex, int(m_state.beginVariants.size()) - 1) + 1)
-        : QString{};
+        ? QStringLiteral("_b%1").arg(m_state.beginVariants[openingIndex].variantIndex) : QString{};
     const QString outName = force3dOnly
         ? QStringLiteral("preview_3d%1%2.mp4").arg(partSuffix, beginSuffix)
         : QStringLiteral("assembled_world3d%1%2.mp4").arg(partSuffix, beginSuffix);
@@ -5206,6 +5361,56 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::as
     saveManifest();
     emit stateChanged();
     co_return StepResult{true, tr("Assembled %1 clip(s) into %2.").arg(clips.size()).arg(outName), merged.path};
+}
+
+QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::exportApprovedOpenings(QString directory)
+{
+    const QDir output(directory);
+    if (directory.isEmpty() || !output.exists())
+        co_return StepResult{false, tr("Choose an existing folder for the opening videos."), {}};
+    QTemporaryDir staging(output.absoluteFilePath(QStringLiteral(".world3d-export-XXXXXX")));
+    if (!staging.isValid())
+        co_return StepResult{false, tr("Could not write to the export folder."), {}};
+
+    const int part = m_state.config.totalParts > 1 ? 1 : 0;
+    QString title = m_state.title.simplified();
+    title.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}]+")), QStringLiteral("_"));
+    title = title.left(80);
+    if (title.isEmpty()) title = QStringLiteral("world3d");
+
+    QStringList failures;
+    int saved = 0;
+    for (int i = 0; i < m_state.beginVariants.size() && !m_cancelled; ++i)
+    {
+        const auto &opening = m_state.beginVariants[i];
+        if (opening.decision != OpeningDecision::Approved) continue;
+        const QString name = QStringLiteral("%1_%2begin_%3")
+            .arg(title, part == 1 ? QStringLiteral("part1_") : QString{}, QString::number(opening.variantIndex));
+        QStringList clips;
+        QString error = deliveryClips(clips, false, part, i);
+        if (error.isEmpty())
+        {
+            const auto merged = co_await VideoClipProcessing::merge(clips, staging.filePath(name + QStringLiteral(".mp4")));
+            QString path = output.filePath(name + QStringLiteral(".mp4"));
+            for (int suffix = 2; QFileInfo::exists(path); ++suffix)
+                path = output.filePath(QStringLiteral("%1_%2.mp4").arg(name).arg(suffix));
+            if (merged.error.isEmpty() && !merged.path.isEmpty() && QFile::rename(merged.path, path))
+            {
+                ++saved;
+                emit logMessage(tr("Exported %1").arg(path));
+            }
+            else
+                error = merged.error.isEmpty() ? tr("Could not save the export file.") : merged.error;
+        }
+        if (!error.isEmpty())
+            failures << tr("Opening %1: %2").arg(opening.variantIndex).arg(error);
+    }
+
+    if (m_cancelled) failures << tr("Export cancelled.");
+    if (saved == 0 && failures.isEmpty()) failures << tr("Approve at least one opening to export.");
+    QString message = tr("Exported %1 approved opening video(s).").arg(saved);
+    if (!failures.isEmpty()) message += QStringLiteral("\n") + failures.join(QLatin1Char('\n'));
+    co_return StepResult{saved > 0 && failures.isEmpty(), message, output.absolutePath()};
 }
 
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::assembleApprovedSoFar(
@@ -5234,12 +5439,14 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::as
     const bool useSelectedBegin = includesPart1Opening
                                   && !m_state.beginVariants.isEmpty()
                                   && m_state.openingPrefixSceneCount > 0;
+    const int openingIndex = m_state.activeBeginIndex();
+    if (useSelectedBegin && openingIndex < 0)
+        co_return StepResult{false, tr("Restore an opening or generate a new one for Part 1."), {}};
     int startMainIdx = 0;
     bool prefixFullyApproved = true;
     if (useSelectedBegin)
     {
-        const int selIdx = qBound(0, m_state.selectedBeginIndex, int(m_state.beginVariants.size()) - 1);
-        for (const auto &bsc : m_state.beginVariants[selIdx].scenes)
+        for (const auto &bsc : m_state.beginVariants[openingIndex].scenes)
         {
             const QString c = pickApprovedClip(bsc);
             if (c.isEmpty())
@@ -5281,8 +5488,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::as
         ? QStringLiteral("_part%1").arg(targetPartNumber)
         : QString{};
     const QString beginSuffix = (useSelectedBegin && m_state.beginVariants.size() > 1)
-        ? QStringLiteral("_b%1").arg(qBound(0, m_state.selectedBeginIndex, int(m_state.beginVariants.size()) - 1) + 1)
-        : QString{};
+        ? QStringLiteral("_b%1").arg(m_state.beginVariants[openingIndex].variantIndex) : QString{};
     const QString outName = QStringLiteral("preview_approved_so_far%1%2.mp4").arg(partSuffix, beginSuffix);
     const QString outPath = QDir(_videosDir()).absoluteFilePath(outName);
     const auto merged = co_await VideoClipProcessing::merge(clips, outPath);

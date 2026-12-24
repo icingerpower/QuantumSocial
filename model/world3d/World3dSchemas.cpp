@@ -11,6 +11,7 @@
 #include <QSet>
 #include <QUuid>
 
+#include <algorithm>
 #include <cmath>
 
 namespace World3d
@@ -500,6 +501,7 @@ QJsonObject World3dConfig::toJson() const
 {
     return QJsonObject{
         {QStringLiteral("idea"), idea},
+        {QStringLiteral("openingIdea"), openingIdea},
         {QStringLiteral("socialNeedId"), socialNeedId},
         {QStringLiteral("narrativeMechanismId"), narrativeMechanismId},
         {QStringLiteral("targetDurationSec"), targetDurationSec},
@@ -540,6 +542,7 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
 {
     World3dConfig c;
     c.idea = obj.value(QStringLiteral("idea")).toString();
+    c.openingIdea = obj.value(QStringLiteral("openingIdea")).toString(c.openingIdea);
     c.socialNeedId = obj.value(QStringLiteral("socialNeedId")).toString(QStringLiteral("significance"));
     c.narrativeMechanismId = obj.value(QStringLiteral("narrativeMechanismId")).toString(QStringLiteral("status_reversal"));
     c.targetDurationSec = qMax(300, obj.value(QStringLiteral("targetDurationSec")).toInt(300));
@@ -816,6 +819,8 @@ double World3dBeginVariant::totalDurationSec() const
 
 QJsonObject World3dBeginVariant::toJson() const
 {
+    const QString review = decision == OpeningDecision::Approved ? QStringLiteral("approved")
+        : decision == OpeningDecision::Rejected ? QStringLiteral("rejected") : QStringLiteral("pending");
     QJsonArray arr;
     for (const auto &sc : scenes)
     {
@@ -827,7 +832,8 @@ QJsonObject World3dBeginVariant::toJson() const
         {QStringLiteral("hookAngle"), hookAngle},
         {QStringLiteral("scenes"), arr},
         {QStringLiteral("preview3dPath"), preview3dPath},
-        {QStringLiteral("assembledPath"), assembledPath}
+        {QStringLiteral("assembledPath"), assembledPath},
+        {QStringLiteral("decision"), review}
     };
 }
 
@@ -843,7 +849,26 @@ World3dBeginVariant World3dBeginVariant::fromJson(const QJsonObject &obj)
     }
     bv.preview3dPath = obj.value(QStringLiteral("preview3dPath")).toString();
     bv.assembledPath = obj.value(QStringLiteral("assembledPath")).toString();
+    const auto decision = obj.value(QStringLiteral("decision")).toString();
+    if (decision == QLatin1String("approved"))
+        bv.decision = OpeningDecision::Approved;
+    else if (decision == QLatin1String("rejected"))
+        bv.decision = OpeningDecision::Rejected;
     return bv;
+}
+
+int World3dProductionState::activeBeginIndex() const
+{
+    if (selectedBeginIndex >= 0 && selectedBeginIndex < beginVariants.size()
+        && beginVariants[selectedBeginIndex].decision != OpeningDecision::Rejected)
+    {
+        return selectedBeginIndex;
+    }
+    for (int i = 0; i < beginVariants.size(); ++i)
+    {
+        if (beginVariants[i].decision != OpeningDecision::Rejected) return i;
+    }
+    return -1;
 }
 
 double ClipProportions::dialoguePct() const
@@ -1109,15 +1134,24 @@ bool World3dProductionState::isPartRendered(int partNumber) const
     {
         return false;
     }
-    for (int idx : indices)
+    const auto rendered = [](const World3dScene &scene) {
+        const QString path = scene.finalClipPath.isEmpty() ? scene.voiced3dClipPath : scene.finalClipPath;
+        return QFile::exists(path);
+    };
+    int start = 0;
+    if (partNumber <= 1 && !beginVariants.isEmpty() && openingPrefixSceneCount > 0)
     {
-        const auto &sc = scenes[idx];
-        const QString clip = !sc.finalClipPath.isEmpty() ? sc.finalClipPath : sc.voiced3dClipPath;
-        if (clip.isEmpty() || !QFile::exists(clip))
+        const int active = activeBeginIndex();
+        if (active < 0) return false;
+        if (active > 0)
         {
-            return false;
+            const auto &opening = beginVariants[active].scenes;
+            if (opening.isEmpty() || !std::all_of(opening.cbegin(), opening.cend(), rendered)) return false;
+            start = openingPrefixSceneCount;
         }
     }
+    for (int idx : indices)
+        if (idx >= start && !rendered(scenes[idx])) return false;
     return true;
 }
 

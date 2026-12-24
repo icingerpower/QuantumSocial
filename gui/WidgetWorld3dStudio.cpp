@@ -16,6 +16,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QFileDialog>
 #include <QEvent>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -44,6 +45,7 @@
 #include <QVBoxLayout>
 #include <QVideoWidget>
 
+#include <algorithm>
 #include <cmath>
 
 namespace
@@ -315,6 +317,20 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     m_editIdea->setPlaceholderText(tr("Mandatory: enter your story idea (e.g. an underestimated designer reveals her secret creation at a gala)…"));
     storyForm->addRow(tr("Idea (*mandatory):"), m_editIdea);
 
+    m_editOpeningIdea = new QPlainTextEdit(storyBox);
+    m_editOpeningIdea->setObjectName(QStringLiteral("plainTextWorld3dOpeningIdea"));
+    m_editOpeningIdea->setMinimumHeight(155);
+    m_editOpeningIdea->setPlainText(m_workflow->state().config.openingIdea);
+    m_editOpeningIdea->setToolTip(tr("The script uses this opening direction together with the story idea."));
+    storyForm->addRow(tr("Opening idea"), m_editOpeningIdea);
+    connect(m_editOpeningIdea, &QPlainTextEdit::textChanged, this, [this]() {
+        if (!m_updatingUi)
+        {
+            m_workflow->mutableState().config.openingIdea = m_editOpeningIdea->toPlainText();
+            m_workflow->saveManifest();
+        }
+    });
+
     m_comboSocialNeed = new QComboBox(storyBox);
     m_comboSocialNeed->setObjectName(QStringLiteral("comboWorld3dSocialNeed"));
     for (const auto &need : World3d::socialNeeds())
@@ -387,7 +403,7 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
 
     pbLay->addWidget(new QLabel(tr("Total parts:"), partsBeginsRow));
     pbLay->addWidget(m_spinTotalParts);
-    pbLay->addWidget(new QLabel(tr("Number of begins:"), partsBeginsRow));
+    pbLay->addWidget(new QLabel(tr("Initial openings:"), partsBeginsRow));
     pbLay->addWidget(m_spinNumberOfBegins);
     pbLay->addWidget(new QLabel(tr("Min sec begin:"), partsBeginsRow));
     pbLay->addWidget(m_spinMinSecBegin);
@@ -798,6 +814,56 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     m_btnPreviewBegin->setEnabled(false);
     beginRow->addWidget(m_btnPreviewBegin);
     lLay->addLayout(beginRow);
+    auto *openingReviewRow = new QHBoxLayout();
+    m_btnApproveOpening = new QPushButton(tr("Approve opening"), leftBox);
+    m_btnApproveOpening->setObjectName(QStringLiteral("buttonWorld3dApproveOpening"));
+    m_btnApproveOpening->setToolTip(tr("Include this opening when exporting approved openings."));
+    m_btnRejectOpening = new QPushButton(tr("Reject opening"), leftBox);
+    m_btnRejectOpening->setObjectName(QStringLiteral("buttonWorld3dRejectOpening"));
+    m_btnRejectOpening->setToolTip(tr("Exclude this opening from rendering and export. You can restore it later."));
+    m_btnExportOpenings = new QPushButton(tr("Export approved openings…"), leftBox);
+    m_btnExportOpenings->setObjectName(QStringLiteral("buttonWorld3dExportOpenings"));
+    m_btnExportOpenings->setToolTip(tr("Export one video per approved opening with the shared story. For multipart stories, export Part 1."));
+    openingReviewRow->addWidget(m_btnApproveOpening);
+    openingReviewRow->addWidget(m_btnRejectOpening);
+    openingReviewRow->addWidget(m_btnExportOpenings);
+    lLay->addLayout(openingReviewRow);
+    connect(m_btnApproveOpening, &QPushButton::clicked, this, [this]() {
+        const int index = m_comboSelectedBegin->currentIndex();
+        const auto &openings = m_workflow->state().beginVariants;
+        if (m_busy || index < 0 || index >= openings.size() || openings[index].decision == World3d::OpeningDecision::Rejected) return;
+        const auto decision = openings[index].decision == World3d::OpeningDecision::Approved
+            ? World3d::OpeningDecision::Pending : World3d::OpeningDecision::Approved;
+        _appendLog(m_workflow->setOpeningDecision(index, decision).message);
+    });
+    connect(m_btnRejectOpening, &QPushButton::clicked, this, [this]() {
+        const int index = m_comboSelectedBegin->currentIndex();
+        const auto &openings = m_workflow->state().beginVariants;
+        if (m_busy || index < 0 || index >= openings.size()) return;
+        const auto decision = openings[index].decision == World3d::OpeningDecision::Rejected
+            ? World3d::OpeningDecision::Pending : World3d::OpeningDecision::Rejected;
+        _appendLog(m_workflow->setOpeningDecision(index, decision).message);
+    });
+    connect(m_btnExportOpenings, &QPushButton::clicked, this, [this]() {
+        if (m_busy) return;
+        const auto directory = QFileDialog::getExistingDirectory(this, tr("Export approved openings"), m_projectDir);
+        if (directory.isEmpty()) return;
+        _syncConfigFromUi();
+        m_activeTask = std::make_unique<QCoro::Task<void>>(_taskExportApprovedOpenings(directory));
+    });
+    m_btnGenerateExtraBegins = new QPushButton(tr("Generate more openings…"), leftBox);
+    m_btnGenerateExtraBegins->setObjectName(QStringLiteral("buttonWorld3dGenerateExtraBegins"));
+    m_btnGenerateExtraBegins->setToolTip(tr("Add 3D previews of new openings to compare with the current ones."));
+    lLay->addWidget(m_btnGenerateExtraBegins);
+    connect(m_btnGenerateExtraBegins, &QPushButton::clicked, this, [this]() {
+        if (m_busy || m_workflow->state().scenes.isEmpty()) return;
+        bool ok = false;
+        const int count = QInputDialog::getInt(this, tr("Generate more openings"),
+            tr("How many additional 3D openings?"), 2, 1, 5, 1, &ok);
+        if (!ok) return;
+        _syncConfigFromUi();
+        m_activeTask = std::make_unique<QCoro::Task<void>>(_taskGenerateExtraBegins(count));
+    });
 
     m_listFilmstrip = new QListWidget(leftBox);
     m_listFilmstrip->setObjectName(QStringLiteral("listWorld3dFilmstrip"));
@@ -865,7 +931,7 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
         else
             prompt = tr("Approve Part %1 for realistic generation?").arg(part);
         if (part <= 1 && state.beginVariants.size() > 1)
-            prompt += tr("\nThis includes all %1 opening variants.").arg(state.beginVariants.size());
+            prompt += tr("\nThis includes the openings you kept.");
         if (QMessageBox::question(this, tr("Approve 3D"), prompt) != QMessageBox::Yes) return;
         const auto result = m_workflow->approve3dPart(part);
         _appendLog(result.message);
@@ -933,13 +999,14 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     connect(btnPreview3d, &QPushButton::clicked, this, [this]() {
         const auto &state = m_workflow->state();
         const int part = _selectedTargetPartNumber();
-        if (part == 1 && state.config.humanValidate3dFirst && state.previewRevisions.value(1).isEmpty()
+        const int previewPart = state.config.totalParts == 1 ? 1 : part;
+        if (previewPart == 1 && state.config.humanValidate3dFirst && state.previewRevisions.value(1).isEmpty()
             && !state.partPreview3dPaths.value(1).isEmpty() && !m_busy)
         {
             m_activeTask = std::make_unique<QCoro::Task<void>>(_taskAssemble(true, 1));
             return;
         }
-        const QString path = state.partPreview3dPaths.value(state.config.totalParts == 1 ? 1 : part);
+        const QString path = state.partPreview3dPaths.value(previewPart);
         _loadVideoIntoPlayer(path, part > 0 ? tr("Part %1 • 3D preview").arg(part) : tr("Full 3D preview"));
         if (m_player && !path.isEmpty() && QFileInfo::exists(path))
         {
@@ -963,6 +1030,7 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
         if (!m_updatingUi && idx >= 0)
         {
             m_workflow->selectBeginVariant(idx);
+            _updateOpeningReviewControls();
         }
     });
     connect(m_btnPreviewBegin, &QPushButton::clicked, this, [this]() {
@@ -1028,6 +1096,12 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
 
 void WidgetWorld3dStudio::setProjectDir(const QString &projectDir)
 {
+    if (m_projectDir != projectDir)
+    {
+        m_comboSelectedBegin->blockSignals(true);
+        m_comboSelectedBegin->clear();
+        m_comboSelectedBegin->blockSignals(false);
+    }
     m_projectDir = projectDir;
     m_workflow->setProjectDir(projectDir);
     _syncUiFromState();
@@ -1257,6 +1331,10 @@ void WidgetWorld3dStudio::_syncUiFromState()
     {
         m_editIdea->setPlainText(cfg.idea);
     }
+    if (m_editOpeningIdea->toPlainText() != cfg.openingIdea)
+    {
+        m_editOpeningIdea->setPlainText(cfg.openingIdea);
+    }
     if (const int idx = m_comboSocialNeed->findData(cfg.socialNeedId); idx >= 0)
     {
         m_comboSocialNeed->setCurrentIndex(idx);
@@ -1347,6 +1425,7 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
     auto &st = m_workflow->mutableState();
     auto &cfg = st.config;
     cfg.idea = m_editIdea->toPlainText().trimmed();
+    cfg.openingIdea = m_editOpeningIdea->toPlainText().trimmed();
     cfg.socialNeedId = m_comboSocialNeed->currentData().toString();
     cfg.narrativeMechanismId = m_comboMechanism->currentData().toString();
     cfg.targetDurationSec = qMax(300, int(std::lround(m_spinTargetMinutes->value() * 60.0)));
@@ -1516,6 +1595,8 @@ void WidgetWorld3dStudio::_updateBeginAndPartControls()
 
     const auto &st = m_workflow->state();
     const int parts = qMax(1, m_spinTotalParts ? m_spinTotalParts->value() : st.config.totalParts);
+    if (m_btnGenerateExtraBegins)
+        m_btnGenerateExtraBegins->setEnabled(!m_busy && !st.scenes.isEmpty());
 
     if (m_comboActivePart)
     {
@@ -1574,26 +1655,50 @@ void WidgetWorld3dStudio::_updateBeginAndPartControls()
 
     if (m_comboSelectedBegin && m_btnPreviewBegin)
     {
+        const int reviewNumber = m_comboSelectedBegin->currentData().toInt();
         m_comboSelectedBegin->blockSignals(true);
         m_comboSelectedBegin->clear();
-        const bool hasMultiBegin = st.beginVariants.size() > 1;
         for (const auto &bv : st.beginVariants)
         {
+            QString decision;
+            if (bv.decision == World3d::OpeningDecision::Approved) decision = tr(" • Approved");
+            else if (bv.decision == World3d::OpeningDecision::Rejected) decision = tr(" • Rejected");
             m_comboSelectedBegin->addItem(
-                tr("%1 (%2s — %3 scenes)%4")
+                tr("%1 (%2s — %3 scenes)%4%5")
                     .arg(bv.label)
                     .arg(bv.totalDurationSec(), 0, 'f', 1)
                     .arg(bv.scenes.size())
-                    .arg(bv.hookAngle.isEmpty() ? QString{} : QStringLiteral(" • %1").arg(bv.hookAngle.left(40))));
+                    .arg(decision, bv.hookAngle.isEmpty() ? QString{} : QStringLiteral(" • %1").arg(bv.hookAngle.left(40))),
+                bv.variantIndex);
         }
-        if (hasMultiBegin)
+        const bool hasOpenings = !st.beginVariants.isEmpty();
+        if (hasOpenings)
         {
-            m_comboSelectedBegin->setCurrentIndex(qBound(0, st.selectedBeginIndex, int(st.beginVariants.size()) - 1));
+            const int reviewed = m_comboSelectedBegin->findData(reviewNumber);
+            m_comboSelectedBegin->setCurrentIndex(reviewed >= 0 ? reviewed : qMax(0, st.activeBeginIndex()));
         }
-        m_comboSelectedBegin->setEnabled(hasMultiBegin && !m_busy);
-        m_btnPreviewBegin->setEnabled(hasMultiBegin);
+        m_comboSelectedBegin->setEnabled(hasOpenings && !m_busy);
+        m_btnPreviewBegin->setEnabled(hasOpenings);
         m_comboSelectedBegin->blockSignals(false);
+        _updateOpeningReviewControls();
     }
+}
+
+void WidgetWorld3dStudio::_updateOpeningReviewControls()
+{
+    const auto &openings = m_workflow->state().beginVariants;
+    const int index = m_comboSelectedBegin->currentIndex();
+    const bool valid = index >= 0 && index < openings.size();
+    const auto decision = valid ? openings[index].decision : World3d::OpeningDecision::Pending;
+    m_btnApproveOpening->setText(decision == World3d::OpeningDecision::Approved
+        ? tr("Remove approval") : tr("Approve opening"));
+    m_btnRejectOpening->setText(decision == World3d::OpeningDecision::Rejected
+        ? tr("Restore opening") : tr("Reject opening"));
+    m_btnApproveOpening->setEnabled(!m_busy && valid && decision != World3d::OpeningDecision::Rejected);
+    m_btnRejectOpening->setEnabled(!m_busy && valid);
+    m_btnExportOpenings->setEnabled(!m_busy && std::any_of(openings.cbegin(), openings.cend(), [](const auto &opening) {
+        return opening.decision == World3d::OpeningDecision::Approved;
+    }));
 }
 
 int WidgetWorld3dStudio::_selectedTargetPartNumber() const
@@ -1778,10 +1883,13 @@ void WidgetWorld3dStudio::_loadVideoIntoPlayer(const QString &videoPath, const Q
 void WidgetWorld3dStudio::_setBusy(bool busy)
 {
     m_busy = busy;
+    m_editOpeningIdea->setReadOnly(busy);
     m_btnRunAll->setEnabled(!busy);
     m_btnApprove3d->setEnabled(!busy);
     m_btnGenerateNextPart->setEnabled(!busy);
-    m_comboSelectedBegin->setEnabled(!busy && m_workflow->state().beginVariants.size() > 1);
+    m_btnGenerateExtraBegins->setEnabled(!busy && !m_workflow->state().scenes.isEmpty());
+    m_comboSelectedBegin->setEnabled(!busy && !m_workflow->state().beginVariants.isEmpty());
+    _updateOpeningReviewControls();
     m_chkHumanValidate->setEnabled(!busy && !m_chkThreeDOnly->isChecked());
     m_btnStop->setEnabled(busy);
     m_btnRunStep1To2->setEnabled(!busy);
@@ -2115,6 +2223,47 @@ QCoro::Task<void> WidgetWorld3dStudio::_taskRunStep7To9(int onlySceneIdx, int ta
     _refreshLearningJournalView();
     _appendLog(res.ok ? tr("Steps 7-9 finished: %1").arg(res.message)
                       : tr("Steps 7-9 stopped: %1").arg(res.message));
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskGenerateExtraBegins(int count)
+{
+    _setBusy(true);
+    m_workflow->resetCancel();
+    const auto ctx = _buildRunContext();
+    const auto previousCount = m_workflow->state().beginVariants.size();
+    const auto result = co_await m_workflow->generateBeginVariants(ctx, count);
+    _appendLog(result.message);
+    if (!m_workflow->isCancelled() && m_workflow->state().beginVariants.size() > previousCount)
+    {
+        const auto preview = co_await m_workflow->runStep6Render3dWorld(ctx, -1, 1);
+        if (preview.ok)
+        {
+            const auto &opening = m_workflow->state().beginVariants.last();
+            if (const int partIndex = m_comboActivePart->findData(1); partIndex >= 0)
+                m_comboActivePart->setCurrentIndex(partIndex);
+            _loadVideoIntoPlayer(opening.preview3dPath, opening.label);
+            _appendLog(tr("New 3D openings are ready. Use the opening selector and Preview Begin to compare them."));
+        }
+        else
+        {
+            _appendLog(preview.message);
+        }
+    }
+    _setBusy(false);
+    _syncUiFromState();
+}
+
+QCoro::Task<void> WidgetWorld3dStudio::_taskExportApprovedOpenings(QString directory)
+{
+    _setBusy(true);
+    m_workflow->resetCancel();
+    const auto result = co_await m_workflow->exportApprovedOpenings(directory);
+    _setBusy(false);
+    _appendLog(result.message + QStringLiteral("\n") + directory);
+    if (result.ok)
+        QMessageBox::information(this, tr("Opening videos exported"), result.message + QStringLiteral("\n") + directory);
+    else
+        QMessageBox::warning(this, tr("Opening export"), result.message);
 }
 
 QCoro::Task<void> WidgetWorld3dStudio::_taskInsertScene(int insertAt, QString requestText)

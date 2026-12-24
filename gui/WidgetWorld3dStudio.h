@@ -129,6 +129,9 @@ private:
     QCoro::Task<void> _taskRunStep3To5();
     QCoro::Task<void> _taskRunStep6(int onlySceneIdx, int targetPartNumber);
     QCoro::Task<void> _taskRunStep7To9(int onlySceneIdx, int targetPartNumber);
+    QCoro::Task<void> _taskGenerateExtraBegins(int count);
+    QCoro::Task<void> _taskExportApprovedOpenings(QString directory);
+    void _updateOpeningReviewControls();
     QCoro::Task<void> _taskInsertScene(int insertAt, QString requestText);
     QCoro::Task<void> _taskRegenerateScene(int sceneIdx, QString feedback, int tier);
     QCoro::Task<void> _taskTrimScene(int sceneIdx, double targetSec);
@@ -158,6 +161,7 @@ private:
 
     // Tab 1: Setup & Inputs
     QPlainTextEdit *m_editIdea = nullptr;
+    QPlainTextEdit *m_editOpeningIdea = nullptr;
     QComboBox *m_comboSocialNeed = nullptr;
     QLabel *m_labelSocialNeedHint = nullptr;
     QComboBox *m_comboMechanism = nullptr;
@@ -235,6 +239,10 @@ private:
     QPushButton *m_btnGenerateNextPart = nullptr;
     QComboBox *m_comboSelectedBegin = nullptr;
     QPushButton *m_btnPreviewBegin = nullptr;
+    QPushButton *m_btnGenerateExtraBegins = nullptr;
+    QPushButton *m_btnApproveOpening = nullptr;
+    QPushButton *m_btnRejectOpening = nullptr;
+    QPushButton *m_btnExportOpenings = nullptr;
     QPushButton *m_btnPreviewApprovedSoFar = nullptr;
     QPlainTextEdit *m_editJournalView = nullptr;
     QPushButton *m_btnSaveFinal = nullptr;

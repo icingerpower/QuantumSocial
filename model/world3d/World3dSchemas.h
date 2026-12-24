@@ -55,6 +55,16 @@ struct VoiceOption
 struct World3dConfig
 {
     QString idea;                                           // Mandatory, empty by default
+    QString openingIdea = QStringLiteral(
+        "Open on a confrontation already in progress. In the first line, give the protagonist a credible ultimatum. "
+        "Within five seconds, make it clear what the protagonist must give up, what happens if they refuse, "
+        "and why that outcome would be devastating. Make the threatened loss fit the selected main social need "
+        "and use the selected narrative mechanism to shape the confrontation and the viewer's hope for a way out.\n\n"
+        "Adapt the threat to the story. For example: “Sign now and you keep ten percent. Refuse and I take everything.” "
+        "“Agree to the marriage tonight, or your family loses its home.” "
+        "“Surrender now and I'll spare your sister. Refuse and neither of you leaves.”\n\n"
+        "Show a brief reaction or have the protagonist challenge the ultimatum in their own words if that helps clarify the stakes. "
+        "Give the viewer a reason to root for the protagonist and leave open how they might escape the outcome.");
     QString socialNeedId = QStringLiteral("significance");  // 1 of 6 PDF social needs
     QString narrativeMechanismId = QStringLiteral("status_reversal"); // 1 of 8 PDF mechanisms
     int targetDurationSec = 300;                            // 5 min default (minimum 300s)
@@ -237,6 +247,8 @@ struct World3dReviewRound
     static World3dReviewRound fromJson(const QJsonObject &obj);
 };
 
+enum class OpeningDecision { Pending, Approved, Rejected };
+
 struct World3dBeginVariant
 {
     int variantIndex = 1;           // 1-based: Begin 1, Begin 2, Begin 3...
@@ -245,6 +257,7 @@ struct World3dBeginVariant
     QList<World3dScene> scenes;     // Complete small scenes whose combined duration is strictly > minSecBegin
     QString preview3dPath;
     QString assembledPath;
+    OpeningDecision decision = OpeningDecision::Pending;
 
     double totalDurationSec() const;
     QJsonObject toJson() const;
@@ -299,6 +312,7 @@ struct World3dProductionState
     int openingPrefixSceneCount = 0;
     QList<World3dBeginVariant> beginVariants;
     int selectedBeginIndex = 0;
+    int activeBeginIndex() const;
 
     // Step 6, 7, 8 & 9 tracking (per-part outputs when config.totalParts > 1)
     int totalTweaksUsed = 0;      // Counts +1 each time a full videoRetryLimit cycle fails and escalates

@@ -108,7 +108,8 @@ public:
     // Dedicated scroll-stop hook pass: rewrites/splits/inserts the opening prefix so the very
     // first 5 seconds deliver intense human stakes & at least 2 snappy visual beats (even when numberOfBegins == 1).
     QCoro::Task<StepResult> runOpeningHookOptimization(RunContext ctx);
-    QCoro::Task<StepResult> generateBeginVariants(RunContext ctx);
+    // A positive extraCount appends to the existing openings and keeps the selected opening.
+    QCoro::Task<StepResult> generateBeginVariants(RunContext ctx, int extraCount = 0);
     QCoro::Task<StepResult> runStep6Render3dWorld(RunContext ctx, int onlySceneIdx = -1, int targetPartNumber = 0);
     QCoro::Task<StepResult> runStep7To9StyledVideoAndQa(RunContext ctx, int onlySceneIdx = -1, int targetPartNumber = 0);
     // Runs Step 7-9 only for alternate opening Begin variants (Begin 2..N) and assembles each Begin preview.
@@ -118,6 +119,7 @@ public:
     QString previewRevision(int part) const;
     StepResult check3dApproval(int part) const;
     void selectBeginVariant(int variantIndex);
+    StepResult setOpeningDecision(int variantIndex, OpeningDecision decision);
 
     // Human-in-the-loop surgical actions (like Method 3)
     QCoro::Task<StepResult> regenerateSingleScene(RunContext ctx,
@@ -130,6 +132,7 @@ public:
                                               bool renderImmediately = true);
     QCoro::Task<StepResult> trimSceneClip(int sceneIdx, double targetSec);
     QCoro::Task<StepResult> assembleFinalVideo(bool force3dOnly = false, int targetPartNumber = 0);
+    QCoro::Task<StepResult> exportApprovedOpenings(QString directory);
     // Safe read-only preview merge of ONLY the contiguous [APPROVED] clips finished so far
     // (does not mutate state or manifest, so it can be run live while Step 7 is in progress).
     QCoro::Task<StepResult> assembleApprovedSoFar(int targetPartNumber = 0);
@@ -141,6 +144,8 @@ signals:
     void sceneUpdated(int sceneIndex);
 
 private:
+    QString deliveryClips(QStringList &clips, bool force3dOnly, int part, int openingIndex) const;
+    void invalidateOpeningPreviews(bool selectionChanged);
     QString _journalDir(const RunContext &ctx) const;
     QString _scenesDir() const;
     QString _audioDir() const;
