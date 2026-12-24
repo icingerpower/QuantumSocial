@@ -19,8 +19,8 @@ route. It tries hardware acceleration first and falls back to software WebGL.
 
 ## Review before realistic generation
 
-1. In Setup select Realistic, clear **3D generation only** and check
-   **Human validate 3D first**. Existing projects default to manual review off.
+1. In Setup select Realistic, clear **3D generation only** and leave
+   **Human validate 3D first** checked. Review is enabled by default. Each project saves its own choice.
 2. Select **Full Combined** to render all parts, or select a part to work on it
    independently. The pipeline pauses after preparing the selected 3D preview.
 3. Review the alternate openings in Filmstrip. Choose the opening you want and

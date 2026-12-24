@@ -482,6 +482,7 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     styleForm->addRow(m_chkThreeDOnly);
     m_chkHumanValidate = new QCheckBox(tr("Human validate 3D first"), styleBox);
     m_chkHumanValidate->setObjectName(QStringLiteral("checkWorld3dHumanValidate"));
+    m_chkHumanValidate->setChecked(m_workflow->state().config.humanValidate3dFirst);
     m_chkHumanValidate->setToolTip(tr("Pause before generating realistic video. "
                                       "In Filmstrip, approve the selected part or all parts together."));
     styleForm->addRow(m_chkHumanValidate);

@@ -567,7 +567,7 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
         ? obj.value(QStringLiteral("preferredFaceVideoGeneratorId")).toString().trimmed()
         : QStringLiteral("grok-cli");
     c.styleId = obj.value(QStringLiteral("styleId")).toString(QStringLiteral("realistic"));
-    c.humanValidate3dFirst = obj.value(QStringLiteral("humanValidate3dFirst")).toBool();
+    c.humanValidate3dFirst = obj.value(QStringLiteral("humanValidate3dFirst")).toBool(c.humanValidate3dFirst);
     c.threeDOnly = (c.styleId.trimmed().toLower() != QLatin1String("realistic"))
         ? true
         : obj.value(QStringLiteral("threeDOnly")).toBool(false);

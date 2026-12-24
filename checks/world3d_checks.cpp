@@ -616,7 +616,12 @@ void checkWorld3dWorkflow(const QDir &root)
     ctx.researchStore = &rStore;
     ctx.workingDirPath = workDir.absolutePath();
 
-    st.config.humanValidate3dFirst = true;
+    requireW3d(st.config.humanValidate3dFirst && World3d::World3dConfig::fromJson({}).humanValidate3dFirst,
+               "Human 3D review defaults on for new projects and manifests without a saved choice");
+    auto optedOut = st.config;
+    optedOut.humanValidate3dFirst = false;
+    requireW3d(!World3d::World3dConfig::fromJson(optedOut.toJson()).humanValidate3dFirst,
+               "An explicit opt-out survives saving and loading");
     const auto paused = awaitW3d(wf.runFullPipeline(ctx));
     requireW3d(paused.ok && st.stage == QLatin1String("AWAITING_3D_APPROVAL")
                && QFileInfo::exists(paused.outputPath) && !genGemini.callCount && !genFlow.callCount,
@@ -1119,6 +1124,7 @@ void checkWorld3dWorkflow(const QDir &root)
         fs.config.idea = QStringLiteral("Preferred face generator test");
         fs.config.styleId = QStringLiteral("realistic");
         fs.config.threeDOnly = false;
+        fs.config.humanValidate3dFirst = false;
         fs.config.videoGeneratorIds = {genGemini.getId()};
         fs.config.preferredFaceVideoGeneratorId = prefFaceGen.getId();
         fs.config.policyFallbackCliName.clear();
@@ -1230,6 +1236,7 @@ void checkWorld3dWorkflow(const QDir &root)
         ps.config.idea = QStringLiteral("Policy fallback test");
         ps.config.styleId = QStringLiteral("realistic");
         ps.config.threeDOnly = false;
+        ps.config.humanValidate3dFirst = false;
         ps.config.videoGeneratorIds = {blockerGen.getId()};
         ps.config.preferredFaceVideoGeneratorId.clear();
         ps.config.policyFallbackCliName = QStringLiteral("Grok");
@@ -1299,6 +1306,7 @@ void checkWorld3dWorkflow(const QDir &root)
         ls.config.idea = QStringLiteral("Anti-letterbox landscape crop test");
         ls.config.styleId = QStringLiteral("realistic");
         ls.config.threeDOnly = false;
+        ls.config.humanValidate3dFirst = false;
         ls.config.videoGeneratorIds = {landGen.getId()};
         ls.config.preferredFaceVideoGeneratorId.clear();
         ls.config.policyFallbackCliName.clear();
@@ -1620,6 +1628,7 @@ void checkWorld3dWorkflow(const QDir &root)
             ars.config.idea = QStringLiteral("Auto resume & Gemini Web Ultra image failover test");
             ars.config.styleId = QStringLiteral("realistic");
             ars.config.threeDOnly = false;
+            ars.config.humanValidate3dFirst = false;
             ars.config.imageRetryLimit = 2;
             ars.config.videoGeneratorIds = {mockResetVid.getId()};
             ars.config.preferredFaceVideoGeneratorId.clear();
