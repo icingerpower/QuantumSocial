@@ -888,7 +888,7 @@ QWidget *PaneWorkflow::_buildStep1Page()
     videoRow->addWidget(m_comboVideoGen, 1);
     form->addRow(tr("Formats:"), videoRow);
 
-    m_chkFormatCarousel = new QCheckBox(tr("4-Slide Carousel (TikTok Photo Slideshow)"), rightBox);
+    m_chkFormatCarousel = new QCheckBox(tr("Photo Carousel / Slideshow (2–4 Slides, Multi-Product & Outfits)"), rightBox);
     m_chkFormatCarousel->setObjectName(QStringLiteral("checkWorkflowFormatCarousel"));
     m_chkFormatCarousel->setChecked(uiSettings.value(QStringLiteral("autoBatch/includeCarousel"), true).toBool());
     form->addRow(QString{}, m_chkFormatCarousel);
@@ -900,7 +900,7 @@ QWidget *PaneWorkflow::_buildStep1Page()
     connect(m_chkFormatCarousel, &QCheckBox::toggled, m_chkCarouselOverlay, &QWidget::setEnabled);
     form->addRow(QString{}, m_chkCarouselOverlay);
 
-    m_chkFormatImage = new QCheckBox(tr("Single Editorial Image (Pinterest / Instagram)"), rightBox);
+    m_chkFormatImage = new QCheckBox(tr("Single Editorial Image → 5s Slow-Zoom Video (Quote / 4-Pair Grid)"), rightBox);
     m_chkFormatImage->setObjectName(QStringLiteral("checkWorkflowFormatImage"));
     m_chkFormatImage->setChecked(uiSettings.value(QStringLiteral("autoBatch/includeImage"), false).toBool());
     form->addRow(QString{}, m_chkFormatImage);

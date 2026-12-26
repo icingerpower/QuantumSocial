@@ -106,12 +106,52 @@ public:
     static QString buildEducationalCarouselPrompt(const PromptContext &ctx,
                                                   const QString &topicTitle,
                                                   const QString &topicVisualGuidance);
+    // 5. Quick Walking Clothing Upgrade (3 chained walking beats changing style or colors mid-stride;
+    //    each beat is animated as a short live-motion clip ~2.0-2.8s and merged into ~6.8s total)
+    static QString buildWalkingOutfitUpgradeFramePrompt(const PromptContext &ctx,
+                                                        int beatNumber,
+                                                        int totalBeats,
+                                                        const QString &previousFrameFile,
+                                                        const QString &beatAction);
+    static QString buildWalkingOutfitUpgradeVideoPrompt(const PromptContext &ctx,
+                                                        int beatNumber,
+                                                        int totalBeats,
+                                                        const QString &beatAction,
+                                                        const QString &plannedPrompt = {});
+    // 6. High-Contrast Multi-Product & Multi-Outfit Photo Carousels + Upgraded Single Images:
+    //    - Multi-product same-outfit swap (Slide 1 establishes locked woman/outfit/setting; Slides 2..N swap ONLY footwear)
+    static QString buildMultiProductSameOutfitSlidePrompt(const PromptContext &ctx,
+                                                          int slideNumber,
+                                                          int totalSlides,
+                                                          const QString &slideProductSummary,
+                                                          const QString &slideProductFile,
+                                                          const QString &anchorSlideFile = {});
+    //    - Multi-product occasion lineup (4 slides) or 2-slide close-product battle ("#1 or #2?")
+    static QString buildMultiProductLineupSlidePrompt(const PromptContext &ctx,
+                                                      int slideNumber,
+                                                      int totalSlides,
+                                                      const QString &slideProductSummary,
+                                                      const QString &slideProductFile,
+                                                      const QString &slideSceneBrief);
+    //    - Single-product 4-outfits carousel (enforces 4 visibly distinct outfits & compositions)
+    static QString buildSingleProductFourOutfitsSlidePrompt(const PromptContext &ctx,
+                                                            int slideNumber,
+                                                            int totalSlides,
+                                                            const QString &slideOutfitBrief);
+    //    - Single editorial image ("women_quote_poster" or "multi_product_comparison_grid") wrapped into 5s slow-zoom video
+    static QString buildSingleImageEditorialPrompt(const PromptContext &ctx,
+                                                   const QString &subFormat,
+                                                   const QStringList &companionProductFiles = {},
+                                                   const QStringList &companionProductSummaries = {});
 
-    // Seasonal & product-weather coherence helpers
+    // Seasonal, product-occasion & silhouette coherence helpers
     static QDate effectiveCurrentDate();
     static QString currentSeasonLabel(const QDate &date = effectiveCurrentDate());
     static QString seasonalGuardrailInstruction(const QString &productSummary,
                                                 const QDate &date = effectiveCurrentDate());
+    static QString productStylingCoherenceInstruction(const QString &productSummary);
+    static QString adaptBeatActionForProduct(const QString &beatAction,
+                                             const QString &productText);
     static bool hasTextSeasonalClash(const QString &sceneText,
                                      const QString &productText,
                                      const QDate &date = effectiveCurrentDate(),
@@ -120,6 +160,15 @@ public:
                                           const QJsonObject &product,
                                           const QDate &date = effectiveCurrentDate(),
                                           QString *outReason = nullptr);
+    static bool hasTextProductCompatibilityClash(const QString &sceneOrStrategyText,
+                                                 const QString &productText,
+                                                 const QDate &date = effectiveCurrentDate(),
+                                                 QString *outReason = nullptr,
+                                                 bool checkOutfitSilhouette = false);
+    static bool hasReferenceProductCompatibilityClash(const QJsonObject &reference,
+                                                      const QJsonObject &product,
+                                                      const QDate &date = effectiveCurrentDate(),
+                                                      QString *outReason = nullptr);
 
     class Recorder
     {

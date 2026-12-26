@@ -11,7 +11,8 @@
 
 // Two-layer strategy evolution engine persisted in <workingDir>/strategies.json.
 // Separates fixed C++ execution formats ("belief_opposition_cut", "outfit_upgrade_steps",
-// "inspiring_outfit_quote", "educational_styling_carousel", "reference_variant", "reference_swap")
+// "walking_outfit_upgrade", "inspiring_outfit_quote", "educational_styling_carousel",
+// "reference_variant", "reference_swap")
 // from evolvable JSON Strategy Cards (category target, belief/topic ID, step actions, duration,
 // overlay policy) with strict 1:1 alternation between IMPROVE_WINNER and EXPLORE_NEW and
 // fast-kill (>=4 measured posts) so losing beliefs or male-skewed angles are never prolonged.
@@ -92,13 +93,29 @@ public:
     // Curated, reliable Fashion Education Topic Bank (filtered by product category when supplied).
     static QList<EducationTopic> educationTopicBank(const QString &productCategory = {});
     static EducationTopic pickEducationTopic(const QString &productCategory, int slotSeed = 0);
+    // Curated Quotes-for-Women bank for inspiring_outfit_quote videos & editorial quote reels.
+    static QStringList womenQuoteBank();
+    // Starter multi-product & multi-outfit carousel cards (all 4 female-first carousel strategies)
+    // and single-image editorial Ken Burns reel cards.
+    static QList<StrategyCard> carouselStarterCards();
+    static QList<StrategyCard> singleImageStarterCards();
+
+    // Checks whether a Strategy Card matches a product's footwear category AND occasion/season
+    // (e.g., blocks office/work cards for thigh-high stiletto boots or party/platform/glitter heels).
+    static bool isCardCompatibleWithProduct(const StrategyCard &card,
+                                            const QString &productCategory,
+                                            const QString &productSummary,
+                                            QString *outReason = nullptr);
 
     // Picks a concrete executable Strategy Card for a generation slot (~65% proven winners,
-    // ~35% active trials), matching product category and media kind when available.
+    // ~35% active trials), matching product category, occasion compatibility, and media kind.
+    // explicitMediaKind (optional): "video" | "carousel" | "image" (defaults to isVideoSlot ? "video" : "carousel").
     static StrategyCard selectCardForSlot(const QString &workingDir,
                                           const QString &productCategory,
                                           bool isVideoSlot,
-                                          int slotIndex);
+                                          int slotIndex,
+                                          const QString &productSummary = {},
+                                          const QString &explicitMediaKind = {});
 
     // Evaluates active cards against direct per-card Save-First + Step-2 Creator Studio stats,
     // fast-kills losing beliefs/male-skewed trials (>=4 posts), promotes winners, and refills

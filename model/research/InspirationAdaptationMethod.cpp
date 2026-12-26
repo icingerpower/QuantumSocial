@@ -133,6 +133,11 @@ public:
         {
             prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
         }
+        if (!ctx.productSummary.trimmed().isEmpty())
+        {
+            prompt += QStringLiteral("- Product-occasion & silhouette match: %1\n")
+                          .arg(productStylingCoherenceInstruction(ctx.productSummary));
+        }
         if (!ctx.adaptationNotes.trimmed().isEmpty())
         {
             prompt += QStringLiteral("- Adaptation notes: %1\n").arg(ctx.adaptationNotes.trimmed());
@@ -278,6 +283,11 @@ public:
         {
             prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
         }
+        if (!ctx.productSummary.trimmed().isEmpty())
+        {
+            prompt += QStringLiteral("- Product-occasion & silhouette match: %1\n")
+                          .arg(productStylingCoherenceInstruction(ctx.productSummary));
+        }
         if (!ctx.adaptationNotes.trimmed().isEmpty())
         {
             prompt += QStringLiteral("- Adaptation notes: %1\n").arg(ctx.adaptationNotes.trimmed());
@@ -408,6 +418,11 @@ public:
         if (!ctx.seasonalGuidance.trimmed().isEmpty())
         {
             prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
+        }
+        if (!ctx.productSummary.trimmed().isEmpty())
+        {
+            prompt += QStringLiteral("- Product-occasion & silhouette match: %1\n")
+                          .arg(productStylingCoherenceInstruction(ctx.productSummary));
         }
         if (!ctx.adaptationNotes.trimmed().isEmpty())
         {
@@ -662,6 +677,11 @@ public:
         if (!ctx.seasonalGuidance.trimmed().isEmpty())
         {
             prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
+        }
+        if (!ctx.productSummary.trimmed().isEmpty())
+        {
+            prompt += QStringLiteral("- Product-occasion & silhouette match: %1\n")
+                          .arg(productStylingCoherenceInstruction(ctx.productSummary));
         }
         if (!ctx.adaptationNotes.trimmed().isEmpty())
         {
@@ -992,9 +1012,49 @@ bool isOpenSummerFootwear(const QString &productText)
 bool isWinterBootFootwear(const QString &productText)
 {
     static const QRegularExpression bootRe(
-        QStringLiteral("\\b(boots?|booties|snow\\s*boots?|fur[-\\s]?lined|ankle\\s+boots?|knee[-\\s]?high\\s+boots?)\\b"),
+        QStringLiteral("\\b(boots?|booties|snow\\s*boots?|fur[-\\s]?lined|ankle\\s+boots?|knee[-\\s]?high\\s+boots?|thigh[-\\s]?high\\s+boots?)\\b"),
         QRegularExpression::CaseInsensitiveOption);
     return bootRe.match(productText).hasMatch();
+}
+
+bool isTallBootFootwear(const QString &productText)
+{
+    static const QRegularExpression tallBootRe(
+        QStringLiteral("\\b(thigh[-\\s]?high|over[-\\s]?the[-\\s]?knee|otk\\s+boots?|knee[-\\s]?high|tall\\s+boots?|long\\s+boots?|crotch\\s+boots?)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    return tallBootRe.match(productText).hasMatch();
+}
+
+bool isAnkleBootFootwear(const QString &productText)
+{
+    static const QRegularExpression ankleRe(
+        QStringLiteral("\\b(ankle\\s+boots?|booties?|chelsea\\s+boots?|short\\s+boots?)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    return ankleRe.match(productText).hasMatch() && !isTallBootFootwear(productText);
+}
+
+bool isStatementEveningFootwear(const QString &productText)
+{
+    static const QRegularExpression stmtRe(
+        QStringLiteral("\\b(rainbow|multicolor|glitter|rhinestone|crystal|sequin|diamante|neon|fairy|clear|transparent|pvc|lucite|pleaser|platform|ultra[-\\s]?high|sky[-\\s]?high|(1[2-9]|2[0-5])\\s*cm|[5-8]\\s*inch|corset|feather|faux\\s+fur|fluffy|leopard|cheetah|zebra|snakeskin|animal\\s+print|holographic|studs?|spikes?)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    return stmtRe.match(productText).hasMatch();
+}
+
+bool isDelicateEveningFootwear(const QString &productText)
+{
+    static const QRegularExpression delicateRe(
+        QStringLiteral("\\b(satin|silk|rhinestone|crystal|glitter|sequin|mesh|clear|transparent|pvc|lucite|bridal|wedding|feather|organza)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    return delicateRe.match(productText).hasMatch();
+}
+
+bool isHighHeelOrStiletto(const QString &productText)
+{
+    static const QRegularExpression heelRe(
+        QStringLiteral("\\b(stilettos?|high\\s+heels?|pumps?|heels?|slingbacks?|platforms?)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    return heelRe.match(productText).hasMatch();
 }
 } // namespace
 
@@ -1151,6 +1211,225 @@ bool InspirationAdaptationMethod::hasReferenceSeasonalClash(const QJsonObject &r
         outReason);
 }
 
+QString InspirationAdaptationMethod::productStylingCoherenceInstruction(const QString &productSummary)
+{
+    const QString text = productSummary.trimmed();
+    if (text.isEmpty())
+    {
+        return QStringLiteral(
+            "Match venue, occasion, and hemline cleanly to the exact catalog footwear so the shoes stay crisp and unobstructed.");
+    }
+    if (isTallBootFootwear(text))
+    {
+        return QStringLiteral(
+            "Because this product is a tall / thigh-high / knee-high boot, NEVER place it in a conservative "
+            "office/corporate/workplace cubicle setting and NEVER cover the boot shaft under wide-leg trousers or "
+            "baggy jeans. Pair it exclusively with tall-boot-flattering silhouettes that showcase the full boot shaft "
+            "(tailored mini skirt or fitted knit dress with an open structured coat, slit midi skirt/dress, or slim "
+            "fitted tights/leggings) in upscale hotel lobby, warm modern interior, evening lounge, or chic city-avenue settings.");
+    }
+    if (isStatementEveningFootwear(text))
+    {
+        return QStringLiteral(
+            "Because this product is a statement / evening / platform / embellished heel, NEVER place it in a "
+            "conservative office/workwear cubicle or casual daytime gym/errand setting. Style it for upscale evening "
+            "venues, luxury hotel lobbies, warm modern interiors, cocktail lounges, or chic editorial night-out scenes.");
+    }
+    if (isOpenSummerFootwear(text))
+    {
+        return QStringLiteral(
+            "Because this product is open-toe / sandal footwear, keep it in warm upscale indoor hotel/lounge/evening "
+            "or fair-weather editorial settings (never conservative office cubicles or outdoor snow/slush) with crisp "
+            "ankle-clearing hems so the straps and heel stay fully visible.");
+    }
+    if (isWinterBootFootwear(text))
+    {
+        return QStringLiteral(
+            "Keep the full boot silhouette unobstructed (cropped/slit trousers, midi slit skirt/dress, or tailored "
+            "coat over fitted tights — never baggy hems covering the boot) in a venue matching the boot's formality.");
+    }
+    return QStringLiteral(
+        "Match venue formality and hemline cleanly to the exact catalog heels (crisp ankle break, slit midi dress, "
+        "or tailored coat) so the heel height and silhouette stay prominent and natural for the occasion.");
+}
+
+QString InspirationAdaptationMethod::adaptBeatActionForProduct(const QString &beatAction,
+                                                               const QString &productText)
+{
+    QString out = beatAction.trimmed();
+    if (out.isEmpty() || !isTallBootFootwear(productText))
+    {
+        return out;
+    }
+    static const QRegularExpression jeansRe(
+        QStringLiteral("relaxed\\s+straight[-\\s]?leg\\s+denim\\s+jeans|plain\\s+dark\\s+straight[-\\s]?leg\\s+jeans|straight[-\\s]?leg\\s+jeans|baggy\\s+jeans"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression wideTrousersRe(
+        QStringLiteral("tailored\\s+wide[-\\s]?leg\\s+wool\\s+trousers|tailored\\s+black\\s+wide[-\\s]?leg\\s+trousers|wide[-\\s]?leg\\s+trousers|fitted\\s+black\\s+trousers/tights|tailored\\s+trousers"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    bool adapted = false;
+    if (jeansRe.match(out).hasMatch())
+    {
+        out.replace(jeansRe, QStringLiteral("a fitted denim mini skirt with sheer black tights (full tall boot shaft completely visible)"));
+        adapted = true;
+    }
+    if (wideTrousersRe.match(out).hasMatch())
+    {
+        out.replace(wideTrousersRe, QStringLiteral("a tailored wool mini skirt with sheer black tights (full tall boot shaft completely visible)"));
+        adapted = true;
+    }
+    if (!adapted && !out.contains(QLatin1String("boot shaft"), Qt::CaseInsensitive))
+    {
+        out += QStringLiteral(" Keep hemline above the boot shaft (mini skirt, slit midi dress, or open coat over fitted tights) so the full tall boot stays prominently visible.");
+    }
+    return out;
+}
+
+bool InspirationAdaptationMethod::hasTextProductCompatibilityClash(const QString &sceneOrStrategyText,
+                                                                   const QString &productText,
+                                                                   const QDate &date,
+                                                                   QString *outReason,
+                                                                   bool checkOutfitSilhouette)
+{
+    if (hasTextSeasonalClash(sceneOrStrategyText, productText, date, outReason))
+    {
+        return true;
+    }
+    const QString s = sceneOrStrategyText.trimmed();
+    const QString p = productText.trimmed();
+    if (s.isEmpty() || p.isEmpty())
+    {
+        return false;
+    }
+
+    static const QRegularExpression officeWorkRe(
+        QStringLiteral("\\b(office|workwear|work\\s+outfit|work\\s+heels?|office\\s+trousers?|office[-\\s]?to[-\\s]?dinner|desk[-\\s]?to[-\\s]?dinner|corporate|boardroom|business\\s+casual|business\\s+outfit|business\\s+suit|conference\\s+room|cubicle|job\\s+interview|workplace)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression winterSnowRe(
+        QStringLiteral("\\b(snow|snowy|snowing|snowfall|snowbank|blizzard|frosty|icy\\s+street|icicles|ski\\s+slope|apres[-\\s]?ski|winter\\s+wonderland)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression athleticRe(
+        QStringLiteral("\\b(gym|workout|athletic|sporty|athleisure|jogging|yoga|supermarket|grocery\\s+run)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    const bool tallBoot = isTallBootFootwear(p);
+    const bool anyBoot = isWinterBootFootwear(p);
+    const bool ankleBoot = isAnkleBootFootwear(p);
+    const bool stmtEvening = isStatementEveningFootwear(p);
+    const bool openSandal = isOpenSummerFootwear(p);
+    const bool delicateEvening = isDelicateEveningFootwear(p);
+
+    const auto officeMatch = officeWorkRe.match(s);
+    if (officeMatch.hasMatch())
+    {
+        if (tallBoot)
+        {
+            if (outReason)
+            {
+                *outReason = QStringLiteral("tall/thigh-high boot clashes with office/work context (\"%1\")")
+                                 .arg(officeMatch.captured(0));
+            }
+            return true;
+        }
+        if (anyBoot && !ankleBoot)
+        {
+            if (outReason)
+            {
+                *outReason = QStringLiteral("non-ankle boot clashes with office/work context (\"%1\")")
+                                 .arg(officeMatch.captured(0));
+            }
+            return true;
+        }
+        if (stmtEvening)
+        {
+            if (outReason)
+            {
+                *outReason = QStringLiteral("statement/party/platform footwear clashes with office/work context (\"%1\")")
+                                 .arg(officeMatch.captured(0));
+            }
+            return true;
+        }
+        if (openSandal)
+        {
+            if (outReason)
+            {
+                *outReason = QStringLiteral("open-toe/sandal footwear clashes with office/work context (\"%1\")")
+                                 .arg(officeMatch.captured(0));
+            }
+            return true;
+        }
+    }
+
+    const auto snowMatch = winterSnowRe.match(s);
+    if (snowMatch.hasMatch() && delicateEvening && !anyBoot)
+    {
+        if (outReason)
+        {
+            *outReason = QStringLiteral("delicate evening/satin/crystal heel clashes with snowy outdoor scene (\"%1\")")
+                             .arg(snowMatch.captured(0));
+        }
+        return true;
+    }
+
+    const auto athleticMatch = athleticRe.match(s);
+    if (athleticMatch.hasMatch() && (isHighHeelOrStiletto(p) || tallBoot))
+    {
+        if (outReason)
+        {
+            *outReason = QStringLiteral("high-heel/stiletto footwear clashes with gym/athleisure setting (\"%1\")")
+                             .arg(athleticMatch.captured(0));
+        }
+        return true;
+    }
+
+    if (checkOutfitSilhouette && tallBoot)
+    {
+        static const QRegularExpression hidingTallBootRe(
+            QStringLiteral("\\b(wide[-\\s]?leg\\s+trousers?|baggy\\s+jeans|cargo\\s+pants|palazzo\\s+pants|floor[-\\s]?length\\s+gown)\\b"),
+            QRegularExpression::CaseInsensitiveOption);
+        const auto hideMatch = hidingTallBootRe.match(s);
+        if (hideMatch.hasMatch() && !s.contains(QLatin1String("slit"), Qt::CaseInsensitive))
+        {
+            if (outReason)
+            {
+                *outReason = QStringLiteral("outfit silhouette (\"%1\") would hide tall/thigh-high boot shaft")
+                                 .arg(hideMatch.captured(0));
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool InspirationAdaptationMethod::hasReferenceProductCompatibilityClash(const QJsonObject &reference,
+                                                                        const QJsonObject &product,
+                                                                        const QDate &date,
+                                                                        QString *outReason)
+{
+    QStringList sceneParts{
+        reference.value(QStringLiteral("title")).toString(),
+        reference.value(QStringLiteral("notes")).toString(),
+        reference.value(QStringLiteral("url")).toString()
+    };
+    QStringList prodParts{
+        product.value(QStringLiteral("title")).toString(),
+        product.value(QStringLiteral("category")).toString(),
+        product.value(QStringLiteral("color")).toString()
+    };
+    for (const QJsonValue &cv : product.value(QStringLiteral("categories")).toArray())
+    {
+        prodParts << cv.toString();
+    }
+    return hasTextProductCompatibilityClash(
+        sceneParts.join(QLatin1Char(' ')),
+        prodParts.join(QLatin1Char(' ')),
+        date,
+        outReason,
+        false);
+}
+
 QString InspirationAdaptationMethod::buildBeliefOppositionFrameAPrompt(
     const PromptContext &ctx,
     const QString &beliefADirection)
@@ -1286,6 +1565,11 @@ QString InspirationAdaptationMethod::buildOutfitUpgradeStepPrompt(
     {
         prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
     }
+    if (!ctx.productSummary.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Product-occasion & silhouette match: %1\n")
+                      .arg(productStylingCoherenceInstruction(ctx.productSummary));
+    }
     if (!ctx.refinementFixNote.trimmed().isEmpty())
     {
         prompt += QStringLiteral("- Specific refinement adjustment: %1\n").arg(ctx.refinementFixNote.trimmed());
@@ -1330,6 +1614,11 @@ QString InspirationAdaptationMethod::buildInspiringQuoteFramePrompt(
     {
         prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
     }
+    if (!ctx.productSummary.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Product-occasion & silhouette match: %1\n")
+                      .arg(productStylingCoherenceInstruction(ctx.productSummary));
+    }
     if (!ctx.refinementFixNote.trimmed().isEmpty())
     {
         prompt += QStringLiteral("- Specific refinement adjustment: %1\n").arg(ctx.refinementFixNote.trimmed());
@@ -1362,6 +1651,341 @@ QString InspirationAdaptationMethod::buildEducationalCarouselPrompt(
     if (!ctx.seasonalGuidance.trimmed().isEmpty())
     {
         out += QStringLiteral(" ") + ensureTrailingPeriod(ctx.seasonalGuidance);
+    }
+    return out.trimmed();
+}
+
+QString InspirationAdaptationMethod::buildWalkingOutfitUpgradeFramePrompt(
+    const PromptContext &ctx,
+    int beatNumber,
+    int totalBeats,
+    const QString &previousFrameFile,
+    const QString &beatAction)
+{
+    const QString marker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n");
+    const bool isFirst = (beatNumber <= 1 || previousFrameFile.trimmed().isEmpty());
+    const QString adaptedAction = adaptBeatActionForProduct(beatAction, ctx.productSummary);
+    QString prompt = marker;
+    if (isFirst)
+    {
+        prompt += QStringLiteral(
+            "You are given '%1' — OUR EXACT REAL PRODUCT%2 — in the current working directory.\n"
+            "Generate Beat 1/%3 of a quick walking clothing-upgrade video in %4 format:\n"
+            "- Action & framing (NON-NEGOTIABLE): photograph a stylish woman FULL-LENGTH actively walking forward "
+            "mid-stride along an upscale editorial setting (luxury light-colored hotel lobby, warm modern gallery, "
+            "or snowy luxury city avenue) with crisp head-to-toe framing and clear floor visibility around her shoes. "
+            "NEVER standing still in front of a bedroom mirror, NEVER male-gaze leg-only crops.\n"
+            "- Beat 1 clothing & styling: %5\n"
+            "- Product accuracy (NON-NEGOTIABLE): she MUST already be wearing OUR EXACT REAL PRODUCT from '%1' "
+            "prominently on her feet (exact silhouette, heel height/shape, color, material, straps, hardware).\n"
+            "- Clean full %4 canvas, zero text overlays, zero watermarks, zero social UI.\n")
+            .arg(ctx.productImageFile,
+                 ctx.productSummary.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(ctx.productSummary),
+                 QString::number(totalBeats),
+                 ctx.videoFormatLabel,
+                 adaptedAction);
+    }
+    else
+    {
+        prompt += QStringLiteral(
+            "You are given TWO image files in the current working directory:\n"
+            "1. '%1' — Beat %2/%3 of our continuous walking clothing-upgrade sequence.\n"
+            "2. '%4' — OUR EXACT REAL PRODUCT%5.\n\n"
+            "Generate Beat %6/%3 in %7 format for a seamless mid-stride quick-cut outfit switch:\n"
+            "- Identity, stride & setting lock (NON-NEGOTIABLE): keep the EXACT SAME woman (face, hair, build), "
+            "the EXACT SAME forward walking mid-stride pose, camera distance, lens perspective, lighting, and exact "
+            "background from '%1' so a hard cut between short walking clips feels instantaneous.\n"
+            "- Clothing style/color upgrade for Beat %6: %8\n"
+            "- Product accuracy (NON-NEGOTIABLE): keep OUR EXACT REAL PRODUCT from '%4' sharp, accurate, and "
+            "prominent on her feet (exact silhouette, heel height/shape, color, material, straps, hardware).\n"
+            "- Clean full %7 canvas, zero text overlays, zero watermarks, zero social UI.\n")
+            .arg(previousFrameFile)
+            .arg(beatNumber - 1)
+            .arg(totalBeats)
+            .arg(ctx.productImageFile,
+                 ctx.productSummary.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(ctx.productSummary))
+            .arg(beatNumber)
+            .arg(ctx.videoFormatLabel, adaptedAction);
+    }
+    if (!ctx.propertyFragments.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Background & lighting cues: %1\n").arg(ctx.propertyFragments.trimmed());
+    }
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Seasonal & weather coherence: %1\n").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!ctx.productSummary.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Product-occasion & silhouette match: %1\n")
+                      .arg(productStylingCoherenceInstruction(ctx.productSummary));
+    }
+    if (!ctx.refinementFixNote.trimmed().isEmpty())
+    {
+        prompt += QStringLiteral("- Specific refinement adjustment: %1\n").arg(ctx.refinementFixNote.trimmed());
+    }
+    prompt += QStringLiteral(
+        "Save the result in the current working directory as exactly '%1'.\n"
+        "Do not modify the input files. Reply with just the output file name.")
+        .arg(ctx.outputImageFile);
+    return prompt;
+}
+
+QString InspirationAdaptationMethod::buildWalkingOutfitUpgradeVideoPrompt(
+    const PromptContext &ctx,
+    int beatNumber,
+    int totalBeats,
+    const QString &beatAction,
+    const QString &plannedPrompt)
+{
+    const QString adaptedAction = adaptBeatActionForProduct(beatAction, ctx.productSummary);
+    QString out = QStringLiteral(
+        "Generate a video: From frame 0 with immediate smooth forward motion, the exact same single woman "
+        "continues walking briskly and confidently forward in her Beat %1/%2 outfit (%3) while wearing "
+        "the exact catalog footwear%4 cleanly in full-length frame. Maintain a steady, smooth forward-tracking "
+        "editorial camera at the exact same angle and distance with zero camera cuts, zero pauses, zero morphing, "
+        "and crisp focus on both the flowing garment and the footwear as she strides.")
+        .arg(beatNumber)
+        .arg(totalBeats)
+        .arg(adaptedAction.isEmpty()
+                 ? QStringLiteral("upgraded chic editorial outfit")
+                 : adaptedAction,
+             ctx.productSummary.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(ctx.productSummary));
+    if (!plannedPrompt.trimmed().isEmpty() && beatNumber >= totalBeats)
+    {
+        out += QStringLiteral(" Finishing beat mood: %1").arg(plannedPrompt.trimmed());
+    }
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        out += QStringLiteral(" %1").arg(ensureTrailingPeriod(ctx.seasonalGuidance));
+    }
+    return out.trimmed();
+}
+
+QString InspirationAdaptationMethod::buildMultiProductSameOutfitSlidePrompt(
+    const PromptContext &ctx,
+    int slideNumber,
+    int totalSlides,
+    const QString &slideProductSummary,
+    const QString &slideProductFile,
+    const QString &anchorSlideFile)
+{
+    const QString prodLabel = slideProductSummary.trimmed().isEmpty()
+        ? ctx.productSummary
+        : slideProductSummary.trimmed();
+    const QString prodFile = slideProductFile.trimmed().isEmpty()
+        ? ctx.productImageFile
+        : slideProductFile.trimmed();
+    const bool isAnchor = (slideNumber <= 1 || anchorSlideFile.trimmed().isEmpty());
+
+    QString out;
+    if (isAnchor)
+    {
+        out = QStringLiteral(
+            "Slide 1/%1 of a luxury women's 'Same Outfit, %1 Close Heels — Which Wins?' TikTok photo carousel.\n"
+            "- Subject & framing (NON-NEGOTIABLE): photograph ONE stylish woman FULL-LENGTH head-to-toe in a "
+            "clean, timeless quiet-luxury outfit (fitted knit top, tailored structured wool coat worn open, "
+            "sleek leather handbag, crisp silhouette that leaves her ankles/footwear 100% unobstructed) standing "
+            "confidently or taking one poised step in a bright luxury editorial setting (luxury light-colored hotel "
+            "lobby, warm modern gallery, or crisp luxury avenue). NEVER leg-only fetish crops, NEVER cropped faces.\n"
+            "- Footwear on THIS Slide 1 (NON-NEGOTIABLE): she MUST wear OUR EXACT REAL PRODUCT from '%2'%3 "
+            "sharply and prominently on both feet.\n"
+            "- Leave clean uncluttered breathing room at the very top margin and bottom third so a crisp editorial "
+            "badge/caption never overlaps her face.\n"
+            "- Zero embedded text, zero watermarks, zero social UI icons.")
+            .arg(totalSlides)
+            .arg(prodFile,
+                 prodLabel.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(prodLabel));
+    }
+    else
+    {
+        out = QStringLiteral(
+            "Slide %1/%2 of our 'Same Outfit, %2 Close Heels — Which Wins?' TikTok photo carousel.\n"
+            "- LOCKED ANCHOR CONTINUITY (NON-NEGOTIABLE): Use '%3' (Slide 1) as the exact locked base — preserve "
+            "the EXACT SAME woman (face, hair, body), exact same outfit, exact same pose, exact same background, "
+            "lighting, and camera angle so swiping from Slide 1 to Slide %1 makes ONLY the shoes transform!\n"
+            "- Footwear swap on THIS Slide %1 (NON-NEGOTIABLE): completely replace the shoes from '%3' with the "
+            "NEW REAL PRODUCT shown in '%4'%5 — match its exact silhouette, heel height/shape, color, material, "
+            "straps, and hardware with zero blending from Slide 1's shoes.\n"
+            "- Zero embedded text, zero watermarks, zero social UI icons.")
+            .arg(slideNumber)
+            .arg(totalSlides)
+            .arg(anchorSlideFile,
+                 prodFile,
+                 prodLabel.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(prodLabel));
+    }
+    if (!ctx.propertyFragments.trimmed().isEmpty())
+    {
+        out += QStringLiteral("\n- Setting & lighting cues: %1").arg(ctx.propertyFragments.trimmed());
+    }
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        out += QStringLiteral("\n- Seasonal & weather coherence: %1").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!prodLabel.isEmpty())
+    {
+        out += QStringLiteral("\n- Product-occasion & silhouette match: %1")
+                   .arg(productStylingCoherenceInstruction(prodLabel));
+    }
+    return out.trimmed();
+}
+
+QString InspirationAdaptationMethod::buildMultiProductLineupSlidePrompt(
+    const PromptContext &ctx,
+    int slideNumber,
+    int totalSlides,
+    const QString &slideProductSummary,
+    const QString &slideProductFile,
+    const QString &slideSceneBrief)
+{
+    const QString prodLabel = slideProductSummary.trimmed().isEmpty()
+        ? ctx.productSummary
+        : slideProductSummary.trimmed();
+    const QString prodFile = slideProductFile.trimmed().isEmpty()
+        ? ctx.productImageFile
+        : slideProductFile.trimmed();
+    const QString adaptedBrief = adaptBeatActionForProduct(slideSceneBrief, prodLabel);
+
+    QString out = QStringLiteral(
+        "Slide %1/%2 of a high-contrast women's multi-product footwear comparison carousel.\n"
+        "- THIS slide's distinct look, setting & composition (NON-NEGOTIABLE): %3\n"
+        "- Female-gaze editorial framing: full-length or three-quarter-to-floor cohesive luxury outfit showing "
+        "natural styling and clear floor visibility around the shoes (NEVER leg-only fetish crops, NEVER look "
+        "identical to any other slide in this set).\n"
+        "- Footwear on THIS Slide %1 (NON-NEGOTIABLE): feature OUR EXACT REAL PRODUCT from '%4'%5 accurately "
+        "and prominently on the model's feet (exact silhouette, heel height/shape, color, material, straps, hardware).\n"
+        "- Leave clean breathing room near the bottom third / top edge so editorial captions never cover the face.\n"
+        "- Zero embedded text, zero watermarks, zero social UI icons.")
+        .arg(slideNumber)
+        .arg(totalSlides)
+        .arg(adaptedBrief.isEmpty()
+                 ? QStringLiteral("Chic full-length editorial look tailored to this exact pair of heels in an upscale setting.")
+                 : adaptedBrief,
+             prodFile,
+             prodLabel.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(prodLabel));
+    if (!ctx.propertyFragments.trimmed().isEmpty() && slideNumber == 1)
+    {
+        out += QStringLiteral("\n- Opening ambiance cue: %1").arg(ctx.propertyFragments.trimmed());
+    }
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        out += QStringLiteral("\n- Seasonal & weather coherence: %1").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!prodLabel.isEmpty())
+    {
+        out += QStringLiteral("\n- Product-occasion & silhouette match: %1")
+                   .arg(productStylingCoherenceInstruction(prodLabel));
+    }
+    return out.trimmed();
+}
+
+QString InspirationAdaptationMethod::buildSingleProductFourOutfitsSlidePrompt(
+    const PromptContext &ctx,
+    int slideNumber,
+    int totalSlides,
+    const QString &slideOutfitBrief)
+{
+    const QString adaptedBrief = adaptBeatActionForProduct(slideOutfitBrief, ctx.productSummary);
+    QString out = QStringLiteral(
+        "Slide %1/%2 of a saveable '1 Pair of Heels, %2 Distinct Outfits' women's fashion-editorial carousel.\n"
+        "- THIS slide's unique outfit, pose & camera framing (NON-NEGOTIABLE): %3\n"
+        "- Slide variety rule: each slide MUST show a COMPLETELY DIFFERENT outfit, different pose, and noticeably "
+        "different composition/setting from the other slides — NEVER repeat the same outfit or tiny angle shift.\n"
+        "- Product accuracy (NON-NEGOTIABLE): feature OUR EXACT REAL PRODUCT from '%4'%5 prominently and accurately "
+        "on the model's feet.\n"
+        "- Female-gaze quiet-luxury photography; leave clean breathing room in the bottom third / upper margin so "
+        "captions never cover the model's face.\n"
+        "- Zero embedded text, zero watermarks, zero social UI icons.")
+        .arg(slideNumber)
+        .arg(totalSlides)
+        .arg(adaptedBrief.isEmpty()
+                 ? QStringLiteral("Chic full-length quiet-luxury winter outfit highlighting our exact heels.")
+                 : adaptedBrief,
+             ctx.productImageFile,
+             ctx.productSummary.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(ctx.productSummary));
+    if (!ctx.propertyFragments.trimmed().isEmpty() && (slideNumber == 1 || slideNumber == totalSlides))
+    {
+        out += QStringLiteral("\n- Setting & lighting cues: %1").arg(ctx.propertyFragments.trimmed());
+    }
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        out += QStringLiteral("\n- Seasonal & weather coherence: %1").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!ctx.productSummary.trimmed().isEmpty())
+    {
+        out += QStringLiteral("\n- Product-occasion & silhouette match: %1")
+                   .arg(productStylingCoherenceInstruction(ctx.productSummary));
+    }
+    return out.trimmed();
+}
+
+QString InspirationAdaptationMethod::buildSingleImageEditorialPrompt(
+    const PromptContext &ctx,
+    const QString &subFormat,
+    const QStringList &companionProductFiles,
+    const QStringList &companionProductSummaries)
+{
+    const bool isGrid = (subFormat == QLatin1String("multi_product_comparison_grid")
+                         || subFormat == QLatin1String("single_image_4pair_grid_reel"))
+        && companionProductFiles.size() >= 2;
+    QString out;
+    if (isGrid)
+    {
+        const int n = qMin(4, companionProductFiles.size());
+        QStringList quadLines;
+        const QStringList quadPos{
+            QStringLiteral("Top-Left (Look #1)"),
+            QStringLiteral("Top-Right (Look #2)"),
+            QStringLiteral("Bottom-Left (Look #3)"),
+            QStringLiteral("Bottom-Right (Look #4)")
+        };
+        for (int i = 0; i < n; ++i)
+        {
+            const QString sum = (i < companionProductSummaries.size() && !companionProductSummaries[i].isEmpty())
+                ? QStringLiteral(" (%1)").arg(companionProductSummaries[i])
+                : QString{};
+            quadLines << QStringLiteral("  - %1: exact product from '%2'%3 worn in a chic tailored look highlighting the shoes cleanly.")
+                             .arg(quadPos.value(i), companionProductFiles[i], sum);
+        }
+        out = QStringLiteral(
+            "Create ONE crisp, magazine-grade %1 luxury fashion-editorial %2 comparison moodboard collage "
+            "with hairline warm-ivory borders separating %3 equal panels so women can compare and vote for their favorite heels:\n%4\n"
+            "- Keep all panels unified in warm editorial daylight / luxury marble aesthetic, crisp focus on each "
+            "distinct pair of shoes, zero duplicate shoes across panels.\n"
+            "- Leave a subtle clean top margin strip (~12% height) so an editorial title can be overlaid cleanly without covering faces.\n"
+            "- Zero baked text, zero numbers, zero watermarks, zero social UI.")
+            .arg(ctx.videoFormatLabel,
+                 n >= 4 ? QStringLiteral("2x2") : QStringLiteral("split-panel"))
+            .arg(n)
+            .arg(quadLines.join(QLatin1Char('\n')));
+    }
+    else
+    {
+        out = QStringLiteral(
+            "Create ONE scroll-stopping, magazine-grade %1 women's quiet-luxury fashion-editorial photograph "
+            "featuring OUR EXACT REAL PRODUCT from '%2'%3, composed to become a 5-second slow-zoom editorial quote reel:\n"
+            "- Full-length female-gaze framing (NON-NEGOTIABLE): stylish woman striding confidently in a cohesive "
+            "wearable luxury outfit (structured coat or slit midi dress, leather handbag, crisp floor visibility "
+            "around our exact heels). NEVER leg-only fetish crops.\n"
+            "- Leave generous, uncluttered architectural breathing room in the upper-top 22% of the frame (above "
+            "her head) so a clean editorial serif quote for women sits cleanly without touching her face.\n"
+            "- Zero baked text, zero watermarks, zero social UI.")
+            .arg(ctx.videoFormatLabel,
+                 ctx.productImageFile,
+                 ctx.productSummary.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(ctx.productSummary));
+    }
+    if (!ctx.propertyFragments.trimmed().isEmpty())
+    {
+        out += QStringLiteral("\n- Background & lighting cues: %1").arg(ctx.propertyFragments.trimmed());
+    }
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        out += QStringLiteral("\n- Seasonal & weather coherence: %1").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!ctx.productSummary.trimmed().isEmpty())
+    {
+        out += QStringLiteral("\n- Product-occasion & silhouette match: %1")
+                   .arg(productStylingCoherenceInstruction(ctx.productSummary));
     }
     return out.trimmed();
 }

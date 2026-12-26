@@ -2421,15 +2421,20 @@ static void checkStartFrameContinuityAndCardSuppression(const QDir &root)
               "flag_path = " + QJsonDocument(QJsonArray{rejectOnceFlag}).toJson(QJsonDocument::Compact).mid(1).chopped(1) + "\n"
               "with open(log_path, 'a', encoding='utf-8') as lf:\n"
               "    lf.write(json.dumps({'cwd': os.getcwd(), 'prompt': prompt}) + '\\n')\n"
-              "m = re.search(r\"as exactly '([^']+\\.png)'\", prompt)\n"
+              "m = re.search(r\"as exactly(?::\\s*|\\s+')([^'\\s.]+\\.png)\", prompt)\n"
               "if m:\n"
               "    dst = os.path.join(os.getcwd(), m.group(1))\n"
               "    src = None\n"
-              "    for fn in ('my_product.png', 'my_product.jpg', 'upgrade_step_2.png', 'upgrade_step_1.png'):\n"
+              "    for fn in ('my_product.png', 'my_product.jpg', 'upgrade_step_2.png', 'upgrade_step_1.png', 'carousel_prod_2.png'):\n"
               "        cand = os.path.join(os.getcwd(), fn)\n"
               "        if os.path.exists(cand):\n"
               "            src = cand\n"
               "            break\n"
+              "    if not src:\n"
+              "        for fn in sorted(os.listdir(os.getcwd())):\n"
+              "            if fn.endswith(('.png', '.jpg')) and fn != m.group(1):\n"
+              "                src = os.path.join(os.getcwd(), fn)\n"
+              "                break\n"
               "    if src and not os.path.exists(dst):\n"
               "        shutil.copyfile(src, dst)\n"
               "    print(m.group(1))\n"
@@ -2742,6 +2747,372 @@ static void checkStartFrameContinuityAndCardSuppression(const QDir &root)
             }
         }
         require(checkedRealDna, "found and verified creative_dna.json for QS-005N regression video");
+
+        if (!prevWd.isEmpty()) WorkingDirectoryManager::instance()->setWorkingDir(prevWd);
+    }
+
+    // 4. End-to-end PaneGeneration::startAutoBatch test for Quick Walking Clothing Upgrade (3 merged short clips)
+    {
+        QFile::remove(logFile);
+        QFile::remove(rejectOnceFlag);
+        QTemporaryDir walkTmp;
+        const QDir work(walkTmp.path());
+        const QString prevWd = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+        WorkingDirectoryManager::instance()->setWorkingDir(work);
+
+        const QJsonObject stratDoc{
+            {QStringLiteral("schemaVersion"), 2},
+            {QStringLiteral("cards"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("walking_style_upgrade_quick_cuts")},
+                    {QStringLiteral("name"), QStringLiteral("Quick Walking Clothing Upgrade: Style Switch")},
+                    {QStringLiteral("archetype"), QStringLiteral("walking_outfit_upgrade")},
+                    {QStringLiteral("executionFormat"), QStringLiteral("walking_outfit_upgrade")},
+                    {QStringLiteral("preferredMediaKind"), QStringLiteral("video")},
+                    {QStringLiteral("targetDurationSec"), 7},
+                    {QStringLiteral("targetCategory"), QStringLiteral("all")},
+                    {QStringLiteral("comparisonAxis"), QStringLiteral("outfit_pairing")},
+                    {QStringLiteral("beliefTopicId"), QStringLiteral("walking_style_upgrade_cuts")},
+                    {QStringLiteral("stepActions"), QJsonArray{
+                        QStringLiteral("Beat 1: Casual denim jeans + simple knit walking in OUR EXACT CATALOG HEELS."),
+                        QStringLiteral("Beat 2: Tailored wool coat + trousers mid-stride upgrade in OUR EXACT CATALOG HEELS."),
+                        QStringLiteral("Beat 3: Luxury fur-trimmed coat evening upgrade in OUR EXACT CATALOG HEELS.")
+                    }},
+                    {QStringLiteral("visualDirection"), QStringLiteral("3 short merged walking clips upgrading style mid-stride")},
+                    {QStringLiteral("hookTemplate"), QStringLiteral("Same heels, 3 outfit upgrades while walking")},
+                    {QStringLiteral("overlayPolicy"), QStringLiteral("classic_black_pill")},
+                    {QStringLiteral("status"), QStringLiteral("proven_winner")}
+                }
+            }}
+        };
+        writeFile(work.filePath(QStringLiteral("strategies.json")),
+                  QJsonDocument{stratDoc}.toJson(QJsonDocument::Indented));
+
+        TreeProperties props(work.filePath(QStringLiteral("props.json")));
+        const QModelIndex bgProp = props.addProperty(QStringLiteral("Background"));
+        props.addValue(bgProp, QStringLiteral("Corporate office workplace"),
+                       QStringLiteral("Corporate office workplace desk background"));
+        props.addValue(bgProp, QStringLiteral("Luxury light colored hotel"),
+                       QStringLiteral("Luxury light colored hotel background"));
+        const QModelIndex modelProp = props.addProperty(QStringLiteral("Model"));
+        props.addValue(modelProp, QStringLiteral("2 models"),
+                       QStringLiteral("2 models walking side by side"));
+        TreeProperties arch(work.filePath(QStringLiteral("arch.json")));
+        TableVideos vids(work.path());
+        TableGenerationSettings gSettings(work.path());
+        PreferredHashtags hashtags(work.path());
+        PromptLessons lessons(work.path());
+        FavoriteHooks hooks(work.path());
+        FavoriteVideoPrompts favPrompts(work.path());
+        SavedPrompts saved(work.path());
+
+        const QString prodImg = work.filePath(QStringLiteral("heels_walk.png"));
+        {
+            QImage img(160, 288, QImage::Format_RGB32);
+            img.fill(Qt::darkMagenta);
+            require(img.save(prodImg), "save walking_outfit_upgrade product image");
+        }
+        for (int i = 0; i < 10; ++i)
+        {
+            const QString genDir = work.filePath(QStringLiteral("projects/generations/seed_w_%1").arg(i));
+            QDir{}.mkpath(genDir);
+            writeFile(QDir(genDir).filePath(QStringLiteral("creative_dna.json")),
+                      QJsonDocument{QJsonObject{
+                          {QStringLiteral("strategy"), QStringLiteral("editorial_ab")},
+                          {QStringLiteral("format"), QStringLiteral("video")}
+                      }}.toJson(QJsonDocument::Compact));
+        }
+
+        const QJsonObject batchSpec{
+            {QStringLiteral("accountId"), QStringLiteral("acc-walk")},
+            {QStringLiteral("accountLabel"), QStringLiteral("TikTok · @pradize.test")},
+            {QStringLiteral("profile"), QJsonObject{
+                {QStringLiteral("brands"), QJsonArray{QStringLiteral("Pradize")}},
+                {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}}
+            }},
+            {QStringLiteral("products"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("prod-walk")},
+                    {QStringLiteral("title"), QStringLiteral("Black Patent 12cm Stiletto Heels")},
+                    {QStringLiteral("color"), QStringLiteral("Black")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}},
+                    {QStringLiteral("localImage"), prodImg}
+                }
+            }},
+            {QStringLiteral("approvedReferences"), QJsonArray{}},
+            {QStringLiteral("generationsPerProduct"), 1},
+            {QStringLiteral("includeImage"), false},
+            {QStringLiteral("includeCarousel"), false},
+            {QStringLiteral("includeVideo"), true},
+            {QStringLiteral("videoGeneratorId"), softGen.getId()},
+            {QStringLiteral("allowedVideoGenerators"), QJsonArray{softGen.getId()}},
+            {QStringLiteral("suppressModalProgressDialog"), true}
+        };
+
+        PaneGeneration genPane(&props, &arch, &vids, &gSettings, &hashtags,
+                               &lessons, &hooks, &favPrompts, &saved);
+        genPane.setAvailableClis({&spyCli});
+        require(genPane.startAutoBatch(batchSpec), "start walking_outfit_upgrade auto-batch");
+        QElapsedTimer timer;
+        timer.start();
+        while (genPane.isAutoBatchRunning() && timer.elapsed() < 45000)
+        {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        require(!genPane.isAutoBatchRunning(), "walking_outfit_upgrade auto-batch completed");
+        require(vids.rowCount() == 1, "walking_outfit_upgrade produced 1 merged video");
+
+        const QStringList prompts = readLoggedPrompts();
+        QString planPromptSeen;
+        int walkImgPrompts = 0;
+        for (const QString &p : prompts)
+        {
+            if (p.contains(QStringLiteral("auto_plan.json"))) planPromptSeen = p;
+            if (p.contains(QStringLiteral("walk_beat_1.png")) || p.contains(QStringLiteral("walk_beat_2.png")))
+            {
+                ++walkImgPrompts;
+            }
+        }
+        require(planPromptSeen.contains(QStringLiteral("QUICK WALKING CLOTHING UPGRADE RULE"))
+                    && planPromptSeen.contains(QStringLiteral("PRODUCT-OCCASION & SILHOUETTE MATCH"))
+                    && planPromptSeen.contains(QStringLiteral("Luxury light colored hotel"))
+                    && !planPromptSeen.contains(QStringLiteral("Corporate office workplace"))
+                    && !planPromptSeen.contains(QStringLiteral("2 models")),
+                "walking_outfit_upgrade swaps/blocks incompatible office backgrounds and Model overrides while preserving compatible winning Background properties");
+        require(walkImgPrompts >= 2, "walking_outfit_upgrade generates chained walking beat frames");
+
+        const auto *rec0 = vids.recordAt(0);
+        require(rec0 != nullptr, "walking_outfit_upgrade record exists");
+        QDirIterator dnaIt(work.filePath(QStringLiteral("projects/generations")),
+                           {QStringLiteral("creative_dna.json")}, QDir::Files, QDirIterator::Subdirectories);
+        bool verifiedWalkDna = false;
+        while (dnaIt.hasNext())
+        {
+            const QString dnaPath = dnaIt.next();
+            const QJsonObject dnaObj = QJsonDocument::fromJson(readFile(dnaPath)).object();
+            if (dnaObj.value(QStringLiteral("shortCode")).toString() == rec0->shortCode)
+            {
+                const QDir recGenDir = QFileInfo(dnaPath).dir();
+                verifiedWalkDna =
+                    dnaObj.value(QStringLiteral("executionFormat")).toString() == QLatin1String("walking_outfit_upgrade")
+                    && dnaObj.value(QStringLiteral("multiStepCount")).toInt() == 3
+                    && recGenDir.exists(QStringLiteral("final_video.mp4"));
+            }
+        }
+        require(verifiedWalkDna, "walking_outfit_upgrade merges 3 short live-motion clips into final_video.mp4 and records multiStepCount=3");
+
+        if (!prevWd.isEmpty()) WorkingDirectoryManager::instance()->setWorkingDir(prevWd);
+    }
+
+    // 5. End-to-end PaneGeneration::startAutoBatch test for Multi-Product Same-Outfit Swap Carousel
+    //    (deduplicating size-only variants, chaining Slide 2-4 from image_01.png) + Single Editorial
+    //    Image auto-wrapped into a 5s Ken Burns TikTok MP4 (Path 1).
+    {
+        QFile::remove(logFile);
+        QFile::remove(rejectOnceFlag);
+        QTemporaryDir mpTmp;
+        const QDir work(mpTmp.path());
+        const QString prevWd = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+        WorkingDirectoryManager::instance()->setWorkingDir(work);
+
+        const QJsonObject stratDoc{
+            {QStringLiteral("schemaVersion"), 2},
+            {QStringLiteral("cards"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("multi_product_same_outfit_swap")},
+                    {QStringLiteral("name"), QStringLiteral("Carousel: Same Outfit, 4 Close Heels")},
+                    {QStringLiteral("archetype"), QStringLiteral("multi_product_same_outfit_swap")},
+                    {QStringLiteral("executionFormat"), QStringLiteral("multi_product_same_outfit_swap")},
+                    {QStringLiteral("preferredMediaKind"), QStringLiteral("carousel")},
+                    {QStringLiteral("targetDurationSec"), 0},
+                    {QStringLiteral("targetCategory"), QStringLiteral("all")},
+                    {QStringLiteral("comparisonAxis"), QStringLiteral("silhouette_choice")},
+                    {QStringLiteral("beliefTopicId"), QStringLiteral("same_outfit_4_heels_swap")},
+                    {QStringLiteral("visualDirection"), QStringLiteral("Same locked outfit swapping across 4 close catalog pumps")},
+                    {QStringLiteral("hookTemplate"), QStringLiteral("Same outfit, 4 heels — which pair wins?")},
+                    {QStringLiteral("overlayPolicy"), QStringLiteral("elegance_serif")},
+                    {QStringLiteral("status"), QStringLiteral("proven_winner")}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("single_image_women_quote_reel")},
+                    {QStringLiteral("name"), QStringLiteral("5s Slow-Zoom Editorial Quote Poster")},
+                    {QStringLiteral("archetype"), QStringLiteral("single_image_women_quote_reel")},
+                    {QStringLiteral("executionFormat"), QStringLiteral("single_image_women_quote_reel")},
+                    {QStringLiteral("preferredMediaKind"), QStringLiteral("image")},
+                    {QStringLiteral("targetDurationSec"), 5},
+                    {QStringLiteral("targetCategory"), QStringLiteral("all")},
+                    {QStringLiteral("comparisonAxis"), QStringLiteral("women_quote")},
+                    {QStringLiteral("beliefTopicId"), QStringLiteral("single_image_women_quote")},
+                    {QStringLiteral("visualDirection"), QStringLiteral("Full-length editorial quote poster")},
+                    {QStringLiteral("hookTemplate"), QStringLiteral("Wear the heels that make you walk taller.")},
+                    {QStringLiteral("overlayPolicy"), QStringLiteral("elegance_serif")},
+                    {QStringLiteral("status"), QStringLiteral("proven_winner")}
+                }
+            }}
+        };
+        writeFile(work.filePath(QStringLiteral("strategies.json")),
+                  QJsonDocument{stratDoc}.toJson(QJsonDocument::Indented));
+
+        TreeProperties props(work.filePath(QStringLiteral("props.json")));
+        const QModelIndex bgProp = props.addProperty(QStringLiteral("Background"));
+        props.addValue(bgProp, QStringLiteral("Luxury light colored hotel"),
+                       QStringLiteral("Luxury light colored hotel background"));
+        TreeProperties arch(work.filePath(QStringLiteral("arch.json")));
+        TableVideos vids(work.path());
+        TableGenerationSettings gSettings(work.path());
+        PreferredHashtags hashtags(work.path());
+        PromptLessons lessons(work.path());
+        FavoriteHooks hooks(work.path());
+        FavoriteVideoPrompts favPrompts(work.path());
+        SavedPrompts saved(work.path());
+
+        auto mkProdImg = [&](const QString &name, Qt::GlobalColor col) {
+            const QString p = work.filePath(name);
+            QImage img(180, 320, QImage::Format_RGB32);
+            img.fill(col);
+            require(img.save(p), "save multi-product test image");
+            return p;
+        };
+        const QString img1 = mkProdImg(QStringLiteral("pump_adrienne.png"), Qt::black);
+        const QString img1DupSize = mkProdImg(QStringLiteral("pump_adrienne_eu42.png"), Qt::darkGray);
+        const QString img2 = mkProdImg(QStringLiteral("pump_solange.png"), Qt::darkRed);
+        const QString img3 = mkProdImg(QStringLiteral("pump_vivienne.png"), Qt::darkBlue);
+        const QString img4 = mkProdImg(QStringLiteral("pump_ines.png"), Qt::darkYellow);
+
+        // Seed 10 prior generations so Cold-Start Calibration doesn't suppress Strategy Cards
+        for (int i = 0; i < 10; ++i)
+        {
+            const QString genDir = work.filePath(QStringLiteral("projects/generations/seed_mp_%1").arg(i));
+            QDir{}.mkpath(genDir);
+            writeFile(QDir(genDir).filePath(QStringLiteral("creative_dna.json")),
+                      QJsonDocument{QJsonObject{
+                          {QStringLiteral("strategy"), QStringLiteral("editorial_ab")},
+                          {QStringLiteral("format"), QStringLiteral("carousel")}
+                      }}.toJson(QJsonDocument::Compact));
+        }
+
+        const QJsonObject batchSpec{
+            {QStringLiteral("accountId"), QStringLiteral("acc-mp")},
+            {QStringLiteral("accountLabel"), QStringLiteral("TikTok · @pradize.test")},
+            {QStringLiteral("profile"), QJsonObject{
+                {QStringLiteral("brands"), QJsonArray{QStringLiteral("Pradize")}},
+                {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}}
+            }},
+            {QStringLiteral("products"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("p-adrienne-40")},
+                    {QStringLiteral("title"), QStringLiteral("Pradize Adrienne Pumps (Black, EU-40)")},
+                    {QStringLiteral("color"), QStringLiteral("Black")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}},
+                    {QStringLiteral("localImage"), img1}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("p-adrienne-42")},
+                    {QStringLiteral("title"), QStringLiteral("Pradize Adrienne Pumps (Black, EU-42)")},
+                    {QStringLiteral("color"), QStringLiteral("Black")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}},
+                    {QStringLiteral("localImage"), img1DupSize}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("p-solange")},
+                    {QStringLiteral("title"), QStringLiteral("Pradize Solange Pumps")},
+                    {QStringLiteral("color"), QStringLiteral("Burgundy")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}},
+                    {QStringLiteral("localImage"), img2}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("p-vivienne")},
+                    {QStringLiteral("title"), QStringLiteral("Pradize Vivienne Pumps")},
+                    {QStringLiteral("color"), QStringLiteral("Navy")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}},
+                    {QStringLiteral("localImage"), img3}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("p-ines")},
+                    {QStringLiteral("title"), QStringLiteral("Pradize Ines Pumps")},
+                    {QStringLiteral("color"), QStringLiteral("Gold")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}},
+                    {QStringLiteral("localImage"), img4}
+                }
+            }},
+            {QStringLiteral("approvedReferences"), QJsonArray{}},
+            {QStringLiteral("generationsPerProduct"), 1},
+            {QStringLiteral("maxCreativesThisRun"), 2},
+            {QStringLiteral("includeImage"), true},
+            {QStringLiteral("includeCarousel"), true},
+            {QStringLiteral("carouselHookOverlay"), true},
+            {QStringLiteral("includeVideo"), false},
+            {QStringLiteral("suppressModalProgressDialog"), true}
+        };
+
+        PaneGeneration genPane(&props, &arch, &vids, &gSettings, &hashtags,
+                               &lessons, &hooks, &favPrompts, &saved);
+        genPane.setAvailableClis({&spyCli});
+        require(genPane.startAutoBatch(batchSpec), "start multi-product carousel + Ken Burns image auto-batch");
+        QElapsedTimer timer;
+        timer.start();
+        while (genPane.isAutoBatchRunning() && timer.elapsed() < 45000)
+        {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        require(!genPane.isAutoBatchRunning(), "multi-product carousel + Ken Burns image auto-batch completed");
+        require(vids.rowCount() == 2, "window cap 2 produced 1 Ken Burns single-image video + 1 multi-product carousel");
+
+        const QStringList prompts = readLoggedPrompts();
+        bool sawChainedSwapSlide2 = false;
+        for (const QString &p : prompts)
+        {
+            if (p.contains(QStringLiteral("LOCKED ANCHOR CONTINUITY"))
+                && p.contains(QStringLiteral("carousel_prod_2.png"))
+                && p.contains(QStringLiteral("'image_01.png'")))
+            {
+                sawChainedSwapSlide2 = true;
+            }
+        }
+        require(sawChainedSwapSlide2, "multi_product_same_outfit_swap chains Slide 2 from image_01.png with companion product photo");
+
+        bool verifiedMultiProductCarousel = false;
+        bool verifiedKenBurnsImage = false;
+        QDirIterator dnaIt(work.filePath(QStringLiteral("projects/generations")),
+                           {QStringLiteral("creative_dna.json")}, QDir::Files, QDirIterator::Subdirectories);
+        while (dnaIt.hasNext())
+        {
+            const QString dnaPath = dnaIt.next();
+            const QJsonObject dnaObj = QJsonDocument::fromJson(readFile(dnaPath)).object();
+            const QDir recGenDir = QFileInfo(dnaPath).dir();
+            if (dnaObj.value(QStringLiteral("executionFormat")).toString() == QLatin1String("multi_product_same_outfit_swap"))
+            {
+                const QJsonArray compArr = dnaObj.value(QStringLiteral("companionProductIds")).toArray();
+                QStringList compIds;
+                for (const QJsonValue &cv : compArr) compIds << cv.toString();
+                verifiedMultiProductCarousel =
+                    dnaObj.value(QStringLiteral("multiProductCount")).toInt() == 4
+                    && !compIds.contains(QStringLiteral("p-adrienne-42"))
+                    && recGenDir.exists(QStringLiteral("image_01.png"))
+                    && recGenDir.exists(QStringLiteral("image_04.png"));
+            }
+            if (dnaObj.value(QStringLiteral("executionFormat")).toString() == QLatin1String("single_image_women_quote_reel"))
+            {
+                verifiedKenBurnsImage =
+                    dnaObj.value(QStringLiteral("imageKenBurnsWrapped")).toBool(false)
+                    && dnaObj.value(QStringLiteral("hasBakedImageText")).toBool(false)
+                    && recGenDir.exists(QStringLiteral("image.png"))
+                    && recGenDir.exists(QStringLiteral("final_video.mp4"))
+                    && QFileInfo(recGenDir.filePath(QStringLiteral("final_video.mp4"))).size() > 1000;
+            }
+        }
+        require(verifiedMultiProductCarousel,
+                "multi_product_same_outfit_swap deduplicates size-only variants, picks 3 distinct companion products, and writes 4 slides");
+        require(verifiedKenBurnsImage,
+                "single_image_women_quote_reel wraps editorial image into a playable 5s Ken Burns final_video.mp4 and flags hasBakedImageText");
 
         if (!prevWd.isEmpty()) WorkingDirectoryManager::instance()->setWorkingDir(prevWd);
     }

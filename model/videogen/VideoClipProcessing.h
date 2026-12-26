@@ -79,6 +79,13 @@ QCoro::Task<Result> trimHead(QString source, double seconds);
 QCoro::Task<Result> createStillBeatClip(QString imagePath, QString destination,
                                         double durationSec = 1.5,
                                         int width = 720, int height = 1280);
+// Render a silky 5s editorial Ken Burns slow-zoom MP4 (with silent AAC audio stream) from a single
+// editorial image so high-save single images (quote posters / 4-pair comparison grids) publish
+// directly to TikTok with zero Veo/Flow video quota needed.
+QCoro::Task<Result> createKenBurnsVideoFromImage(QString imagePath, QString destination,
+                                                 double durationSec = 5.0,
+                                                 int width = 720, int height = 1280,
+                                                 int panVariant = 0);
 // Detect whether a continuation download prepended previousClip (via duration + prefix SSIM):
 // - Standalone clip (no prepended prefix): returns source untouched (zero re-encode).
 // - Direct 2-clip merge (starts with previousClip): trims from exact previousClip duration

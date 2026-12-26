@@ -5673,6 +5673,175 @@ void checkResearch(const QDir &callerWorkingDir)
                     WorkingDirectoryManager::instance()->setWorkingDir(r2Work);
                 }
 
+                // Verify Women's Quote Bank & Quick Walking Clothing Upgrade prompt builders
+                {
+                    const QStringList quotes = StrategyEvolution::womenQuoteBank();
+                    requireResearch(quotes.size() >= 6
+                                        && StrategyEvolution::plannerPromptAddendum(r2Work).contains(QStringLiteral("WOMEN-FIRST QUOTE FOCUS")),
+                                    "StrategyEvolution provides Women's Quote Bank and injects female-quote focus into planner prompt");
+                    InspirationAdaptationMethod::PromptContext wCtx;
+                    wCtx.productImageFile = QStringLiteral("my_product.jpg");
+                    wCtx.productSummary = QStringLiteral("Black Patent 12cm Stiletto Heels");
+                    wCtx.videoFormatLabel = QStringLiteral("9:16 vertical");
+                    wCtx.outputImageFile = QStringLiteral("walk_beat_1.png");
+                    wCtx.propertyFragments = QStringLiteral("Modern city with snow");
+                    const QString beat1ImgPrompt = InspirationAdaptationMethod::buildWalkingOutfitUpgradeFramePrompt(
+                        wCtx, 1, 3, QString{}, QStringLiteral("Casual denim + knit walking base"));
+                    wCtx.outputImageFile = QStringLiteral("walk_beat_2.png");
+                    const QString beat2ImgPrompt = InspirationAdaptationMethod::buildWalkingOutfitUpgradeFramePrompt(
+                        wCtx, 2, 3, QStringLiteral("walk_beat_1.png"), QStringLiteral("Tailored camel wool coat upgrade"));
+                    const QString beat2VidPrompt = InspirationAdaptationMethod::buildWalkingOutfitUpgradeVideoPrompt(
+                        wCtx, 2, 3, QStringLiteral("Tailored camel wool coat upgrade"));
+                    requireResearch(beat1ImgPrompt.contains(QStringLiteral("actively walking forward"))
+                                        && beat1ImgPrompt.contains(QStringLiteral("Modern city with snow"))
+                                        && beat2ImgPrompt.contains(QStringLiteral("'walk_beat_1.png'"))
+                                        && beat2ImgPrompt.contains(QStringLiteral("EXACT SAME woman"))
+                                        && beat2VidPrompt.startsWith(QStringLiteral("Generate a video:"))
+                                        && beat2VidPrompt.contains(QStringLiteral("Beat 2/3")),
+                                    "InspirationAdaptationMethod builds chained walking clothing-upgrade frame & short-clip video prompts");
+
+                    // Verify Product-Occasion & Silhouette Compatibility Gate (backgrounds, references,
+                    // outfits, strategy cards, and tall-boot beat adaptation)
+                    const QDate winterDate(2026, 12, 24);
+                    const QString thighBoot = QStringLiteral("Black Thigh-High Stiletto Boots");
+                    const QString glitterPump = QStringLiteral("Silver Glitter Rhinestone 14cm Platform Pumps");
+                    const QString satinCrystal = QStringLiteral("Ivory Satin Crystal Stiletto Heels");
+                    const QString classicPump = QStringLiteral("Classic Black Leather Pointed Pumps");
+                    const QString ankleBoot = QStringLiteral("Black Leather Ankle Boots");
+
+                    requireResearch(InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                                        QStringLiteral("Modern corporate office workplace background"), thighBoot, winterDate)
+                                        && !InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                                            QStringLiteral("Luxury light colored hotel background"), thighBoot, winterDate)
+                                        && InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                                            QStringLiteral("Office workwear outfit styling"), glitterPump, winterDate)
+                                        && !InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                                            QStringLiteral("Modern corporate office background"), classicPump, winterDate)
+                                        && InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                                            QStringLiteral("Modern city with snow"), satinCrystal, winterDate)
+                                        && !InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                                            QStringLiteral("Modern city with snow"), ankleBoot, winterDate)
+                                        && InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                                            QStringLiteral("Wide-leg trousers outfit"), thighBoot, winterDate, nullptr, true)
+                                        && !InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                                            QStringLiteral("Slit midi dress with wool coat"), thighBoot, winterDate, nullptr, true),
+                                    "Product-occasion & silhouette gate blocks thigh-high boots/glitter platforms from office, satin crystals from snow, and wide-leg trousers hiding tall boots");
+
+                    const QJsonObject officeRef{
+                        {QStringLiteral("title"), QStringLiteral("Corporate office work heels lookbook")},
+                        {QStringLiteral("notes"), QStringLiteral("Desk-to-dinner business outfit in corporate lobby")}
+                    };
+                    const QJsonObject hotelRef{
+                        {QStringLiteral("title"), QStringLiteral("Luxury hotel lobby evening stride")},
+                        {QStringLiteral("notes"), QStringLiteral("Upscale marble hotel lobby")}
+                    };
+                    const QJsonObject thighBootProd{
+                        {QStringLiteral("title"), thighBoot},
+                        {QStringLiteral("category"), QStringLiteral("boots")}
+                    };
+                    requireResearch(InspirationAdaptationMethod::hasReferenceProductCompatibilityClash(
+                                        officeRef, thighBootProd, winterDate)
+                                        && !InspirationAdaptationMethod::hasReferenceProductCompatibilityClash(
+                                            hotelRef, thighBootProd, winterDate),
+                                    "Reference product-compatibility gate skips office references for thigh-high boots while keeping luxury hotel references");
+
+                    const QString rawWalkBeat = QStringLiteral(
+                        "Casual everyday walking base: relaxed straight-leg denim jeans and a knit sweater.");
+                    const QString adaptedBootBeat = InspirationAdaptationMethod::adaptBeatActionForProduct(rawWalkBeat, thighBoot);
+                    const QString adaptedPumpBeat = InspirationAdaptationMethod::adaptBeatActionForProduct(rawWalkBeat, classicPump);
+                    requireResearch(adaptedBootBeat.contains(QStringLiteral("mini skirt"))
+                                        && adaptedBootBeat.contains(QStringLiteral("boot shaft"))
+                                        && !adaptedBootBeat.contains(QStringLiteral("straight-leg denim jeans"))
+                                        && adaptedPumpBeat == rawWalkBeat,
+                                    "adaptBeatActionForProduct adapts trousers/jeans to boot-shaft-visible silhouettes for tall boots while keeping classic pumps unchanged");
+
+                    // Strategy card occasion & category compatibility: office_to_dinner_upgrade must NEVER
+                    // be picked for thigh-high boots or glitter platform pumps, even when it's the only trial.
+                    QTemporaryDir occTmp;
+                    requireResearch(occTmp.isValid(), "occTmp valid");
+                    StrategyEvolution::EvolutionState occState;
+                    StrategyEvolution::StrategyCard heroWin;
+                    heroWin.id = QStringLiteral("image_inspiration_hero_video");
+                    heroWin.name = QStringLiteral("Image-Inspiration Pure-Motion Heel Video");
+                    heroWin.executionFormat = QStringLiteral("reference_swap");
+                    heroWin.preferredMediaKind = QStringLiteral("video");
+                    heroWin.targetCategory = QStringLiteral("all");
+                    heroWin.status = QStringLiteral("proven_winner");
+                    StrategyEvolution::StrategyCard officeTrial;
+                    officeTrial.id = QStringLiteral("office_to_dinner_upgrade");
+                    officeTrial.name = QStringLiteral("Step-by-Step: Office Trousers to Dinner Chic");
+                    officeTrial.executionFormat = QStringLiteral("outfit_upgrade_steps");
+                    officeTrial.preferredMediaKind = QStringLiteral("video");
+                    officeTrial.targetCategory = QStringLiteral("pumps");
+                    officeTrial.hookTemplate = QStringLiteral("3 steps: office trousers to dinner chic");
+                    officeTrial.status = QStringLiteral("active_trial");
+                    occState.cards = {heroWin, officeTrial};
+                    requireResearch(StrategyEvolution::save(occTmp.path(), occState), "save occState");
+
+                    requireResearch(!StrategyEvolution::isCardCompatibleWithProduct(officeTrial, QStringLiteral("boots"), thighBoot)
+                                        && !StrategyEvolution::isCardCompatibleWithProduct(officeTrial, QStringLiteral("pumps"), glitterPump)
+                                        && StrategyEvolution::isCardCompatibleWithProduct(officeTrial, QStringLiteral("pumps"), classicPump),
+                                    "StrategyEvolution::isCardCompatibleWithProduct blocks office cards for thigh-high boots & glitter platforms while allowing classic leather pumps");
+                    const auto bootTrialSlot = StrategyEvolution::selectCardForSlot(occTmp.path(), QStringLiteral("boots"), true, 2, thighBoot);
+                    const auto glitterTrialSlot = StrategyEvolution::selectCardForSlot(occTmp.path(), QStringLiteral("pumps"), true, 2, glitterPump);
+                    const auto classicTrialSlot = StrategyEvolution::selectCardForSlot(occTmp.path(), QStringLiteral("pumps"), true, 2, classicPump);
+                    requireResearch(bootTrialSlot.id == QLatin1String("image_inspiration_hero_video")
+                                        && glitterTrialSlot.id == QLatin1String("image_inspiration_hero_video")
+                                        && classicTrialSlot.id == QLatin1String("office_to_dinner_upgrade"),
+                                    "StrategyEvolution::selectCardForSlot never falls back to an incompatible office card for thigh-high boots or glitter platforms");
+
+                    // Verify Multi-Product Carousel & Upgraded Single-Image Prompt Builders + Starter Card Routing
+                    const auto carouselStarters = StrategyEvolution::carouselStarterCards();
+                    const auto singleImgStarters = StrategyEvolution::singleImageStarterCards();
+                    requireResearch(carouselStarters.size() == 4 && singleImgStarters.size() == 2,
+                                    "StrategyEvolution exposes 4 carousel starter cards and 2 single-image Ken Burns starter cards");
+
+                    const QString swapSlide1 = InspirationAdaptationMethod::buildMultiProductSameOutfitSlidePrompt(
+                        wCtx, 1, 4, QStringLiteral("Pradize Adrienne Black Pumps"), QStringLiteral("prod_1.jpg"), QString{});
+                    const QString swapSlide2 = InspirationAdaptationMethod::buildMultiProductSameOutfitSlidePrompt(
+                        wCtx, 2, 4, QStringLiteral("Pradize Solange Red Pumps"), QStringLiteral("carousel_prod_2.jpg"), QStringLiteral("image_01.png"));
+                    const QString lineupSlide2 = InspirationAdaptationMethod::buildMultiProductLineupSlidePrompt(
+                        wCtx, 2, 4, thighBoot, QStringLiteral("carousel_prod_2.jpg"),
+                        QStringLiteral("Tailored wide-leg wool trousers in a gallery"));
+                    const QString fourOutfitsSlide = InspirationAdaptationMethod::buildSingleProductFourOutfitsSlidePrompt(
+                        wCtx, 3, 4, QStringLiteral("Burgundy slit midi dress in warm hotel lounge"));
+                    const QString quoteImgPrompt = InspirationAdaptationMethod::buildSingleImageEditorialPrompt(
+                        wCtx, QStringLiteral("women_quote_poster"));
+                    const QString gridImgPrompt = InspirationAdaptationMethod::buildSingleImageEditorialPrompt(
+                        wCtx, QStringLiteral("multi_product_comparison_grid"),
+                        {QStringLiteral("prod_1.jpg"), QStringLiteral("carousel_prod_2.jpg"),
+                         QStringLiteral("carousel_prod_3.jpg"), QStringLiteral("carousel_prod_4.jpg")},
+                        {QStringLiteral("Adrienne"), QStringLiteral("Solange"), QStringLiteral("Vivienne"), QStringLiteral("Ines")});
+                    requireResearch(swapSlide1.contains(QStringLiteral("Slide 1/4"))
+                                        && swapSlide2.contains(QStringLiteral("LOCKED ANCHOR CONTINUITY"))
+                                        && swapSlide2.contains(QStringLiteral("'image_01.png'"))
+                                        && swapSlide2.contains(QStringLiteral("'carousel_prod_2.jpg'"))
+                                        && lineupSlide2.contains(QStringLiteral("mini skirt"))
+                                        && fourOutfitsSlide.contains(QStringLiteral("COMPLETELY DIFFERENT outfit"))
+                                        && quoteImgPrompt.contains(QStringLiteral("5-second slow-zoom editorial quote reel"))
+                                        && gridImgPrompt.contains(QStringLiteral("2x2")),
+                                    "Multi-product carousel & single-image editorial prompt builders enforce anchor continuity, tall-boot silhouette adaptation, and 2x2 moodboard structure");
+
+                    occState.cards.append(carouselStarters);
+                    occState.cards.append(singleImgStarters);
+                    requireResearch(StrategyEvolution::save(occTmp.path(), occState), "save occState with carousel & image starters");
+                    const auto imgCard0 = StrategyEvolution::selectCardForSlot(
+                        occTmp.path(), QStringLiteral("pumps"), false, 0, classicPump, QStringLiteral("image"));
+                    const auto imgCard1 = StrategyEvolution::selectCardForSlot(
+                        occTmp.path(), QStringLiteral("pumps"), false, 1, classicPump, QStringLiteral("image"));
+                    const auto carCardA = StrategyEvolution::selectCardForSlot(
+                        occTmp.path(), QStringLiteral("pumps"), false, 0, classicPump, QStringLiteral("carousel"));
+                    const auto carCardB = StrategyEvolution::selectCardForSlot(
+                        occTmp.path(), QStringLiteral("pumps"), false, 1, classicPump, QStringLiteral("carousel"));
+                    requireResearch(imgCard0.preferredMediaKind == QLatin1String("image")
+                                        && imgCard1.preferredMediaKind == QLatin1String("image")
+                                        && imgCard0.id != imgCard1.id
+                                        && carCardA.preferredMediaKind == QLatin1String("carousel")
+                                        && carCardB.preferredMediaKind == QLatin1String("carousel")
+                                        && carCardA.id != carCardB.id,
+                                    "StrategyEvolution::selectCardForSlot rotates cleanly across carousel and single-image Ken Burns cards");
+                }
+
                 // Verify direct per-card fast-kill after 4 male-skewed posts (<45% women)
                 TableProjects r2Projects(r2Work);
                 TableVideos r2Videos(r2Work);

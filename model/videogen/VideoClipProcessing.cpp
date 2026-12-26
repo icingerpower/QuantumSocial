@@ -574,6 +574,82 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::createStillBeatCli
     co_return Result{err.isEmpty() ? destination : QString{}, err};
 }
 
+QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::createKenBurnsVideoFromImage(
+    QString imagePath, QString destination, double durationSec, int width, int height, int panVariant)
+{
+    if (imagePath.isEmpty() || !QFileInfo::exists(imagePath))
+    {
+        co_return Result{{}, QObject::tr("Ken Burns source image does not exist.")};
+    }
+    const double dur = qBound(2.0, durationSec, 12.0);
+    const int w = (qMax(160, width) + 1) / 2 * 2;
+    const int h = (qMax(160, height) + 1) / 2 * 2;
+    const int superW = ((w * 3) / 2 + 1) / 2 * 2;
+    const int superH = ((h * 3) / 2 + 1) / 2 * 2;
+    const int fps = 24;
+    const int totalFrames = qMax(fps * 2, qRound(dur * double(fps)));
+    QTemporaryDir temp(QFileInfo(destination).absolutePath() + QStringLiteral("/.kenburns-XXXXXX"));
+    if (!temp.isValid()) co_return Result{{}, QObject::tr("Could not create a temporary Ken Burns directory.")};
+    const QString output = temp.filePath(QStringLiteral("editorial_zoom.mp4"));
+
+    // Supersample 1.5x before zoompan to eliminate integer subpixel jitter on slow zooms
+    // while keeping CPU load low and render times snappy.
+    const int mode = qAbs(panVariant) % 3;
+    QString zoomExpr;
+    QString xExpr;
+    QString yExpr;
+    if (mode == 1)
+    {
+        // Gentle zoom-out reveal (1.08 -> 1.00)
+        zoomExpr = QStringLiteral("max(1.0,1.08-0.08*on/%1)").arg(totalFrames);
+        xExpr = QStringLiteral("iw/2-(iw/zoom/2)");
+        yExpr = QStringLiteral("ih/2-(ih/zoom/2)");
+    }
+    else if (mode == 2)
+    {
+        // Smooth zoom-in with slight downward editorial tilt toward the footwear
+        zoomExpr = QStringLiteral("min(1.09,1.0+0.09*on/%1)").arg(totalFrames);
+        xExpr = QStringLiteral("iw/2-(iw/zoom/2)");
+        yExpr = QStringLiteral("(ih-ih/zoom)*(0.45+0.15*on/%1)").arg(totalFrames);
+    }
+    else
+    {
+        // Smooth centered slow zoom-in (1.00 -> 1.08)
+        zoomExpr = QStringLiteral("min(1.08,1.0+0.08*on/%1)").arg(totalFrames);
+        xExpr = QStringLiteral("iw/2-(iw/zoom/2)");
+        yExpr = QStringLiteral("ih/2-(ih/zoom/2)");
+    }
+
+    const QString vf = QStringLiteral(
+        "scale=%1:%2:force_original_aspect_ratio=increase,crop=%1:%2,"
+        "zoompan=z='%3':x='%4':y='%5':d=%6:s=%7x%8:fps=%9,"
+        "setsar=1,format=yuv420p")
+        .arg(superW).arg(superH)
+        .arg(zoomExpr, xExpr, yExpr)
+        .arg(totalFrames).arg(w).arg(h).arg(fps);
+
+    QStringList args{
+        QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-threads"), QStringLiteral("2"),
+        QStringLiteral("-loop"), QStringLiteral("1"),
+        QStringLiteral("-i"), imagePath,
+        QStringLiteral("-f"), QStringLiteral("lavfi"),
+        QStringLiteral("-i"), QStringLiteral("anullsrc=channel_layout=stereo:sample_rate=44100"),
+        QStringLiteral("-vf"), vf,
+        QStringLiteral("-t"), QString::number(dur, 'f', 3),
+        QStringLiteral("-c:v"), QStringLiteral("libx264"),
+        QStringLiteral("-preset"), QStringLiteral("veryfast"), QStringLiteral("-crf"), QStringLiteral("19"),
+        QStringLiteral("-c:a"), QStringLiteral("aac"), QStringLiteral("-b:a"), QStringLiteral("128k"),
+        QStringLiteral("-shortest"),
+        QStringLiteral("-movflags"), QStringLiteral("+faststart"),
+        output
+    };
+    const auto res = co_await run(QStringLiteral("ffmpeg"), args, 120000);
+    if (!res.error.isEmpty()) co_return Result{{}, res.error};
+    const QString err = publish(output, destination);
+    co_return Result{err.isEmpty() ? destination : QString{}, err};
+}
+
 QCoro::Task<VideoClipProcessing::VideoMetadata> VideoClipProcessing::probeMetadata(QString source)
 {
     const auto info = co_await inspect(source);

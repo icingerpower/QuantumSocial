@@ -2859,8 +2859,11 @@ SocialStatistics::ReferenceExperimentSummary SocialStatistics::summarizeReferenc
                                   && rp.avgFemalePercent >= 0.0
                                   && rp.avgFemalePercent < 35.0
                                   && (rp.distinctProductCount >= 2 || rp.totalFollows < 2));
+        // Never auto-discard a proven >1000-view non-male-skewed background start purely
+        // because later posts fell below a follower-inflated benchmark.
         rp.isAutoDiscardCandidate = rp.isMaleSkewedDiscard
-            || (rp.lowPerformerCount >= 4
+            || (rp.bestViews <= 1000
+                && rp.lowPerformerCount >= 4
                 && rp.distinctProductCount >= 2
                 && rp.failedProductCount >= 2
                 && rp.lowPerformerCount > rp.successCount);

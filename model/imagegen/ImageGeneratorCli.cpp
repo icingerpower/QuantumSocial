@@ -79,6 +79,12 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
 {
     const QString formatLabel = settings.value(QStringLiteral("formatLabel")).toString();
     const QString knownPitfalls = settings.value(QStringLiteral("knownPitfalls")).toString();
+    const QStringList slidePrompts = settings.value(QStringLiteral("slidePrompts")).toStringList();
+    const QVariantList perSlideRefVarList = settings.value(QStringLiteral("perSlideReferenceImagePaths")).toList();
+    const bool chainFromFirstSlide = settings.value(QStringLiteral("chainFromFirstSlide"), false).toBool();
+    const bool enforceSlideDiversity = settings.value(
+        QStringLiteral("enforceSlideDiversity"),
+        imageCount > 1 && !chainFromFirstSlide).toBool();
     Result result;
     if (!cli)
     {
@@ -107,42 +113,97 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
     // instead of generating anything (observed live). One call per image
     // matches every CLI's real single-image contract; the cost is
     // imageCount separate invocations instead of one.
+    QStringList generatedSlideFileNames;
     for (int i = 1; i <= imageCount; ++i)
     {
         const QString fileName = imageCount == 1
             ? QStringLiteral("image.png")
             : QStringLiteral("image_%1.png").arg(i, 2, 10, QLatin1Char('0'));
 
+        const QString slidePrompt = (i - 1 < slidePrompts.size() && !slidePrompts.at(i - 1).trimmed().isEmpty())
+            ? slidePrompts.at(i - 1).trimmed()
+            : prompt.trimmed();
+
+        QStringList slideRefPaths = referenceImagePaths;
+        if (i - 1 < perSlideRefVarList.size())
+        {
+            const QStringList customRefs = perSlideRefVarList.at(i - 1).toStringList();
+            if (!customRefs.isEmpty())
+            {
+                slideRefPaths = customRefs;
+            }
+        }
+
+        const bool hasChainedAnchor = chainFromFirstSlide && i > 1
+            && !generatedSlideFileNames.isEmpty()
+            && QFileInfo::exists(dir.absoluteFilePath(generatedSlideFileNames.first()));
+
         // See AbstractCli.h / CliAntigravity.cpp: without this exact
         // marker, Antigravity's preparePrompt() concludes "plain text
         // only, do NOT use tools" for the call. Harmless no-op for CLIs
         // that don't look for it (Claude, Codex).
         QString basePrompt = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER)
-            + QStringLiteral("\n") + prompt.trimmed();
+            + QStringLiteral("\n") + slidePrompt;
         QStringList referenceFileNames;
-        if (!referenceImagePaths.isEmpty())
+        if (!slideRefPaths.isEmpty())
         {
-            for (const QString &path : referenceImagePaths)
+            for (const QString &path : slideRefPaths)
             {
-                referenceFileNames << QFileInfo{path}.fileName();
+                const QString fn = QFileInfo{path}.fileName();
+                if (!fn.isEmpty() && !referenceFileNames.contains(fn))
+                {
+                    referenceFileNames << fn;
+                }
             }
             basePrompt += QStringLiteral(
-                "\nReference image(s) available in the current working directory: "
+                "\nReference product image(s) for THIS slide in the current working directory: "
                 "%1.\nProduct fidelity — non-negotiable: the reference photo(s) "
-                "show the REAL product exactly as it must appear. Reproduce its "
+                "show the REAL product exactly as it must appear on THIS slide. Reproduce its "
                 "exact design — same silhouette (e.g. closed pump vs open sandal "
-                "vs platform), same heel shape and height, same straps/closures, "
+                "vs platform vs boot), same heel shape and height, same straps/closures, "
                 "same material and color, same hardware/decorative details. Do "
                 "NOT substitute a different-but-similar item.")
                 .arg(referenceFileNames.join(QStringLiteral(", ")));
         }
-        if (imageCount > 1)
+        if (hasChainedAnchor)
         {
             basePrompt += QStringLiteral(
-                "\nThis is image %1 of %2 in a coherent slideshow series — keep "
-                "the same subject, palette and overall style as the rest of the "
-                "set, varying only the composition/angle already described above.")
-                .arg(i).arg(imageCount);
+                "\nLOCKED ANCHOR SLIDE (NON-NEGOTIABLE): '%1' is Slide 1 in the current working directory. "
+                "Keep the EXACT SAME woman (face, hair, body), exact same outfit, exact same pose, exact same "
+                "camera framing, lighting, and exact same background from '%1' — change ONLY the footwear on "
+                "her feet to the NEW product shown in %2 so swiping from Slide 1 to Slide %3 creates an instant "
+                "shoe-swap comparison.")
+                .arg(generatedSlideFileNames.first(),
+                     referenceFileNames.isEmpty() ? QStringLiteral("the target product photo")
+                                                  : referenceFileNames.join(QStringLiteral(", ")))
+                .arg(i);
+        }
+        else if (imageCount > 1)
+        {
+            if (slidePrompts.size() >= imageCount)
+            {
+                basePrompt += QStringLiteral(
+                    "\nThis is slide %1 of %2 in a high-contrast TikTok/editorial photo carousel — follow THIS "
+                    "slide's specific outfit, product, scene, and framing strictly.")
+                    .arg(i).arg(imageCount);
+            }
+            else
+            {
+                basePrompt += QStringLiteral(
+                    "\nThis is image %1 of %2 in a coherent slideshow series — keep "
+                    "the overall aesthetic consistent while making this slide clearly distinct "
+                    "in framing, pose, and outfit/angle from all other slides.")
+                    .arg(i).arg(imageCount);
+            }
+            if (enforceSlideDiversity && !generatedSlideFileNames.isEmpty())
+            {
+                basePrompt += QStringLiteral(
+                    "\nVISUAL DIVERSITY (NON-NEGOTIABLE): Earlier slide(s) already exist in the current working "
+                    "directory (%1). Inspect them and make %2 IMMEDIATELY, VISIBLY DIFFERENT (distinct outfit, "
+                    "distinct framing/pose, or distinct setting/product) — NEVER output a near-duplicate or "
+                    "minor angle shift of an earlier slide.")
+                    .arg(generatedSlideFileNames.join(QStringLiteral(", ")), fileName);
+            }
         }
         if (!formatLabel.isEmpty())
         {
@@ -334,7 +395,7 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
                 "shot? Is the pose, and the body/head orientation, natural and "
                 "coherent (not facing a nonsensical direction, no anatomical "
                 "glitches)?")
-                .arg(fileName, prompt.trimmed());
+                .arg(fileName, slidePrompt);
             if (!referenceFileNames.isEmpty())
             {
                 // Root-caused live: a text-only brief check ("is a shoe
@@ -349,11 +410,30 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
                     "in the current working directory (%2), which show the REAL "
                     "product exactly as it must appear. It must be the SAME item "
                     "— same silhouette (closed pump vs open sandal vs "
-                    "platform...), same heel shape and height, same straps/"
+                    "platform vs boot...), same heel shape and height, same straps/"
                     "closures, same material and color, same hardware/"
                     "decorative details. A different-but-similar item is a FAIL "
                     "even if the rest of the composition is fine.")
                     .arg(fileName, referenceFileNames.join(QStringLiteral(", ")));
+            }
+            if (hasChainedAnchor)
+            {
+                checkPrompt += QObject::tr(
+                    "\n\nMulti-product same-outfit swap check: compare %1 against Slide 1 (%2). "
+                    "The woman, outfit, pose, and setting must remain consistent with %2, AND the "
+                    "footwear MUST match the NEW product photo(s) (%3) — if %1 still shows the "
+                    "old shoes from %2 unchanged, return ok=false with a concrete fix.")
+                    .arg(fileName, generatedSlideFileNames.first(),
+                         referenceFileNames.join(QStringLiteral(", ")));
+            }
+            else if (enforceSlideDiversity && !generatedSlideFileNames.isEmpty())
+            {
+                checkPrompt += QObject::tr(
+                    "\n\nAnti-duplicate slide diversity check: compare %1 against earlier slide(s) "
+                    "already in the current working directory (%2). If %1 looks nearly identical or "
+                    "like a tiny camera/angle shift of an earlier slide (same pose, same outfit, same "
+                    "crop), return ok=false with a specific fix to change the outfit, pose, or scene.")
+                    .arg(fileName, generatedSlideFileNames.join(QStringLiteral(", ")));
             }
             checkPrompt += QObject::tr(
                 "\nReply with STRICT JSON only:\n"
@@ -405,6 +485,7 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
         }
 
         result.imagePaths << imagePath;
+        generatedSlideFileNames << fileName;
     }
     co_return result;
 }

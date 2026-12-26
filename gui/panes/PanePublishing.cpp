@@ -1421,6 +1421,10 @@ QList<PanePublishing::EligibleCreative> PanePublishing::_collectEligibleCreative
             item.dnaAccountId = dna.value(QStringLiteral("accountId")).toString();
             item.overlayPolicy = dna.value(QStringLiteral("overlayPolicy")).toString().trimmed().toLower();
             item.preserveOriginalAudio = dna.value(QStringLiteral("preserveOriginalAudio")).toBool(false);
+            if (dna.value(QStringLiteral("hasBakedImageText")).toBool(false))
+            {
+                item.overlayPolicy = QStringLiteral("clean");
+            }
             item.outcomeQualityScore = dna.value(QStringLiteral("outcomeQualityScore")).toInt(-1);
         }
         else
@@ -2700,9 +2704,10 @@ QCoro::Task<QList<PanePublishing::ScheduledItem>> PanePublishing::buildAiPlanned
         item.target = config.targets[accIdx];
         if (item.creative.format == QLatin1String("video"))
         {
-            item.addVideoText = o.contains(QStringLiteral("addVideoText"))
+            const bool skipNativeText = item.creative.overlayPolicy == QLatin1String("clean");
+            item.addVideoText = !skipNativeText && (o.contains(QStringLiteral("addVideoText"))
                 ? o.value(QStringLiteral("addVideoText")).toBool()
-                : defaultVideoTextFlag(plannedVideoOrdinal);
+                : defaultVideoTextFlag(plannedVideoOrdinal));
             item.aiSuggestedVideoText = item.addVideoText;
             const QString aiStyle = o.value(QStringLiteral("videoTextStyle")).toString().trimmed();
             item.videoTextStyle = !aiStyle.isEmpty()

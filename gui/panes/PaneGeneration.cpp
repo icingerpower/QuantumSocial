@@ -4801,10 +4801,13 @@ QJsonObject parseFirstJsonObject(const QString &raw)
     return QJsonDocument::fromJson(raw.mid(first, last - first + 1).toUtf8()).object();
 }
 
-void overlayHookTextOnSlide(const QString &imagePath, const QString &hookText)
+void overlayHookTextOnSlide(const QString &imagePath,
+                            const QString &hookText,
+                            const QString &overlayPolicy = QStringLiteral("classic_black_pill"),
+                            int slideBadgeNumber = 0)
 {
     const QString text = hookText.trimmed();
-    if (imagePath.isEmpty() || text.isEmpty())
+    if (imagePath.isEmpty() || (text.isEmpty() && slideBadgeNumber <= 0))
     {
         return;
     }
@@ -4818,36 +4821,340 @@ void overlayHookTextOnSlide(const QString &imagePath, const QString &hookText)
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
 
-    QFont font = painter.font();
-    font.setPixelSize(qMax(18, img.width() / 16));
-    font.setBold(true);
-    painter.setFont(font);
+    const bool isEleganceSerif = (overlayPolicy.trimmed().toLower() == QLatin1String("elegance_serif"));
 
-    const int marginX = qMax(16, img.width() / 10);
-    const int maxTextW = img.width() - 2 * marginX;
-    const QRect textBounds = painter.fontMetrics().boundingRect(
-        QRect(0, 0, maxTextW, img.height() / 2),
-        Qt::AlignCenter | Qt::TextWordWrap,
-        text);
-    const int padX = qMax(14, img.width() / 28);
-    const int padY = qMax(10, img.height() / 55);
-    const int boxW = qMin(img.width() - 24, textBounds.width() + 2 * padX);
-    const int boxH = textBounds.height() + 2 * padY;
-    const QRect pillRect((img.width() - boxW) / 2,
-                         qMax(20, img.height() / 7),
-                         boxW,
-                         boxH);
+    // Optional compact editorial slide badge ("#1", "#2", "#3", "#4") placed in the top-left safe margin
+    // so multi-product comparisons are scannable at a glance without touching faces or shoes.
+    if (slideBadgeNumber > 0)
+    {
+        QFont badgeFont(isEleganceSerif ? QStringLiteral("Georgia") : painter.font().family());
+        badgeFont.setPixelSize(qMax(16, img.width() / 22));
+        badgeFont.setBold(true);
+        painter.setFont(badgeFont);
+        const QString badgeText = QStringLiteral("#%1").arg(slideBadgeNumber);
+        const QRect bBounds = painter.fontMetrics().boundingRect(badgeText);
+        const int bPadX = qMax(12, img.width() / 42);
+        const int bPadY = qMax(6, img.height() / 110);
+        const int bw = bBounds.width() + 2 * bPadX;
+        const int bh = bBounds.height() + 2 * bPadY;
+        const QRect badgeRect(qMax(14, int(img.width() * 0.048)),
+                              qMax(14, int(img.height() * 0.052)),
+                              bw, bh);
+        painter.setPen(QPen(QColor(255, 255, 255, 160), 1.5));
+        painter.setBrush(QColor(18, 20, 26, 205));
+        painter.drawRoundedRect(badgeRect, bh / 2.0, bh / 2.0);
+        painter.setPen(QColor(255, 255, 255));
+        painter.drawText(badgeRect, Qt::AlignCenter, badgeText);
+    }
 
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(15, 18, 24, 195));
-    painter.drawRoundedRect(pillRect, 14.0, 14.0);
+    if (!text.isEmpty())
+    {
+        // Place caption cleanly in the top safe margin (~5.6% from top, compact 1-2 lines)
+        // so it sits ABOVE full-length faces (~16-28%) AND leaves the footwear (~70-90%) 100% clear.
+        QFont font = isEleganceSerif ? QFont(QStringLiteral("Georgia")) : painter.font();
+        font.setPixelSize(qMax(16, img.width() / 21));
+        font.setBold(!isEleganceSerif);
+        if (isEleganceSerif)
+        {
+            font.setWeight(QFont::DemiBold);
+        }
+        painter.setFont(font);
 
-    painter.setPen(QColor(255, 255, 255));
-    painter.drawText(pillRect.adjusted(padX, padY, -padX, -padY),
-                     Qt::AlignCenter | Qt::TextWordWrap,
-                     text);
+        const int marginX = slideBadgeNumber > 0
+            ? qMax(24, int(img.width() * 0.16))
+            : qMax(18, int(img.width() * 0.09));
+        const int maxTextW = qMax(80, img.width() - 2 * marginX);
+        const QRect textBounds = painter.fontMetrics().boundingRect(
+            QRect(0, 0, maxTextW, int(img.height() * 0.16)),
+            Qt::AlignCenter | Qt::TextWordWrap,
+            text);
+        const int padX = qMax(14, img.width() / 32);
+        const int padY = qMax(8, img.height() / 80);
+        const int boxW = qMin(img.width() - 24, textBounds.width() + 2 * padX);
+        const int boxH = textBounds.height() + 2 * padY;
+        const int topY = qMax(14, int(img.height() * 0.056));
+        const QRect pillRect((img.width() - boxW) / 2, topY, boxW, boxH);
+
+        if (isEleganceSerif)
+        {
+            // Light frosted luxury wash + crisp soft-shadowed serif text (no heavy black slab)
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(18, 16, 20, 118));
+            painter.drawRoundedRect(pillRect, 12.0, 12.0);
+            painter.setPen(QColor(0, 0, 0, 150));
+            painter.drawText(pillRect.adjusted(padX + 1, padY + 2, -padX + 1, -padY + 2),
+                             Qt::AlignCenter | Qt::TextWordWrap,
+                             text);
+            painter.setPen(QColor(255, 252, 246));
+            painter.drawText(pillRect.adjusted(padX, padY, -padX, -padY),
+                             Qt::AlignCenter | Qt::TextWordWrap,
+                             text);
+        }
+        else
+        {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(15, 18, 24, 188));
+            painter.drawRoundedRect(pillRect, 14.0, 14.0);
+            painter.setPen(QColor(255, 255, 255));
+            painter.drawText(pillRect.adjusted(padX, padY, -padX, -padY),
+                             Qt::AlignCenter | Qt::TextWordWrap,
+                             text);
+        }
+    }
     painter.end();
     img.save(imagePath, "PNG");
+}
+
+void overlayFourPairGridBadges(const QString &imagePath,
+                               const QString &headerText,
+                               int pairCount,
+                               const QString &overlayPolicy = QStringLiteral("classic_black_pill"))
+{
+    if (imagePath.isEmpty())
+    {
+        return;
+    }
+    QImage img{imagePath};
+    if (img.isNull() || img.width() < 64 || img.height() < 64)
+    {
+        return;
+    }
+    img = img.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    QPainter painter{&img};
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+
+    const int n = qBound(2, pairCount, 4);
+    const int contentTop = int(img.height() * 0.14);
+    const int contentH = img.height() - contentTop;
+    const int cols = 2;
+    const int rows = (n > 2) ? 2 : 1;
+    const int cellW = img.width() / cols;
+    const int cellH = contentH / rows;
+
+    QFont badgeFont(QStringLiteral("Georgia"));
+    badgeFont.setPixelSize(qMax(16, img.width() / 22));
+    badgeFont.setBold(true);
+    painter.setFont(badgeFont);
+
+    for (int idx = 0; idx < n; ++idx)
+    {
+        const int r = idx / cols;
+        const int c = idx % cols;
+        const QString lbl = QStringLiteral("#%1").arg(idx + 1);
+        const QRect bBounds = painter.fontMetrics().boundingRect(lbl);
+        const int bPadX = qMax(10, img.width() / 46);
+        const int bPadY = qMax(5, img.height() / 120);
+        const int bw = bBounds.width() + 2 * bPadX;
+        const int bh = bBounds.height() + 2 * bPadY;
+        const int bx = c * cellW + qMax(10, cellW / 18);
+        const int by = contentTop + r * cellH + qMax(10, cellH / 22);
+        const QRect rect(bx, by, bw, bh);
+        painter.setPen(QPen(QColor(255, 255, 255, 175), 1.5));
+        painter.setBrush(QColor(18, 20, 26, 210));
+        painter.drawRoundedRect(rect, bh / 2.0, bh / 2.0);
+        painter.setPen(QColor(255, 255, 255));
+        painter.drawText(rect, Qt::AlignCenter, lbl);
+    }
+    painter.end();
+    img.save(imagePath, "PNG");
+
+    if (!headerText.trimmed().isEmpty())
+    {
+        overlayHookTextOnSlide(imagePath, headerText, overlayPolicy, 0);
+    }
+}
+
+// Normalizes a footwear title to detect size-only duplicate SKUs (e.g., EU-40 vs EU-42 of the same shoe).
+QString normalizedFootwearBaseKey(const QString &title, const QString &color)
+{
+    QString s = title.toLower();
+    s.remove(QRegularExpression(QStringLiteral("\\([^)]*\\)")));
+    s.remove(QRegularExpression(QStringLiteral("\\b(eu|us|uk)[-\\s]?\\d+(\\.\\d+)?\\b")));
+    s.remove(QRegularExpression(QStringLiteral("\\bsize[-\\s]?\\d+(\\.\\d+)?\\b")));
+    s.remove(QRegularExpression(QStringLiteral("[^a-z0-9]+")));
+    const QString c = color.trimmed().toLower().remove(QRegularExpression(QStringLiteral("[^a-z0-9]+")));
+    return s + QLatin1Char('|') + c;
+}
+
+QString resolveReadableProductImage(const QJsonObject &prod, const QString &wdPath)
+{
+    const QString raw = prod.value(QStringLiteral("localImage")).toString().trimmed();
+    if (raw.isEmpty())
+    {
+        return {};
+    }
+    if (QFileInfo::exists(raw))
+    {
+        return QFileInfo{raw}.absoluteFilePath();
+    }
+    const QString rel = QDir{wdPath}.absoluteFilePath(raw);
+    return QFileInfo::exists(rel) ? QFileInfo{rel}.absoluteFilePath() : QString{};
+}
+
+QList<QJsonObject> pickCloseCompanionProducts(const QJsonObject &primaryProduct,
+                                              const QJsonArray &batchProducts,
+                                              const QString &wdPath,
+                                              const ResearchStore *researchStore,
+                                              int neededCount,
+                                              const QDate &currentSeasonDate,
+                                              int slotSeed)
+{
+    QList<QJsonObject> picked;
+    if (neededCount <= 0)
+    {
+        return picked;
+    }
+
+    const QString primId = primaryProduct.value(QStringLiteral("id")).toString();
+    const QString primTitle = primaryProduct.value(QStringLiteral("title")).toString().trimmed();
+    const QString primColor = primaryProduct.value(QStringLiteral("color")).toString().trimmed();
+    const QString primCat = SocialStatistics::inferProductCategory(
+        primTitle, primaryProduct.value(QStringLiteral("category")).toString());
+    const QString primBaseKey = normalizedFootwearBaseKey(primTitle, primColor);
+    const QString primImg = resolveReadableProductImage(primaryProduct, wdPath);
+    const QString primCanonImg = primImg.isEmpty() ? QString{} : QFileInfo{primImg}.canonicalFilePath();
+    const bool primIsTallBoot = (primTitle.contains(QLatin1String("thigh"), Qt::CaseInsensitive)
+                                 || primTitle.contains(QLatin1String("knee"), Qt::CaseInsensitive)
+                                 || primTitle.contains(QLatin1String("over-the-knee"), Qt::CaseInsensitive));
+
+    QSet<QString> seenIds{primId};
+    QSet<QString> seenBaseKeys{primBaseKey};
+    QSet<QString> seenImgPaths;
+    if (!primCanonImg.isEmpty()) seenImgPaths.insert(primCanonImg);
+
+    struct CandidateProd
+    {
+        QJsonObject obj;
+        QString imgPath;
+        int score = 0;
+        int order = 0;
+    };
+    QList<CandidateProd> candidates;
+    int ord = 0;
+
+    auto considerProduct = [&](const QJsonObject &p, bool fromCheckedBatch) {
+        const QString cid = p.value(QStringLiteral("id")).toString();
+        const QString title = p.value(QStringLiteral("title")).toString().trimmed();
+        const QString color = p.value(QStringLiteral("color")).toString().trimmed();
+        if (title.isEmpty() || (!cid.isEmpty() && seenIds.contains(cid)))
+        {
+            return;
+        }
+        const QString imgPath = resolveReadableProductImage(p, wdPath);
+        if (imgPath.isEmpty())
+        {
+            return;
+        }
+        const QString canonImg = QFileInfo{imgPath}.canonicalFilePath();
+        const QString baseKey = normalizedFootwearBaseKey(title, color);
+        if (seenBaseKeys.contains(baseKey) || (!canonImg.isEmpty() && seenImgPaths.contains(canonImg)))
+        {
+            return;
+        }
+
+        const QString catStr = p.value(QStringLiteral("category")).toString();
+        QStringList catParts{catStr};
+        for (const QJsonValue &cv : p.value(QStringLiteral("categories")).toArray())
+        {
+            catParts << cv.toString();
+        }
+        const QString allCats = catParts.join(QLatin1Char(' '));
+        const QString inferredCat = SocialStatistics::inferProductCategory(title, allCats);
+        // Never pull non-footwear items (swimwear/dresses/robes) into footwear carousels
+        if (primCat != QLatin1String("other") && inferredCat == QLatin1String("other"))
+        {
+            return;
+        }
+        // Skip clearly out-of-season sandals in deep winter when pairing with closed heels/boots
+        const int m = currentSeasonDate.isValid() ? currentSeasonDate.month() : QDate::currentDate().month();
+        if ((m == 11 || m == 12 || m == 1 || m == 2)
+            && primCat != QLatin1String("sandals")
+            && inferredCat == QLatin1String("sandals")
+            && !fromCheckedBatch)
+        {
+            return;
+        }
+
+        int score = fromCheckedBatch ? 30 : 10;
+        if (inferredCat == primCat)
+        {
+            score += 20;
+        }
+        const bool candIsTallBoot = (title.contains(QLatin1String("thigh"), Qt::CaseInsensitive)
+                                     || title.contains(QLatin1String("knee"), Qt::CaseInsensitive)
+                                     || title.contains(QLatin1String("over-the-knee"), Qt::CaseInsensitive));
+        if (primIsTallBoot && candIsTallBoot)
+        {
+            score += 8;
+        }
+        if (!color.isEmpty() && color.compare(primColor, Qt::CaseInsensitive) != 0)
+        {
+            score += 4; // Slight preference for visibly contrasting color/silhouette across slides
+        }
+
+        if (!cid.isEmpty()) seenIds.insert(cid);
+        seenBaseKeys.insert(baseKey);
+        if (!canonImg.isEmpty()) seenImgPaths.insert(canonImg);
+
+        QJsonObject enriched = p;
+        enriched.insert(QStringLiteral("localImage"), imgPath);
+        candidates.append(CandidateProd{enriched, imgPath, score, ord++});
+    };
+
+    for (const QJsonValue &pv : batchProducts)
+    {
+        considerProduct(pv.toObject(), true);
+    }
+
+    auto considerStoreCatalog = [&](const ResearchStore &store) {
+        for (const QJsonValue &pv : store.allProductsWithManual())
+        {
+            const QJsonObject p = pv.toObject();
+            if (store.hasWorkspaceScope() && !store.matchesWorkspaceScope(p))
+            {
+                continue;
+            }
+            considerProduct(p, false);
+        }
+    };
+    if (researchStore)
+    {
+        considerStoreCatalog(*researchStore);
+    }
+    else if (!wdPath.isEmpty())
+    {
+        ResearchStore diskStore(wdPath);
+        considerStoreCatalog(diskStore);
+    }
+
+    if (candidates.isEmpty())
+    {
+        return picked;
+    }
+
+    std::stable_sort(candidates.begin(), candidates.end(), [](const CandidateProd &a, const CandidateProd &b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.order < b.order;
+    });
+
+    // Rotate within the top compatible tier so consecutive carousels vary companion pairs
+    const int topScore = candidates.first().score;
+    int topTierEnd = 0;
+    while (topTierEnd < candidates.size() && candidates[topTierEnd].score >= topScore - 10)
+    {
+        ++topTierEnd;
+    }
+    const int rot = topTierEnd > 1 ? (qAbs(slotSeed) % topTierEnd) : 0;
+    for (int i = 0; i < topTierEnd && picked.size() < neededCount; ++i)
+    {
+        picked.append(candidates.at((rot + i) % topTierEnd).obj);
+    }
+    for (int i = topTierEnd; i < candidates.size() && picked.size() < neededCount; ++i)
+    {
+        picked.append(candidates.at(i).obj);
+    }
+    return picked;
 }
 
 QStringList extractMediaFramesIntoDir(const QString &mediaPath,
@@ -5990,6 +6297,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             QString comparisonAxis;
             QString comparisonPair;
             QStringList slideTexts;
+            QList<QJsonObject> companionProducts;
             StrategyEvolution::StrategyCard strategyCard;
             StrategyEvolution::EducationTopic eduTopic;
             CreatorSearchKeywords::KeywordMatch creatorSearchMatch;
@@ -6023,6 +6331,12 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     && (fmt == QLatin1String("outfit_upgrade_steps")
                         || (useCardExecution && creatorSearchMatch.strategyId == QLatin1String("outfit_upgrade_steps")));
             }
+            bool isWalkingOutfitUpgrade() const
+            {
+                const QString fmt = cardExecutionFormat();
+                return !isTwoStepMethod() && !hasDedicatedKeywordScene()
+                    && fmt == QLatin1String("walking_outfit_upgrade");
+            }
             bool isInspiringQuote() const
             {
                 const QString fmt = cardExecutionFormat();
@@ -6030,13 +6344,51 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     && (fmt == QLatin1String("inspiring_outfit_quote")
                         || (useCardExecution && creatorSearchMatch.strategyId == QLatin1String("inspiring_outfit_quote")));
             }
+            bool isMultiProductSameOutfitSwap() const
+            {
+                return kind == GenerationJob::Slideshow
+                    && cardExecutionFormat() == QLatin1String("multi_product_same_outfit_swap");
+            }
+            bool isMultiProductOccasionLineup() const
+            {
+                return kind == GenerationJob::Slideshow
+                    && cardExecutionFormat() == QLatin1String("multi_product_occasion_lineup");
+            }
+            bool isMultiProduct2SlideBattle() const
+            {
+                return kind == GenerationJob::Slideshow
+                    && cardExecutionFormat() == QLatin1String("multi_product_2slide_battle");
+            }
+            bool isSingleProductFourOutfits() const
+            {
+                return kind == GenerationJob::Slideshow
+                    && cardExecutionFormat() == QLatin1String("single_product_4_outfits_carousel");
+            }
+            bool isMultiProductCarousel() const
+            {
+                return isMultiProductSameOutfitSwap()
+                    || isMultiProductOccasionLineup()
+                    || isMultiProduct2SlideBattle();
+            }
+            bool isSingleImageQuoteReel() const
+            {
+                return kind == GenerationJob::Image
+                    && cardExecutionFormat() == QLatin1String("single_image_women_quote_reel");
+            }
+            bool isSingleImageFourPairGrid() const
+            {
+                return kind == GenerationJob::Image
+                    && cardExecutionFormat() == QLatin1String("single_image_4pair_grid_reel");
+            }
             bool isChainedSingleModelCard() const
             {
-                return isOutfitUpgrade() || isBeliefOpposition();
+                return isOutfitUpgrade() || isBeliefOpposition() || isWalkingOutfitUpgrade();
             }
             // Chained outfit_upgrade_steps cards strictly own the single-woman
             // 3-step wardrobe progression and must never pull A/B scene properties
             // (e.g. "2 models" or "slit midi dress") into prompts or Creative DNA.
+            // walking_outfit_upgrade and structured carousel/image cards allow Background
+            // & Lighting properties while blocking Model & Outfit overrides.
             bool allowsSceneProperties() const
             {
                 if (isOutfitUpgrade())
@@ -6045,8 +6397,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 }
                 return !method || method->usesSceneProperties();
             }
-            // For belief_opposition_cut and inspiring_outfit_quote, allow lighting/mood
-            // A/B properties while blocking properties that override model count or wardrobe.
+            // Allow background/lighting A/B properties while blocking properties that override
+            // model count or wardrobe on structured cards.
             bool propertyConflictsWithCard(const QString &propName,
                                            const QString &valName,
                                            const QString &fragment) const
@@ -6055,7 +6407,9 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 {
                     return true;
                 }
-                if (!isBeliefOpposition() && !isInspiringQuote())
+                if (!isBeliefOpposition() && !isInspiringQuote() && !isWalkingOutfitUpgrade()
+                    && !isMultiProductCarousel() && !isSingleProductFourOutfits()
+                    && !isSingleImageQuoteReel() && !isSingleImageFourPairGrid())
                 {
                     return false;
                 }
@@ -6084,19 +6438,27 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         const QString productSeasonText = productSummary + QLatin1Char(' ') + productCategory;
         const QString productSeasonRule = InspirationAdaptationMethod::seasonalGuardrailInstruction(
             productSeasonText, currentSeasonDate);
+        const QString productCoherenceRule = InspirationAdaptationMethod::productStylingCoherenceInstruction(
+            productSeasonText);
 
-        // Filter ranked inspirations for seasonal & footwear-weather compatibility with THIS product,
+        // Filter ranked inspirations for seasonal, weather & product-occasion compatibility with THIS product
+        // (e.g. never pair thigh-high stiletto boots or glitter platforms with office/work scenes),
         // partitioned into Human-picked vs AI-picked pools so slots honor effectiveAiSharePct!
         QList<int> compatHumanWinners, compatHumanFresh;
         QList<int> compatAiWinners, compatAiFresh;
         for (int idx : winnerRefIndices)
         {
             QString clashWhy;
-            if (InspirationAdaptationMethod::hasReferenceSeasonalClash(
+            if (InspirationAdaptationMethod::hasReferenceProductCompatibilityClash(
                     rankedRefs[idx].reference, product, currentSeasonDate, &clashWhy))
             {
-                _logProgress(tr("[Product %1/%2] Skipping seasonally incompatible winner inspiration \"%3\" (%4).")
+                const bool isSeasonal = InspirationAdaptationMethod::hasReferenceSeasonalClash(
+                    rankedRefs[idx].reference, product, currentSeasonDate);
+                _logProgress(tr("[Product %1/%2] %3 winner inspiration \"%4\" (%5).")
                     .arg(pIdx + 1).arg(products.size())
+                    .arg(isSeasonal
+                             ? tr("Skipping seasonally incompatible")
+                             : tr("Skipping product-occasion incompatible"))
                     .arg(rankedRefs[idx].reference.value(QStringLiteral("title")).toString(), clashWhy));
                 continue;
             }
@@ -6106,11 +6468,16 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         for (int idx : freshPoolIndices)
         {
             QString clashWhy;
-            if (InspirationAdaptationMethod::hasReferenceSeasonalClash(
+            if (InspirationAdaptationMethod::hasReferenceProductCompatibilityClash(
                     rankedRefs[idx].reference, product, currentSeasonDate, &clashWhy))
             {
-                _logProgress(tr("[Product %1/%2] Skipping seasonally incompatible inspiration \"%3\" (%4).")
+                const bool isSeasonal = InspirationAdaptationMethod::hasReferenceSeasonalClash(
+                    rankedRefs[idx].reference, product, currentSeasonDate);
+                _logProgress(tr("[Product %1/%2] %3 inspiration \"%4\" (%5).")
                     .arg(pIdx + 1).arg(products.size())
+                    .arg(isSeasonal
+                             ? tr("Skipping seasonally incompatible")
+                             : tr("Skipping product-occasion incompatible"))
                     .arg(rankedRefs[idx].reference.value(QStringLiteral("title")).toString(), clashWhy));
                 continue;
             }
@@ -6318,12 +6685,15 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             slot.strategy = slot.method ? slot.method->id() : QStringLiteral("editorial_ab");
 
             // Assign a concrete executable Strategy Card from strategies.json (65% proven winners,
-            // 35% active trials) matching product category & format. When a base method is actively
-            // in Cold-Start Calibration, keep the classic method execution untouched for clean stats.
+            // 35% active trials) matching product category, occasion compatibility & media kind. When a base
+            // method is actively in Cold-Start Calibration, keep the classic method execution untouched.
             const QString wdPathForCard = WorkingDirectoryManager::instance()->workingDir().absolutePath();
             const QString inferredProdCat = SocialStatistics::inferProductCategory(productTitle, productCategory);
+            const QString slotMediaKind = isVideoSlot
+                ? QStringLiteral("video")
+                : (slot.kind == GenerationJob::Image ? QStringLiteral("image") : QStringLiteral("carousel"));
             slot.strategyCard = StrategyEvolution::selectCardForSlot(
-                wdPathForCard, inferredProdCat, isVideoSlot, globalSlot);
+                wdPathForCard, inferredProdCat, isVideoSlot, globalSlot, productSummary, slotMediaKind);
             const bool slotMethodCalibrating = forceFullCalibrationPriority
                 || refExp.calibratingStrategies.contains(slot.strategy);
             slot.useCardExecution = !slot.strategyCard.id.isEmpty() && !slotMethodCalibrating;
@@ -6331,6 +6701,13 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 && slot.strategyCard.executionFormat == QLatin1String("educational_styling_carousel"))
             {
                 slot.eduTopic = StrategyEvolution::pickEducationTopic(inferredProdCat, globalSlot);
+            }
+            if (slot.useCardExecution && (slot.isMultiProductCarousel() || slot.isSingleImageFourPairGrid()))
+            {
+                const int neededCompanions = slot.isMultiProduct2SlideBattle() ? 1 : 3;
+                slot.companionProducts = pickCloseCompanionProducts(
+                    product, products, wdPathForCard, m_researchStore,
+                    neededCompanions, currentSeasonDate, globalSlot + pIdx);
             }
             const bool allowRoundup = (slot.kind == GenerationJob::Slideshow);
             if (m_creatorSearchKeywords)
@@ -6353,11 +6730,62 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     {
                         continue;
                     }
-                    if (InspirationAdaptationMethod::hasTextSeasonalClash(
+                    const QString propLow = sp.propertyName.trimmed().toLower();
+                    const bool checkSilhouette = propLow.contains(QLatin1String("outfit"))
+                        || propLow.contains(QLatin1String("wardrobe"))
+                        || propLow.contains(QLatin1String("cloth"))
+                        || propLow.contains(QLatin1String("dress"));
+                    QString clashWhy;
+                    if (InspirationAdaptationMethod::hasTextProductCompatibilityClash(
                             sp.valueName + QLatin1Char(' ') + sp.promptFragment,
                             productSeasonText,
-                            currentSeasonDate))
+                            currentSeasonDate,
+                            &clashWhy,
+                            checkSilhouette))
                     {
+                        // Pick a compatible sibling from the same property (e.g. swap snowy or office
+                        // background for a luxury indoor hotel background) instead of losing the axis.
+                        PropertySampler::SampledValue swapped = sp;
+                        bool foundSibling = false;
+                        for (int k = 0; k < sp.siblings.size(); ++k)
+                        {
+                            const auto &sib = sp.siblings.at((s + k) % sp.siblings.size());
+                            if (sib.id == sp.id)
+                            {
+                                continue;
+                            }
+                            if (slot.propertyConflictsWithCard(sp.propertyName, sib.name, sib.promptFragment))
+                            {
+                                continue;
+                            }
+                            if (!InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                                    sib.name + QLatin1Char(' ') + sib.promptFragment,
+                                    productSeasonText,
+                                    currentSeasonDate,
+                                    nullptr,
+                                    checkSilhouette))
+                            {
+                                swapped.id = sib.id;
+                                swapped.valueName = sib.name;
+                                swapped.promptFragment = sib.promptFragment;
+                                foundSibling = true;
+                                break;
+                            }
+                        }
+                        if (foundSibling)
+                        {
+                            _logProgress(tr("[Product %1/%2 · Slot %3] Swapped incompatible %4 \"%5\" -> \"%6\" (%7).")
+                                .arg(pIdx + 1).arg(products.size()).arg(s + 1)
+                                .arg(sp.propertyName, sp.valueName, swapped.valueName, clashWhy));
+                            slot.sampledProps << swapped;
+                            slot.keptValueIds << swapped.id;
+                        }
+                        else
+                        {
+                            _logProgress(tr("[Product %1/%2 · Slot %3] Skipped incompatible %4 \"%5\" (%6).")
+                                .arg(pIdx + 1).arg(products.size()).arg(s + 1)
+                                .arg(sp.propertyName, sp.valueName, clashWhy));
+                        }
                         continue;
                     }
                     slot.sampledProps << sp;
@@ -6397,16 +6825,19 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         }
         planPrompt += QStringLiteral(
             "SEASONAL & WEATHER COHERENCE (NON-NEGOTIABLE): %1\n"
-            "- Inspect any reference frames attached to each slot below against '%2' and the current season.\n"
+            "PRODUCT-OCCASION & SILHOUETTE MATCH (NON-NEGOTIABLE): %2\n"
+            "- Inspect any reference frames attached to each slot below against '%3' and the current season.\n"
             "- If a slot's reference scene VISIBLY depicts out-of-season weather/decor (e.g. snow/frost/winter coats "
-            "in summer, sunny beach/poolside in winter) OR clashes with the footwear (e.g. open-toe sandals outdoors "
-            "in snow/ice/slush, or winter boots on a summer beach), set \"seasonalClash\": true and "
-            "\"seasonalClashReason\": \"<short reason>\" on that slot, and write \"prompt\" (and \"step2Prompt\" if "
-            "applicable) for a season-appropriate setting (such as a warm luxury indoor hotel lobby or evening lounge)!\n"
+            "in summer, sunny beach/poolside in winter) OR clashes with the footwear's weather or occasion (e.g. "
+            "open-toe/delicate satin heels outdoors in snow/slush, winter boots on a summer beach, OR thigh-high "
+            "stiletto boots / party platforms / glitter heels in a conservative office/workplace cubicle), set "
+            "\"seasonalClash\": true and \"seasonalClashReason\": \"<short reason>\" on that slot, and write "
+            "\"prompt\" (and \"step2Prompt\" if applicable) for a matching setting (such as a luxury light-colored "
+            "hotel lobby, warm modern interior, or evening lounge)!\n"
             "Style rules: tasteful, brand-safe fashion-editorial — NEVER hide or shrink the product; "
             "keep the product accurate and prominent in every frame.\n\n"
             "Slots to plan:\n")
-            .arg(productSeasonRule, planProdFile);
+            .arg(productSeasonRule, productCoherenceRule, planProdFile);
         for (int s = 0; s < slotsForProduct.size(); ++s)
         {
             const auto &sl = slotsForProduct[s];
@@ -6453,7 +6884,21 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 planPrompt += QStringLiteral("  Assigned Strategy Card: [%1] format=%2 | hook inspiration=\"%3\" | direction: %4\n")
                     .arg(sl.strategyCard.id, sl.strategyCard.executionFormat,
                          sl.strategyCard.hookTemplate, sl.strategyCard.visualDirection);
-                if (sl.isChainedSingleModelCard())
+                if (sl.isWalkingOutfitUpgrade())
+                {
+                    if (!sl.strategyCard.stepActions.isEmpty())
+                    {
+                        planPrompt += QStringLiteral("  Walking outfit-upgrade beats: %1\n")
+                            .arg(sl.strategyCard.stepActions.join(QStringLiteral(" -> ")));
+                    }
+                    planPrompt += QStringLiteral(
+                        "  QUICK WALKING CLOTHING UPGRADE RULE (3 MERGED SHORT LIVE-MOTION CLIPS): "
+                        "This slot renders 3 short live-motion walking clips (~2.0s + 2.0s + 2.8s merged into ~6.8s) "
+                        "showing the EXACT SAME single woman walking continuously forward in the exact same setting "
+                        "while her clothing style or colors upgrade mid-stride and our exact catalog footwear stays "
+                        "prominent in every beat. Write a punchy hook/description about the quick walking outfit/color upgrade.\n");
+                }
+                else if (sl.isChainedSingleModelCard())
                 {
                     if (!sl.strategyCard.stepActions.isEmpty())
                     {
@@ -6471,6 +6916,58 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         "Write \"prompt\" to animate ONLY that exact single woman, her exact final-step outfit, "
                         "and her exact room — NEVER introduce a second woman, NEVER change her wardrobe (e.g. to evening "
                         "or slit dresses), and NEVER copy subjects or outfits from external reference clips.\n");
+                }
+                if (sl.isInspiringQuote() || sl.isSingleImageQuoteReel())
+                {
+                    const QStringList quotes = StrategyEvolution::womenQuoteBank();
+                    const QString q1 = quotes.value(s % qMax(1, int(quotes.size())));
+                    const QString q2 = quotes.value((s + 3) % qMax(1, int(quotes.size())));
+                    planPrompt += QStringLiteral(
+                        "  WOMEN'S QUOTE FOCUS (NON-NEGOTIABLE): Write a concise, saveable, female-empowering "
+                        "editorial/confidence quote as \"hook\" (6-12 words max, e.g. \"%1\" or \"%2\" — create a fresh "
+                        "original quote in this exact tone for women) paired with a luxury editorial look.\n")
+                        .arg(q1, q2);
+                }
+                if (sl.isMultiProductCarousel() && !sl.companionProducts.isEmpty())
+                {
+                    QStringList pairLabels;
+                    pairLabels << QStringLiteral("#1 %1").arg(productTitle);
+                    for (int ci = 0; ci < sl.companionProducts.size(); ++ci)
+                    {
+                        pairLabels << QStringLiteral("#%1 %2")
+                            .arg(ci + 2)
+                            .arg(sl.companionProducts[ci].value(QStringLiteral("title")).toString());
+                    }
+                    const int slideTarget = sl.isMultiProduct2SlideBattle() ? 2 : qMin(4, pairLabels.size());
+                    planPrompt += QStringLiteral(
+                        "  MULTI-PRODUCT CLOSE-PAIR CAROUSEL (%1 slides — products: %2): "
+                        "Write an interactive female-voting \"hook\" (e.g. \"Same outfit, %1 heels — which wins?\" or "
+                        "\"Be honest: Pair #1 or Pair #2?\") and populate \"slideTexts\" with %1 ultra-short (3-6 words) "
+                        "swipe/vote captions (NEVER Amazon spec-sheet copy!) so women comment their favorite number.\n")
+                        .arg(slideTarget)
+                        .arg(pairLabels.join(QStringLiteral(" | ")));
+                }
+                else if (sl.isSingleProductFourOutfits())
+                {
+                    planPrompt += QStringLiteral(
+                        "  1-PRODUCT / 4-DISTINCT-OUTFITS CAROUSEL: Populate \"slideTexts\" with 4 crisp outfit-style "
+                        "labels (3-6 words each, e.g. \"Look 1: Quiet-luxury wool coat\", ..., \"Which look wins? 1-4\") "
+                        "— NEVER boring shoe-spec copy and NEVER near-duplicate slides.\n");
+                }
+                else if (sl.isSingleImageFourPairGrid() && !sl.companionProducts.isEmpty())
+                {
+                    QStringList pairLabels;
+                    pairLabels << QStringLiteral("#1 %1").arg(productTitle);
+                    for (int ci = 0; ci < sl.companionProducts.size(); ++ci)
+                    {
+                        pairLabels << QStringLiteral("#%1 %2")
+                            .arg(ci + 2)
+                            .arg(sl.companionProducts[ci].value(QStringLiteral("title")).toString());
+                    }
+                    planPrompt += QStringLiteral(
+                        "  4-PAIR COMPARISON MOODBOARD SINGLE IMAGE (auto-wrapped as 5s slow-zoom TikTok video — pairs: %1): "
+                        "Write a short interactive poll \"hook\" (4-8 words, e.g. \"Pick your signature heel: 1-4?\").\n")
+                        .arg(pairLabels.join(QStringLiteral(" | ")));
                 }
                 if (!sl.eduTopic.id.isEmpty())
                 {
@@ -6719,13 +7216,44 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         {
                             continue;
                         }
-                        if (!InspirationAdaptationMethod::hasTextSeasonalClash(
+                        const QString propLow = sp.propertyName.trimmed().toLower();
+                        const bool checkSilhouette = propLow.contains(QLatin1String("outfit"))
+                            || propLow.contains(QLatin1String("wardrobe"))
+                            || propLow.contains(QLatin1String("cloth"))
+                            || propLow.contains(QLatin1String("dress"));
+                        if (!InspirationAdaptationMethod::hasTextProductCompatibilityClash(
                                 sp.valueName + QLatin1Char(' ') + sp.promptFragment,
                                 productSeasonText,
-                                currentSeasonDate))
+                                currentSeasonDate,
+                                nullptr,
+                                checkSilhouette))
                         {
                             sl.sampledProps << sp;
                             sl.keptValueIds << sp.id;
+                        }
+                        else
+                        {
+                            for (int k = 0; k < sp.siblings.size(); ++k)
+                            {
+                                const auto &sib = sp.siblings.at((s + k) % sp.siblings.size());
+                                if (sib.id == sp.id) continue;
+                                if (sl.propertyConflictsWithCard(sp.propertyName, sib.name, sib.promptFragment)) continue;
+                                if (!InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                                        sib.name + QLatin1Char(' ') + sib.promptFragment,
+                                        productSeasonText,
+                                        currentSeasonDate,
+                                        nullptr,
+                                        checkSilhouette))
+                                {
+                                    PropertySampler::SampledValue swapped = sp;
+                                    swapped.id = sib.id;
+                                    swapped.valueName = sib.name;
+                                    swapped.promptFragment = sib.promptFragment;
+                                    sl.sampledProps << swapped;
+                                    sl.keptValueIds << swapped.id;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -6973,6 +7501,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             QStringList producedOutputs;
             QString slotUsedVideoGeneratorId;
             QString slotStep1VideoGeneratorId;
+            int walkingMergedBeatCount = 0;
+            bool imageKenBurnsWrapped = false;
+            bool hasBakedImageText = false;
+            QStringList slotCompanionProductIds;
 
             if (sl.kind == GenerationJob::StoryVideo)
             {
@@ -7368,8 +7900,23 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 const QString cardExecFormat = sl.cardExecutionFormat();
                 const bool isBeliefOpposition = sl.isBeliefOpposition();
                 const bool isOutfitUpgrade = sl.isOutfitUpgrade();
+                const bool isWalkingOutfitUpgrade = sl.isWalkingOutfitUpgrade();
                 const bool isInspiringQuote = sl.isInspiringQuote();
                 QStringList preHeroBeatImages; // Optional Beat-1/Beat-2 stills merged before the animated hero clip
+                QStringList walkingBeatFrames; // Chained Beat 1..3 walking start frames for multi-short-clip merge
+                const QStringList rawWalkingBeatActions = (isWalkingOutfitUpgrade && sl.strategyCard.stepActions.size() >= 3)
+                    ? sl.strategyCard.stepActions
+                    : QStringList{
+                          QStringLiteral("Casual everyday walking base: relaxed straight-leg denim jeans and a simple fitted knit sweater while walking smoothly forward in OUR EXACT CATALOG HEELS/BOOTS."),
+                          QStringLiteral("Mid-stride style upgrade: instant switch into tailored wide-leg wool trousers, a belted structured wool coat, and a sleek leather handbag on the EXACT SAME woman walking continuously in OUR EXACT CATALOG HEELS/BOOTS."),
+                          QStringLiteral("Final luxury hero look: instant switch into a refined long fur-trimmed coat or sleek slit midi dress with delicate gold accents while striding confidently in OUR EXACT CATALOG HEELS/BOOTS.")
+                      };
+                QStringList walkingBeatActions;
+                walkingBeatActions.reserve(rawWalkingBeatActions.size());
+                for (const QString &rawBeat : rawWalkingBeatActions)
+                {
+                    walkingBeatActions << InspirationAdaptationMethod::adaptBeatActionForProduct(rawBeat, productSeasonText);
+                }
                 if (haveStartingFrame)
                 {
                     if (isBeliefOpposition)
@@ -7388,6 +7935,17 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                             if (QFileInfo::exists(existingStep) && QFileInfo{existingStep}.size() > 0)
                             {
                                 preHeroBeatImages << existingStep;
+                            }
+                        }
+                    }
+                    else if (isWalkingOutfitUpgrade)
+                    {
+                        for (const QString &wf : {QStringLiteral("walk_beat_1.png"), QStringLiteral("walk_beat_2.png")})
+                        {
+                            const QString existingWalk = slotStaging.absoluteFilePath(wf);
+                            if (QFileInfo::exists(existingWalk) && QFileInfo{existingWalk}.size() > 0)
+                            {
+                                walkingBeatFrames << existingWalk;
                             }
                         }
                     }
@@ -7474,6 +8032,35 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         }
                     }
                 }
+                else if (!haveStartingFrame && !m_batchCancelled && isWalkingOutfitUpgrade)
+                {
+                    _logProgress(tr("[%1] Quick Walking Clothing Upgrade — Generating Beat 1 & Beat 2 walking start frames...").arg(slotTag));
+                    InspirationAdaptationMethod::PromptContext w1Ctx;
+                    w1Ctx.productImageFile = stagedProdName;
+                    w1Ctx.productSummary = productSummary;
+                    w1Ctx.videoFormatLabel = videoFormatLabel;
+                    w1Ctx.outputImageFile = QStringLiteral("walk_beat_1.png");
+                    w1Ctx.propertyFragments = variantDirection;
+                    w1Ctx.seasonalGuidance = productSeasonRule;
+                    const bool okW1 = co_await generateChainedFrame(
+                        QStringLiteral("walk_beat_1.png"),
+                        InspirationAdaptationMethod::buildWalkingOutfitUpgradeFramePrompt(
+                            w1Ctx, 1, 3, QString{}, walkingBeatActions[0]));
+                    if (okW1 && !hitHardStopError && !m_batchCancelled)
+                    {
+                        walkingBeatFrames << slotStaging.absoluteFilePath(QStringLiteral("walk_beat_1.png"));
+                        InspirationAdaptationMethod::PromptContext w2Ctx = w1Ctx;
+                        w2Ctx.outputImageFile = QStringLiteral("walk_beat_2.png");
+                        const bool okW2 = co_await generateChainedFrame(
+                            QStringLiteral("walk_beat_2.png"),
+                            InspirationAdaptationMethod::buildWalkingOutfitUpgradeFramePrompt(
+                                w2Ctx, 2, 3, QStringLiteral("walk_beat_1.png"), walkingBeatActions[1]));
+                        if (okW2)
+                        {
+                            walkingBeatFrames << slotStaging.absoluteFilePath(QStringLiteral("walk_beat_2.png"));
+                        }
+                    }
+                }
                 if (hitHardStopError || m_batchCancelled)
                 {
                     break;
@@ -7528,6 +8115,12 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                             : QStringLiteral("Complete the upgrade with OUR EXACT CATALOG HEELS/BOOTS.");
                         stepPrompt = InspirationAdaptationMethod::buildOutfitUpgradeStepPrompt(
                             stepCtx, 3, 3, prevName, finalAction);
+                    }
+                    else if (isWalkingOutfitUpgrade && !walkingBeatFrames.isEmpty())
+                    {
+                        const QString prevName = QFileInfo{walkingBeatFrames.last()}.fileName();
+                        stepPrompt = InspirationAdaptationMethod::buildWalkingOutfitUpgradeFramePrompt(
+                            stepCtx, 3, 3, prevName, walkingBeatActions[2]);
                     }
                     else if (isInspiringQuote)
                     {
@@ -7679,6 +8272,13 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         && QFileInfo{outPngPath}.size() > 0;
                 };
 
+                if (isWalkingOutfitUpgrade && haveStartingFrame && !walkingBeatFrames.isEmpty())
+                {
+                    if (!walkingBeatFrames.contains(frameToAnimate))
+                    {
+                        walkingBeatFrames << frameToAnimate;
+                    }
+                }
                 if (isTwoStepVideo)
                 {
                     const QDir step1Dir{slotStaging.absoluteFilePath(QStringLiteral("two_step_1"))};
@@ -8001,6 +8601,173 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         }
                     }
                 }
+                else if (isWalkingOutfitUpgrade && walkingBeatFrames.size() >= 2)
+                {
+                    // Quick Walking Clothing Upgrade: animate each chained walking beat as a short
+                    // live-motion clip, trim each beat cleanly (~2.0s, ~2.0s, ~2.8s), and merge into
+                    // one punchy ~6.8s video instead of sluggish 10s+10s clips or static still intros!
+                    const int totalBeats = walkingBeatFrames.size();
+                    QStringList trimmedBeatClips;
+                    const QDir takesBackupDir{slotStaging.absoluteFilePath(QStringLiteral("takes"))};
+                    QDir{}.mkpath(takesBackupDir.absolutePath());
+
+                    for (int bi = 0; bi < totalBeats && !m_batchCancelled && !hitHardStopError; ++bi)
+                    {
+                        const double beatTrimSec = (bi + 1 < totalBeats) ? 2.0 : 2.8;
+                        const QString cachedTrimPath = slotStaging.absoluteFilePath(
+                            QStringLiteral("walk_beat_%1_trimmed.mp4").arg(bi + 1));
+                        if (QFileInfo::exists(cachedTrimPath) && QFileInfo{cachedTrimPath}.size() > 0)
+                        {
+                            _logProgress(tr("[%1 · Walk Beat %2/%3] Reusing checkpointed short clip (%4s).")
+                                .arg(slotTag).arg(bi + 1).arg(totalBeats).arg(QString::number(beatTrimSec, 'f', 1)));
+                            trimmedBeatClips << cachedTrimPath;
+                            continue;
+                        }
+
+                        QString beatGenId = videoRouter.pickNext();
+                        QString beatRawPath;
+                        QString beatErr;
+                        while (!beatGenId.isEmpty() && !m_batchCancelled)
+                        {
+                            VideoGeneratorRouter::releaseOtherWorkersIfNeeded(beatGenId, m_generationSettings);
+                            _logProgress(tr("[%1 · Walk Beat %2/%3] Animating short live-motion walking clip with %4...")
+                                .arg(slotTag).arg(bi + 1).arg(totalBeats).arg(generatorDisplayName(beatGenId)));
+
+                            InspirationAdaptationMethod::PromptContext vCtx;
+                            vCtx.productSummary = productSummary;
+                            vCtx.seasonalGuidance = productSeasonRule;
+                            const QString beatAction = walkingBeatActions.value(bi);
+
+                            VideoGenerationWorkflow::Request beatReq;
+                            beatReq.generatorId = beatGenId;
+                            beatReq.prompt = InspirationAdaptationMethod::buildWalkingOutfitUpgradeVideoPrompt(
+                                vCtx, bi + 1, totalBeats, beatAction, sl.prompt);
+                            beatReq.imagePath = walkingBeatFrames[bi];
+                            beatReq.imageInputMode = AbstractVideoGenerator::ImageInputMode::ComposedStartFrame;
+                            beatReq.strictStartFrameContinuity = true;
+                            beatReq.durationSec = 4; // Short live-motion beat; trimmed to 2.0-2.8s below
+                            const QDir beatOutDir{slotStaging.absoluteFilePath(
+                                QStringLiteral("walk_beat_%1").arg(bi + 1))};
+                            QDir{}.mkpath(beatOutDir.absolutePath());
+                            beatReq.outputDir = beatOutDir.absolutePath();
+                            beatReq.contextSummary = QStringLiteral("%1 — Walk Beat %2/%3")
+                                .arg(productSummary).arg(bi + 1).arg(totalBeats);
+                            beatReq.videoFormatLabel = videoFormatLabel;
+                            beatReq.settings = m_generationSettings->settingsFor(beatGenId);
+                            beatReq.decisionCli = promptCli;
+                            beatReq.imageCli = imgCli;
+                            beatReq.knownPitfalls = m_promptLessons->asPromptSection();
+                            beatReq.recordLesson = [this](const QString &lesson) {
+                                m_promptLessons->addLesson(lesson);
+                            };
+
+                            auto beatWf = std::make_unique<VideoGenerationWorkflow>();
+                            if (m_progress.cancelBtn)
+                            {
+                                connect(m_progress.cancelBtn, &QPushButton::clicked,
+                                        beatWf.get(), &VideoGenerationWorkflow::cancel);
+                            }
+                            connect(beatWf.get(), &VideoGenerationWorkflow::progress,
+                                    this, [this, slotTag, bi, totalBeats](const QString &msg) {
+                                _logProgress(QStringLiteral("[%1 · Walk %2/%3] %4")
+                                    .arg(slotTag).arg(bi + 1).arg(totalBeats).arg(msg));
+                            });
+
+                            bool beatDone = false;
+                            beatRawPath.clear();
+                            beatErr.clear();
+                            connect(beatWf.get(), &VideoGenerationWorkflow::finished,
+                                    this, [&beatRawPath, &beatErr, &beatDone](const QString &vp, const QString &err) {
+                                beatRawPath = vp;
+                                beatErr = err;
+                                beatDone = true;
+                            });
+
+                            beatWf->start(beatReq);
+                            while (!beatDone)
+                            {
+                                if (m_batchCancelled)
+                                {
+                                    beatWf->cancel();
+                                }
+                                co_await QCoro::sleepFor(std::chrono::milliseconds(50));
+                            }
+
+                            if (!beatRawPath.isEmpty() && QFileInfo::exists(beatRawPath))
+                            {
+                                slotUsedVideoGeneratorId = beatGenId;
+                                break;
+                            }
+                            if (isVideoQuotaFailure(beatWf.get(), beatErr) && !m_batchCancelled)
+                            {
+                                const QString prevGenName = generatorDisplayName(beatGenId);
+                                const QString nextGenId = videoRouter.failOverFrom(beatGenId);
+                                if (!nextGenId.isEmpty())
+                                {
+                                    _logProgress(tr("[%1 · Walk %2/%3] ⚠ %4 quota reached — switching to %5!")
+                                        .arg(slotTag).arg(bi + 1).arg(totalBeats).arg(prevGenName, generatorDisplayName(nextGenId)));
+                                    beatGenId = nextGenId;
+                                    continue;
+                                }
+                                hitHardStopError = true;
+                                hardStopReason = beatErr.isEmpty()
+                                    ? tr("%1 video limit reached.").arg(prevGenName)
+                                    : beatErr;
+                                pausedProductIdx = pIdx;
+                                pausedSlotIdx = s;
+                                break;
+                            }
+                            _logProgress(tr("[%1 · Walk %2/%3] Beat clip failed: %4")
+                                .arg(slotTag).arg(bi + 1).arg(totalBeats)
+                                .arg(beatErr.isEmpty() ? tr("no video produced") : beatErr));
+                            break;
+                        }
+
+                        if (!beatRawPath.isEmpty() && QFileInfo::exists(beatRawPath) && !m_batchCancelled)
+                        {
+                            const auto trimRes = co_await VideoClipProcessing::trimHead(beatRawPath, beatTrimSec);
+                            const QString chosenClip = (trimRes.error.isEmpty() && QFileInfo::exists(trimRes.path))
+                                ? trimRes.path
+                                : beatRawPath;
+                            QFile::remove(cachedTrimPath);
+                            QFile::copy(chosenClip, cachedTrimPath);
+                            const QString takeBackup = takesBackupDir.absoluteFilePath(
+                                QStringLiteral("%1_walk_beat%2.mp4").arg(bi + 1, 2, 10, QLatin1Char('0')).arg(bi + 1));
+                            QFile::remove(takeBackup);
+                            QFile::copy(chosenClip, takeBackup);
+                            trimmedBeatClips << (QFileInfo::exists(cachedTrimPath) ? cachedTrimPath : chosenClip);
+                        }
+                    }
+
+                    if (!hitHardStopError && !m_batchCancelled)
+                    {
+                        if (trimmedBeatClips.size() >= 2)
+                        {
+                            const QString finalVideoPath = slotStaging.absoluteFilePath(QStringLiteral("final_video.mp4"));
+                            QFile::remove(finalVideoPath);
+                            _logProgress(tr("[%1] Merging %2 short walking outfit-upgrade clips into quick-cut final_video.mp4...")
+                                .arg(slotTag).arg(trimmedBeatClips.size()));
+                            const std::function<bool()> alwaysCurrent{};
+                            const auto mergeRes = co_await VideoClipProcessing::merge(
+                                trimmedBeatClips, finalVideoPath, alwaysCurrent);
+                            if (mergeRes.error.isEmpty() && QFileInfo::exists(mergeRes.path))
+                            {
+                                walkingMergedBeatCount = trimmedBeatClips.size();
+                                producedOutputs << mergeRes.path;
+                            }
+                            else
+                            {
+                                _logProgress(tr("[%1] Could not merge walking upgrade clips (%2); falling back to hero beat.")
+                                    .arg(slotTag, mergeRes.error));
+                                producedOutputs << trimmedBeatClips.last();
+                            }
+                        }
+                        else if (trimmedBeatClips.size() == 1)
+                        {
+                            producedOutputs << trimmedBeatClips.first();
+                        }
+                    }
+                }
                 else
                 {
                     QString currentGenId = videoRouter.pickNext();
@@ -8131,59 +8898,71 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 }
                 QStringList refImages{stagedProdPath};
                 QString effectiveImgPrompt = sl.prompt;
-                if (sl.method)
+                QStringList slotPropFrags;
+                if (!sl.method || sl.method->usesSceneProperties())
                 {
-                    QStringList slotPropFrags;
-                    if (sl.method->usesSceneProperties())
+                    for (const auto &sp : sl.sampledProps)
                     {
-                        for (const auto &sp : sl.sampledProps)
+                        if (!sp.promptFragment.trimmed().isEmpty())
                         {
-                            if (!sp.promptFragment.trimmed().isEmpty())
-                            {
-                                slotPropFrags << sp.promptFragment.trimmed();
-                            }
+                            slotPropFrags << sp.promptFragment.trimmed();
                         }
                     }
-                    InspirationAdaptationMethod::PromptContext imgCtx;
-                    imgCtx.productImageFile = stagedProdName;
-                    imgCtx.productSummary = productSummary;
-                    imgCtx.referenceSceneFile = refSceneName;
-                    imgCtx.referenceFrames = sl.stagedPlanRefFrames;
-                    imgCtx.referenceTitle = sl.reference.value(QStringLiteral("title")).toString();
-                    imgCtx.adaptationNotes = sl.reference.value(QStringLiteral("notes")).toString();
-                    if (!sl.creatorSearchMatch.visualDirective.isEmpty())
-                    {
-                        imgCtx.adaptationNotes = imgCtx.adaptationNotes.isEmpty()
-                            ? sl.creatorSearchMatch.visualDirective
-                            : (imgCtx.adaptationNotes + QStringLiteral(". ") + sl.creatorSearchMatch.visualDirective);
-                    }
-                    imgCtx.videoFormatLabel = videoFormatLabel;
-                    imgCtx.propertyFragments = slotPropFrags.join(QStringLiteral(". "));
-                    imgCtx.seasonalGuidance = productSeasonRule;
+                }
+                InspirationAdaptationMethod::PromptContext imgCtx;
+                imgCtx.productImageFile = stagedProdName;
+                imgCtx.productSummary = productSummary;
+                imgCtx.referenceSceneFile = refSceneName;
+                imgCtx.referenceFrames = sl.stagedPlanRefFrames;
+                imgCtx.referenceTitle = sl.reference.value(QStringLiteral("title")).toString();
+                imgCtx.adaptationNotes = sl.reference.value(QStringLiteral("notes")).toString();
+                if (!sl.creatorSearchMatch.visualDirective.isEmpty())
+                {
+                    imgCtx.adaptationNotes = imgCtx.adaptationNotes.isEmpty()
+                        ? sl.creatorSearchMatch.visualDirective
+                        : (imgCtx.adaptationNotes + QStringLiteral(". ") + sl.creatorSearchMatch.visualDirective);
+                }
+                imgCtx.videoFormatLabel = videoFormatLabel;
+                imgCtx.propertyFragments = slotPropFrags.join(QStringLiteral(". "));
+                imgCtx.seasonalGuidance = productSeasonRule;
 
-                    bool attachRef = false;
-                    if (sl.useCardExecution
-                        && sl.strategyCard.executionFormat == QLatin1String("educational_styling_carousel")
-                        && !sl.eduTopic.id.isEmpty())
+                // Stage companion product photos when executing multi-product carousels or 4-pair comparison grids
+                QStringList stagedPairFiles{stagedProdName};
+                QStringList stagedPairPaths{stagedProdPath};
+                QStringList stagedPairSummaries{productSummary};
+                QStringList stagedPairShortTitles{productTitle};
+                for (int ci = 0; ci < sl.companionProducts.size() && ci < 3; ++ci)
+                {
+                    const QJsonObject &cp = sl.companionProducts[ci];
+                    const QString cpImg = resolveReadableProductImage(cp, WorkingDirectoryManager::instance()->workingDir().absolutePath());
+                    if (cpImg.isEmpty())
                     {
-                        effectiveImgPrompt = InspirationAdaptationMethod::buildEducationalCarouselPrompt(
-                            imgCtx, sl.eduTopic.title, sl.eduTopic.visualGuidance);
-                        if (sl.slideTexts.isEmpty())
-                        {
-                            sl.slideTexts = sl.eduTopic.slideCaptions;
-                        }
+                        continue;
                     }
-                    else
+                    const QString cpExt = QFileInfo{cpImg}.suffix().isEmpty()
+                        ? QStringLiteral("jpg")
+                        : QFileInfo{cpImg}.suffix().toLower();
+                    const QString cpName = QStringLiteral("carousel_prod_%1.%2").arg(ci + 2).arg(cpExt);
+                    const QString cpDest = slotStaging.absoluteFilePath(cpName);
+                    QFile::remove(cpDest);
+                    if (QFile::copy(cpImg, cpDest))
                     {
-                        effectiveImgPrompt = sl.method->buildStillOrCarouselPrompt(sl.prompt, imgCtx, &attachRef);
-                    }
-                    if (attachRef && !refSceneName.isEmpty())
-                    {
-                        refImages << slotStaging.absoluteFilePath(refSceneName);
+                        stagedPairFiles << cpName;
+                        stagedPairPaths << cpDest;
+                        const QString cpTitle = cp.value(QStringLiteral("title")).toString().trimmed();
+                        const QString cpColor = cp.value(QStringLiteral("color")).toString().trimmed();
+                        const QString cpBrand = cp.value(QStringLiteral("brand")).toString().trimmed();
+                        QStringList parts;
+                        if (!cpBrand.isEmpty()) parts << cpBrand;
+                        if (!cpColor.isEmpty()) parts << cpColor;
+                        if (!cpTitle.isEmpty()) parts << cpTitle;
+                        stagedPairSummaries << parts.join(QStringLiteral(" · "));
+                        stagedPairShortTitles << cpTitle;
+                        const QString cpId = cp.value(QStringLiteral("id")).toString();
+                        if (!cpId.isEmpty()) slotCompanionProductIds << cpId;
                     }
                 }
 
-                const int slideCount = (sl.kind == GenerationJob::Slideshow) ? 4 : 1;
                 QVariantMap imgSettings;
                 imgSettings.insert(QStringLiteral("formatLabel"), videoFormatLabel);
                 const QString pitfalls = m_promptLessons->asPromptSection();
@@ -8192,8 +8971,191 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     imgSettings.insert(QStringLiteral("knownPitfalls"), pitfalls);
                 }
 
+                int slideCount = (sl.kind == GenerationJob::Slideshow) ? 4 : 1;
+                bool isMultiProductNumberedCarousel = false;
+                bool usedStructuredSingleImageGrid = false;
+                bool usedStructuredSingleImageQuote = false;
+
+                if (sl.kind == GenerationJob::Slideshow && sl.useCardExecution)
+                {
+                    const bool hasCompanions = stagedPairFiles.size() >= 2;
+                    if (sl.isMultiProductSameOutfitSwap() && hasCompanions)
+                    {
+                        slideCount = qMin(4, int(stagedPairFiles.size()));
+                        isMultiProductNumberedCarousel = true;
+                        QStringList slidePrompts;
+                        QVariantList perSlideRefs;
+                        for (int si = 0; si < slideCount; ++si)
+                        {
+                            slidePrompts << InspirationAdaptationMethod::buildMultiProductSameOutfitSlidePrompt(
+                                imgCtx, si + 1, slideCount,
+                                stagedPairSummaries[si], stagedPairFiles[si],
+                                si > 0 ? QStringLiteral("image_01.png") : QString{});
+                            perSlideRefs << QVariant(QStringList{stagedPairPaths[si]});
+                        }
+                        imgSettings.insert(QStringLiteral("slidePrompts"), slidePrompts);
+                        imgSettings.insert(QStringLiteral("perSlideReferenceImagePaths"), perSlideRefs);
+                        imgSettings.insert(QStringLiteral("chainFromFirstSlide"), true);
+                        imgSettings.insert(QStringLiteral("enforceSlideDiversity"), false);
+                        effectiveImgPrompt = slidePrompts.first();
+                        if (sl.slideTexts.size() < slideCount)
+                        {
+                            sl.slideTexts.clear();
+                            sl.slideTexts << (sl.hook.isEmpty() ? QStringLiteral("Same outfit, which pair wins?") : sl.hook);
+                            for (int si = 1; si < slideCount - 1; ++si)
+                            {
+                                sl.slideTexts << QStringLiteral("Pair #%1 — keep swiping").arg(si + 1);
+                            }
+                            sl.slideTexts << QStringLiteral("Pair #%1 — comment 1-%2!").arg(slideCount).arg(slideCount);
+                        }
+                    }
+                    else if ((sl.isMultiProductOccasionLineup() || sl.isMultiProduct2SlideBattle()) && hasCompanions)
+                    {
+                        slideCount = sl.isMultiProduct2SlideBattle() ? 2 : qMin(4, int(stagedPairFiles.size()));
+                        isMultiProductNumberedCarousel = true;
+                        const QStringList defaultScenes = sl.isMultiProduct2SlideBattle()
+                            ? QStringList{
+                                  QStringLiteral("Full-length confident stride in a tailored quiet-luxury winter coat and handbag inside a luxury light-colored hotel lobby."),
+                                  QStringLiteral("Contrasting full-length evening-editorial silhouette (sleek slit midi dress or tailored statement coat) in a warm modern architectural lounge.")
+                              }
+                            : QStringList{
+                                  QStringLiteral("Daytime Editorial: warm cashmere knit, tailored structured wool coat worn open, leather handbag striding along a bright upscale city avenue."),
+                                  QStringLiteral("Chic Gallery Look: monochrome ivory-and-camel tailored outfit photographed three-quarter-to-floor inside a sunlit modern interior."),
+                                  QStringLiteral("Candlelit Dinner: sleek black slit midi dress with delicate gold accents seated gracefully in a warm luxury lounge highlighting the heel profile."),
+                                  QStringLiteral("Evening Statement: belted statement winter coat striding confidently through a marble luxury light-colored hotel lobby.")
+                              };
+                        const QStringList sceneBriefs = sl.strategyCard.stepActions.size() >= slideCount
+                            ? sl.strategyCard.stepActions
+                            : defaultScenes;
+                        QStringList slidePrompts;
+                        QVariantList perSlideRefs;
+                        for (int si = 0; si < slideCount; ++si)
+                        {
+                            slidePrompts << InspirationAdaptationMethod::buildMultiProductLineupSlidePrompt(
+                                imgCtx, si + 1, slideCount,
+                                stagedPairSummaries[si], stagedPairFiles[si],
+                                sceneBriefs.value(si));
+                            perSlideRefs << QVariant(QStringList{stagedPairPaths[si]});
+                        }
+                        imgSettings.insert(QStringLiteral("slidePrompts"), slidePrompts);
+                        imgSettings.insert(QStringLiteral("perSlideReferenceImagePaths"), perSlideRefs);
+                        imgSettings.insert(QStringLiteral("chainFromFirstSlide"), false);
+                        imgSettings.insert(QStringLiteral("enforceSlideDiversity"), true);
+                        effectiveImgPrompt = slidePrompts.first();
+                        if (sl.slideTexts.size() < slideCount)
+                        {
+                            sl.slideTexts.clear();
+                            if (sl.isMultiProduct2SlideBattle())
+                            {
+                                sl.slideTexts << (sl.hook.isEmpty() ? QStringLiteral("Be honest: Pair #1...") : sl.hook)
+                                              << QStringLiteral("...or Pair #2? Comment below!");
+                            }
+                            else
+                            {
+                                sl.slideTexts << (sl.hook.isEmpty() ? QStringLiteral("4 heels, 4 looks — save your #1") : sl.hook);
+                                for (int si = 1; si < slideCount - 1; ++si)
+                                {
+                                    sl.slideTexts << QStringLiteral("Look #%1").arg(si + 1);
+                                }
+                                sl.slideTexts << QStringLiteral("Look #%1 — which wins? 1-%2").arg(slideCount).arg(slideCount);
+                            }
+                        }
+                    }
+                    else if (sl.isSingleProductFourOutfits()
+                             || sl.isMultiProductSameOutfitSwap()
+                             || sl.isMultiProductOccasionLineup()
+                             || sl.isMultiProduct2SlideBattle())
+                    {
+                        // Single-product 4-outfits carousel (also clean fallback if 0 companion products exist)
+                        slideCount = 4;
+                        const QStringList outfitBriefs = sl.strategyCard.stepActions.size() >= 4
+                            ? sl.strategyCard.stepActions
+                            : QStringList{
+                                  QStringLiteral("Outfit 1 (Quiet-Luxury Street): tailored long camel wool coat over dark straight-leg jeans and fitted knit walking forward on a crisp city avenue."),
+                                  QStringLiteral("Outfit 2 (Monochrome Chic): all-black knit top, sleek tailored skirt/trousers, and structured leather bag photographed three-quarter-to-floor inside a warm modern gallery."),
+                                  QStringLiteral("Outfit 3 (Dinner Elegance): sleek burgundy or espresso slit midi dress seated gracefully in a warm luxury hotel lounge showcasing the heel silhouette."),
+                                  QStringLiteral("Outfit 4 (Confidence Finale): belted ivory luxury coat striding confidently through a marble light-colored hotel lobby with clean upper-margin breathing room.")
+                              };
+                        QStringList slidePrompts;
+                        for (int si = 0; si < slideCount; ++si)
+                        {
+                            slidePrompts << InspirationAdaptationMethod::buildSingleProductFourOutfitsSlidePrompt(
+                                imgCtx, si + 1, slideCount, outfitBriefs.value(si));
+                        }
+                        imgSettings.insert(QStringLiteral("slidePrompts"), slidePrompts);
+                        imgSettings.insert(QStringLiteral("enforceSlideDiversity"), true);
+                        effectiveImgPrompt = slidePrompts.first();
+                        if (sl.slideTexts.size() < slideCount)
+                        {
+                            sl.slideTexts = {
+                                sl.hook.isEmpty() ? QStringLiteral("1 pair, 4 outfits — which wins?") : sl.hook,
+                                QStringLiteral("Look 2: Monochrome chic"),
+                                QStringLiteral("Look 3: Dinner elegance"),
+                                QStringLiteral("Look 4 — comment your favorite!")
+                            };
+                        }
+                    }
+                    else if (sl.strategyCard.executionFormat == QLatin1String("educational_styling_carousel")
+                             && !sl.eduTopic.id.isEmpty())
+                    {
+                        effectiveImgPrompt = InspirationAdaptationMethod::buildEducationalCarouselPrompt(
+                            imgCtx, sl.eduTopic.title, sl.eduTopic.visualGuidance);
+                        imgSettings.insert(QStringLiteral("enforceSlideDiversity"), true);
+                        if (sl.slideTexts.isEmpty())
+                        {
+                            sl.slideTexts = sl.eduTopic.slideCaptions;
+                        }
+                    }
+                    else if (sl.method)
+                    {
+                        bool attachRef = false;
+                        effectiveImgPrompt = sl.method->buildStillOrCarouselPrompt(sl.prompt, imgCtx, &attachRef);
+                        imgSettings.insert(QStringLiteral("enforceSlideDiversity"), true);
+                        if (attachRef && !refSceneName.isEmpty())
+                        {
+                            refImages << slotStaging.absoluteFilePath(refSceneName);
+                        }
+                    }
+                }
+                else if (sl.kind == GenerationJob::Image && sl.useCardExecution
+                         && (sl.isSingleImageFourPairGrid() || sl.isSingleImageQuoteReel()))
+                {
+                    if (sl.isSingleImageFourPairGrid() && stagedPairFiles.size() >= 2)
+                    {
+                        usedStructuredSingleImageGrid = true;
+                        effectiveImgPrompt = InspirationAdaptationMethod::buildSingleImageEditorialPrompt(
+                            imgCtx, QStringLiteral("multi_product_comparison_grid"),
+                            stagedPairFiles, stagedPairSummaries);
+                        refImages = stagedPairPaths;
+                    }
+                    else
+                    {
+                        usedStructuredSingleImageQuote = true;
+                        effectiveImgPrompt = InspirationAdaptationMethod::buildSingleImageEditorialPrompt(
+                            imgCtx, QStringLiteral("women_quote_poster"));
+                    }
+                }
+                else if (sl.method)
+                {
+                    bool attachRef = false;
+                    effectiveImgPrompt = sl.method->buildStillOrCarouselPrompt(sl.prompt, imgCtx, &attachRef);
+                    if (sl.kind == GenerationJob::Slideshow)
+                    {
+                        imgSettings.insert(QStringLiteral("enforceSlideDiversity"), true);
+                    }
+                    if (attachRef && !refSceneName.isEmpty())
+                    {
+                        refImages << slotStaging.absoluteFilePath(refSceneName);
+                    }
+                }
+
                 _logProgress(tr("[%1] Generating %2...").arg(
-                    slotTag, slideCount > 1 ? tr("4-slide carousel") : tr("image")));
+                    slotTag,
+                    slideCount > 1
+                        ? (isMultiProductNumberedCarousel
+                               ? tr("%1-slide multi-product carousel").arg(slideCount)
+                               : tr("%1-slide carousel").arg(slideCount))
+                        : tr("editorial image (+ 5s slow-zoom TikTok video)")));
 
                 AbstractImageGenerator::Result imgRes;
                 imgRes = co_await generator->generate(
@@ -8212,22 +9174,83 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
 
                 if (imgRes.errorMessage.isEmpty() && !imgRes.imagePaths.isEmpty())
                 {
+                    const QString cardOverlayPolicy = !sl.strategyCard.overlayPolicy.isEmpty()
+                        ? sl.strategyCard.overlayPolicy
+                        : QStringLiteral("classic_black_pill");
                     if (sl.kind == GenerationJob::Slideshow && carouselHookOverlay)
                     {
                         if (!sl.slideTexts.isEmpty())
                         {
-                            const int n = qMin(imgRes.imagePaths.size(), sl.slideTexts.size());
-                            for (int si = 0; si < n; ++si)
+                            for (int si = 0; si < imgRes.imagePaths.size(); ++si)
                             {
-                                overlayHookTextOnSlide(imgRes.imagePaths[si], sl.slideTexts[si]);
+                                const QString slideCaption = si < sl.slideTexts.size() ? sl.slideTexts[si] : QString{};
+                                const int badgeNum = isMultiProductNumberedCarousel ? (si + 1) : 0;
+                                overlayHookTextOnSlide(imgRes.imagePaths[si], slideCaption, cardOverlayPolicy, badgeNum);
                             }
                         }
-                        else if (!sl.hook.isEmpty())
+                        else if (!sl.hook.isEmpty() || isMultiProductNumberedCarousel)
                         {
-                            overlayHookTextOnSlide(imgRes.imagePaths.first(), sl.hook);
+                            for (int si = 0; si < imgRes.imagePaths.size(); ++si)
+                            {
+                                const QString slideCaption = (si == 0) ? sl.hook : QString{};
+                                const int badgeNum = isMultiProductNumberedCarousel ? (si + 1) : 0;
+                                overlayHookTextOnSlide(imgRes.imagePaths[si], slideCaption, cardOverlayPolicy, badgeNum);
+                            }
                         }
                     }
-                    producedOutputs = imgRes.imagePaths;
+                    else if (sl.kind == GenerationJob::Image
+                             && (usedStructuredSingleImageGrid || usedStructuredSingleImageQuote))
+                    {
+                        const QString heroImgPath = imgRes.imagePaths.first();
+                        if (usedStructuredSingleImageGrid)
+                        {
+                            const QString gridHook = !sl.hook.isEmpty()
+                                ? sl.hook
+                                : QStringLiteral("Pick your signature heel: 1-%1?").arg(stagedPairFiles.size());
+                            overlayFourPairGridBadges(heroImgPath, gridHook, stagedPairFiles.size(), cardOverlayPolicy);
+                            hasBakedImageText = true;
+                        }
+                        else if (usedStructuredSingleImageQuote)
+                        {
+                            const QStringList quotes = StrategyEvolution::womenQuoteBank();
+                            const QString quoteText = !sl.hook.isEmpty()
+                                ? sl.hook
+                                : quotes.value(s % qMax(1, int(quotes.size())));
+                            overlayHookTextOnSlide(heroImgPath, quoteText, QStringLiteral("elegance_serif"), 0);
+                            hasBakedImageText = true;
+                        }
+
+                        // Path 1: Wrap every single editorial image into a silky 5s Ken Burns slow-zoom MP4
+                        // so it publishes directly to TikTok (zero Veo/Flow quota required) while preserving image.png!
+                        int kbW = 720;
+                        int kbH = 1280;
+                        if (videoFormatLabel.contains(QLatin1String("16:9")))
+                        {
+                            kbW = 1280;
+                            kbH = 720;
+                        }
+                        else if (videoFormatLabel.contains(QLatin1String("1:1")))
+                        {
+                            kbW = 1080;
+                            kbH = 1080;
+                        }
+                        const QString kbDest = slotStaging.absoluteFilePath(QStringLiteral("final_video.mp4"));
+                        VideoClipProcessing::Result kbRes;
+                        kbRes = co_await VideoClipProcessing::createKenBurnsVideoFromImage(
+                            heroImgPath, kbDest, 5.0, kbW, kbH, s + pIdx);
+                        if (kbRes.error.isEmpty() && !kbRes.path.isEmpty() && QFileInfo::exists(kbRes.path))
+                        {
+                            producedOutputs << kbRes.path;
+                            imageKenBurnsWrapped = true;
+                            _logProgress(tr("[%1] Wrapped editorial image into 5s slow-zoom TikTok video (final_video.mp4).").arg(slotTag));
+                        }
+                        else if (!kbRes.error.isEmpty())
+                        {
+                            _logProgress(tr("[%1] ⚠ Could not render 5s Ken Burns video (%2); keeping image.png only.")
+                                .arg(slotTag, kbRes.error.left(180)));
+                        }
+                    }
+                    producedOutputs << imgRes.imagePaths;
                 }
                 else
                 {
@@ -8377,12 +9400,29 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             }
             dna.insert(QStringLiteral("hook"), sl.hook);
             dna.insert(QStringLiteral("hasSlideTextOverlay"), sl.kind == GenerationJob::Slideshow && carouselHookOverlay);
+            if (imageKenBurnsWrapped)
+            {
+                dna.insert(QStringLiteral("imageKenBurnsWrapped"), true);
+            }
+            if (hasBakedImageText)
+            {
+                dna.insert(QStringLiteral("hasBakedImageText"), true);
+            }
+            if (!slotCompanionProductIds.isEmpty())
+            {
+                dna.insert(QStringLiteral("companionProductIds"), QJsonArray::fromStringList(slotCompanionProductIds));
+                dna.insert(QStringLiteral("multiProductCount"), slotCompanionProductIds.size() + 1);
+            }
             dna.insert(QStringLiteral("prompt"), sl.prompt);
             dna.insert(QStringLiteral("propertyValueIds"), propUuidArray);
             if (sl.kind == GenerationJob::Video && sl.method && sl.method->isTwoStepVideoStrategy())
             {
                 dna.insert(QStringLiteral("multiStepCount"), 2);
                 dna.insert(QStringLiteral("step2Prompt"), sl.step2Prompt);
+            }
+            else if (sl.kind == GenerationJob::Video && walkingMergedBeatCount >= 2)
+            {
+                dna.insert(QStringLiteral("multiStepCount"), walkingMergedBeatCount);
             }
             if (sl.kind == GenerationJob::Video && motionGrade.error.isEmpty() && motionGrade.durationSec > 0.0)
             {

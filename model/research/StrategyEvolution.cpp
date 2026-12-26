@@ -1,4 +1,5 @@
 #include "StrategyEvolution.h"
+#include "InspirationAdaptationMethod.h"
 
 #include <QDir>
 #include <QFile>
@@ -201,11 +202,20 @@ StrategyEvolution::StrategyCard StrategyEvolution::StrategyCard::fromJson(const 
     c.archetype = obj.value(QStringLiteral("archetype")).toString(QStringLiteral("reference_variant")).trimmed();
     c.executionFormat = obj.value(QStringLiteral("executionFormat")).toString(c.archetype).trimmed();
     c.preferredMediaKind = obj.value(QStringLiteral("preferredMediaKind")).toString(
-        c.executionFormat == QLatin1String("educational_styling_carousel")
+        (c.executionFormat == QLatin1String("educational_styling_carousel")
+         || c.executionFormat == QLatin1String("multi_product_same_outfit_swap")
+         || c.executionFormat == QLatin1String("multi_product_occasion_lineup")
+         || c.executionFormat == QLatin1String("multi_product_2slide_battle")
+         || c.executionFormat == QLatin1String("single_product_4_outfits_carousel"))
             ? QStringLiteral("carousel")
-            : QStringLiteral("video")).trimmed();
+            : ((c.executionFormat == QLatin1String("single_image_women_quote_reel")
+                || c.executionFormat == QLatin1String("single_image_4pair_grid_reel"))
+                   ? QStringLiteral("image")
+                   : QStringLiteral("video"))).trimmed();
     c.targetDurationSec = obj.value(QStringLiteral("targetDurationSec")).toInt(
-        c.executionFormat == QLatin1String("inspiring_outfit_quote") ? 5 : 6);
+        c.executionFormat == QLatin1String("inspiring_outfit_quote")
+            ? 5
+            : (c.executionFormat == QLatin1String("walking_outfit_upgrade") ? 7 : 6));
     c.targetCategory = obj.value(QStringLiteral("targetCategory")).toString(QStringLiteral("all")).trimmed();
     c.comparisonAxis = obj.value(QStringLiteral("comparisonAxis")).toString(QStringLiteral("style_debate")).trimmed();
     c.beliefTopicId = obj.value(QStringLiteral("beliefTopicId")).toString().trimmed();
@@ -470,15 +480,216 @@ StrategyEvolution::EducationTopic StrategyEvolution::pickEducationTopic(
     return topics.at(idx);
 }
 
+QStringList StrategyEvolution::womenQuoteBank()
+{
+    static const QStringList kQuotes = {
+        QStringLiteral("The sharper the silhouette, the more elegant it looks."),
+        QStringLiteral("The right heels don't change who you are—they remind you."),
+        QStringLiteral("Dress for the woman you're becoming, not the one playing small."),
+        QStringLiteral("Quiet luxury is walking in like you already belong in the room."),
+        QStringLiteral("Nothing shifts a woman's posture—or her standards—like great heels."),
+        QStringLiteral("Elegance isn't loud; it's the sound of heels on marble."),
+        QStringLiteral("Never wait for a special occasion to wear your favorite heels."),
+        QStringLiteral("A sharper heel turns an ordinary Tuesday into a statement."),
+        QStringLiteral("Life is too short to save your best heels for someday."),
+        QStringLiteral("Confidence starts the second your heels hit the floor.")
+    };
+    return kQuotes;
+}
+
+QList<StrategyEvolution::StrategyCard> StrategyEvolution::carouselStarterCards()
+{
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+    return {
+        makeSeedCard(
+            QStringLiteral("multi_product_same_outfit_swap"),
+            QStringLiteral("Carousel: Same Outfit, 4 Close Heels — Which Wins?"),
+            QStringLiteral("multi_product_same_outfit_swap"),
+            QStringLiteral("multi_product_same_outfit_swap"),
+            QStringLiteral("carousel"),
+            0,
+            QStringLiteral("all"),
+            QStringLiteral("silhouette_choice"),
+            QStringLiteral("same_outfit_4_heels_swap"),
+            QString{},
+            {
+                QStringLiteral("#1 — Classic anchor silhouette in our locked quiet-luxury outfit."),
+                QStringLiteral("#2 — Same woman, same outfit, swapped to close companion pair #2."),
+                QStringLiteral("#3 — Same woman, same outfit, swapped to close companion pair #3."),
+                QStringLiteral("#4 — Same woman, same outfit, swapped to close companion pair #4. Comment 1-4!")
+            },
+            QStringLiteral("4-slide anchor-chained carousel: Slide 1 establishes ONE full-length quiet-luxury outfit in a top-3 winning background; Slides 2-4 keep the exact same woman, outfit & room while swapping ONLY the heels across 4 close catalog pairs."),
+            QStringLiteral("Same outfit, 4 heels — which pair wins?"),
+            QStringLiteral("elegance_serif"),
+            QStringLiteral("active_trial"),
+            nowUtc),
+        makeSeedCard(
+            QStringLiteral("multi_product_occasion_lineup"),
+            QStringLiteral("Carousel: 4 Close Heels for 4 Winter Looks"),
+            QStringLiteral("multi_product_occasion_lineup"),
+            QStringLiteral("multi_product_occasion_lineup"),
+            QStringLiteral("carousel"),
+            0,
+            QStringLiteral("all"),
+            QStringLiteral("outfit_pairing"),
+            QStringLiteral("4_heels_4_looks_lineup"),
+            QString{},
+            {
+                QStringLiteral("Look #1 (Daytime Editorial): Warm cashmere knit, tailored wool coat worn open, and structured leather bag striding across a bright upscale city avenue."),
+                QStringLiteral("Look #2 (Chic Gallery / Café): Monochrome ivory-and-camel tailored look photographed three-quarter-to-floor inside a sunlit modern gallery."),
+                QStringLiteral("Look #3 (Cocktail & Candlelit Dinner): Sleek black slit midi dress with delicate gold jewelry seated gracefully in a warm modern hotel lounge."),
+                QStringLiteral("Look #4 (Late-Night Luxury Lobby): Statement belted coat or evening dress striding confidently across a marble light-colored luxury hotel lobby.")
+            },
+            QStringLiteral("4-slide multi-product carousel pairing 4 closely related catalog heels across 4 visibly distinct outfits, poses, and upscale settings so every swipe feels fresh and saveable."),
+            QStringLiteral("4 heels, 4 winter looks — save your #1"),
+            QStringLiteral("classic_black_pill"),
+            QStringLiteral("active_trial"),
+            nowUtc),
+        makeSeedCard(
+            QStringLiteral("multi_product_2slide_battle"),
+            QStringLiteral("2-Slide Carousel: Pair #1 or Pair #2? (This or That)"),
+            QStringLiteral("multi_product_2slide_battle"),
+            QStringLiteral("multi_product_2slide_battle"),
+            QStringLiteral("carousel"),
+            0,
+            QStringLiteral("all"),
+            QStringLiteral("style_debate"),
+            QStringLiteral("2slide_pair_battle"),
+            QString{},
+            {
+                QStringLiteral("Pair #1: Full-length confident stride in a tailored quiet-luxury outfit inside a luxury light-colored hotel lobby showcasing Product #1."),
+                QStringLiteral("Pair #2: Contrasting full-length evening-editorial look in a warm modern architectural setting showcasing close companion Product #2 — comment 1 or 2!")
+            },
+            QStringLiteral("Fast, high-contrast 2-slide TikTok Photo poll pitting 2 closely related catalog heels head-to-head to spark instant 1-vs-2 comments."),
+            QStringLiteral("Be honest: Pair #1 or Pair #2?"),
+            QStringLiteral("classic_black_pill"),
+            QStringLiteral("active_trial"),
+            nowUtc),
+        makeSeedCard(
+            QStringLiteral("single_product_4_outfits_carousel"),
+            QStringLiteral("Carousel: 1 Pair of Heels, 4 Distinct Outfits"),
+            QStringLiteral("single_product_4_outfits_carousel"),
+            QStringLiteral("single_product_4_outfits_carousel"),
+            QStringLiteral("carousel"),
+            0,
+            QStringLiteral("all"),
+            QStringLiteral("outfit_pairing"),
+            QStringLiteral("1_heel_4_outfits_saveable"),
+            QString{},
+            {
+                QStringLiteral("Outfit 1 (Quiet-Luxury Street): Tailored long camel wool coat over dark straight-leg jeans and fitted knit walking forward on a bright city avenue."),
+                QStringLiteral("Outfit 2 (Monochrome Chic): All-black fitted turtleneck, structured tailored skirt/trousers, and leather clutch photographed three-quarter-to-floor in a warm modern interior."),
+                QStringLiteral("Outfit 3 (Dinner Elegance): Sleek burgundy or espresso slit midi dress seated on a velvet banquette in a warm luxury hotel lounge, showcasing the exact heel profile."),
+                QStringLiteral("Outfit 4 (Confidence Finale): Belted ivory winter coat striding confidently through a luxury light-colored hotel lobby — full-length editorial silhouette with breathing room for a women's quote.")
+            },
+            QStringLiteral("4-slide saveable styling guide featuring 1 hero pair of heels across 4 completely different outfits, poses, and camera framings (anti-duplicate enforced)."),
+            QStringLiteral("1 pair of heels, 4 outfits — which look wins?"),
+            QStringLiteral("elegance_serif"),
+            QStringLiteral("active_trial"),
+            nowUtc)
+    };
+}
+
+QList<StrategyEvolution::StrategyCard> StrategyEvolution::singleImageStarterCards()
+{
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+    return {
+        makeSeedCard(
+            QStringLiteral("single_image_women_quote_reel"),
+            QStringLiteral("5s Slow-Zoom Editorial Quote Poster (1 Image → TikTok Video)"),
+            QStringLiteral("single_image_women_quote_reel"),
+            QStringLiteral("single_image_women_quote_reel"),
+            QStringLiteral("image"),
+            5,
+            QStringLiteral("all"),
+            QStringLiteral("women_quote"),
+            QStringLiteral("single_image_women_quote"),
+            QString{},
+            {},
+            QStringLiteral("One scroll-stopping full-length quiet-luxury editorial photograph with clean upper-margin space for a relatable women's serif quote, auto-wrapped into a smooth 5s Ken Burns TikTok video."),
+            QStringLiteral("Wear the heels that make you walk taller."),
+            QStringLiteral("elegance_serif"),
+            QStringLiteral("active_trial"),
+            nowUtc),
+        makeSeedCard(
+            QStringLiteral("single_image_4pair_grid_reel"),
+            QStringLiteral("5s Slow-Zoom 4-Pair Comparison Moodboard (1 Image → TikTok Video)"),
+            QStringLiteral("single_image_4pair_grid_reel"),
+            QStringLiteral("single_image_4pair_grid_reel"),
+            QStringLiteral("image"),
+            5,
+            QStringLiteral("all"),
+            QStringLiteral("silhouette_choice"),
+            QStringLiteral("single_image_4pair_grid"),
+            QString{},
+            {},
+            QStringLiteral("One magazine-grade 2x2 luxury comparison moodboard showcasing 4 closely related catalog heels (#1-#4) with hairline cream borders, auto-wrapped into a smooth 5s Ken Burns TikTok video."),
+            QStringLiteral("Pick your signature heel: 1, 2, 3 or 4?"),
+            QStringLiteral("classic_black_pill"),
+            QStringLiteral("active_trial"),
+            nowUtc)
+    };
+}
+
+bool StrategyEvolution::isCardCompatibleWithProduct(
+    const StrategyCard &card,
+    const QString &productCategory,
+    const QString &productSummary,
+    QString *outReason)
+{
+    const QString catNorm = productCategory.trimmed().toLower();
+    const QString cardCat = card.targetCategory.trimmed().toLower();
+    const bool catMatch = cardCat.isEmpty()
+        || cardCat == QLatin1String("all")
+        || catNorm.isEmpty()
+        || cardCat == catNorm;
+    if (!catMatch)
+    {
+        if (outReason)
+        {
+            *outReason = QStringLiteral("card targets \"%1\", incompatible with product category \"%2\"")
+                             .arg(cardCat, catNorm);
+        }
+        return false;
+    }
+
+    const QString fullProductText = (productSummary + QLatin1Char(' ') + productCategory).trimmed();
+    if (!fullProductText.isEmpty())
+    {
+        QStringList cardTextParts{
+            card.id,
+            card.name,
+            card.hookTemplate,
+            card.beliefTopicId,
+            card.visualDirection
+        };
+        cardTextParts.append(card.stepActions);
+        if (InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                cardTextParts.join(QLatin1Char(' ')),
+                fullProductText,
+                InspirationAdaptationMethod::effectiveCurrentDate(),
+                outReason,
+                false))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 StrategyEvolution::StrategyCard StrategyEvolution::selectCardForSlot(
     const QString &workingDir,
     const QString &productCategory,
     bool isVideoSlot,
-    int slotIndex)
+    int slotIndex,
+    const QString &productSummary,
+    const QString &explicitMediaKind)
 {
     const EvolutionState st = loadOrSeed(workingDir);
     const QString catNorm = productCategory.trimmed().toLower();
-    const QString wantKind = isVideoSlot ? QStringLiteral("video") : QStringLiteral("carousel");
+    const QString wantKind = !explicitMediaKind.trimmed().isEmpty()
+        ? explicitMediaKind.trimmed().toLower()
+        : (isVideoSlot ? QStringLiteral("video") : QStringLiteral("carousel"));
 
     QList<StrategyCard> winners;
     QList<StrategyCard> trials;
@@ -488,12 +699,12 @@ StrategyEvolution::StrategyCard StrategyEvolution::selectCardForSlot(
         {
             continue;
         }
-        const bool catMatch = c.targetCategory.isEmpty()
-            || c.targetCategory == QLatin1String("all")
-            || catNorm.isEmpty()
-            || c.targetCategory == catNorm;
         const bool kindMatch = c.preferredMediaKind.isEmpty() || c.preferredMediaKind == wantKind;
-        if (!catMatch || !kindMatch)
+        if (!kindMatch)
+        {
+            continue;
+        }
+        if (!isCardCompatibleWithProduct(c, catNorm, productSummary))
         {
             continue;
         }
@@ -507,25 +718,37 @@ StrategyEvolution::StrategyCard StrategyEvolution::selectCardForSlot(
         }
     }
 
-    // Fallback: relax category filter if no card matched the exact category,
-    // or if no proven_winner matched the category (so archiving a single-category winner
-    // never drops the 65% winner lane to 0%).
-    if (winners.isEmpty())
+    // Only relax targetCategory if BOTH winners and trials are completely empty for this product,
+    // and even then NEVER bypass occasion/season clashes (e.g. never put thigh-high boots in an office card).
+    if (winners.isEmpty() && trials.isEmpty())
     {
+        const QString fullProductText = (productSummary + QLatin1Char(' ') + productCategory).trimmed();
         for (const auto &c : st.cards)
         {
-            if (c.status != QLatin1String("proven_winner")) continue;
+            if (c.status == QLatin1String("discarded")) continue;
             if (!c.preferredMediaKind.isEmpty() && c.preferredMediaKind != wantKind) continue;
-            winners.append(c);
-        }
-    }
-    if (trials.isEmpty())
-    {
-        for (const auto &c : st.cards)
-        {
-            if (c.status != QLatin1String("active_trial")) continue;
-            if (!c.preferredMediaKind.isEmpty() && c.preferredMediaKind != wantKind) continue;
-            trials.append(c);
+            if (!fullProductText.isEmpty())
+            {
+                QStringList cardTextParts{c.id, c.name, c.hookTemplate, c.beliefTopicId, c.visualDirection};
+                cardTextParts.append(c.stepActions);
+                if (InspirationAdaptationMethod::hasTextProductCompatibilityClash(
+                        cardTextParts.join(QLatin1Char(' ')),
+                        fullProductText,
+                        InspirationAdaptationMethod::effectiveCurrentDate(),
+                        nullptr,
+                        false))
+                {
+                    continue;
+                }
+            }
+            if (c.status == QLatin1String("proven_winner"))
+            {
+                winners.append(c);
+            }
+            else if (c.status == QLatin1String("active_trial"))
+            {
+                trials.append(c);
+            }
         }
     }
 
@@ -533,7 +756,7 @@ StrategyEvolution::StrategyCard StrategyEvolution::selectCardForSlot(
     {
         // When all active strategy cards are video-first and a Carousel slot is requested,
         // synthesize a curated Fashion Education 4-slide Carousel card from the topic bank.
-        if (!isVideoSlot)
+        if (wantKind == QLatin1String("carousel"))
         {
             const EducationTopic topic = pickEducationTopic(catNorm, slotIndex);
             return makeSeedCard(
@@ -696,11 +919,13 @@ StrategyEvolution::EvolutionResult StrategyEvolution::evaluateAndEvolve(
     for (const auto &c : state.cards)
     {
         existingIds.insert(c.id);
-        if (c.status == QLatin1String("active_trial"))
+        if (c.status == QLatin1String("active_trial")
+            && (c.preferredMediaKind.isEmpty() || c.preferredMediaKind == QLatin1String("video")))
         {
             ++activeTrials;
         }
-        else if (c.status == QLatin1String("proven_winner"))
+        else if (c.status == QLatin1String("proven_winner")
+                 && (c.preferredMediaKind.isEmpty() || c.preferredMediaKind == QLatin1String("video")))
         {
             if (!hasBestWinner || c.medianScore > bestWinner.medianScore)
             {
@@ -729,6 +954,59 @@ StrategyEvolution::EvolutionResult StrategyEvolution::evaluateAndEvolve(
         QString overlayPolicy;
     };
     static const QList<ExploreTemplate> kExploreCatalog = {
+        {
+            QStringLiteral("women_confidence_quote_5s"),
+            QStringLiteral("5s Women's Confidence & Style Quote"),
+            QStringLiteral("inspiring_outfit_quote"),
+            QStringLiteral("video"),
+            5,
+            QStringLiteral("all"),
+            QStringLiteral("women_quote"),
+            QStringLiteral("women_confidence_mindset_quote"),
+            QString{},
+            {},
+            QStringLiteral("Aspirational female-gaze 5s walking stride in a luxury light-colored hotel lobby, warm modern interior, or snowy city avenue with clean upper-middle space for a relatable quote for women."),
+            QStringLiteral("The right heels don't change who you are—they remind you."),
+            QStringLiteral("classic_black_pill")
+        },
+        {
+            QStringLiteral("walking_style_upgrade_quick_cuts"),
+            QStringLiteral("Quick Walking Clothing Upgrade: Style Switch (3 Merged Short Clips)"),
+            QStringLiteral("walking_outfit_upgrade"),
+            QStringLiteral("video"),
+            7,
+            QStringLiteral("all"),
+            QStringLiteral("outfit_pairing"),
+            QStringLiteral("walking_style_upgrade_cuts"),
+            QString{},
+            {
+                QStringLiteral("Casual everyday walking base: relaxed straight-leg denim jeans and a simple fitted knit sweater while walking smoothly forward in OUR EXACT CATALOG HEELS/BOOTS."),
+                QStringLiteral("Mid-stride style upgrade: instant switch into tailored wide-leg wool trousers, a belted structured wool coat, and a sleek leather handbag on the EXACT SAME woman walking continuously in OUR EXACT CATALOG HEELS/BOOTS."),
+                QStringLiteral("Final luxury hero look: instant switch into a refined long fur-trimmed coat or sleek slit midi dress with delicate gold accents while striding confidently in OUR EXACT CATALOG HEELS/BOOTS.")
+            },
+            QStringLiteral("3 short live-motion walking clips (~2.0s + 2.0s + 2.8s merged into ~6.8s) tracking the exact same woman walking forward while her outfit upgrades mid-stride from casual to tailored chic to quiet-luxury evening."),
+            QStringLiteral("Same heels, 3 outfit upgrades while walking"),
+            QStringLiteral("classic_black_pill")
+        },
+        {
+            QStringLiteral("walking_color_upgrade_quick_cuts"),
+            QStringLiteral("Quick Walking Clothing Upgrade: Color Switch (3 Merged Short Clips)"),
+            QStringLiteral("walking_outfit_upgrade"),
+            QStringLiteral("video"),
+            7,
+            QStringLiteral("all"),
+            QStringLiteral("color_contrast"),
+            QStringLiteral("walking_color_upgrade_cuts"),
+            QString{},
+            {
+                QStringLiteral("Colorway 1 (Monochrome Black): all-black knit top, fitted black trousers/tights, and sleek black coat walking smoothly forward in OUR EXACT CATALOG HEELS/BOOTS."),
+                QStringLiteral("Colorway 2 (Warm Ivory & Camel): instant mid-stride color switch to a cream cashmere knit, warm camel wool coat, and cream leather handbag on the EXACT SAME woman walking continuously in OUR EXACT CATALOG HEELS/BOOTS."),
+                QStringLiteral("Colorway 3 (Deep Burgundy / Espresso Statement): instant mid-stride color switch to a rich burgundy or espresso luxury coat/midi dress with gold jewelry while striding confidently in OUR EXACT CATALOG HEELS/BOOTS.")
+            },
+            QStringLiteral("3 short live-motion walking clips (~2.0s + 2.0s + 2.8s merged into ~6.8s) tracking the exact same woman walking forward while her outfit color palette switches across monochrome black -> ivory & camel -> burgundy/espresso."),
+            QStringLiteral("Which color upgrade wins with these heels?"),
+            QStringLiteral("elegance_serif")
+        },
         {
             QStringLiteral("heels_vs_sneakers_belief"),
             QStringLiteral("Belief Opposition: Sneakers vs. 10cm Heels"),
@@ -934,5 +1212,7 @@ QString StrategyEvolution::plannerPromptAddendum(const QString &workingDir)
             .arg(c.targetDurationSec)
             .arg(c.targetCategory, c.overlayPolicy, metrics, c.visualDirection, c.hookTemplate);
     }
+    out += QStringLiteral("WOMEN-FIRST QUOTE FOCUS: For inspiring_outfit_quote slots, write relatable, saveable editorial/confidence quotes for women (examples: \"%1\" | \"%2\" | \"%3\").\n")
+        .arg(womenQuoteBank().value(0), womenQuoteBank().value(1), womenQuoteBank().value(3));
     return out;
 }
