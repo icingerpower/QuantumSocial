@@ -1674,6 +1674,168 @@ void checkWorld3dWorkflow(const QDir &root)
             requireW3d(lblApprovedDur != nullptr && lblApprovedDur->text().contains(QStringLiteral("Approved:")),
                        "WidgetWorld3dStudio displays green Approved clips & seconds counter");
         }
+        // 14. Regression checks: honorific subtitle splitting, merge HD resolution preservation,
+        //     cool/warm per-location lighting, wide-shot listener presence, per-scene props & chair state.
+        {
+            // 14a. Subtitle chunking never breaks on honorific periods (Mrs., Mr., Dr.)
+            const QStringList sub1 = World3d::splitSubtitleChunks(
+                QStringLiteral("Actually, Mrs. Bell, I'll be questioning Mr. Gray."));
+            requireW3d(!sub1.isEmpty(), "splitSubtitleChunks produced non-empty cues");
+            for (const QString &ch : sub1)
+            {
+                requireW3d(!ch.endsWith(QStringLiteral("Mrs.")) && !ch.endsWith(QStringLiteral("Mr.")),
+                           "Subtitle chunk never strands an honorific at the end of a cue");
+            }
+            const QStringList sub2 = World3d::splitSubtitleChunks(
+                QStringLiteral("Let me handle this, Mrs. Bell. I'll get you a quiet check."));
+            bool keptMrsBellTogether = false;
+            for (const QString &ch : sub2)
+            {
+                if (ch.contains(QStringLiteral("Mrs. Bell.")))
+                {
+                    keptMrsBellTogether = true;
+                }
+            }
+            requireW3d(keptMrsBellTogether, "Subtitle chunk keeps 'Mrs. Bell.' together in one cue");
+
+            // 14b. VideoClipProcessing::merge preserves 720x1280 when clip 0 is 360x640
+            const QDir resDir(workDir.absoluteFilePath(QStringLiteral("merge_res_check")));
+            resDir.mkpath(QStringLiteral("."));
+            const QString clip360 = resDir.absoluteFilePath(QStringLiteral("c360.mp4"));
+            const QString clip720 = resDir.absoluteFilePath(QStringLiteral("c720.mp4"));
+            const QString mergedHd = resDir.absoluteFilePath(QStringLiteral("merged_hd.mp4"));
+            const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+            auto makeSizedMp4 = [&](const QString &dst, int w, int h, const QString &col) {
+                QProcess p;
+                p.start(ffmpeg, {
+                    QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                    QStringLiteral("-f"), QStringLiteral("lavfi"),
+                    QStringLiteral("-i"), QStringLiteral("color=c=%1:s=%2x%3:d=1.0:r=15").arg(col).arg(w).arg(h),
+                    QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                    dst
+                });
+                return p.waitForFinished(15000) && p.exitCode() == 0 && QFileInfo::exists(dst);
+            };
+            requireW3d(makeSizedMp4(clip360, 360, 640, QStringLiteral("navy"))
+                       && makeSizedMp4(clip720, 720, 1280, QStringLiteral("teal")),
+                       "create 360x640 and 720x1280 merge fixture clips");
+            const auto mergeHdRes = awaitW3d(VideoClipProcessing::merge({clip360, clip720}, mergedHd));
+            requireW3d(mergeHdRes.error.isEmpty() && QFileInfo::exists(mergedHd), "merge 360+720 clips succeeded");
+            const auto mergedMeta = awaitW3d(VideoClipProcessing::probeMetadata(mergedHd));
+            requireW3d(mergedMeta.width == 720 && mergedMeta.height == 1280,
+                       "VideoClipProcessing::merge keeps highest matching resolution (720x1280) even when clip 0 is 360x640");
+
+            // 14c. World3dStage: cool lighting mood isolation, wide-shot listener inclusion, per-scene props, chair pull-out
+            World3d::World3dProductionState stageSt;
+            stageSt.world3dSceneSpec.insert(
+                QStringLiteral("lightingStyle"),
+                QStringLiteral("cool overcast daylight in the firm shifting to warm golden sunbeams in the epilogue"));
+            World3d::World3dCharacter cVic; cVic.id = QStringLiteral("vic"); cVic.name = QStringLiteral("Vic"); cVic.gender = QStringLiteral("male");
+            World3d::World3dCharacter cLena; cLena.id = QStringLiteral("lena"); cLena.name = QStringLiteral("Lena"); cLena.gender = QStringLiteral("female");
+            World3d::World3dCharacter cDot; cDot.id = QStringLiteral("dot"); cDot.name = QStringLiteral("Dot"); cDot.gender = QStringLiteral("female");
+            stageSt.characters << cVic << cLena << cDot;
+
+            World3d::World3dLocation confLoc;
+            confLoc.id = QStringLiteral("firm_conference_room");
+            confLoc.name = QStringLiteral("Law Firm Conference Room");
+            confLoc.description = QStringLiteral("Glass-walled corporate conference room with walnut table.");
+            confLoc.lightingMood = QStringLiteral("cool overcast daylight");
+            stageSt.locations << confLoc;
+
+            World3d::World3dScene scWide;
+            scWide.sceneId = QStringLiteral("s_wide");
+            scWide.locationId = confLoc.id;
+            scWide.hasPeople = true;
+            scWide.characterIds = {QStringLiteral("vic"), QStringLiteral("lena")};
+            scWide.speakerId = QStringLiteral("vic");
+            scWide.listenerId = QStringLiteral("dot");
+            scWide.cameraShot = QStringLiteral("Low-angle medium two-shot favoring Vic with Lena");
+            scWide.actionSummary = QStringLiteral("Vic cuts in toward Dot while Lena stands rigid.");
+
+            World3d::World3dScene scDeskPhone;
+            scDeskPhone.sceneId = QStringLiteral("s_deskphone");
+            scDeskPhone.locationId = confLoc.id;
+            scDeskPhone.clipType = QStringLiteral("env_product");
+            scDeskPhone.hasPeople = false;
+            scDeskPhone.actionSummary = QStringLiteral("Close-up of Lena's folder beside the sleek black conference table telephone.");
+            scDeskPhone.visualDescription = QStringLiteral("Matte-black conference telephone keypad on walnut wood.");
+
+            World3d::World3dScene scIdlePhone;
+            scIdlePhone.sceneId = QStringLiteral("s_idlephone");
+            scIdlePhone.locationId = confLoc.id;
+            scIdlePhone.clipType = QStringLiteral("env_product");
+            scIdlePhone.hasPeople = false;
+            scIdlePhone.actionSummary = QStringLiteral("Smartphone rests quietly beside the folder.");
+            scIdlePhone.visualDescription = QStringLiteral("Dark smartphone on the walnut table.");
+
+            World3d::World3dScene scNewspaper;
+            scNewspaper.sceneId = QStringLiteral("s_news");
+            scNewspaper.locationId = confLoc.id;
+            scNewspaper.clipType = QStringLiteral("env_product");
+            scNewspaper.hasPeople = false;
+            scNewspaper.actionSummary = QStringLiteral("Overhead insert of unfolded newspaper revealing headline 'Nurse silenced thirty-one emergency calls while resident lay dying.'");
+
+            World3d::World3dScene scPullChair;
+            scPullChair.sceneId = QStringLiteral("s_chair_pull");
+            scPullChair.locationId = confLoc.id;
+            scPullChair.hasPeople = true;
+            scPullChair.characterIds = {QStringLiteral("dot"), QStringLiteral("lena")};
+            scPullChair.actionSummary = QStringLiteral("Dot reaches over and smoothly pulls out the empty black leather executive chair beside her.");
+
+            World3d::World3dScene scAfterChair;
+            scAfterChair.sceneId = QStringLiteral("s_after_chair");
+            scAfterChair.locationId = confLoc.id;
+            scAfterChair.clipType = QStringLiteral("env_product");
+            scAfterChair.hasPeople = false;
+            scAfterChair.actionSummary = QStringLiteral("Low-angle floor detail of shoes next to the pulled-out executive chair base.");
+
+            stageSt.scenes << scWide << scDeskPhone << scIdlePhone << scNewspaper << scPullChair << scAfterChair;
+            World3d::prepareStage(stageSt);
+
+            const QJsonObject wideShot = World3d::stageShot(stageSt, scWide);
+            requireW3d(!wideShot["set"].toObject()["warm"].toBool(true),
+                       "Cool overcast conference room stays warm=false despite warm epilogue in global lightingStyle");
+            requireW3d(wideShot["set"].toObject()["conference"].toBool(false),
+                       "Conference room set sets conference=true");
+            QStringList wideActors;
+            for (const auto &av : wideShot["characters"].toArray())
+                wideActors << av.toObject()["id"].toString();
+            requireW3d(wideActors.contains(QStringLiteral("dot")),
+                       "Wide/two-shot includes addressed listenerId ('dot') so speaker never lectures an empty floor mark");
+
+            const QJsonObject deskShot = World3d::stageShot(stageSt, scDeskPhone);
+            requireW3d(deskShot["shot"].toObject()["detail"].toString() == QLatin1String("desk_phone")
+                       && !deskShot["shot"].toObject()["activeCall"].toBool(true),
+                       "Conference desk telephone insert selects desk_phone with activeCall=false");
+
+            const QJsonObject idleShot = World3d::stageShot(stageSt, scIdlePhone);
+            requireW3d(idleShot["shot"].toObject()["detail"].toString() == QLatin1String("phone")
+                       && !idleShot["shot"].toObject()["activeCall"].toBool(true),
+                       "Idle smartphone insert keeps activeCall=false so stale CALLING screens never reappear");
+
+            const QJsonObject newsShot = World3d::stageShot(stageSt, scNewspaper);
+            requireW3d(newsShot["shot"].toObject()["detail"].toString() == QLatin1String("newspaper")
+                       && newsShot["shot"].toObject()["newspaperHeadline"].toString().contains(QStringLiteral("thirty-one")),
+                       "Newspaper insert selects newspaper detail and extracts quoted headline");
+
+            const QJsonObject pullShot = World3d::stageShot(stageSt, scPullChair);
+            const QJsonObject afterShot = World3d::stageShot(stageSt, scAfterChair);
+            requireW3d(pullShot["shot"].toObject()["pullChairNow"].toBool(false)
+                       && afterShot["set"].toObject()["chairPulledOut"].toBool(false)
+                       && afterShot["shot"].toObject()["detail"].toString() == QLatin1String("chair"),
+                       "Pulling out a chair animates on the pull shot and persists chairPulledOut on following shots");
+
+            // 14d. Learning journal classification for new QA continuity categories
+            requireW3d(World3d::World3dLearningJournal::classifyFailure(QStringLiteral("OTS foreground clone with wrong gender"))
+                       == QLatin1String("anatomy_or_identity"),
+                       "Learning journal classifies OTS clone under anatomy_or_identity");
+            requireW3d(World3d::World3dLearningJournal::classifyFailure(QStringLiteral("Speaker talks to empty wall with missing chair"))
+                       == QLatin1String("staging_or_action_missing"),
+                       "Learning journal classifies empty wall / missing chair under staging_or_action_missing");
+            requireW3d(World3d::World3dLearningJournal::classifyFailure(QStringLiteral("Phone shows stale screen text and spoiler"))
+                       == QLatin1String("text_artifact"),
+                       "Learning journal classifies stale screen / spoiler under text_artifact");
+        }
     }
 
     qunsetenv("QS_WORLD3D_ALLOW_SYNTH_VOICE_FALLBACK");

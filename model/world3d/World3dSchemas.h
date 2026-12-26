@@ -370,6 +370,8 @@ QStringList validateScenePlan(const World3dProductionState &state, double propor
 QStringList validateOpeningFirst5Sec(const QList<World3dScene> &scenes);
 // Counts the leading complete Part-1 scenes whose sum is strictly > minSecBegin (never splits a scene).
 int computeOpeningPrefixCount(const QList<World3dScene> &scenes, int minSecBegin);
+// Splits spoken dialogue into balanced subtitle chunks without breaking on honorific periods (Mr., Mrs., Dr., etc.).
+QStringList splitSubtitleChunks(const QString &dialogueText);
 // Ensures every scene has a valid partNumber in [1..totalParts] with balanced coverage across parts.
 void ensurePartAssignments(QList<World3dScene> &scenes, int totalParts);
 

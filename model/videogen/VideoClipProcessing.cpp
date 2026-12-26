@@ -440,14 +440,38 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::merge(
         // A chapter can open twelve decoders at once. Avoid a full thread pool per input.
         args << QStringLiteral("-threads:v") << QStringLiteral("1") << QStringLiteral("-i") << source;
     }
-    // Match the first clip's canvas, with even dimensions for H.264.
-    const int width = (infos.first().width + 1) / 2 * 2;
-    const int height = (infos.first().height + 1) / 2 * 2;
+    // Choose the highest-resolution canvas matching the dominant orientation so one
+    // lower-res preview clip (e.g. a 360x640 opening take) never downscales HD clips.
+    int portraitCount = 0;
+    int landscapeCount = 0;
+    for (const auto &info : infos)
+    {
+        if (info.height >= info.width) ++portraitCount;
+        else ++landscapeCount;
+    }
+    const bool preferPortrait = (portraitCount != landscapeCount)
+        ? (portraitCount > landscapeCount)
+        : (infos.first().height >= infos.first().width);
+    MediaInfo canvas = infos.first();
+    qint64 bestArea = -1;
+    for (const auto &info : infos)
+    {
+        const bool isPortrait = (info.height >= info.width);
+        if (isPortrait != preferPortrait) continue;
+        const qint64 area = qint64(info.width) * qint64(info.height);
+        if (area > bestArea)
+        {
+            bestArea = area;
+            canvas = info;
+        }
+    }
+    const int width = (canvas.width + 1) / 2 * 2;
+    const int height = (canvas.height + 1) / 2 * 2;
     QStringList filters;
     QString inputs;
     for (int i = 0; i < infos.size(); ++i)
     {
-        filters << QStringLiteral("[%1:v:0]setpts=PTS-STARTPTS,scale=%2:%3:force_original_aspect_ratio=decrease,"
+        filters << QStringLiteral("[%1:v:0]setpts=PTS-STARTPTS,scale=%2:%3:force_original_aspect_ratio=decrease:flags=lanczos,"
                                   "pad=%2:%3:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v%1]")
             .arg(i).arg(width).arg(height);
         const QString audio = infos[i].audio

@@ -1397,6 +1397,100 @@ int computeOpeningPrefixCount(const QList<World3dScene> &scenes, int minSecBegin
     return count;
 }
 
+QStringList splitSubtitleChunks(const QString &dialogueText)
+{
+    const QString cleaned = dialogueText.simplified();
+    if (cleaned.isEmpty())
+    {
+        return {};
+    }
+
+    auto isNonTerminalAbbrev = [](const QString &token) {
+        QString core = token;
+        while (!core.isEmpty() && (core.startsWith(QLatin1Char('"')) || core.startsWith(QLatin1Char('\''))
+                                   || core.startsWith(QChar(0x201C)) || core.startsWith(QChar(0x2018))
+                                   || core.startsWith(QLatin1Char('('))))
+        {
+            core.remove(0, 1);
+        }
+        static const QSet<QString> kAbbrevs{
+            QStringLiteral("mr."), QStringLiteral("mrs."), QStringLiteral("ms."),
+            QStringLiteral("dr."), QStringLiteral("prof."), QStringLiteral("sr."),
+            QStringLiteral("jr."), QStringLiteral("st."), QStringLiteral("lt."),
+            QStringLiteral("capt."), QStringLiteral("sgt."), QStringLiteral("rev."),
+            QStringLiteral("hon."), QStringLiteral("gov."), QStringLiteral("sen."),
+            QStringLiteral("rep."), QStringLiteral("no."), QStringLiteral("vs."),
+            QStringLiteral("etc."), QStringLiteral("u.s."), QStringLiteral("a.m."),
+            QStringLiteral("p.m.")
+        };
+        return kAbbrevs.contains(core.toLower());
+    };
+
+    const QStringList words = cleaned.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    QStringList chunks;
+    QStringList currentWords;
+    int currentChars = 0;
+
+    for (const QString &w : words)
+    {
+        const int nextChars = currentWords.isEmpty() ? int(w.size()) : (currentChars + 1 + int(w.size()));
+        const QString lastWord = currentWords.isEmpty() ? QString{} : currentWords.last();
+        const bool lastIsAbbrev = !lastWord.isEmpty() && isNonTerminalAbbrev(lastWord);
+        const bool punctBreak = !lastWord.isEmpty() && !lastIsAbbrev
+            && (lastWord.endsWith(QLatin1Char('.')) || lastWord.endsWith(QLatin1Char('?'))
+                || lastWord.endsWith(QLatin1Char('!')) || lastWord.endsWith(QLatin1Char(','))
+                || lastWord.endsWith(QLatin1Char(';')) || lastWord.endsWith(QChar(0x2014)));
+
+        const bool shouldBreak = !currentWords.isEmpty()
+            && (currentWords.size() >= 5 || nextChars > 30 || (punctBreak && currentWords.size() >= 2));
+
+        if (shouldBreak)
+        {
+            if (lastIsAbbrev)
+            {
+                if (nextChars <= 36)
+                {
+                    currentWords << w;
+                    currentChars = nextChars;
+                    continue;
+                }
+                if (currentWords.size() >= 2)
+                {
+                    // Carry the honorific into the next chunk so it stays attached to the surname.
+                    const QString honorific = currentWords.takeLast();
+                    chunks << currentWords.join(QLatin1Char(' '));
+                    currentWords = {honorific, w};
+                    currentChars = int(honorific.size()) + 1 + int(w.size());
+                    continue;
+                }
+            }
+            chunks << currentWords.join(QLatin1Char(' '));
+            currentWords = {w};
+            currentChars = int(w.size());
+        }
+        else
+        {
+            currentWords << w;
+            currentChars = nextChars;
+        }
+    }
+
+    if (!currentWords.isEmpty())
+    {
+        const QString tail = currentWords.join(QLatin1Char(' '));
+        if (!chunks.isEmpty() && currentWords.size() == 1
+            && (chunks.last().size() + 1 + tail.size()) <= 34)
+        {
+            chunks.last() += QLatin1Char(' ') + tail;
+        }
+        else
+        {
+            chunks << tail;
+        }
+    }
+    return chunks;
+}
+
 void ensurePartAssignments(QList<World3dScene> &scenes, int totalParts)
 {
     if (scenes.isEmpty())

@@ -21,11 +21,17 @@ QJsonObject buildSet(const World3dLocation &location, const QJsonObject &spec)
     const QString text = location.id + ' ' + location.name + ' ' + location.description;
     const QByteArray hash = QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha256);
     const int seed = hash.left(3).toHex().toInt(nullptr, 16);
-    const bool warm = matches(location.lightingMood + spec["lightingStyle"].toString(), "golden|warm|sunset");
+    const QString locMood = location.lightingMood.trimmed();
+    const QString styleLight = spec["lightingStyle"].toString();
+    const QString lightSource = locMood.isEmpty() ? styleLight : locMood;
+    const bool explicitCool = matches(lightSource, "cool|overcast|cold|fluorescent|slate|steel|gray|grey|clinical");
+    const bool explicitWarm = matches(lightSource, "golden|warm|sunset|amber|candle");
+    const bool warm = explicitWarm && !explicitCool;
+    const bool conference = matches(text, "conference|boardroom|deposition|meeting");
     QString type = "residence";
     if (matches(text, "courtroom|hearing room|judge.s|chambers"))
         type = "court";
-    else if (matches(text, "office|firm|library|conference"))
+    else if (matches(text, "office|firm|library|conference|boardroom|deposition"))
         type = "office";
     else if (matches(text, "hallway|corridor"))
         type = "hall";
@@ -37,9 +43,9 @@ QJsonObject buildSet(const World3dLocation &location, const QJsonObject &spec)
     const double tableX = qBound(-1., layout["tableX"].toDouble(), 1.);
     const double depth = qBound(1., layout["depth"].toDouble(1.12), 2.);
     const double doorX = qBound(1.3, layout["doorX"].toDouble(1.65 + (seed % 8) * .1), 2.8);
-    QJsonObject result{{"seed", seed}, {"type", type}, {"warm", warm}, {"wood", wood},
-                       {"doorX", doorX}, {"table", QJsonArray{tableX, .82, -depth}},
-                       {"document", type == "court" ? "SWORN AFFIDAVIT" : "AGREEMENT"}};
+    QJsonObject result{{"seed", seed}, {"type", type}, {"warm", warm}, {"conference", conference},
+                       {"wood", wood}, {"doorX", doorX}, {"table", QJsonArray{tableX, .82, -depth}},
+                       {"document", type == "court" ? "SWORN AFFIDAVIT" : "CASE FILE"}};
     for (const QString &field : {"document", "phoneTitle", "phoneText"})
         if (!layout[field].toString().isEmpty()) result.insert(field, layout[field]);
     if (layout["lines"].isArray()) result.insert("lines", layout["lines"]);
@@ -103,6 +109,7 @@ void prepareStage(World3dProductionState &state)
         QJsonObject marks = set["marks"].toObject();
         QStringList ids = scene.characterIds;
         if (!scene.speakerId.isEmpty()) ids << scene.speakerId;
+        if (!scene.listenerId.isEmpty()) ids << scene.listenerId;
         if (ids.isEmpty() && scene.hasPeople && !state.characters.isEmpty())
             ids << state.characters.first().id;
         for (const QString &id : ids)
@@ -124,6 +131,7 @@ void prepareStage(World3dProductionState &state)
     auto sequence = [&](const QList<World3dScene> &scenes) {
         QMap<QString, QJsonObject> positions;
         QSet<QString> unlocked;
+        QSet<QString> chairPulledOut;
         QMap<QString, QString> phoneHolder;
         for (const auto &scene : scenes)
         {
@@ -135,6 +143,15 @@ void prepareStage(World3dProductionState &state)
             if (unlocked.contains(location)) cues.insert("unlocked", true);
             if (matches(scene.actionSummary, "unlocks|deadbolt.*(turn|rotat|retract)"))
                 unlocked.insert(location);
+            const QString sceneText = scene.actionSummary + ' ' + scene.visualDescription;
+            if (chairPulledOut.contains(location)) cues.insert("chairPulledOut", true);
+            if (matches(sceneText, "pulls? out.*chair|pulled[- ]out.*chair|slides? out.*chair"))
+            {
+                chairPulledOut.insert(location);
+                cues.insert("chairPulledOut", true);
+                if (matches(scene.actionSummary, "pulls? out.*chair|slides? out.*chair"))
+                    cues.insert("pullChairNow", true);
+            }
             const auto who = scene.speakerId.isEmpty() ? scene.characterIds.value(0) : scene.speakerId;
             const auto motion = movement(scene);
             if (motion == "Phone" && !who.isEmpty()) phoneHolder.insert(location, who);
@@ -179,6 +196,7 @@ QJsonObject stageShot(const World3dProductionState &state, const World3dScene &s
     const auto cues = spec["blocking"].toObject()[scene.sceneId].toObject();
     if (cues.contains("marks")) set.insert("marks", cues["marks"]);
     if (cues.contains("unlocked")) set.insert("unlocked", true);
+    if (cues.contains("chairPulledOut")) set.insert("chairPulledOut", true);
     if (cues.contains("phoneHolder")) set.insert("phoneHolder", cues["phoneHolder"]);
     const auto marks = set["marks"].toObject();
     const auto cast = spec["cast"].toObject();
@@ -197,7 +215,9 @@ QJsonObject stageShot(const World3dProductionState &state, const World3dScene &s
         ? scene.listenerId : ids.value(1);
     const bool wide = matches(camera, "two.shot|wide|full shot|establishing|master shot");
     const bool shoulder = !wide && !listener.isEmpty() && matches(camera, "shoulder|\\bOTS\\b");
-    if (shoulder && !ids.contains(listener)) ids << listener;
+    // Ensure an addressed listener is present in both OTS and wide/two-shot framing so
+    // characters never speak toward an empty floor mark in a wide room.
+    if ((shoulder || wide) && !listener.isEmpty() && !ids.contains(listener)) ids << listener;
     QString size = "medium";
     if (wide) size = "wide";
     else if (matches(camera, "tight|extreme|\\bECU\\b")) size = "tight";
@@ -206,8 +226,28 @@ QJsonObject stageShot(const World3dProductionState &state, const World3dScene &s
     const QString action = scene.actionSummary + ' ' + scene.visualDescription;
     QString detail = "document";
     if (matches(action, "door|deadbolt|lock turns|hallway")) detail = "lock";
-    else if (matches(action, "phone|screen|message")) detail = "phone";
+    else if ((!scene.hasPeople || scene.clipType == QLatin1String("env_product"))
+             && matches(action, "chair.*(wheel|base|arm|backrest)|pulled[- ]out.*chair|executive chair|heels|pumps|shoes"))
+        detail = "chair";
+    else if (matches(action, "newspaper|front[- ]?page|headline|daily chronicle|newsprint"))
+        detail = "newspaper";
+    else if (matches(action, "conference (table )?telephone|desk (tele)?phone|telephone keypad|switchboard|landline"))
+        detail = "desk_phone";
+    else if (matches(action, "smartphone|cell ?phone|phone screen|caller|incoming call|text message|phone|screen|message"))
+        detail = "phone";
     else if (matches(action, "keyring|keys")) detail = "keys";
+    const bool activeCall = (detail == QLatin1String("phone"))
+        && matches(action, "calling|incoming|dial(?:s|ing)|rings?|ringing|caller|screen.*(show|read|display)|message|text(?:s|ing)|missed call|timer");
+    QString newspaperHeadline;
+    if (detail == QLatin1String("newspaper"))
+    {
+        static const QRegularExpression kQuoteRe(QStringLiteral(R"(['"“‘]([^'"”’]{10,140})['"”’])"));
+        const QRegularExpressionMatch qm = kQuoteRe.match(action);
+        if (qm.hasMatch())
+        {
+            newspaperHeadline = qm.captured(1).simplified();
+        }
+    }
     double angle = .76 + (index % 4) * .11;
     if (matches(camera, "profile|side angle")) angle = .31;
     if (matches(camera, "three.quarter")) angle = .88;
@@ -215,8 +255,12 @@ QJsonObject stageShot(const World3dProductionState &state, const World3dScene &s
         (camera.isEmpty() && matches(spec["cameraStyle"].toString(), "static|locked"));
     QJsonObject shot{{"focus", focus}, {"listener", listener}, {"size", size}, {"index", index},
                      {"angle", angle}, {"static", locked}, {"shoulder", shoulder}, {"detail", detail},
+                     {"activeCall", activeCall},
+                     {"chairPulledOut", cues.value("chairPulledOut").toBool(false)},
+                     {"pullChairNow", cues.value("pullChairNow").toBool(false)},
                      {"high", matches(camera, "high.angle|overhead")}, {"low", matches(camera, "low.angle")},
                      {"pull", matches(camera, "pull|backward")}, {"move", movement(scene)}};
+    if (!newspaperHeadline.isEmpty()) shot.insert("newspaperHeadline", newspaperHeadline);
     if (cues.contains("from")) shot.insert("from", cues["from"]);
     if (detail == "lock" && !scene.hasPeople && !matches(action, "turn|unlock|rotat|retract"))
         shot.insert("stillLock", true);
@@ -239,7 +283,7 @@ QString renderRevision(const World3dProductionState &state, const World3dScene &
     QJsonObject inputs = stageShot(state, scene);
     if (const auto *location = state.findLocation(scene.locationId))
         inputs.insert("location", location->toJson());
-    inputs.insert("renderer", 2);
+    inputs.insert("renderer", 3);
     inputs.insert("style", state.config.styleId);
     inputs.insert("subtitles", state.config.addSubtitles);
     inputs.insert("duration", scene.targetDurationSec);

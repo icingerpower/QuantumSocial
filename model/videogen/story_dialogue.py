@@ -36,16 +36,35 @@ def voice_settings(request):
     return voice, "en-gb" if british else "en-us", 1.13 if young else 1.
 
 
+_TTS_TITLE_NO_DOT_RE = re.compile(
+    r"\b(Mr|Mrs|Dr|Prof|Sr|Jr|Lt|Capt|Sgt|Rev|Hon|Gov|Sen|Rep)\.(?=\s+[A-Za-z])"
+)
+_TTS_MS_RE = re.compile(r"\bMs\.?(?=\s+[A-Z])")
+_TTS_ST_RE = re.compile(r"\bSt\.(?=\s+[A-Z])")
+
+
+def normalize_tts_text(text):
+    """Prevent TTS sentence-boundary pauses on honorific periods and misread 'Ms.'."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = _TTS_MS_RE.sub("Miz", cleaned)
+    cleaned = _TTS_ST_RE.sub("Saint", cleaned)
+    cleaned = _TTS_TITLE_NO_DOT_RE.sub(r"\1", cleaned)
+    return cleaned
+
+
 def synthesize(home, text, voice, lang, pitch, path):
     import numpy as np
     import onnxruntime as rt
     from kokoro_onnx import Kokoro
+    spoken_text = normalize_tts_text(text)
     opts = rt.SessionOptions()
     opts.intra_op_num_threads = opts.inter_op_num_threads = 1
     session = rt.InferenceSession(str(home / "kokoro-v1.0.int8.onnx"), sess_options=opts,
                                   providers=["CPUExecutionProvider"])
     engine = Kokoro.from_session(session, str(home / "voices-v1.0.bin"))
-    samples, rate = engine.create(text, voice=voice, lang=lang, speed=1 / pitch)
+    samples, rate = engine.create(spoken_text, voice=voice, lang=lang, speed=1 / pitch)
     if not np.isfinite(samples).all() or np.max(np.abs(samples)) < .01:
         raise ValueError("Local voice returned no audible dialogue.")
     with wave.open(str(path), "wb") as track:
@@ -140,8 +159,9 @@ def world3d_speak(request, home):
     speed = float(request.get("speed") or 1.0)
     out_path = Path(request["outputPath"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    spoken_text = normalize_tts_text(text)
     key = hashlib.sha256(
-        json.dumps([text, voice, lang, round(pitch, 3), round(speed, 3)], sort_keys=True).encode()
+        json.dumps(["v2", spoken_text, voice, lang, round(pitch, 3), round(speed, 3)], sort_keys=True).encode()
     ).hexdigest()[:20]
     cache_marker = out_path.with_suffix(".key")
     if out_path.is_file() and cache_marker.is_file() and cache_marker.read_text(encoding="utf-8").strip() == key:
@@ -160,7 +180,7 @@ def world3d_speak(request, home):
     return dict(path=str(out_path.resolve()), voice=voice, durationSec=round(duration(out_path), 3))
 
 
-def _detect_speech_window(wav_path):
+def _detect_speech_window(wav_path, abs_thresh=0.015, rel_thresh=0.14, lead_pad=0.03, tail_pad=0.08):
     """Return (start_sec, end_sec, total_sec, peak_rms) of active speech in a mono 16-bit PCM WAV."""
     with wave.open(str(wav_path), "rb") as wf:
         sr = wf.getframerate()
@@ -188,16 +208,16 @@ def _detect_speech_window(wav_path):
     if not rms_list:
         return None, None, total_sec, 0.0
     peak = max(rms_list)
-    if peak < 0.015:
+    if peak < abs_thresh:
         return None, None, total_sec, peak
 
-    thresh = max(0.015, peak * 0.20)
+    thresh = max(abs_thresh, peak * rel_thresh)
     active = [idx for idx, val in enumerate(rms_list) if val >= thresh]
     if not active:
         return None, None, total_sec, peak
 
-    start_sec = max(0.0, active[0] * 0.02 - 0.02)
-    end_sec = min(total_sec, (active[-1] + 1) * 0.02 + 0.04)
+    start_sec = max(0.0, active[0] * 0.02 - lead_pad)
+    end_sec = min(total_sec, (active[-1] + 1) * 0.02 + tail_pad)
     return start_sec, end_sec, total_sec, peak
 
 
@@ -205,7 +225,7 @@ def align_voice_to_video(request):
     """Align locked Kokoro TTS voice onset & tempo to a generated video clip's native speech envelope.
 
     Keeps 100% of the locked character voice identity while matching when the actor's
-    lips actually open and close in the generated video clip.
+    lips actually open and close in the generated video clip, without clipping soft final syllables.
     """
     video_path = Path(request["videoPath"])
     voice_path = Path(request["voicePath"])
@@ -240,33 +260,50 @@ def align_voice_to_video(request):
         if not vid_wav.is_file() or vid_wav.stat().st_size <= 256:
             return fallback
 
-        v_start, v_end, v_total, v_peak = _detect_speech_window(vid_wav)
+        v_start, v_end, v_total, v_peak = _detect_speech_window(
+            vid_wav, abs_thresh=0.015, rel_thresh=0.14, lead_pad=0.02, tail_pad=0.08
+        )
         if v_start is None or v_end is None or (v_end - v_start) < 0.35:
             return fallback
 
-        # Detect active speech window inside the Kokoro WAV so leading/trailing silence doesn't skew alignment
+        # Detect active speech window inside the clean Kokoro WAV using a low silence floor
+        # so quiet trailing consonants and falling final syllables are NEVER clipped off.
         run("ffmpeg", "-y", "-v", "error", "-filter_threads", "1",
             "-i", str(voice_path), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
             "-threads", "1", str(tts_mono))
-        t_start, t_end, _, _ = _detect_speech_window(tts_mono)
+        t_start, t_end, _, _ = _detect_speech_window(
+            tts_mono, abs_thresh=0.003, rel_thresh=0.025, lead_pad=0.03, tail_pad=0.14
+        )
         if t_start is None or t_end is None or (t_end - t_start) < 0.20:
             t_start, t_end = 0.0, tts_total
+
+        # Keep extra trailing release on the clean TTS clip so final syllables fade out naturally.
+        trim_start = max(0.0, t_start)
+        trim_end = min(tts_total, max(t_end + 0.08, tts_total - 0.04))
+        kept_tts_dur = max(0.20, trim_end - trim_start)
 
         vid_dur = max(0.35, v_end - v_start)
         tts_dur = max(0.20, t_end - t_start)
         # Keep tempo within a natural range so the locked Kokoro character voice never distorts
         atempo = max(0.85, min(1.18, tts_dur / vid_dur))
-        aligned_dur = tts_dur / atempo
+        # Ensure the full kept line (including final-syllable release) finishes inside the video clip
+        # so downstream muxing never truncates the last word.
+        safe_clip_dur = max(0.30, v_total - 0.05)
+        if kept_tts_dur / atempo > safe_clip_dur:
+            atempo = min(1.24, max(atempo, kept_tts_dur / safe_clip_dur))
+
+        aligned_speech_dur = tts_dur / atempo
+        aligned_kept_dur = kept_tts_dur / atempo
 
         # Avoid pushing the end past the video clip if the actor started very late
-        max_start = max(0.0, v_total - aligned_dur - 0.08)
-        eff_start = min(v_start, max_start) if v_total > aligned_dur + 0.1 else 0.0
+        max_start = max(0.0, v_total - aligned_kept_dur - 0.04)
+        eff_start = min(v_start, max_start) if v_total > aligned_kept_dur + 0.06 else 0.0
         delay_ms = max(0, int(round(eff_start * 1000.0)))
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_out = Path(tmp) / "aligned.wav"
         af = (
-            f"atrim=start={t_start:.3f}:end={t_end:.3f},asetpts=PTS-STARTPTS,"
+            f"atrim=start={trim_start:.3f}:end={trim_end:.3f},asetpts=PTS-STARTPTS,"
             f"atempo={atempo:.4f},aresample=48000,"
             f"adelay={delay_ms}:all=1,apad=pad_dur=0.12"
         )
@@ -278,7 +315,7 @@ def align_voice_to_video(request):
             path=str(out_path.resolve()),
             aligned=True,
             voiceStartSec=round(eff_start, 3),
-            voiceEndSec=round(eff_start + aligned_dur, 3),
+            voiceEndSec=round(min(v_total, eff_start + aligned_speech_dur), 3),
             atempo=round(atempo, 4),
             videoSpeechStart=round(v_start, 3),
             videoSpeechEnd=round(v_end, 3),

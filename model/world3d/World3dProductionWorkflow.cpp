@@ -140,48 +140,13 @@ QList<UpgradeOverlayComposer::TextCue> buildTimedSubtitleCues(const QString &dia
                                                               double endSec)
 {
     QList<UpgradeOverlayComposer::TextCue> cues;
-    const QString cleaned = dialogueText.simplified();
-    if (cleaned.isEmpty())
+    const QStringList chunks = splitSubtitleChunks(dialogueText);
+    if (chunks.isEmpty())
     {
         return cues;
     }
     const double t0 = qMax(0.0, startSec);
     const double span = qMax(0.6, endSec - t0);
-
-    const QStringList words = cleaned.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-    QStringList chunks;
-    QString current;
-    int wordCount = 0;
-    for (const QString &w : words)
-    {
-        const QString next = current.isEmpty() ? w : (current + QLatin1Char(' ') + w);
-        const bool punctBreak = !current.isEmpty()
-            && (current.endsWith(QLatin1Char('.')) || current.endsWith(QLatin1Char('?'))
-                || current.endsWith(QLatin1Char('!')) || current.endsWith(QLatin1Char(','))
-                || current.endsWith(QLatin1Char(';')) || current.endsWith(QChar(0x2014)));
-        if (!current.isEmpty() && (wordCount >= 5 || next.size() > 30 || (punctBreak && wordCount >= 2)))
-        {
-            chunks << current;
-            current = w;
-            wordCount = 1;
-        }
-        else
-        {
-            current = next;
-            ++wordCount;
-        }
-    }
-    if (!current.isEmpty())
-    {
-        if (!chunks.isEmpty() && wordCount == 1 && (chunks.last().size() + 1 + current.size()) <= 34)
-        {
-            chunks.last() += QLatin1Char(' ') + current;
-        }
-        else
-        {
-            chunks << current;
-        }
-    }
 
     int totalChars = 0;
     for (const QString &ch : chunks)
@@ -623,13 +588,17 @@ QString formatCompactSceneOutline(const QList<World3dScene> &scenes)
 }
 
 const QString STAGING_DIRECTION = QStringLiteral(
-    "Keep a single locationId throughout a room. Establish the axis with a two-shot and preserve "
+    "Keep a single locationId and consistent lightingMood throughout a room. Establish the axis with a two-shot and preserve "
     "left/right eyelines. Vary coverage purposefully between medium, profile, over-the-shoulder, "
     "high angle, low angle and tight reaction shots. Give the listener a playable response. "
-    "Use characterIds in focal order and listenerId for an on-site eyeline. Include both actors "
-    "for two-shots. Motivate a change of position by writing 'steps forward' or 'enters'. "
-    "For an insert identify the revealing prop (keys, door lock, phone screen or signed document) "
-    "in actionSummary. Avoid vacant room filler and repeated frontal portraits.\n");
+    "Use characterIds in focal order and listenerId for an on-site eyeline. Include EVERY addressed character "
+    "in characterIds for wide or two-shot scenes so nobody speaks toward an empty wall. "
+    "Motivate a change of position by writing 'steps forward' or 'enters'. "
+    "When a beat depends on a physical prop or action (e.g. pulling out a chair, opening a newspaper), make sure that prop "
+    "is explicitly visible in both the action shot and the follow-up shot that references it. "
+    "For an insert identify the exact prop (desk/conference telephone keypad vs smartphone screen, folded newspaper headline, "
+    "keys, door lock, or manila folder) in actionSummary. NEVER print a later-part twist spoiler or text that contradicts "
+    "the adjacent spoken dialogue on a document insert. Avoid stacking redundant silent inserts, vacant room filler, and repeated frontal portraits.\n");
 
 QString openingIdeaBrief(const World3dConfig &config)
 {
@@ -940,8 +909,11 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     {
         fashionDirective += QStringLiteral(
             "- Multi-Part Structure: Organize the script into %1 sequential parts (~%2 seconds per part). "
-            "Mark each section `=== PART 1 ===`, `=== PART 2 ===`, etc. End Parts 1..%3 on an intense "
-            "cliffhanger question so social-media viewers comment asking for the next part!\n")
+            "Mark each section `=== PART 1 ===`, `=== PART 2 ===`, etc. Keep Part 1 tightly paced (~75-100s of lean, propulsive conflict) "
+            "and deliver the concrete setup/trigger promised by the story hook before Part 1 ends. "
+            "End Parts 1..%3 on an ACTIVE point-of-no-return cliffhanger—the protagonist defies the threat on screen, "
+            "reveals/teases a specific smoking-gun clue without giving away the full payoff, or gets cornered by a sudden arrival—so viewers MUST watch the next part. "
+            "NEVER end a part on a predictable yes/no question (e.g. 'Are you willing to risk everything?') or a motionless object shot!\n")
             .arg(m_state.config.totalParts)
             .arg(m_state.config.targetDurationSec / m_state.config.totalParts)
             .arg(m_state.config.totalParts - 1);
@@ -1052,7 +1024,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             "1. Does the opening hook immediately trigger the hidden fear?\n"
             "2. Does every scene raise emotional tension and leave an open question pulling viewers forward?\n"
             "3. Are all spoken lines sharp, emotionally charged, and free of filler?\n"
-            "4. Are physical actions strictly SIMPLE (zero fighting/combat/stunts)?\n\n"
+            "4. Are physical actions strictly SIMPLE (zero fighting/combat/stunts)?\n"
+            "5. Does every unresolved part end on an ACTIVE, high-suspense point-of-no-return beat (a defiant move taken, a concrete smoking-gun clue teased, or a sudden arrival)—NOT a predictable rhetorical yes/no question? Does Part 1 stay propulsive and deliver the hook's central turning point rather than stalling in one repetitive argument?\n\n"
             "If nothing meaningful remains to improve, set \"done\": true.\n"
             "Otherwise set \"done\": false and return the full improved script in \"improvedScript\".\n"
             "Reply ONLY with JSON:\n"
@@ -1165,6 +1138,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 "- SIMPLE GROUNDED ACTIONS ONLY: standing, sitting, turning head, handing an envelope/phone, stepping forward, looking down at shoes, opening a door. "
                 "NEVER include fighting, sword/lightsaber duels, MMA, punches, brawls, chases, explosions, or >2 people interacting.\n"
                 "- Set heroineOutfitChangesHere=true on any scene where the main woman changes clothes.\n"
+                "- PACING & CLIFFHANGER: Do not stack consecutive silent reaction/tabletop inserts that slow down a conversation; "
+                "never end an unresolved part on a passive question followed by a motionless object/shoe shot—end on an active defiant move, arrival, or sharp clue reveal.\n"
+                "- NO PROP SPOILERS: Tabletop documents/phones must NEVER print text that reveals a later-part twist or contradicts the immediately following dialogue.\n"
                 "- MULTI-PART ASSIGNMENT: Set \"partNumber\" (integer 1..%11) on EVERY scene evenly across %11 sequential part(s).\n"
                 "%9\n"
                 "SCRIPT:\n%10\n\n"
@@ -1394,7 +1370,10 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 "- Number sceneId starting from 'scene_%11' (2-digit or 3-digit sequential).\n"
                 "- Set partNumber=%3 on every scene in this block.\n"
                 "- SIMPLE GROUNDED ACTIONS ONLY (no fighting, combat, brawls, chases, stunts, or >2 people interacting).\n"
-                "- Keep descriptions concise (1-2 sharp sentences per scene).\n\n"
+                "- Keep descriptions concise (1-2 sharp sentences per scene).\n"
+                "- Avoid stacking back-to-back silent inserts that drag pacing; make every silent beat show a concrete escalation, physical move, or clue. "
+                "Never end an unresolved part on a static shoe/object shot after a passive question—end on an active defiant move or urgent reveal.\n"
+                "- NO PROP SPOILERS: Document/phone inserts must match the exact prop (desk/conference phone keypad vs smartphone) and NEVER print later-part twist spoilers or text contradicting adjacent dialogue.\n\n"
                 "CHARACTER & LOCATION BIBLE:\n%12\n\n"
                 "SCRIPT BLOCK %1/%2 (PART %3):\n%13\n\n"
                 "Reply ONLY with valid JSON:\n"
@@ -1536,7 +1515,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             "1. Simple actions only (ZERO fighting/combat/acrobatics).\n"
             "2. Dialogue shots alternate speaker and listener clearly.\n"
             "3. Maximum emotional pull and curiosity.\n"
-            "4. Proportions and minimum duration satisfied.\n\n"
+            "4. Proportions and minimum duration satisfied.\n"
+            "5. Check pacing, part endings, and prop continuity: cut/tighten redundant silent filler inserts, verify unresolved parts end on an active point-of-no-return beat (not a motionless detail shot after a passive question), ensure wide shots include addressed characters in characterIds, and remove any prop text that spoils a later reveal or contradicts adjacent dialogue.\n\n"
             "If nothing remains to improve, set \"done\": true and \"updates\": [].\n"
             "Otherwise set \"done\": false and return ONLY the scenes needing edits inside \"updates\" (matched by sceneId — do NOT repeat unchanged scenes).\n"
             "Reply ONLY with JSON:\n"
@@ -2111,6 +2091,32 @@ World3dScene sanitizeOpeningScene(const QJsonObject &rawObj,
     return sc;
 }
 
+QString formatOpeningHandoff(const QList<World3dScene> &scenes, int prefixCount)
+{
+    if (prefixCount < 0 || prefixCount >= scenes.size())
+    {
+        return QStringLiteral("(continuation of story)");
+    }
+    QStringList parts;
+    const int endIdx = qMin(int(scenes.size()), prefixCount + 2);
+    for (int i = prefixCount; i < endIdx; ++i)
+    {
+        const auto &sc = scenes[i];
+        QString line = QStringLiteral("%1 (%2, speaker=%3, listener=%4)")
+                           .arg(sc.sceneId, sc.clipType,
+                                sc.speakerId.isEmpty() ? QStringLiteral("none") : sc.speakerId,
+                                sc.listenerId.isEmpty() ? QStringLiteral("none") : sc.listenerId);
+        if (!sc.dialogueText.trimmed().isEmpty())
+        {
+            line += QStringLiteral(" LINE: \"%1\"").arg(sc.dialogueText.simplified());
+        }
+        line += QStringLiteral(" | ACTION: %1 | VISUAL: %2")
+                    .arg(sc.actionSummary.left(140), sc.visualDescription.left(160));
+        parts << line;
+    }
+    return parts.join(QStringLiteral("\n  THEN -> "));
+}
+
 } // namespace
 
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::runOpeningHookOptimization(RunContext ctx)
@@ -2148,12 +2154,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     {
         allowedCharIds.insert(ch.id);
     }
-    const QString handoffDesc = (prefixCount < m_state.scenes.size())
-        ? QStringLiteral("%1 (%2): %3")
-              .arg(m_state.scenes[prefixCount].sceneId,
-                   m_state.scenes[prefixCount].clipType,
-                   m_state.scenes[prefixCount].visualDescription)
-        : QStringLiteral("(continuation of story)");
+    const QString handoffDesc = formatOpeningHandoff(m_state.scenes, prefixCount);
 
     const QStringList structuralIssues = validateOpeningFirst5Sec(currentOpening);
     AbstractCli *hookCli = ctx.reviewCli ? ctx.reviewCli
@@ -2178,7 +2179,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             "1. SHOT 1 (0.0s-2.8s): MUST have hasPeople=true (human face/conflict on Frame 1!). NEVER open on an empty room, podium, or inanimate establishing shot!\n"
             "2. SNAPPY PACING: Shot 1 targetDurationSec MUST be 1.8-3.0s (NEVER 5-8s!). Include AT LEAST 2 crisp distinct shots inside the first 5 seconds (e.g. 2.2s shock line -> 2.4s tight stunned close-up reaction) so the viewer is hooked before 5.0s!\n"
             "3. MAXIMUM CURIOSITY: By 5.0s, raise an urgent emotional question that compels the viewer to keep watching.\n"
-            "4. CONTINUITY: Keep total duration of complete opening scenes strictly > %8s, preserve exact characterIds (locked Kokoro voices!) and locationId '%9', and hand off seamlessly into: %10.\n"
+            "4. CONTINUITY & BACKSTORY LOCK: Keep total duration of complete opening scenes strictly > %8s, preserve exact characterIds (locked Kokoro voices!) and locationId '%9'. "
+            "PRESERVE every essential backstory/motivation fact from the current opening (e.g., years sacrificed, night school, what the protagonist earned) so the emotional stakes are never lost. "
+            "NEVER repeat an ultimatum or demand already spoken in the shared continuation below—end the final opening scene so it leads naturally and grammatically into the exact next shared line:\n  NEXT SHARED SCENE(S): %10\n"
             "5. SIMPLE GROUNDED ACTIONS ONLY (no crowds, fights, chases, handheld shake, or screens/monitors).\n\n"
             "CURRENT OPENING SCENES:\n%11\n\n"
             "CHARACTERS & LOCATIONS:\n%12\n\n"
@@ -2333,7 +2336,8 @@ QCoro::Task<void> World3dProductionWorkflow::_reviewAndPolishBeginVariant(
         "Check strictly:\n"
         "1. 0.0s-2.8s Shot 1 has hasPeople=true (human stakes on Frame 1 — ZERO empty establishing shots) and duration 1.8-3.2s.\n"
         "2. At least 2 punchy visual/emotional shots inside the first 5 seconds (NO 6-8s static opening take!).\n"
-        "3. Genuinely distinct hook rhythm & angle from Begin 1 (%4), while keeping exact characterIds, locked voices, locationId '%5', simple grounded actions, total duration > %6s, and seamless handoff to: %7.\n\n"
+        "3. Genuinely distinct hook rhythm & angle from Begin 1 (%4), while keeping exact characterIds, locked voices, locationId '%5', simple grounded actions, total duration > %6s. "
+        "Verify that essential opening backstory/motivation facts are preserved, NO ultimatum is duplicated against the shared continuation, and the final opening line leads naturally into:\n  NEXT SHARED SCENE(S): %7\n\n"
         "CURRENT VARIANT SCENES:\n%8\n\n"
         "If already peak 5-second intensity with 0 issues, reply {\"done\": true, \"summary\": \"...\", \"scenes\": []}.\n"
         "Otherwise return improved scenes:\n"
@@ -2470,12 +2474,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
     {
         allowedCharIds.insert(ch.id);
     }
-    const QString handoffDesc = (prefixCount < m_state.scenes.size())
-        ? QStringLiteral("%1 (%2): %3")
-              .arg(m_state.scenes[prefixCount].sceneId,
-                   m_state.scenes[prefixCount].clipType,
-                   m_state.scenes[prefixCount].visualDescription)
-        : QStringLiteral("(continuation of story)");
+    const QString handoffDesc = formatOpeningHandoff(m_state.scenes, prefixCount);
     const QString begin1Brief = QStringLiteral("%1 — %2")
         .arg(v1.scenes.first().actionSummary, v1.scenes.first().dialogueText).left(180);
 
@@ -2529,7 +2528,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
                 "- SAME character faces, appearance, outfits, and exact characterIds (so locked Kokoro voices never change!).\n"
                 "- SAME background / locationId ('%6') and lighting so it cuts seamlessly into the shared continuation.\n"
                 "- SIMPLE GROUNDED ACTIONS ONLY (no fighting, crowds, handheld shake, or screens/monitors).\n"
-                "- Must hand off smoothly into the next shared scene: %7\n\n"
+                "- PRESERVE essential backstory/motivation facts from Begin 1 (e.g. years of sacrifice, why the loss devastates the protagonist) so viewers keep full emotional context.\n"
+                "- SEAMLESS DIALOGUE HANDOFF: NEVER repeat an ultimatum or demand already delivered in the next shared scene below; end the final opening beat so it connects directly and naturally into the exact next shared speaker and line:\n  NEXT SHARED SCENE(S): %7\n\n"
                 "ORIGINAL BEGIN 1 SCENES:\n%8\n\n"
                 "CHARACTERS & LOCATIONS:\n%9\n\n"
                 "Reply ONLY with JSON:\n"
@@ -2850,8 +2850,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
     }
 
     // Strip any provider-generated audio first so character voices ALWAYS come 100% from our locked Kokoro audio!
-    // Also auto-normalize accidental landscape clips (e.g. Gemini 1280x720) to full-bleed 9:16 vertical 720x1280
-    // so merging with 9:16 Flow/Grok clips never creates ugly black letterbox bars.
+    // Auto-normalize accidental landscape clips (e.g. Gemini 1280x720) to full-bleed 9:16 vertical 720x1280
+    // so merging with 9:16 Flow/Grok clips never creates ugly black letterbox bars, AND upscale low-res
+    // styled portrait clips (e.g. 360x640) to 720x1280 before burning subtitles so text stays crisp HD.
     const QString silentVideoPath = QDir(_videosDir()).absoluteFilePath(
         QStringLiteral("%1_video_only.mp4").arg(scene.sceneId));
     const auto inputMeta = co_await VideoClipProcessing::probeMetadata(inputVideoPath);
@@ -2859,14 +2860,20 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
                                     && inputMeta.width > 0
                                     && inputMeta.height > 0
                                     && inputMeta.width > inputMeta.height);
+    const bool needsPortraitUpscale = (!needsPortraitCrop
+                                       && inputVideoPath != scene.rendered3dClipPath
+                                       && inputMeta.error.isEmpty()
+                                       && inputMeta.width >= 240
+                                       && inputMeta.height >= 480
+                                       && inputMeta.width < 720);
     QStringList stripArgs;
     stripArgs << QStringLiteral("-y") << QStringLiteral("-v") << QStringLiteral("error")
               << QStringLiteral("-i") << inputVideoPath
               << QStringLiteral("-an");
-    if (needsPortraitCrop)
+    if (needsPortraitCrop || needsPortraitUpscale)
     {
         stripArgs << QStringLiteral("-vf")
-                  << QStringLiteral("scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1")
+                  << QStringLiteral("scale=720:1280:force_original_aspect_ratio=increase:flags=lanczos,crop=720:1280,setsar=1")
                   << QStringLiteral("-c:v") << QStringLiteral("libx264")
                   << QStringLiteral("-preset") << QStringLiteral("fast")
                   << QStringLiteral("-crf") << QStringLiteral("18")
@@ -3101,7 +3108,10 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             "Scene count: %4.\n"
             "Provide one layout per location ID. Pick the closest set type and use its story props. "
             "Choose door X (1.3 to 2.8 m), table X (-1 to 1 m), depth (1 to 2 m behind cast), "
-            "wood color, brief visible paper title and content, and optional phone display copy. "
+            "wood color, and NEUTRAL non-spoiler baseline room paper/phone text. "
+            "IMPORTANT: Persistent room props appear across many scenes, so NEVER put a single scene's active call "
+            "('CALLING: ...' / timer) or any later-part twist/evidence spoiler into a location's document/lines/phoneText! "
+            "Keep location document/lines generic (e.g. 'CASE RECORDS', 'MATTER FILE') and phone copy neutral/idle. "
             "Place optional bench, rug and plant furnishings with x=-3..3, z=-2.5..2 in metres. "
             "Keep the actor lane and door clear. "
             "Reply ONLY with JSON: {\"worldPalette\":\"...\",\"lightingStyle\":\"...\",\"cameraStyle\":\"...\","
@@ -3436,9 +3446,14 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
 
     // Use the visible cast for references: the off-screen listener must not appear
     // in the close-up just because the scene breakdown lists both characters.
+    const QJsonObject shotSpec = stageShot(m_state, scene);
+    const QJsonObject shotMeta = shotSpec.value(QStringLiteral("shot")).toObject();
+    const bool isOtsShot = shotMeta.value(QStringLiteral("shoulder")).toBool(false);
+    const QString focusId = shotMeta.value(QStringLiteral("focus")).toString();
+    const QString listenerId = shotMeta.value(QStringLiteral("listener")).toString();
     QStringList visibleIds;
-    for (const auto &actor : stageShot(m_state, scene)["characters"].toArray())
-        visibleIds << actor.toObject()["id"].toString();
+    for (const auto &actor : shotSpec[QStringLiteral("characters")].toArray())
+        visibleIds << actor.toObject()[QStringLiteral("id")].toString();
     if (visibleIds.isEmpty() && scene.hasPeople) visibleIds = scene.characterIds;
     QStringList charLines;
     QStringList anchorRefs;
@@ -3447,8 +3462,17 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
     {
         if (const World3dCharacter *ch = m_state.findCharacter(cid))
         {
-            charLines << QStringLiteral("- %1 (%2, %3): %4 | Outfit: %5")
-                             .arg(ch->name, ch->role, ch->gender, ch->appearance, ch->baseOutfit);
+            QString posHint;
+            if (isOtsShot && cid == listenerId)
+            {
+                posHint = QStringLiteral(" [FOREGROUND OVER-THE-SHOULDER ONLY — back/side of head & shoulder]");
+            }
+            else if (isOtsShot && cid == focusId)
+            {
+                posHint = QStringLiteral(" [BACKGROUND/MIDGROUND FOCUS SUBJECT facing camera]");
+            }
+            charLines << QStringLiteral("- %1 (%2, %3)%4: %5 | Outfit: %6")
+                             .arg(ch->name, ch->role, ch->gender, posHint, ch->appearance, ch->baseOutfit);
             if (anchorRefs.size() < 2)
             {
                 for (const auto &prev : m_state.scenes)
@@ -3541,9 +3565,30 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         visualBrief += QStringLiteral("Camera: %1. Keep the screen direction and gaze of the reference. "
                                       "Maintain the same visible landmarks, prop positions and depth.\n").arg(scene.cameraShot);
         if (const auto *location = m_state.findLocation(scene.locationId))
-            visualBrief += QStringLiteral("Location context: %1\n").arg(location->description);
+        {
+            visualBrief += QStringLiteral("Location & lighting lock: %1 | Lighting mood: %2 (match this exact room architecture and lighting temperature across wide and close shots—never shift to a different room style or lighting mood!).\n")
+                .arg(location->description, location->lightingMood);
+        }
+        if (isOtsShot)
+        {
+            const World3dCharacter *fgChar = m_state.findCharacter(listenerId);
+            const World3dCharacter *bgChar = m_state.findCharacter(focusId);
+            if (fgChar && bgChar)
+            {
+                visualBrief += QStringLiteral(
+                    "OVER-THE-SHOULDER IDENTITY LOCK: The blurred foreground shoulder/head MUST strictly match %1 (%2, %3, wearing %4). "
+                    "The facing subject MUST strictly match %5 (%6). NEVER blend or clone %5's face, gender, or hairstyle onto the foreground shoulder!\n")
+                    .arg(fgChar->name, fgChar->gender, fgChar->appearance.left(120), fgChar->baseOutfit.left(120),
+                         bgChar->name, bgChar->gender);
+            }
+        }
         if (!scene.hasPeople)
-            visualBrief += QStringLiteral("This is an insert or establishing shot. Preserve the subject and keep people out of frame.\n");
+        {
+            visualBrief += QStringLiteral(
+                "This is a silent prop/insert shot. Keep people out of frame. "
+                "Follow the exact prop type and text described in Scene context & Action (e.g. matte-black conference desk telephone keypad vs smartphone vs newspaper headline); "
+                "NEVER copy mismatched or stale placeholder screen text (such as an unrelated 'CALLING:' screen) or print spoiler text that contradicts the scene.\n");
+        }
         if (!charLines.isEmpty())
         {
             visualBrief += QStringLiteral("CHARACTER APPEARANCE LOCK (keep faces & outfits identical across scenes):\n%1\n")
@@ -3896,28 +3941,73 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_i
         : (scene.hasPeople
             ? QStringLiteral("SILENT SCENE (NO voiceover — zero dialogue). RETRY if any character visibly opens their mouth or moves their lips as if talking/speaking!")
             : QStringLiteral("SILENT INSERT. Keep the shot free of people. Check the prop shape and any story-relevant markings."));
+    const QJsonObject shotSpec = stageShot(m_state, scene);
+    const QJsonObject shotMeta = shotSpec.value(QStringLiteral("shot")).toObject();
+    const bool isOtsShot = shotMeta.value(QStringLiteral("shoulder")).toBool(false);
+    const bool isWideShot = (shotMeta.value(QStringLiteral("size")).toString() == QLatin1String("wide"));
+    const QString focusId = shotMeta.value(QStringLiteral("focus")).toString();
+    const QString listenerId = shotMeta.value(QStringLiteral("listener")).toString();
+    QStringList castChecklist;
+    for (const auto &av : shotSpec.value(QStringLiteral("characters")).toArray())
+    {
+        const QString cid = av.toObject().value(QStringLiteral("id")).toString();
+        if (const auto *ch = m_state.findCharacter(cid))
+        {
+            QString roleTag;
+            if (isOtsShot && cid == listenerId) roleTag = QStringLiteral(" [FOREGROUND OTS SHOULDER]");
+            else if (cid == focusId) roleTag = QStringLiteral(" [PRIMARY SUBJECT]");
+            castChecklist << QStringLiteral("%1 (%2, %3, %4)%5")
+                                 .arg(ch->name, ch->gender, ch->appearance.left(80), ch->baseOutfit.left(80), roleTag);
+        }
+    }
+    QString continuityChecklist;
+    if (!castChecklist.isEmpty())
+    {
+        continuityChecklist += QStringLiteral("Expected visible characters: %1.\n").arg(castChecklist.join(QStringLiteral("; ")));
+    }
+    if (isOtsShot)
+    {
+        continuityChecklist += QStringLiteral("OTS CHECK: RETRY if the foreground shoulder/head has the wrong gender, hair, or looks like a clone of the facing subject.\n");
+    }
+    if (isWideShot && !scene.speakerId.isEmpty() && !scene.listenerId.isEmpty())
+    {
+        continuityChecklist += QStringLiteral("WIDE-SHOT PRESENCE CHECK: RETRY if the speaker is facing and addressing an empty wall/empty space where the addressed character is visibly missing from the wide room.\n");
+    }
+    if (const auto *loc = m_state.findLocation(scene.locationId))
+    {
+        continuityChecklist += QStringLiteral("ROOM & LIGHTING CHECK: Expected '%1' (%2). RETRY on glaring room-style swaps or opposite lighting temperature drift.\n")
+            .arg(loc->name, loc->lightingMood);
+    }
+    continuityChecklist += QStringLiteral(
+        "ACTION & PROP CHECK: Verify that any concrete physical action described in '%1' (such as pulling out a chair, opening a newspaper, or handing over a folder) "
+        "actually happens visibly across the frames, and that key referenced props (e.g. a chair when dialogue says 'sit in that chair', or a conference desk telephone keypad vs a smartphone) "
+        "actually match. RETRY if a required prop/action is missing, if a phone displays stale/wrong caller text (e.g. 'CALLING:' when no call is happening), "
+        "or if readable document text is garbled, spoils a later twist, or contradicts the scene.\n")
+        .arg(scene.actionSummary);
+
     const auto reference = qaDir.absoluteFilePath(QStringLiteral("stage.png"));
     QFile::remove(reference);
     const QString stagingRule = QFile::copy(scene.startFrame3dPath, reference)
         ? QStringLiteral("Compare blocking to stage.png. Retry reversed eyelines, a changed camera side, "
-                         "missing foreground shoulders or relocated set landmarks. Allow realistic surface changes.")
+                         "missing foreground shoulders or relocated set landmarks. Allow realistic surface changes.\n")
         : QString{};
     const QString prompt = QStringLiteral(
         "Inspect the extracted video frames (%1) in the current working directory for scene '%2' (duration %3s).\n"
         "Expected style: %4.\n"
         "Expected visual & simple action: %5 — %6.\n"
-        "Audio / lip-sync rule: %7\n%9\n"
+        "Audio / lip-sync rule: %7\n%9%10"
         "Decide:\n"
-        "- \"PASS\" if the clip is clean, matches the style/characters/action without severe distortion, watermarks, or unwanted talking on a silent shot.\n"
+        "- \"PASS\" if the clip is clean, matches the style/characters/action/props/lighting without severe distortion, watermarks, or unwanted talking on a silent shot.\n"
         "- \"TRIM_END\" if the start/middle are clean (>= %8s) and ONLY the final tail has a morph/glitch; set \"trimToSec\".\n"
-        "- \"RETRY\" if the clip failed (anatomy distortion, wrong people count, character speaking/moving lips during a SILENT scene, static freeze, style drift, text artifacts, policy refusal).\n\n"
+        "- \"RETRY\" if the clip failed (anatomy distortion, wrong people count, OTS foreground clone/wrong gender, speaker addressing empty space in wide shot, required physical action/prop missing, wrong/stale prop text, character speaking/moving lips during a SILENT scene, static freeze, room/lighting/style drift, text artifacts, policy refusal).\n\n"
         "Reply ONLY with JSON:\n"
         "{\"verdict\": \"PASS|TRIM_END|RETRY\", \"trimToSec\": 0.0, \"reason\": \"...\", \"category\": \"...\"}\n")
         .arg(frameNames.join(QStringLiteral(", ")),
              scene.sceneId)
         .arg(dur, 0, 'f', 2)
         .arg(style.label, scene.visualDescription, scene.actionSummary, audioQaRule)
-        .arg(qMax(1.2, scene.voiceDurationSec + 0.15), 0, 'f', 2).arg(stagingRule);
+        .arg(qMax(1.2, scene.voiceDurationSec + 0.15), 0, 'f', 2)
+        .arg(stagingRule, continuityChecklist);
 
     const CliRunResult res = co_await qa->runPrompt(prompt, qaDir.absolutePath());
     if (!res.processStarted || res.exitCode != 0)

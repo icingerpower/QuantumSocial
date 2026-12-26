@@ -115,9 +115,17 @@ QString World3dLearningJournal::classifyFailure(const QString &reason)
     if (low.contains(QLatin1String("hand")) || low.contains(QLatin1String("finger"))
         || low.contains(QLatin1String("face")) || low.contains(QLatin1String("limb"))
         || low.contains(QLatin1String("anatomy")) || low.contains(QLatin1String("extra person"))
-        || low.contains(QLatin1String("morph")))
+        || low.contains(QLatin1String("clone")) || low.contains(QLatin1String("wrong person"))
+        || low.contains(QLatin1String("wrong gender")) || low.contains(QLatin1String("morph")))
     {
         return QStringLiteral("anatomy_or_identity");
+    }
+    if (low.contains(QLatin1String("missing character")) || low.contains(QLatin1String("empty wall"))
+        || low.contains(QLatin1String("empty space")) || low.contains(QLatin1String("empty room"))
+        || low.contains(QLatin1String("missing prop")) || low.contains(QLatin1String("missing chair"))
+        || low.contains(QLatin1String("action not performed")) || low.contains(QLatin1String("never pulls")))
+    {
+        return QStringLiteral("staging_or_action_missing");
     }
     if (low.contains(QLatin1String("freeze")) || low.contains(QLatin1String("static"))
         || low.contains(QLatin1String("still image")) || low.contains(QLatin1String("no motion")))
@@ -131,13 +139,15 @@ QString World3dLearningJournal::classifyFailure(const QString &reason)
         return QStringLiteral("action_complexity");
     }
     if (low.contains(QLatin1String("text")) || low.contains(QLatin1String("subtitle"))
-        || low.contains(QLatin1String("watermark")) || low.contains(QLatin1String("caption")))
+        || low.contains(QLatin1String("watermark")) || low.contains(QLatin1String("caption"))
+        || low.contains(QLatin1String("stale screen")) || low.contains(QLatin1String("spoiler")))
     {
         return QStringLiteral("text_artifact");
     }
     if (low.contains(QLatin1String("outfit")) || low.contains(QLatin1String("shoe"))
         || low.contains(QLatin1String("wardrobe")) || low.contains(QLatin1String("style"))
-        || low.contains(QLatin1String("lighting")))
+        || low.contains(QLatin1String("lighting")) || low.contains(QLatin1String("wrong room"))
+        || low.contains(QLatin1String("set drift")))
     {
         return QStringLiteral("continuity_or_style_drift");
     }

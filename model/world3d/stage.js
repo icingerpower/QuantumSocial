@@ -215,23 +215,116 @@ function room(scene, data) {
     const phone = box(x + .24, y + .006, z + .08, .078, .012, .158, iron);
     const screen = box(phone.position.x, y + .013, phone.position.z, .071, .002, .149, finish(0x132331, .12, .32));
     const display = paint(300, 610, ctx => {
-        ctx.fillStyle = "#132431";
+        ctx.fillStyle = "#0e1821";
         ctx.fillRect(0, 0, 300, 610);
-        ctx.fillStyle = "#f4f4f4";
-        ctx.textAlign = "center";
-        ctx.font = "42px sans-serif";
-        ctx.fillText(set.phoneTitle || "Incoming call", 150, 130, 270);
-        ctx.font = "26px sans-serif";
-        ctx.fillText(set.phoneText || "Mobile", 150, 192, 265);
-        ctx.fillStyle = "#ca4239";
-        ctx.beginPath();
-        ctx.arc(150, 485, 34, 0, Math.PI * 2);
-        ctx.fill();
+        if (data.shot.activeCall) {
+            ctx.fillStyle = "#132431";
+            ctx.fillRect(0, 0, 300, 610);
+            ctx.fillStyle = "#f4f4f4";
+            ctx.textAlign = "center";
+            ctx.font = "42px sans-serif";
+            ctx.fillText(set.phoneTitle || "Incoming call", 150, 130, 270);
+            ctx.font = "26px sans-serif";
+            ctx.fillText(set.phoneText || "Mobile", 150, 192, 265);
+            ctx.fillStyle = "#ca4239";
+            ctx.beginPath();
+            ctx.arc(150, 485, 34, 0, Math.PI * 2);
+            ctx.fill();
+        } else {
+            const grad = ctx.createLinearGradient(0, 0, 300, 610);
+            grad.addColorStop(0, "#16212c");
+            grad.addColorStop(1, "#0a1017");
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 300, 610);
+            ctx.fillStyle = "rgba(255,255,255,0.14)";
+            ctx.fillRect(92, 574, 116, 6);
+        }
     });
     const glass = mesh(new T.PlaneGeometry(.067, .144), new T.MeshBasicMaterial({map: display}),
                        phone.position.x, y + .0145, phone.position.z);
     glass.rotation.x = -Math.PI / 2;
     phone.visible = screen.visible = glass.visible = !set.phoneHolder;
+    // Matte-black conference desk telephone with keypad & mute LED (distinct from smartphone)
+    const deskPhone = box(x + .54, y + .022, z + .02, .22, .042, .18, iron);
+    box(x + .54, y + .052, z - .04, .18, .022, .055, finish(0x1b1e23, .35, .4));
+    for (let r = 0; r < 4; r++)
+        for (let c = 0; c < 3; c++)
+            box(x + .485 + c * .028, y + .046, z + .02 + r * .022, .018, .008, .014, finish(0x2f333a, .45, .2));
+    box(x + .60, y + .046, z + .055, .022, .008, .014, new T.MeshBasicMaterial({color: 0xcc2b2b}));
+    // Folded/open local newspaper prop with scene-specific headline when requested
+    const newsTex = paint(768, 512, ctx => {
+        ctx.fillStyle = "#ece9df";
+        ctx.fillRect(0, 0, 768, 512);
+        ctx.fillStyle = "#1b1d20";
+        ctx.textAlign = "center";
+        ctx.font = "bold 28px Georgia";
+        ctx.fillText("THE DAILY CHRONICLE", 384, 54);
+        ctx.fillRect(48, 70, 672, 4);
+        const headline = data.shot.newspaperHeadline || "LOCAL EDITION — FRONT PAGE REPORT";
+        ctx.textAlign = "left";
+        ctx.font = "bold 40px Georgia";
+        const words = headline.split(/\s+/);
+        let line = "";
+        let yy = 128;
+        for (const w of words) {
+            const next = line ? line + " " + w : w;
+            if (ctx.measureText(next).width > 650 && line) {
+                ctx.fillText(line, 56, yy, 656);
+                line = w;
+                yy += 50;
+            } else {
+                line = next;
+            }
+        }
+        if (line) ctx.fillText(line, 56, yy, 656);
+        ctx.fillStyle = "#4c5056";
+        for (let col = 0; col < 3; col++) {
+            for (let row = 0; row < 8; row++) {
+                ctx.fillRect(56 + col * 224, yy + 36 + row * 22, 198, 8);
+            }
+        }
+    });
+    const newspaper = box(x - .58, y + .009, z + .08, .36, .012, .26, finish(0xf0ede4, .88, 0, newsTex));
+    newspaper.rotation.y = .14;
+    // Executive leather conference chairs (ensures chair references & pulled-out seat beats are visible)
+    const leather = finish(0x1f2126, .48, .12);
+    const chrome = finish(0xc9ced4, .22, .88);
+    function executiveChair(cx, cz, rotY) {
+        const g = new T.Group();
+        g.position.set(cx, 0, cz);
+        g.rotation.y = rotY;
+        const addPart = (geo, mat, px, py, pz) => {
+            const m = new T.Mesh(geo, mat);
+            m.position.set(px, py, pz);
+            m.castShadow = m.receiveShadow = true;
+            g.add(m);
+            return m;
+        };
+        addPart(new T.CylinderGeometry(.024, .024, .42, 16), chrome, 0, .24, 0);
+        for (let a = 0; a < 5; a++) {
+            const ang = (a / 5) * Math.PI * 2;
+            const leg = addPart(new T.BoxGeometry(.032, .026, .31), chrome, Math.sin(ang) * .15, .06, Math.cos(ang) * .15);
+            leg.rotation.y = ang;
+        }
+        addPart(new T.BoxGeometry(.54, .09, .50), leather, 0, .47, 0);
+        addPart(new T.BoxGeometry(.52, .62, .09), leather, 0, .81, -.22);
+        for (const sx of [-.27, .27]) {
+            addPart(new T.BoxGeometry(.05, .20, .05), chrome, sx, .58, -.02);
+            addPart(new T.BoxGeometry(.065, .045, .36), leather, sx, .68, -.03);
+        }
+        scene.add(g);
+        return g;
+    }
+    let pulledChair = null;
+    if (office) {
+        executiveChair(x - .62, z - .62, 0);
+        executiveChair(x + .62, z - .62, 0);
+        const startChairZ = z + .54;
+        const pulledChairZ = z + .88;
+        const alreadyPulled = Boolean(set.chairPulledOut || data.shot.chairPulledOut) && !data.shot.pullChairNow;
+        pulledChair = executiveChair(x - .52, alreadyPulled ? pulledChairZ : startChairZ, Math.PI + (alreadyPulled ? .24 : 0));
+        pulledChair.userData = { startChairZ, pulledChairZ };
+    }
     const ring = mesh(new T.TorusGeometry(.023, .0024, 10, 40), brass, x + .39, y + .004, z);
     ring.rotation.x = Math.PI / 2;
     for (const side of [-1, 1]) {
@@ -240,7 +333,7 @@ function room(scene, data) {
         for (let i = 0; i < 3; i++)
             box(x + .395 + side * .012, y + .004, z + .061 + .007 * i, .009, .004, .004, brass);
     }
-    if (office) {
+    if (office && !set.conference) {
         const lampX = x - .91;
         mesh(new T.CylinderGeometry(.11, .13, .04, 40), brass, lampX, y + .02, z);
         mesh(new T.CylinderGeometry(.013, .018, .43, 24), brass, lampX, y + .22, z);
@@ -252,9 +345,14 @@ function room(scene, data) {
     }
     const detail = data.shot.detail;
     return {
-        focus: ({lock, keys: ring, phone: screen, document})[detail] || document,
+        focus: ({lock, keys: ring, phone: screen, desk_phone: deskPhone, newspaper, chair: pulledChair || document, document})[detail] || document,
         animate(t) {
             if (!set.unlocked && !data.shot.stillLock && detail === "lock") latch.rotation.z = 1.57 * smooth(Math.min(1, t * 1.6));
+            if (pulledChair && data.shot.pullChairNow) {
+                const k = smooth(Math.min(1, t * 1.35));
+                pulledChair.position.z = T.MathUtils.lerp(pulledChair.userData.startChairZ, pulledChair.userData.pulledChairZ, k);
+                pulledChair.rotation.y = Math.PI + .24 * k;
+            }
         }
     };
 }
@@ -389,8 +487,17 @@ function frameShot(camera, data, actors, prop, t) {
     camera.fov = 33;
     if (!focus) {
         at = prop.position.clone();
-        offset = shot.detail === "lock" ? point(.22, .09, .49) : point(.072, .36, .17);
-        if (shot.detail === "document") offset.multiplyScalar(2.65);
+        if (shot.detail === "lock") {
+            offset = point(.22, .09, .49);
+        } else if (shot.detail === "chair") {
+            at.y = .42;
+            offset = point(.52, .38, 1.15);
+        } else if (shot.detail === "desk_phone" || shot.detail === "newspaper") {
+            offset = point(.10, .48, .28);
+        } else {
+            offset = point(.072, .36, .17);
+            if (shot.detail === "document") offset.multiplyScalar(2.65);
+        }
         offset.x += .065 * travel;
     } else if (shot.size === "wide" && actors.length > 1) {
         const bounds = new T.Box3().setFromPoints(actors.map(a => a.start));
