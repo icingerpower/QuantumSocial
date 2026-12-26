@@ -1,4 +1,6 @@
 SET(GUI_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/DialogStoryLab.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/DialogStoryLab.h
     ${CMAKE_CURRENT_LIST_DIR}/generation/GenerationPaneHost.h
     ${CMAKE_CURRENT_LIST_DIR}/generation/AbstractGenerationMethodUi.h
     ${CMAKE_CURRENT_LIST_DIR}/generation/AbstractGenerationMethodUi.cpp

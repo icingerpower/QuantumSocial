@@ -32,3 +32,4 @@ add_test(NAME flow_recovery COMMAND python3 -m unittest -q test_flow_worker test
 add_test(NAME story_template COMMAND generation_checks --story-template)
 add_test(NAME world3d COMMAND generation_checks --world3d)
 set_tests_properties(generation_checks wardrobe_review_handoff overnight_story story_template world3d PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+add_test(NAME story_lab COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/story_lab_checks.py")

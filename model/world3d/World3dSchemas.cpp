@@ -549,10 +549,10 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
     c.totalParts = qBound(1, obj.value(QStringLiteral("totalParts")).toInt(1), 10);
     c.numberOfBegins = qBound(1, obj.value(QStringLiteral("numberOfBegins")).toInt(1), 5);
     c.minSecBegin = qBound(3, obj.value(QStringLiteral("minSecBegin")).toInt(10), 60);
-    c.dialoguePct = obj.value(QStringLiteral("dialoguePct")).toInt(55);
-    c.silentEmotionPct = obj.value(QStringLiteral("silentEmotionPct")).toInt(25);
-    c.environmentDetailPct = obj.value(QStringLiteral("environmentDetailPct")).toInt(15);
-    c.otherActionPct = obj.value(QStringLiteral("otherActionPct")).toInt(5);
+    c.dialoguePct = obj.value(QStringLiteral("dialoguePct")).toInt(c.dialoguePct);
+    c.silentEmotionPct = obj.value(QStringLiteral("silentEmotionPct")).toInt(c.silentEmotionPct);
+    c.environmentDetailPct = obj.value(QStringLiteral("environmentDetailPct")).toInt(c.environmentDetailPct);
+    c.otherActionPct = obj.value(QStringLiteral("otherActionPct")).toInt(c.otherActionPct);
     c.scriptCliName = obj.value(QStringLiteral("scriptCliName")).toString();
     c.sceneBreakdownCliName = obj.value(QStringLiteral("sceneBreakdownCliName")).toString();
     c.reviewCliName = obj.value(QStringLiteral("reviewCliName")).toString();

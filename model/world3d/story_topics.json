@@ -1,0 +1,12 @@
+[
+  {"id":"nurse","idea":"A junior lawyer defends a nurse falsely blamed for ignoring emergency calls. Her boss wants her back answering phones.","need":"significance","mechanism":"status_reversal"},
+  {"id":"bakery","idea":"A bakery apprentice must stop the family business from disowning the woman who taught her to bake.","need":"acceptance","mechanism":"secret_revelation"},
+  {"id":"bridge","idea":"A junior engineer is laughed out of a bridge opening meeting after a maintenance worker reports a fault.","need":"intelligence","mechanism":"social_recognition"},
+  {"id":"wedding","idea":"A bride is pressured to ban her foster father from the wedding to impress her future in-laws.","need":"approval","mechanism":"forbidden_desire"},
+  {"id":"orchestra","idea":"A stagehand defends a violinist accused of stealing a solo from a prestigious orchestra.","need":"intelligence","mechanism":"hidden_identity"},
+  {"id":"tenants","idea":"A caretaker challenges a landlord who is evicting an elderly tenant after a building flood.","need":"strength","mechanism":"revenge"},
+  {"id":"relay","idea":"A reserve runner is offered the captaincy if she helps exclude a teammate after an injury.","need":"acceptance","mechanism":"injustice"},
+  {"id":"gallery","idea":"An assistant catches a celebrity painter taking credit for a cleaner's work hours before an auction.","need":"significance","mechanism":"status_reversal"},
+  {"id":"farm","idea":"A daughter returns to the family farm after her father's death and finds her brother selling off her mother's livelihood.","need":"strength","mechanism":"secret_revelation"},
+  {"id":"canteen","idea":"A school cook is accused of taking lunch money. An overlooked office clerk is the only person who believes her.","need":"pity","mechanism":"injustice"}
+]

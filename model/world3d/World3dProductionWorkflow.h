@@ -22,7 +22,7 @@ namespace World3d
 // Resumable 9-step orchestrator for the 3D World long-video generation method:
 //   1. Speech-focused initial script (grounded in selected Social Need + Narrative Mechanism)
 //   2. Review/improve loop for maximum emotion & curiosity until done (bounded safety cap)
-//   3. Scene breakdown (characters w/ locked Kokoro voices, places, scenes hitting 55/25/15/5
+//   3. Scene breakdown (characters w/ locked Kokoro voices, places, scenes hitting the configured clip
 //      proportions, >= 5 min duration, strictly simple grounded actions)
 //   4. Scene breakdown review/improve loop until done
 //   5. Optional Fashion Upgrade pass (Pradize outfit-change scenes highlighting pradize.com)
@@ -115,6 +115,9 @@ public:
     // Runs Step 7-9 only for alternate opening Begin variants (Begin 2..N) and assembles each Begin preview.
     QCoro::Task<StepResult> runStep7To9BeginVariantsOnly(RunContext ctx);
 
+    bool isPartComplete(int part) const;
+    QString finishedPartPath(int part) const;
+    QStringList finishedOpeningClips(int openingIndex) const;
     StepResult approve3dPart(int part);
     QString previewRevision(int part) const;
     StepResult check3dApproval(int part) const;

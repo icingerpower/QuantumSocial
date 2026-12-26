@@ -26,6 +26,7 @@ class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
 class QSpinBox;
+class QStackedWidget;
 class QTabWidget;
 class QTableWidget;
 class QVideoWidget;
@@ -34,7 +35,7 @@ class TableGenerationSettings;
 
 // Embeddable 4-tab studio workspace for Generation Method 4 ("world_3d"):
 //   Tab 1: Setup & Inputs (Idea, 6 Social Needs + tooltips, 8 Narrative Mechanisms + tooltips,
-//          Target Duration >=5m, 55/25/15/5 proportions, Style, 3D-only, Fashion Upgrade + Pradize
+//          Target Duration >=5m, clip proportions, Style, 3D-only, Fashion Upgrade + Pradize
 //          product picker, all CLIs with Astra High / Gemini Neon XHigh defaults, Video Generator
 //          multi-checkboxes, Image/Video/Total-tweak retry limits)
 //   Tab 2: Script & Scene Breakdown (Steps 1-5 output, locked Kokoro character voices, proportions
@@ -71,6 +72,7 @@ public:
                                       const QString &savedName = {});
 
 signals:
+    void reviewControlsChanged();
     void assembledVideoReady(const QString &videoPath,
                              const World3d::World3dProductionState &state,
                              const QString &deliveryPart); // "part1" | "part2" | ... | "full"
@@ -94,7 +96,14 @@ private:
     void _updateProportionBadge();
     void _updateThreeDOnlyState();
     void _updateBeginAndPartControls();
+    int _pending3dReviewPart() const;
+    void _update3dReviewMode();
+    void _open3dReview();
+    void _openStoryLab();
+    void _openFinishedPreview();
+    int _nextUnfinishedPart() const;
     int _selectedTargetPartNumber() const;
+    int _selectedGenerationPart();
     void _refreshCharactersAndScenesTables();
     void _refreshSnapshotsInspector(int sceneIndex);
     void _refreshFilmstrip();
@@ -108,7 +117,6 @@ private:
     World3d::World3dProductionWorkflow::RunContext _buildRunContext() const;
 
     void _onRunFullPipeline();
-    void _onRunNextUnrenderedPart();
     void _onRunStep1To2();
     void _onRunStep3To5();
     void _onRunStep6();
@@ -154,6 +162,8 @@ private:
     QLabel *m_labelStage = nullptr;
     QLabel *m_labelRendererStatus = nullptr;
     QProgressBar *m_progressBar = nullptr;
+    QPushButton *m_btnStoryLab = nullptr;
+    QPushButton *m_btnPreviewFinished = nullptr;
     QPushButton *m_btnRunAll = nullptr;
     QPushButton *m_btnStop = nullptr;
     QTabWidget *m_tabs = nullptr;
@@ -179,7 +189,9 @@ private:
     QComboBox *m_comboStyle = nullptr;
     QLabel *m_labelStyleHint = nullptr;
     QCheckBox *m_chkHumanValidate = nullptr;
-    QPushButton *m_btnApprove3d = nullptr;
+    QStackedWidget *m_filmstripPages = nullptr;
+    QLabel *m_labelReviewPart = nullptr;
+    QPushButton *m_btnOpen3dReview = nullptr;
     QCheckBox *m_chkThreeDOnly = nullptr;
     QCheckBox *m_chkAddSubtitles = nullptr;
     QCheckBox *m_chkFashionUpgrade = nullptr;
@@ -236,7 +248,6 @@ private:
     QLabel *m_labelTweaksCounter = nullptr;
     QLabel *m_labelApprovedDuration = nullptr;
     QComboBox *m_comboActivePart = nullptr;
-    QPushButton *m_btnGenerateNextPart = nullptr;
     QComboBox *m_comboSelectedBegin = nullptr;
     QPushButton *m_btnPreviewBegin = nullptr;
     QPushButton *m_btnGenerateExtraBegins = nullptr;

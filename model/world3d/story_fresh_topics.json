@@ -1,0 +1,12 @@
+[
+  {"id":"radio","idea":"A local radio producer must decide whether to let the station's star take credit for a deaf volunteer's flood warning.","need":"significance","mechanism":"social_recognition"},
+  {"id":"tailor","idea":"A fashion student is told to disown her father, a prison tailor, to keep a place in a famous designer's show.","need":"acceptance","mechanism":"secret_revelation"},
+  {"id":"ferry","idea":"An apprentice ferry captain refuses to blame a retired deckhand for a passenger being left behind.","need":"intelligence","mechanism":"status_reversal"},
+  {"id":"chess","idea":"A chess coach is pressured to throw her best player out of the club so a sponsor's child can qualify.","need":"approval","mechanism":"injustice"},
+  {"id":"inn","idea":"A hotel night porter must choose between a promotion and helping a stranded family whom the owner wants gone before the inspectors arrive.","need":"pity","mechanism":"hidden_identity"},
+  {"id":"cinema","idea":"Two estranged sisters have until the last screening to stop their uncle selling the neighborhood cinema out from under them.","need":"strength","mechanism":"secret_revelation"},
+  {"id":"florist","idea":"A florist risks her biggest contract by refusing to keep her relationship with the groom's sister a secret.","need":"acceptance","mechanism":"forbidden_desire"},
+  {"id":"mechanic","idea":"A garage owner wants a young mechanic to sign off on a repair that will cost an elderly cab driver his livelihood.","need":"intelligence","mechanism":"injustice"},
+  {"id":"library","idea":"A library assistant discovers the town's celebrated author has been selling stories taken from a literacy class.","need":"significance","mechanism":"revenge"},
+  {"id":"boxing","idea":"A boxing instructor has to choose between taking over the gym and standing up for the former champion everyone now treats as a joke.","need":"strength","mechanism":"status_reversal"}
+]

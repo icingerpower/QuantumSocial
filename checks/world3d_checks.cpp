@@ -25,6 +25,10 @@
 #include "model/world3d/World3dProductionWorkflow.h"
 #include "model/world3d/World3dSchemas.h"
 
+#include <QApplication>
+#include <QCryptographicHash>
+#include <QDialog>
+#include <QTimer>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -262,7 +266,7 @@ void checkWorld3dWorkflow(const QDir &root)
         cfg.targetDurationSec = 180;
         requireW3d(!World3d::validateConfig(cfg).isEmpty(), "< 5 min duration must be rejected");
         cfg.targetDurationSec = 300;
-        cfg.dialoguePct = 60; // sum = 105
+        cfg.dialoguePct += 5; // sum = 105
         requireW3d(!World3d::validateConfig(cfg).isEmpty(), "proportions != 100% must be rejected");
 
         requireW3d(!World3d::validateSimpleAction(QStringLiteral("Epic lightsaber duel in the hallway")).isEmpty(),
@@ -487,11 +491,9 @@ void checkWorld3dWorkflow(const QDir &root)
         auto *spinMinBegin = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dMinSecBegin"));
         auto *chk3dOnly = studio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dOnly"));
         auto *humanReview = studio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dHumanValidate"));
-        auto *approvePart = studio.findChild<QPushButton *>(QStringLiteral("buttonWorld3dApprovePart"));
-        requireW3d(humanReview && approvePart && !humanReview->isChecked() && approvePart->isHidden(),
-                   "Part approval is optional for existing projects");
-        humanReview->setChecked(true);
-        requireW3d(!approvePart->isHidden(), "Filmstrip offers 3D approval when requested");
+        auto *openReview = studio.findChild<QPushButton *>(QStringLiteral("buttonWorld3dOpenReview"));
+        requireW3d(humanReview && humanReview->isChecked() && openReview && !openReview->isVisibleTo(&studio),
+                   "Human review defaults on and the review screen waits for a 3D preview");
         humanReview->setChecked(false);
         auto *btnPrevApproved = studio.findChild<QPushButton *>(QStringLiteral("buttonWorld3dPreviewApprovedSoFar"));
         requireW3d(btnPrevApproved && btnPrevApproved->isEnabled(),
@@ -570,6 +572,80 @@ void checkWorld3dWorkflow(const QDir &root)
         const auto parsedMangaCfg = World3d::World3dConfig::fromJson(forcedObj);
         requireW3d(parsedMangaCfg.threeDOnly && parsedMangaCfg.effectiveThreeDOnly(),
                    "World3dConfig::fromJson enforces threeDOnly=true for non-Realistic styles");
+
+        // Load a cached report into a blank project, then reopen it to check the save
+        // and ensure a second import cannot replace the selected script.
+        const QString labDir = workDir.absoluteFilePath(QStringLiteral("story-lab-project"));
+        studio.setProjectDir(labDir);
+        editIdea->setPlainText(QStringLiteral("A threatened nurse"));
+        studio.saveManifestNow();
+        const auto config = studio.currentState().config;
+        const QJsonObject topic{{"id", "studio"}, {"idea", config.idea}, {"need", config.socialNeedId},
+                                {"mechanism", config.narrativeMechanismId}, {"direction", config.openingIdea}};
+        const auto key = QCryptographicHash::hash(QJsonDocument(QJsonArray{topic}).toJson()
+            + "--parts 1 --seconds 300 --dialogue 70", QCryptographicHash::Sha256).toHex().left(16);
+        const auto labCache = labDir + "/story_lab/" + key;
+        QDir().mkpath(labCache);
+        QFile result(labCache + "/results.json");
+        const QString sample = QStringLiteral("=== PART 1 ===\nMAYA: \"Rosa saved my life.\"");
+        const QJsonObject row{{"topic", topic}, {"mode", "revised"}, {"score", 82},
+                              {"passed", true}, {"title", "Test"}, {"script", sample}};
+        const QJsonObject data{{"results", QJsonArray{row}}, {"settings", QJsonObject{{"parts", 1}, {"seconds", 300}}}};
+        requireW3d(result.open(QIODevice::WriteOnly), "Create Story Lab result fixture");
+        result.write(QJsonDocument(data).toJson());
+        result.close();
+        auto *lab = studio.findChild<QPushButton *>("buttonWorld3dStoryLab");
+        requireW3d(lab && lab->isEnabled(), "Story Lab button on blank project");
+        spinParts->setValue(4);
+        bool offersAudition = false;
+        QTimer::singleShot(0, &studio, [&]() {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto *strategy = dialog->findChild<QComboBox *>("storyLabStrategy");
+            auto *reader = dialog->findChild<QCheckBox *>("storyLabSecondReader");
+            offersAudition = strategy && strategy->findData(QStringLiteral("audition")) >= 0
+                           && strategy->findData(QStringLiteral("clarity")) >= 0
+                           && strategy->findData(QStringLiteral("room")) >= 0
+                           && strategy->findData(QStringLiteral("roomCompare")) >= 0
+                           && strategy->findData(QStringLiteral("continuity")) >= 0
+                           && reader && !reader->isChecked()
+                           && strategy->findData(QStringLiteral("finalists")) >= 0;
+            if (offersAudition)
+            {
+                strategy->setCurrentIndex(strategy->findData(QStringLiteral("roomCompare")));
+                reader->setChecked(true);
+            }
+            dialog->reject();
+        });
+        lab->click();
+        requireW3d(offersAudition, "Multipart Story Lab offers three independent pilots");
+        spinParts->setValue(1);
+        for (int i = 0; i < 2; ++i)
+        {
+            bool correct = false;
+            QTimer::singleShot(0, &studio, [&]() {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog) return;
+                auto *use = dialog->findChild<QPushButton *>("storyLabUse");
+                auto *options = dialog->findChild<QComboBox *>("storyLabCandidates");
+                auto *strategy = dialog->findChild<QComboBox *>("storyLabStrategy");
+                correct = strategy && strategy->findData(QStringLiteral("audition")) < 0
+                       && strategy->findData(QStringLiteral("finalists")) < 0
+                       && strategy->findData(QStringLiteral("room")) < 0
+                       && strategy->findData(QStringLiteral("roomCompare")) < 0
+                       && strategy->findData(QStringLiteral("continuity")) < 0
+                       && use && options && options->count() == 1 && use->isEnabled() == (i == 0);
+                if (correct && i == 0) use->click();
+                else dialog->reject();
+            });
+            lab->click();
+            requireW3d(correct, "Story Lab enables adoption only before a script exists");
+            studio.setProjectDir(labDir);
+            const auto imported = studio.currentState();
+            requireW3d(imported.refinedScript == sample && imported.scenes.isEmpty()
+                       && imported.scriptReviewHistory.size() == 1 && imported.scriptReviewHistory.first().done,
+                       "Story Lab reload preserves script, skips writing and waits for Step 3");
+        }
     }
 
     // 6. Full 9-Step Workflow end-to-end (mock 3D renderer + alternating Gemini/Flow + voice lock + TRIM_END + Tier 1 escalation + Learning Journal)
@@ -1674,6 +1750,7 @@ void checkWorld3dWorkflow(const QDir &root)
             requireW3d(lblApprovedDur != nullptr && lblApprovedDur->text().contains(QStringLiteral("Approved:")),
                        "WidgetWorld3dStudio displays green Approved clips & seconds counter");
         }
+
         // 14. Regression checks: honorific subtitle splitting, merge HD resolution preservation,
         //     cool/warm per-location lighting, wide-shot listener presence, per-scene props & chair state.
         {

@@ -3,18 +3,21 @@
 #pragma GCC optimize("O1")
 
 #include "WidgetWorld3dStudio.h"
+#include "DialogStoryLab.h"
 
 #include "AbstractCli.h"
 #include "model/research/ResearchStore.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
 #include "model/videogen/VideoGeneratorGrok.h"
+#include "model/videogen/VideoClipProcessing.h"
 #include "model/world3d/Abstract3dRenderer.h"
 #include "model/world3d/World3dLearningJournal.h"
 
 #include <QAudioOutput>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialog>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QEvent>
@@ -26,6 +29,7 @@
 #include <QHeaderView>
 #include <QHideEvent>
 #include <QInputDialog>
+#include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -33,14 +37,21 @@
 #include <QMessageBox>
 #include <QPixmap>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QScreen>
+#include <QSignalBlocker>
+#include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QTabWidget>
 #include <QTableWidget>
+#include <QTemporaryDir>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QVideoWidget>
@@ -99,6 +110,52 @@ void setPixmapFit(QLabel *label, const QString &imagePath, const QString &emptyP
     label->setToolTip({});
 }
 
+QMediaPlayer *addPreviewPlayer(QDialog *dialog, QVBoxLayout *layout)
+{
+    auto *video = new QVideoWidget(dialog);
+    video->setStyleSheet(QStringLiteral("background: black"));
+    layout->addWidget(video, 1);
+
+    auto *player = new QMediaPlayer(dialog);
+    player->setAudioOutput(new QAudioOutput(dialog));
+    player->setVideoOutput(video);
+    auto *playback = new QHBoxLayout();
+    auto *play = new QPushButton(QCoreApplication::translate("WidgetWorld3dStudio", "Play"), dialog);
+    auto *pause = new QPushButton(QCoreApplication::translate("WidgetWorld3dStudio", "Pause"), dialog);
+    auto *seek = new QSlider(Qt::Horizontal, dialog);
+    playback->addWidget(play);
+    playback->addWidget(pause);
+    playback->addWidget(seek, 1);
+    layout->addLayout(playback);
+    QObject::connect(play, &QPushButton::clicked, player, &QMediaPlayer::play);
+    QObject::connect(pause, &QPushButton::clicked, player, &QMediaPlayer::pause);
+    QObject::connect(seek, &QSlider::sliderMoved, player, &QMediaPlayer::setPosition);
+    QObject::connect(player, &QMediaPlayer::durationChanged, seek, [seek](qint64 duration) {
+        seek->setRange(0, int(duration));
+    });
+    QObject::connect(player, &QMediaPlayer::positionChanged, seek, [seek](qint64 position) {
+        if (!seek->isSliderDown()) seek->setValue(int(position));
+    });
+    return player;
+}
+
+QCoro::Task<void> assembleOpeningPreview(QStringList clips, QString filename,
+    std::shared_ptr<QTemporaryDir> directory, QPointer<QMediaPlayer> player,
+    QPointer<QComboBox> choices, QPointer<QLabel> status)
+{
+    const auto result = co_await VideoClipProcessing::merge(clips, directory->filePath(filename), [player]() { return !player.isNull(); });
+    if (!player || !choices || !status) co_return;
+    choices->setEnabled(true);
+    if (!result.error.isEmpty() || result.path.isEmpty())
+    {
+        status->setText(QObject::tr("Couldn't assemble this preview. %1").arg(result.error));
+        co_return;
+    }
+    status->clear();
+    player->setSource(QUrl::fromLocalFile(result.path));
+    player->play();
+}
+
 } // namespace
 
 WidgetWorld3dStudio::WidgetWorld3dStudio(const QList<AbstractCli *> &availableClis,
@@ -139,10 +196,24 @@ WidgetWorld3dStudio::WidgetWorld3dStudio(const QList<AbstractCli *> &availableCl
     }
     hdr->addWidget(m_labelRendererStatus);
 
-    m_btnRunAll = new QPushButton(tr("▶ Run / Resume 9-Step Pipeline"), this);
+    m_btnStoryLab = new QPushButton(tr("Story Lab…"), this);
+    m_btnStoryLab->setObjectName(QStringLiteral("buttonWorld3dStoryLab"));
+    m_btnStoryLab->setToolTip(tr("Compare scripts and reader feedback without rendering any video."));
+    hdr->addWidget(m_btnStoryLab);
+    connect(m_btnStoryLab, &QPushButton::clicked, this, &WidgetWorld3dStudio::_openStoryLab);
+
+    m_btnPreviewFinished = new QPushButton(tr("Preview finished…"), this);
+    m_btnPreviewFinished->setObjectName(QStringLiteral("buttonWorld3dPreviewFinished"));
+    m_btnPreviewFinished->setEnabled(false);
+    hdr->addWidget(m_btnPreviewFinished);
+    connect(m_btnPreviewFinished, &QPushButton::clicked, this, &WidgetWorld3dStudio::_openFinishedPreview);
+
+    m_btnRunAll = new QPushButton(tr("▶ Run / Resume Part 1/1"), this);
     m_btnRunAll->setObjectName(QStringLiteral("buttonWorld3dRunAll"));
     m_btnRunAll->setStyleSheet(QStringLiteral(
         "QPushButton { background: #0f766e; color: white; font-weight: 700; padding: 5px 12px; border-radius: 5px; }"));
+    m_btnRunAll->setToolTip(tr("Plan the full story, then render and generate only the next unfinished part. "
+                               "Later parts require a separate click."));
     hdr->addWidget(m_btnRunAll);
 
     m_btnStop = new QPushButton(tr("■ Stop"), this);
@@ -209,7 +280,6 @@ WidgetWorld3dStudio::WidgetWorld3dStudio(const QList<AbstractCli *> &availableCl
     _updatePsychologyTooltips();
     _updateProportionBadge();
     _updateThreeDOnlyState();
-    _updateBeginAndPartControls();
     _refreshLearningJournalView();
 }
 
@@ -321,8 +391,8 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     m_editOpeningIdea->setObjectName(QStringLiteral("plainTextWorld3dOpeningIdea"));
     m_editOpeningIdea->setMinimumHeight(155);
     m_editOpeningIdea->setPlainText(m_workflow->state().config.openingIdea);
-    m_editOpeningIdea->setToolTip(tr("The script uses this opening direction together with the story idea."));
-    storyForm->addRow(tr("Opening idea"), m_editOpeningIdea);
+    m_editOpeningIdea->setToolTip(tr("Used with your idea for the opening, the full story and each alternate beginning."));
+    storyForm->addRow(tr("Story direction"), m_editOpeningIdea);
     connect(m_editOpeningIdea, &QPlainTextEdit::textChanged, this, [this]() {
         if (!m_updatingUi)
         {
@@ -417,7 +487,8 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
 
     lay->addWidget(storyBox);
 
-    // 2. Clip Type Proportions (55 / 25 / 15 / 5)
+    // 2. Clip Type Proportions
+    const auto &config = m_workflow->state().config;
     auto *propBox = new QGroupBox(tr("Clip Type Proportions (must sum to 100%)"), body);
     auto *propGrid = new QGridLayout(propBox);
 
@@ -433,16 +504,16 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     };
 
     m_spinDialoguePct = makePctSpin(
-        QStringLiteral("spinWorld3dDialoguePct"), 55,
+        QStringLiteral("spinWorld3dDialoguePct"), config.dialoguePct,
         tr("2-5 sec clip: Advance conflict; alternate speaker and listener."));
     m_spinSilentEmotionPct = makePctSpin(
-        QStringLiteral("spinWorld3dSilentEmotionPct"), 25,
+        QStringLiteral("spinWorld3dSilentEmotionPct"), config.silentEmotionPct,
         tr("3-6 sec clip: Reveal an emotional change without words."));
     m_spinEnvProductPct = makePctSpin(
-        QStringLiteral("spinWorld3dEnvProductPct"), 15,
+        QStringLiteral("spinWorld3dEnvProductPct"), config.environmentDetailPct,
         tr("1-3 sec clip: Establish place, shoes and context."));
     m_spinOtherActionPct = makePctSpin(
-        QStringLiteral("spinWorld3dOtherActionPct"), 5,
+        QStringLiteral("spinWorld3dOtherActionPct"), config.otherActionPct,
         tr("2-5 sec clip: Show a decision or meaningful movement."));
 
     propGrid->addWidget(new QLabel(tr("Spoken dialogue / narration (2-5s):"), propBox), 0, 0);
@@ -491,8 +562,8 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
         {
             m_workflow->mutableState().config.humanValidate3dFirst = checked;
             m_workflow->saveManifest();
+            _update3dReviewMode();
         }
-        if (m_btnApprove3d) m_btnApprove3d->setVisible(checked && !m_chkThreeDOnly->isChecked());
     });
 
     m_chkAddSubtitles = new QCheckBox(tr("Add subtitles (burn timed spoken dialogue captions onto clips)"), styleBox);
@@ -798,10 +869,6 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     m_comboActivePart->setObjectName(QStringLiteral("comboWorld3dActivePart"));
     m_comboActivePart->addItem(tr("Full Video"), 0);
     partRow->addWidget(m_comboActivePart, 1);
-    m_btnGenerateNextPart = new QPushButton(tr("▶ Generate Next Part"), leftBox);
-    m_btnGenerateNextPart->setObjectName(QStringLiteral("buttonWorld3dGenerateNextPart"));
-    m_btnGenerateNextPart->setVisible(false);
-    partRow->addWidget(m_btnGenerateNextPart);
     lLay->addLayout(partRow);
 
     auto *beginRow = new QHBoxLayout();
@@ -905,41 +972,12 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
         "Merges ONLY the contiguous [APPROVED] clips finished so far into a temporary preview MP4 and plays it "
         "(safe to click even while Step 7 generation is still running!)."));
     auto *btnPreview3d = new QPushButton(tr("Preview 3D"), rightBox);
-    auto *btnPreviewFinal = new QPushButton(tr("Preview Final"), rightBox);
     playBtns->addWidget(btnPlay);
     playBtns->addWidget(btnPause);
     playBtns->addWidget(m_btnPreviewApprovedSoFar);
     playBtns->addWidget(btnPreview3d);
-    playBtns->addWidget(btnPreviewFinal);
     playBtns->addStretch(1);
     rLay->addLayout(playBtns);
-    m_btnApprove3d = new QPushButton(tr("Approve selected 3D preview"), rightBox);
-    m_btnApprove3d->setObjectName(QStringLiteral("buttonWorld3dApprovePart"));
-    m_btnApprove3d->hide();
-    rLay->addWidget(m_btnApprove3d);
-    connect(m_btnApprove3d, &QPushButton::clicked, this, [this]() {
-        const auto &state = m_workflow->state();
-        const int part = state.config.totalParts == 1 ? 1 : _selectedTargetPartNumber();
-        const auto path = state.partPreview3dPaths.value(part);
-        if (path.isEmpty() || m_player->source() != QUrl::fromLocalFile(path))
-        {
-            QMessageBox::information(this, tr("Review 3D"), tr("Open the selected 3D preview first."));
-            return;
-        }
-        QString prompt;
-        if (part == 0)
-            prompt = tr("Approve all %1 parts for realistic generation?").arg(state.config.totalParts);
-        else
-            prompt = tr("Approve Part %1 for realistic generation?").arg(part);
-        if (part <= 1 && state.beginVariants.size() > 1)
-            prompt += tr("\nThis includes the openings you kept.");
-        if (QMessageBox::question(this, tr("Approve 3D"), prompt) != QMessageBox::Yes) return;
-        const auto result = m_workflow->approve3dPart(part);
-        _appendLog(result.message);
-        m_labelStage->setText(result.message);
-        _updateBeginAndPartControls();
-    });
-
     // Human surgical clip controls (matching Method 3 workflow)
     auto *fixBox = new QGroupBox(tr("Per-Clip Review, Fix & Escalation"), rightBox);
     auto *fixGrid = new QGridLayout(fixBox);
@@ -1014,19 +1052,6 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
             m_player->play();
         }
     });
-    connect(btnPreviewFinal, &QPushButton::clicked, this, [this]() {
-        const int part = _selectedTargetPartNumber();
-        const auto &st = m_workflow->state();
-        const QString pPath = st.config.effectiveThreeDOnly()
-            ? st.partPreview3dPaths.value(st.config.totalParts == 1 ? 1 : part)
-            : st.partAssembledVideoPaths.value(part, st.config.totalParts == 1 ? st.assembledVideoPath : QString{});
-        _loadVideoIntoPlayer(pPath, part > 0 ? tr("Assembled Part %1").arg(part) : tr("Assembled Final Video"));
-        if (m_player && !pPath.isEmpty() && QFileInfo::exists(pPath))
-        {
-            m_player->play();
-        }
-    });
-    connect(m_btnGenerateNextPart, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onRunNextUnrenderedPart);
     connect(m_comboSelectedBegin, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
         if (!m_updatingUi && idx >= 0)
         {
@@ -1092,13 +1117,34 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     connect(btnAssemble, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onAssemblePreview);
     connect(m_btnSaveFinal, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onSaveFinalCreative);
 
-    return w;
+    m_filmstripPages = new QStackedWidget(this);
+    m_filmstripPages->addWidget(w);
+    auto *review = new QWidget(m_filmstripPages);
+    auto *reviewLayout = new QVBoxLayout(review);
+    m_labelReviewPart = new QLabel(review);
+    m_labelReviewPart->setAlignment(Qt::AlignCenter);
+    m_labelReviewPart->setStyleSheet(QStringLiteral("font-size: 18px; font-weight: 700;"));
+    auto *hint = new QLabel(tr("Review the 3D preview before starting realistic video generation."), review);
+    hint->setAlignment(Qt::AlignCenter);
+    hint->setWordWrap(true);
+    m_btnOpen3dReview = new QPushButton(tr("Preview 3D…"), review);
+    m_btnOpen3dReview->setObjectName(QStringLiteral("buttonWorld3dOpenReview"));
+    m_btnOpen3dReview->setMinimumSize(180, 44);
+    reviewLayout->addStretch();
+    reviewLayout->addWidget(m_labelReviewPart);
+    reviewLayout->addWidget(hint);
+    reviewLayout->addWidget(m_btnOpen3dReview, 0, Qt::AlignHCenter);
+    reviewLayout->addStretch();
+    m_filmstripPages->addWidget(review);
+    connect(m_btnOpen3dReview, &QPushButton::clicked, this, &WidgetWorld3dStudio::_open3dReview);
+    return m_filmstripPages;
 }
 
 void WidgetWorld3dStudio::setProjectDir(const QString &projectDir)
 {
     if (m_projectDir != projectDir)
     {
+        m_comboActivePart->setCurrentIndex(-1);
         m_comboSelectedBegin->blockSignals(true);
         m_comboSelectedBegin->clear();
         m_comboSelectedBegin->blockSignals(false);
@@ -1412,7 +1458,6 @@ void WidgetWorld3dStudio::_syncUiFromState()
     _updatePsychologyTooltips();
     _updateProportionBadge();
     _updateThreeDOnlyState();
-    _updateBeginAndPartControls();
     _refreshCharactersAndScenesTables();
     _refreshFilmstrip();
 }
@@ -1576,7 +1621,6 @@ void WidgetWorld3dStudio::_updateThreeDOnlyState()
 
     const bool only3d = m_chkThreeDOnly->isChecked();
     m_chkHumanValidate->setEnabled(!only3d && !m_busy);
-    m_btnApprove3d->setVisible(!only3d && m_chkHumanValidate->isChecked());
     m_videoGeneratorsContainer->setEnabled(!only3d);
     m_comboImageCli->setEnabled(!only3d);
     if (m_comboPolicyFallbackCli) m_comboPolicyFallbackCli->setEnabled(!only3d);
@@ -1585,6 +1629,14 @@ void WidgetWorld3dStudio::_updateThreeDOnlyState()
     m_spinVideoRetries->setEnabled(!only3d);
     if (m_spinPolicyFallbackAfter) m_spinPolicyFallbackAfter->setEnabled(!only3d);
     m_spinTotalTweaks->setEnabled(!only3d);
+
+    if (!m_updatingUi)
+    {
+        auto &config = m_workflow->mutableState().config;
+        config.styleId = styleId;
+        config.threeDOnly = only3d;
+        _updateBeginAndPartControls();
+    }
 }
 
 void WidgetWorld3dStudio::_updateBeginAndPartControls()
@@ -1601,7 +1653,7 @@ void WidgetWorld3dStudio::_updateBeginAndPartControls()
 
     if (m_comboActivePart)
     {
-        const int prevData = m_comboActivePart->currentData().toInt();
+        const int prevData = m_comboActivePart->currentIndex() < 0 ? 1 : m_comboActivePart->currentData().toInt();
         m_comboActivePart->blockSignals(true);
         m_comboActivePart->clear();
         if (parts <= 1)
@@ -1612,16 +1664,16 @@ void WidgetWorld3dStudio::_updateBeginAndPartControls()
         {
             for (int p = 1; p <= parts; ++p)
             {
-                const bool ready = st.isPartRendered(p);
+                const bool ready = m_workflow->isPartComplete(p);
                 const QString sc = st.partFinalizedShortCodes.value(p);
                 QString lbl = tr("Part %1 / %2").arg(p).arg(parts);
                 if (!sc.isEmpty()) lbl += tr(" (Saved: %1)").arg(sc);
+                else if (ready) lbl += tr(" (Ready)");
                 else if (st.config.humanValidate3dFirst && !st.config.effectiveThreeDOnly()
                          && !st.previewRevisions.value(p).isEmpty())
                     lbl += st.approved3dRevisions.value(p) == st.previewRevisions.value(p)
                         ? tr(" (3D approved)") : tr(" (Review 3D)");
-                else if (ready) lbl += tr(" (Ready)");
-                else lbl += tr(" (Not rendered)");
+                else lbl += tr(" (Pending)");
                 m_comboActivePart->addItem(lbl, p);
             }
             m_comboActivePart->addItem(tr("Full Combined (Parts 1-%1)").arg(parts), 0);
@@ -1632,27 +1684,11 @@ void WidgetWorld3dStudio::_updateBeginAndPartControls()
         m_comboActivePart->blockSignals(false);
     }
 
-    if (m_btnGenerateNextPart)
-    {
-        int nextPart = 0;
-        if (parts > 1 && !st.scenes.isEmpty())
-        {
-            for (int p = 1; p <= parts; ++p)
-            {
-                if (!st.isPartRendered(p))
-                {
-                    nextPart = p;
-                    break;
-                }
-            }
-        }
-        m_btnGenerateNextPart->setVisible(nextPart > 0);
-        if (nextPart > 0)
-        {
-            m_btnGenerateNextPart->setText(tr("▶ Generate Part %1/%2").arg(nextPart).arg(parts));
-            m_btnGenerateNextPart->setProperty("nextPartNumber", nextPart);
-        }
-    }
+    const int nextPart = _nextUnfinishedPart();
+    m_btnRunAll->setText(nextPart > 0
+        ? tr("▶ Run / Resume Part %1/%2").arg(nextPart).arg(parts)
+        : tr("All parts generated"));
+    m_btnRunAll->setEnabled(!m_busy && nextPart > 0);
 
     if (m_comboSelectedBegin && m_btnPreviewBegin)
     {
@@ -1683,6 +1719,7 @@ void WidgetWorld3dStudio::_updateBeginAndPartControls()
         m_comboSelectedBegin->blockSignals(false);
         _updateOpeningReviewControls();
     }
+    _update3dReviewMode();
 }
 
 void WidgetWorld3dStudio::_updateOpeningReviewControls()
@@ -1700,6 +1737,390 @@ void WidgetWorld3dStudio::_updateOpeningReviewControls()
     m_btnExportOpenings->setEnabled(!m_busy && std::any_of(openings.cbegin(), openings.cend(), [](const auto &opening) {
         return opening.decision == World3d::OpeningDecision::Approved;
     }));
+}
+
+int WidgetWorld3dStudio::_pending3dReviewPart() const
+{
+    const auto &state = m_workflow->state();
+    if (!state.config.humanValidate3dFirst || state.config.effectiveThreeDOnly()) return 0;
+    const int part = _nextUnfinishedPart();
+    if (part == 0 || !QFileInfo::exists(state.partPreview3dPaths.value(part))) return 0;
+    const auto revision = state.previewRevisions.value(part);
+    return revision.isEmpty() || state.approved3dRevisions.value(part) != revision ? part : 0;
+}
+
+void WidgetWorld3dStudio::_update3dReviewMode()
+{
+    const int part = _pending3dReviewPart();
+    m_filmstripPages->setCurrentIndex(part > 0 ? 1 : 0);
+    for (int tab = 0; tab < 3; ++tab)
+        m_tabs->setTabEnabled(tab, part == 0);
+
+    m_btnStoryLab->setEnabled(!m_busy && part == 0);
+    m_btnRunAll->setEnabled(!m_busy && part == 0 && _nextUnfinishedPart() > 0);
+    m_btnOpen3dReview->setEnabled(!m_busy);
+    bool hasFinishedPart = false;
+    for (int p = 1; p <= m_workflow->state().config.totalParts && !hasFinishedPart; ++p)
+        hasFinishedPart = m_workflow->isPartComplete(p);
+    m_btnPreviewFinished->setEnabled(hasFinishedPart);
+    if (part > 0)
+    {
+        m_labelReviewPart->setText(tr("Part %1/%2 is ready for 3D review")
+            .arg(part).arg(m_workflow->state().config.totalParts));
+        m_tabs->setCurrentIndex(3);
+        if (!m_busy)
+        {
+            const QString status = tr("Part %1 • Awaiting 3D approval").arg(part);
+            m_labelStage->setText(status);
+            m_progressBar->setValue(6);
+            m_progressBar->setFormat(status);
+        }
+    }
+    emit reviewControlsChanged();
+}
+
+void WidgetWorld3dStudio::_openStoryLab()
+{
+    if (m_busy || m_projectDir.isEmpty()) return;
+    _syncConfigFromUi();
+    const QString project = m_projectDir;
+    const auto empty = [this]() {
+        const auto &state = m_workflow->state();
+        return state.scenes.isEmpty() && state.initialScript.isEmpty() && state.refinedScript.isEmpty()
+               && state.beginVariants.isEmpty();
+    };
+    DialogStoryLab dialog(m_workflow->state().config, project, empty(), this);
+    if (dialog.exec() != QDialog::Accepted || project != m_projectDir || !empty() || m_busy) return;
+
+    const auto row = dialog.selection();
+    const auto topic = row.value("topic").toObject();
+    const auto settings = row.value("settings").toObject();
+    auto state = m_workflow->state();
+    auto &cfg = state.config;
+    const int parts = settings.value("parts").toInt();
+    const int seconds = settings.value("seconds").toInt();
+    const auto idea = topic.value("idea").toString().trimmed();
+    const auto need = topic.value("need").toString();
+    const auto mechanism = topic.value("mechanism").toString();
+    const auto script = row.value("script").toString().trimmed();
+    if (parts < 1 || parts > 10 || seconds < 300 || seconds > 1800 || idea.isEmpty() || script.isEmpty()
+        || m_comboSocialNeed->findData(need) < 0 || m_comboMechanism->findData(mechanism) < 0
+        || script.count(QStringLiteral("=== PART ")) != parts)
+    {
+        QMessageBox::warning(this, tr("Story Lab"), tr("The selected script or its settings are incompatible with this project."));
+        return;
+    }
+    if ((idea != cfg.idea || parts != cfg.totalParts || seconds != cfg.targetDurationSec
+         || need != cfg.socialNeedId || mechanism != cfg.narrativeMechanismId
+         || topic.value("direction").toString(cfg.openingIdea) != cfg.openingIdea)
+        && QMessageBox::question(this, tr("Import story settings"),
+             tr("Use this script’s idea, story direction, social need, mechanism, duration and part count? "
+                "Your current clip proportions and rendering settings will be kept.")) != QMessageBox::Yes) return;
+    cfg.idea = idea;
+    cfg.openingIdea = topic.value("direction").toString(cfg.openingIdea);
+    cfg.socialNeedId = need;
+    cfg.narrativeMechanismId = mechanism;
+    cfg.totalParts = parts;
+    cfg.targetDurationSec = seconds;
+    state.title = row.value("title").toString();
+    state.hookText = row.value("hook").toString();
+    state.postDescription = row.value("description").toString();
+    state.initialScript = state.refinedScript = script;
+    state.stage = QStringLiteral("SCRIPT_REVIEW");
+    state.scriptReviewHistory = {{QStringLiteral("story_lab"), 1, true,
+        tr("Selected %1 in Story Lab (%2/100)").arg(row.value("mode").toString()).arg(row.value("score").toDouble()),
+        QString::fromUtf8(QJsonDocument(row.value("reviews").toObject()).toJson(QJsonDocument::Compact))}};
+    if (!state.saveToFile(m_workflow->manifestPath()))
+    {
+        QMessageBox::warning(this, tr("Story Lab"), tr("Could not save this script to the project."));
+        return;
+    }
+    m_workflow->setState(state);
+    m_tabs->setCurrentIndex(1);
+    _appendLog(tr("Script saved. Run / Resume will continue with the scene breakdown."));
+}
+
+void WidgetWorld3dStudio::_openFinishedPreview()
+{
+    struct Cut
+    {
+        QString label;
+        QString path;
+        QStringList clips;
+    };
+    QList<Cut> cuts;
+    const auto &state = m_workflow->state();
+    for (int part = 1; part <= state.config.totalParts; ++part)
+    {
+        const auto path = m_workflow->finishedPartPath(part);
+        if (path.isEmpty()) continue;
+        const QString label = tr("Part %1").arg(part);
+        const int active = state.activeBeginIndex();
+        if (part != 1 || active < 0 || state.beginVariants.size() <= 1)
+        {
+            cuts.append({label, path, {}});
+            continue;
+        }
+
+        const auto &opening = state.beginVariants[active];
+        cuts.append({tr("Part 1 — %1").arg(opening.label), path, {}});
+        for (int i = 0; i < state.beginVariants.size(); ++i)
+        {
+            if (i == active) continue;
+            const auto clips = m_workflow->finishedOpeningClips(i);
+            if (!clips.isEmpty())
+                cuts.append({tr("Part 1 — %1").arg(state.beginVariants[i].label), {}, clips});
+        }
+    }
+    if (state.config.totalParts > 1)
+    {
+        const auto combined = m_workflow->finishedPartPath(0);
+        if (!combined.isEmpty()) cuts.append({tr("Full combined video"), combined, {}});
+    }
+    if (cuts.isEmpty()) return;
+
+    stopPlayback();
+    auto directory = std::make_shared<QTemporaryDir>();
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("dialogWorld3dFinishedPreview"));
+    dialog.setWindowTitle(tr("Preview finished videos"));
+    const auto screenSize = screen()->availableGeometry().size();
+    dialog.resize(qMin(980, screenSize.width() - 48), qMin(940, screenSize.height() - 48));
+
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *choices = new QComboBox(&dialog);
+    choices->setObjectName(QStringLiteral("comboWorld3dFinishedCut"));
+    for (const auto &cut : cuts) choices->addItem(cut.label);
+    layout->addWidget(choices);
+
+    auto *player = addPreviewPlayer(&dialog, layout);
+    auto *status = new QLabel(&dialog);
+    status->setWordWrap(true);
+    layout->addWidget(status);
+    connect(player, &QMediaPlayer::errorOccurred, status,
+        [status](QMediaPlayer::Error, const QString &error) { status->setText(error); });
+    auto *close = new QPushButton(tr("Close"), &dialog);
+    layout->addWidget(close, 0, Qt::AlignRight);
+    connect(close, &QPushButton::clicked, &dialog, &QDialog::reject);
+    QCoro::Task<void> previewTask;
+    const auto playCut = [&](int index) {
+        const auto &cut = cuts[index];
+        const QString filename = QStringLiteral("cut_%1.mp4").arg(index);
+        const QString cached = directory->filePath(filename);
+        const QString path = cut.path.isEmpty() ? cached : cut.path;
+        status->clear();
+        if (QFileInfo::exists(path))
+        {
+            player->setSource(QUrl::fromLocalFile(path));
+            player->play();
+            return;
+        }
+
+        player->setSource({});
+        if (!directory->isValid() || cut.clips.isEmpty())
+        {
+            status->setText(tr("The preview file is unavailable."));
+            return;
+        }
+        choices->setEnabled(false);
+        status->setText(tr("Assembling this opening with the rest of Part 1…"));
+        previewTask = assembleOpeningPreview(cut.clips, filename, directory, player, choices, status);
+    };
+    connect(choices, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, playCut);
+    playCut(0);
+    dialog.exec();
+    player->setSource({});
+}
+
+void WidgetWorld3dStudio::_open3dReview()
+{
+    const int part = _pending3dReviewPart();
+    if (m_busy || part == 0) return;
+
+    stopPlayback();
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("dialogWorld3dReview"));
+    dialog.setWindowTitle(tr("3D Review • Part %1").arg(part));
+    const auto screenSize = screen()->availableGeometry().size();
+    dialog.resize(qMin(980, screenSize.width() - 48), qMin(940, screenSize.height() - 48));
+
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *previews = new QComboBox(&dialog);
+    previews->setObjectName(QStringLiteral("comboWorld3dReviewPreview"));
+    layout->addWidget(previews);
+    auto *player = addPreviewPlayer(&dialog, layout);
+
+    auto *openingActions = new QHBoxLayout();
+    auto *approveOpening = new QPushButton(tr("Approve opening"), &dialog);
+    auto *rejectOpening = new QPushButton(tr("Reject opening"), &dialog);
+    auto *useOpening = new QPushButton(tr("Use in Part 1 preview"), &dialog);
+    auto *more = new QPushButton(tr("Generate more openings…"), &dialog);
+    for (auto *button : {approveOpening, rejectOpening, useOpening, more})
+    {
+        button->setVisible(part == 1);
+        openingActions->addWidget(button);
+    }
+    layout->addLayout(openingActions);
+
+    auto *status = new QLabel(&dialog);
+    status->setWordWrap(true);
+    layout->addWidget(status);
+    auto *actions = new QHBoxLayout();
+    auto *refreshPreview = new QPushButton(tr("Refresh part preview"), &dialog);
+    refreshPreview->setObjectName(QStringLiteral("buttonWorld3dRefreshReviewPreview"));
+    auto *refreshPulse = new QTimer(&dialog);
+    refreshPulse->setInterval(850);
+    const QString refreshStyle = QStringLiteral(
+        "QPushButton { background-color: %1; color: white; font-weight: 700; "
+        "border: 1px solid #fbbf24; border-radius: 4px; padding: 4px 8px; }");
+    const QString brightRefresh = refreshStyle.arg(QStringLiteral("#9a4a0d"));
+    const QString dimRefresh = refreshStyle.arg(QStringLiteral("#64330e"));
+    connect(refreshPulse, &QTimer::timeout, refreshPreview, [refreshPreview, brightRefresh, dimRefresh]() {
+        refreshPreview->setStyleSheet(refreshPreview->styleSheet() == brightRefresh ? dimRefresh : brightRefresh);
+    });
+    const auto updateRefreshButton = [&](bool needed, bool canRefresh) {
+        refreshPreview->setVisible(needed);
+        refreshPreview->setEnabled(canRefresh);
+        if (needed && canRefresh)
+        {
+            if (!refreshPulse->isActive())
+            {
+                refreshPreview->setStyleSheet(brightRefresh);
+                refreshPulse->start();
+            }
+        }
+        else
+        {
+            refreshPulse->stop();
+            refreshPreview->setStyleSheet({});
+        }
+    };
+    auto *stop = new QPushButton(tr("Stop"), &dialog);
+    auto *close = new QPushButton(tr("Close"), &dialog);
+    auto *approvePart = new QPushButton(tr("Approve 3D and generate Part %1").arg(part), &dialog);
+    approvePart->setObjectName(QStringLiteral("buttonWorld3dApprovePart"));
+    approvePart->setAutoDefault(false);
+    for (auto *button : {refreshPreview, stop, close, approvePart})
+        actions->addWidget(button);
+    layout->addLayout(actions);
+    connect(close, &QPushButton::clicked, &dialog, &QDialog::reject);
+    connect(stop, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onStopClicked);
+
+    const auto update = [&]() {
+        const auto &state = m_workflow->state();
+        const int selected = previews->currentData().toInt() - 1;
+        const int active = state.activeBeginIndex();
+        const auto &openings = state.beginVariants;
+        const bool showingOpening = part == 1 && selected >= 0 && selected < openings.size();
+        const auto decision = showingOpening ? openings[selected].decision : World3d::OpeningDecision::Pending;
+        const bool rejected = decision == World3d::OpeningDecision::Rejected;
+        const bool current = !state.previewRevisions.value(part).isEmpty();
+        const QString path = showingOpening ? openings[selected].preview3dPath : state.partPreview3dPaths.value(part);
+        const bool playable = QFileInfo::exists(path) && (showingOpening || current);
+        {
+            const QSignalBlocker blocker(previews);
+            previews->clear();
+            previews->addItem(tr("Full Part %1 preview").arg(part), 0);
+            if (part == 1)
+            {
+                for (int i = 0; i < openings.size(); ++i)
+                {
+                    const auto &opening = openings[i];
+                    QString label = opening.label;
+                    if (i == active) label += tr(" • In Part 1");
+                    if (opening.decision == World3d::OpeningDecision::Approved) label += tr(" • Approved");
+                    if (opening.decision == World3d::OpeningDecision::Rejected) label += tr(" • Rejected");
+                    previews->addItem(label, i + 1);
+                }
+            }
+            previews->setCurrentIndex(showingOpening ? selected + 1 : 0);
+        }
+        const QUrl source = playable && !m_busy ? QUrl::fromLocalFile(path) : QUrl{};
+        if (player->source() != source)
+        {
+            player->setSource(source);
+            if (!source.isEmpty()) player->play();
+        }
+        previews->setEnabled(!m_busy);
+        approveOpening->setText(decision == World3d::OpeningDecision::Approved
+            ? tr("Remove approval") : tr("Approve opening"));
+        rejectOpening->setText(rejected ? tr("Restore opening") : tr("Reject opening"));
+        approveOpening->setEnabled(!m_busy && showingOpening && playable && !rejected);
+        rejectOpening->setEnabled(!m_busy && showingOpening);
+        useOpening->setEnabled(!m_busy && showingOpening && playable && !rejected && selected != active);
+        more->setEnabled(!m_busy && !state.scenes.isEmpty());
+        updateRefreshButton(!current, !m_busy && (part != 1 || openings.isEmpty() || active >= 0));
+        stop->setVisible(m_busy);
+        approvePart->setEnabled(!m_busy && !showingOpening && playable);
+        if (m_busy) status->setText(m_labelStage->text());
+        else if (part == 1 && !openings.isEmpty() && active < 0)
+            status->setText(tr("Restore an opening or generate a new one to review Part 1."));
+        else if (!current) status->setText(tr("Next: click Refresh part preview, then review the updated cut."));
+        else if (showingOpening) status->setText(tr("Approve openings for export and reject openings to skip during realistic generation."));
+        else status->setText(tr("Approving the full part starts realistic generation for this part and any openings you kept."));
+    };
+
+    connect(this, &WidgetWorld3dStudio::reviewControlsChanged, &dialog, update);
+    connect(previews, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, update);
+    connect(m_workflow, &World3d::World3dProductionWorkflow::stageProgress, &dialog,
+        [status](int, int, const QString &label) { status->setText(label); });
+    connect(approveOpening, &QPushButton::clicked, &dialog, [&]() {
+        const int index = previews->currentData().toInt() - 1;
+        const auto decision = m_workflow->state().beginVariants[index].decision == World3d::OpeningDecision::Approved
+            ? World3d::OpeningDecision::Pending : World3d::OpeningDecision::Approved;
+        const auto result = m_workflow->setOpeningDecision(index, decision);
+        if (!result.ok) status->setText(result.message);
+    });
+    connect(rejectOpening, &QPushButton::clicked, &dialog, [&]() {
+        const int index = previews->currentData().toInt() - 1;
+        const auto decision = m_workflow->state().beginVariants[index].decision == World3d::OpeningDecision::Rejected
+            ? World3d::OpeningDecision::Pending : World3d::OpeningDecision::Rejected;
+        const auto result = m_workflow->setOpeningDecision(index, decision);
+        if (!result.ok) status->setText(result.message);
+    });
+    connect(useOpening, &QPushButton::clicked, &dialog, [&]() {
+        m_workflow->selectBeginVariant(previews->currentData().toInt() - 1);
+    });
+    connect(more, &QPushButton::clicked, &dialog, [&]() {
+        bool ok = false;
+        const int count = QInputDialog::getInt(&dialog, tr("Generate more openings"),
+            tr("How many additional 3D openings?"), 2, 1, 5, 1, &ok);
+        if (ok) m_activeTask = std::make_unique<QCoro::Task<void>>(_taskGenerateExtraBegins(count));
+    });
+    connect(refreshPreview, &QPushButton::clicked, &dialog, [&]() {
+        previews->setCurrentIndex(0);
+        m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep6(-1, part));
+    });
+    connect(approvePart, &QPushButton::clicked, &dialog, [&]() {
+        const auto result = m_workflow->approve3dPart(part);
+        _appendLog(result.message);
+        if (result.ok) dialog.accept();
+        else
+        {
+            status->setText(result.message);
+            updateRefreshButton(true, true);
+        }
+    });
+
+    update();
+    if (dialog.exec() == QDialog::Accepted)
+    {
+        player->stop();
+        player->setSource({});
+        const int target = m_workflow->state().config.totalParts == 1 ? 0 : part;
+        m_comboActivePart->setCurrentIndex(m_comboActivePart->findData(target));
+        m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunFullPipeline(target));
+    }
+}
+
+int WidgetWorld3dStudio::_nextUnfinishedPart() const
+{
+    const int parts = m_spinTotalParts->value();
+    for (int part = 1; part <= parts; ++part)
+    {
+        if (!m_workflow->isPartComplete(part)) return part;
+    }
+    return 0;
 }
 
 int WidgetWorld3dStudio::_selectedTargetPartNumber() const
@@ -1884,10 +2305,9 @@ void WidgetWorld3dStudio::_loadVideoIntoPlayer(const QString &videoPath, const Q
 void WidgetWorld3dStudio::_setBusy(bool busy)
 {
     m_busy = busy;
+    m_btnStoryLab->setEnabled(!busy && _pending3dReviewPart() == 0);
     m_editOpeningIdea->setReadOnly(busy);
-    m_btnRunAll->setEnabled(!busy);
-    m_btnApprove3d->setEnabled(!busy);
-    m_btnGenerateNextPart->setEnabled(!busy);
+    m_btnRunAll->setEnabled(!busy && _nextUnfinishedPart() > 0);
     m_btnGenerateExtraBegins->setEnabled(!busy && !m_workflow->state().scenes.isEmpty());
     m_comboSelectedBegin->setEnabled(!busy && !m_workflow->state().beginVariants.isEmpty());
     _updateOpeningReviewControls();
@@ -1899,6 +2319,7 @@ void WidgetWorld3dStudio::_setBusy(bool busy)
     m_btnRunStep7To9->setEnabled(!busy);
     m_btnRerender3dScene->setEnabled(!busy);
     m_btnSaveFinal->setEnabled(!busy);
+    _update3dReviewMode();
 }
 
 void WidgetWorld3dStudio::_appendLog(const QString &line)
@@ -1956,6 +2377,7 @@ World3d::World3dProductionWorkflow::RunContext WidgetWorld3dStudio::_buildRunCon
 
 void WidgetWorld3dStudio::_onRunFullPipeline()
 {
+    if (m_busy) return;
     _syncConfigFromUi();
     const QStringList issues = World3d::validateConfig(m_workflow->state().config);
     if (!issues.isEmpty())
@@ -1963,25 +2385,21 @@ void WidgetWorld3dStudio::_onRunFullPipeline()
         QMessageBox::warning(this, tr("Check 3D World Inputs"), issues.join(QStringLiteral("\n")));
         return;
     }
+    const int nextPart = _nextUnfinishedPart();
+    if (nextPart == 0) return;
     m_workflow->saveManifest();
-    const int targetPart = _selectedTargetPartNumber();
+    const int targetPart = m_workflow->state().config.totalParts == 1 ? 0 : nextPart;
+    m_comboActivePart->setCurrentIndex(m_comboActivePart->findData(targetPart));
     m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunFullPipeline(targetPart));
 }
 
-void WidgetWorld3dStudio::_onRunNextUnrenderedPart()
+int WidgetWorld3dStudio::_selectedGenerationPart()
 {
-    _syncConfigFromUi();
-    const int nextPart = m_btnGenerateNextPart ? m_btnGenerateNextPart->property("nextPartNumber").toInt() : 1;
-    if (nextPart > 0)
-    {
-        if (m_comboActivePart)
-        {
-            const int idx = m_comboActivePart->findData(nextPart);
-            if (idx >= 0) m_comboActivePart->setCurrentIndex(idx);
-        }
-        m_workflow->saveManifest();
-        m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunFullPipeline(nextPart));
-    }
+    const int part = _selectedTargetPartNumber();
+    if (part > 0 || m_workflow->state().config.totalParts == 1) return part;
+    QMessageBox::information(this, tr("Select a part"),
+                             tr("Choose a delivery part in Filmstrip before running this step."));
+    return -1;
 }
 
 void WidgetWorld3dStudio::_onRunStep1To2()
@@ -2001,15 +2419,19 @@ void WidgetWorld3dStudio::_onRunStep3To5()
 void WidgetWorld3dStudio::_onRunStep6()
 {
     _syncConfigFromUi();
+    const int part = _selectedGenerationPart();
+    if (part < 0) return;
     m_workflow->saveManifest();
-    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep6(-1, _selectedTargetPartNumber()));
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep6(-1, part));
 }
 
 void WidgetWorld3dStudio::_onRunStep7To9()
 {
     _syncConfigFromUi();
+    const int part = _selectedGenerationPart();
+    if (part < 0) return;
     m_workflow->saveManifest();
-    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep7To9(-1, _selectedTargetPartNumber()));
+    m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep7To9(-1, part));
 }
 
 void WidgetWorld3dStudio::_onStopClicked()
@@ -2148,20 +2570,13 @@ QCoro::Task<void> WidgetWorld3dStudio::_taskRunFullPipeline(int targetPartNumber
     }
     else
     {
-        const bool waiting = m_workflow->state().stage == QLatin1String("AWAITING_3D_APPROVAL");
-        if (waiting)
-        {
-            m_labelStage->setText(tr("Review 3D before realistic generation"));
-            m_comboActivePart->setCurrentIndex(m_comboActivePart->findData(targetPartNumber));
-        }
         _appendLog(res.message);
         m_tabs->setCurrentIndex(3);
-        _loadVideoIntoPlayer(res.outputPath,
-                             waiting ? (targetPartNumber > 0 ? tr("Review 3D • Part %1").arg(targetPartNumber)
-                                                             : tr("Review full 3D preview"))
-                             : targetPartNumber > 0
-                                 ? tr("Assembled Part %1").arg(targetPartNumber)
-                                 : tr("Assembled 3D World Video"));
+        if (_pending3dReviewPart() == 0)
+        {
+            _loadVideoIntoPlayer(res.outputPath, targetPartNumber > 0
+                ? tr("Assembled Part %1").arg(targetPartNumber) : tr("Assembled 3D World Video"));
+        }
     }
 }
 

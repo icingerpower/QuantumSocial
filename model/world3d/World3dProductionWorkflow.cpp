@@ -600,6 +600,17 @@ const QString STAGING_DIRECTION = QStringLiteral(
     "keys, door lock, or manila folder) in actionSummary. NEVER print a later-part twist spoiler or text that contradicts "
     "the adjacent spoken dialogue on a document insert. Avoid stacking redundant silent inserts, vacant room filler, and repeated frontal portraits.\n");
 
+const QString STAKES_DIRECTION = QStringLiteral(
+    "\nTHREAT AND CONSEQUENCES THROUGH THE STORY:\n"
+    "Track the original threatened loss, who can impose it, and why it matters to the protagonist. "
+    "Give the ultimatum an early visible consequence, then bring its pressure back through the middle "
+    "and near the end of each part before the resolution. Each return must change the situation: "
+    "the antagonist follows through, the loss becomes more likely, an ally withdraws support, or resisting costs more. "
+    "Build each unresolved part ending around an active point-of-no-return move, a concrete smoking-gun clue tease, "
+    "or an immediate escalating threat tied to that loss—NEVER end a part on a passive rhetorical yes/no question whose answer "
+    "viewers already know or on a motionless static object/shoe shot. Show two different credible steps toward a way out in each part. Let any discovery or temporary "
+    "win change the protagonist's chances. Let the final payoff answer the opening threat and deliver the selected narrative mechanism.\n");
+
 QString openingIdeaBrief(const World3dConfig &config)
 {
     const QString openingIdea = config.openingIdea.trimmed();
@@ -609,10 +620,10 @@ QString openingIdeaBrief(const World3dConfig &config)
     }
     const auto &need = socialNeedById(config.socialNeedId);
     const auto &mechanism = narrativeMechanismById(config.narrativeMechanismId);
-    return QStringLiteral("\nOPENING DIRECTION FOR THIS STORY:\n%1\n"
+    return QStringLiteral("\nSTORY AND OPENING DIRECTION:\n%1\n"
                           "Make the stakes specific to the selected main social need, %2, and its underlying fear: %3. "
                           "Set up the selected narrative mechanism, %4, through the protagonist's choice and the viewer's hope for what happens next. "
-                          "Apply this to Part 1 and its alternate openings. Adapt examples to the story and keep lines short enough for their shots.\n")
+                          "Set up these stakes in Part 1 and all alternate openings. Each alternate must lead into the same shared consequences. Adapt examples to the story and keep lines short enough for their shots.\n")
         .arg(openingIdea, need.label, need.underlyingFear, mechanism.label);
 }
 
@@ -942,7 +953,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
              need.label, need.tier, need.underlyingFear, need.emotionalArc, need.reward,
              mech.label, mech.drivesEngagement, mech.femaleAudienceAngle,
              fashionDirective)
-        .arg(minWords) + openingIdeaBrief(m_state.config);
+        .arg(minWords) + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
 
     const CliRunResult res = co_await ctx.scriptCli->runPrompt(prompt, m_projectDir);
     if (m_cancelled)
@@ -1025,7 +1036,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             "2. Does every scene raise emotional tension and leave an open question pulling viewers forward?\n"
             "3. Are all spoken lines sharp, emotionally charged, and free of filler?\n"
             "4. Are physical actions strictly SIMPLE (zero fighting/combat/stunts)?\n"
-            "5. Does every unresolved part end on an ACTIVE, high-suspense point-of-no-return beat (a defiant move taken, a concrete smoking-gun clue teased, or a sudden arrival)—NOT a predictable rhetorical yes/no question? Does Part 1 stay propulsive and deliver the hook's central turning point rather than stalling in one repetitive argument?\n\n"
+            "5. Where does the opening threat first cost the protagonist something, and how does that loss deepen "
+            "or come back into play in each part? Repair stretches where exposition takes over and the original stakes drop out.\n"
+            "Check only the first 30 spoken words for the specific loss to each person and the personal bond. "
+            "Then check Part 1 alone for the opponent’s gain, the guide or discovery and the hero’s first action. "
+            "Repair missing evidence in dialogue rather than relying on later parts or the synopsis.\n"
+            "6. Does every unresolved part end on an ACTIVE, high-suspense point-of-no-return beat (a defiant move taken, a concrete smoking-gun clue teased, or a sudden arrival)—NOT a predictable rhetorical yes/no question? Does Part 1 stay propulsive and deliver the hook's central turning point rather than stalling in one repetitive argument?\n\n"
             "If nothing meaningful remains to improve, set \"done\": true.\n"
             "Otherwise set \"done\": false and return the full improved script in \"improvedScript\".\n"
             "Reply ONLY with JSON:\n"
@@ -1034,7 +1050,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             .arg(need.label, need.underlyingFear, need.emotionalArc, need.reward,
                  mech.label, mech.drivesEngagement)
             .arg(round).arg(maxRounds)
-            .arg(m_state.refinedScript) + openingIdeaBrief(m_state.config);
+            .arg(m_state.refinedScript) + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
 
         const CliRunResult res = co_await reviewer->runPrompt(prompt, m_projectDir);
         if (m_cancelled)
@@ -1163,7 +1179,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 .arg(m_state.config.environmentDetailPct)
                 .arg(m_state.config.otherActionPct)
                 .arg(repairBlock, m_state.refinedScript)
-                .arg(m_state.config.totalParts) + STAGING_DIRECTION + openingIdeaBrief(m_state.config);
+                .arg(m_state.config.totalParts) + STAGING_DIRECTION + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
 
             CliRunResult res;
             for (AbstractCli *cand : cliFallbackOrder)
@@ -1373,7 +1389,10 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 "- Keep descriptions concise (1-2 sharp sentences per scene).\n"
                 "- Avoid stacking back-to-back silent inserts that drag pacing; make every silent beat show a concrete escalation, physical move, or clue. "
                 "Never end an unresolved part on a static shoe/object shot after a passive question—end on an active defiant move or urgent reveal.\n"
-                "- NO PROP SPOILERS: Document/phone inserts must match the exact prop (desk/conference phone keypad vs smartphone) and NEVER print later-part twist spoilers or text contradicting adjacent dialogue.\n\n"
+                "- NO PROP SPOILERS: Document/phone inserts must match the exact prop (desk/conference phone keypad vs smartphone) and NEVER print later-part twist spoilers or text contradicting adjacent dialogue.\n"
+                "- When the script raises or delivers a threat, show who imposes it and what changes for the protagonist. "
+                "Show a brief reaction or a concrete loss of trust, access, or status where the action supports it. "
+                "Keep the script block's place in the escalation and preserve its spoken lines.\n\n"
                 "CHARACTER & LOCATION BIBLE:\n%12\n\n"
                 "SCRIPT BLOCK %1/%2 (PART %3):\n%13\n\n"
                 "Reply ONLY with valid JSON:\n"
@@ -1516,12 +1535,15 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             "2. Dialogue shots alternate speaker and listener clearly.\n"
             "3. Maximum emotional pull and curiosity.\n"
             "4. Proportions and minimum duration satisfied.\n"
-            "5. Check pacing, part endings, and prop continuity: cut/tighten redundant silent filler inserts, verify unresolved parts end on an active point-of-no-return beat (not a motionless detail shot after a passive question), ensure wide shots include addressed characters in characterIds, and remove any prop text that spoils a later reveal or contradicts adjacent dialogue.\n\n"
+            "5. Trace the threat across the parts. Can a viewer see its first consequence, the cost increasing, "
+            "and the protagonist facing a choice? If a consequence is only spoken about, give it a playable action "
+            "or a reaction from the protagonist or a witness. Use quieter scenes to show fallout or a possible way out.\n"
+            "6. Check pacing, part endings, and prop continuity: cut/tighten redundant silent filler inserts, verify unresolved parts end on an active point-of-no-return beat (not a motionless detail shot after a passive question), ensure wide shots include addressed characters in characterIds, and remove any prop text that spoils a later reveal or contradicts adjacent dialogue.\n\n"
             "If nothing remains to improve, set \"done\": true and \"updates\": [].\n"
             "Otherwise set \"done\": false and return ONLY the scenes needing edits inside \"updates\" (matched by sceneId — do NOT repeat unchanged scenes).\n"
             "Reply ONLY with JSON:\n"
             "{\"done\": true|false, \"summary\": \"...\", \"critique\": \"...\", "
-            "\"updates\": [{\"sceneId\": \"scene_001\", \"clipType\": \"...\", \"targetDurationSec\": 3.5, \"speakerId\": \"...\", \"listenerId\": \"...\", \"cameraShot\": \"...\", \"actionSummary\": \"...\", \"visualDescription\": \"...\", \"videoPrompt\": \"...\"}]}\n")
+            "\"updates\": [{\"sceneId\": \"scene_001\", \"clipType\": \"...\", \"targetDurationSec\": 3.5, \"speakerId\": \"...\", \"listenerId\": \"...\", \"dialogueText\": \"...\", \"cameraShot\": \"...\", \"actionSummary\": \"...\", \"visualDescription\": \"...\", \"videoPrompt\": \"...\"}]}\n")
             .arg(round).arg(maxRounds)
             .arg(m_state.config.targetDurationSec)
             .arg(props.totalDurationSec, 0, 'f', 1)
@@ -1532,7 +1554,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             .arg(valIssues.isEmpty() ? QStringLiteral("None") : valIssues.join(QStringLiteral("; ")))
             .arg(formatCharactersAndLocationsForPrompt(m_state))
             .arg(m_state.scenes.size())
-            .arg(sceneOutline) + openingIdeaBrief(m_state.config);
+            .arg(sceneOutline) + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
 
         CliRunResult res;
         for (AbstractCli *cand : reviewFallbacks)
@@ -2180,7 +2202,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             "2. SNAPPY PACING: Shot 1 targetDurationSec MUST be 1.8-3.0s (NEVER 5-8s!). Include AT LEAST 2 crisp distinct shots inside the first 5 seconds (e.g. 2.2s shock line -> 2.4s tight stunned close-up reaction) so the viewer is hooked before 5.0s!\n"
             "3. MAXIMUM CURIOSITY: By 5.0s, raise an urgent emotional question that compels the viewer to keep watching.\n"
             "4. CONTINUITY & BACKSTORY LOCK: Keep total duration of complete opening scenes strictly > %8s, preserve exact characterIds (locked Kokoro voices!) and locationId '%9'. "
-            "PRESERVE every essential backstory/motivation fact from the current opening (e.g., years sacrificed, night school, what the protagonist earned) so the emotional stakes are never lost. "
+            "Keep the victim’s specific danger and the personal bond audible in the first 15 seconds. PRESERVE every essential backstory/motivation fact from the current opening (e.g., years sacrificed, night school, what the protagonist earned) so the emotional stakes are never lost. "
             "NEVER repeat an ultimatum or demand already spoken in the shared continuation below—end the final opening scene so it leads naturally and grammatically into the exact next shared line:\n  NEXT SHARED SCENE(S): %10\n"
             "5. SIMPLE GROUNDED ACTIONS ONLY (no crowds, fights, chases, handheld shake, or screens/monitors).\n\n"
             "CURRENT OPENING SCENES:\n%11\n\n"
@@ -2337,7 +2359,7 @@ QCoro::Task<void> World3dProductionWorkflow::_reviewAndPolishBeginVariant(
         "1. 0.0s-2.8s Shot 1 has hasPeople=true (human stakes on Frame 1 — ZERO empty establishing shots) and duration 1.8-3.2s.\n"
         "2. At least 2 punchy visual/emotional shots inside the first 5 seconds (NO 6-8s static opening take!).\n"
         "3. Genuinely distinct hook rhythm & angle from Begin 1 (%4), while keeping exact characterIds, locked voices, locationId '%5', simple grounded actions, total duration > %6s. "
-        "Verify that essential opening backstory/motivation facts are preserved, NO ultimatum is duplicated against the shared continuation, and the final opening line leads naturally into:\n  NEXT SHARED SCENE(S): %7\n\n"
+        "Verify the specific danger and personal stake are clear within 15 seconds, essential backstory is preserved, NO ultimatum is duplicated against the shared continuation, and the final opening line leads naturally into:\n  NEXT SHARED SCENE(S): %7\n\n"
         "CURRENT VARIANT SCENES:\n%8\n\n"
         "If already peak 5-second intensity with 0 issues, reply {\"done\": true, \"summary\": \"...\", \"scenes\": []}.\n"
         "Otherwise return improved scenes:\n"
@@ -5378,6 +5400,33 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::tr
     saveManifest();
     emit sceneUpdated(sceneIdx);
     co_return StepResult{true, tr("Trimmed %1 to %2s.").arg(scene.sceneId).arg(cleanTarget, 0, 'f', 2), outPath};
+}
+
+bool World3dProductionWorkflow::isPartComplete(int part) const
+{
+    return !finishedPartPath(part).isEmpty();
+}
+
+QString World3dProductionWorkflow::finishedPartPath(int part) const
+{
+    const bool singlePart = m_state.config.totalParts == 1;
+    const bool threeDOnly = m_state.config.effectiveThreeDOnly();
+    const QString preview = m_state.partPreview3dPaths.value(singlePart ? 1 : part);
+    const QString assembled = m_state.partAssembledVideoPaths.value(singlePart ? 0 : part,
+        singlePart ? m_state.assembledVideoPath : QString{});
+    const QString path = threeDOnly ? preview : assembled;
+    if (!QFileInfo::exists(path) || (!threeDOnly && assembled == preview)) return {};
+
+    QStringList clips;
+    return deliveryClips(clips, false, part, m_state.activeBeginIndex()).isEmpty() ? path : QString{};
+}
+
+QStringList World3dProductionWorkflow::finishedOpeningClips(int openingIndex) const
+{
+    if (openingIndex < 0 || openingIndex >= m_state.beginVariants.size() || m_state.openingPrefixSceneCount <= 0)
+        return {};
+    QStringList clips;
+    return deliveryClips(clips, false, 1, openingIndex).isEmpty() ? clips : QStringList{};
 }
 
 QString World3dProductionWorkflow::deliveryClips(

@@ -1,4 +1,10 @@
 SET(WORLD3D_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/story_lab.py
+    ${CMAKE_CURRENT_LIST_DIR}/story_room.py
+    ${CMAKE_CURRENT_LIST_DIR}/story_calibration.py
+    ${CMAKE_CURRENT_LIST_DIR}/story_fresh_topics.json
+    ${CMAKE_CURRENT_LIST_DIR}/story_benchmark.py
+    ${CMAKE_CURRENT_LIST_DIR}/story_topics.json
     ${CMAKE_CURRENT_LIST_DIR}/World3dStage.h
     ${CMAKE_CURRENT_LIST_DIR}/World3dStage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/render_stage.py

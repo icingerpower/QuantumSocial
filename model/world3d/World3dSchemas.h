@@ -56,15 +56,13 @@ struct World3dConfig
 {
     QString idea;                                           // Mandatory, empty by default
     QString openingIdea = QStringLiteral(
-        "Open on a confrontation already in progress. In the first line, give the protagonist a credible ultimatum. "
-        "Within five seconds, make it clear what the protagonist must give up, what happens if they refuse, "
-        "and why that outcome would be devastating. Make the threatened loss fit the selected main social need "
-        "and use the selected narrative mechanism to shape the confrontation and the viewer's hope for a way out.\n\n"
-        "Adapt the threat to the story. For example: “Sign now and you keep ten percent. Refuse and I take everything.” "
-        "“Agree to the marriage tonight, or your family loses its home.” "
-        "“Surrender now and I'll spare your sister. Refuse and neither of you leaves.”\n\n"
-        "Show a brief reaction or have the protagonist challenge the ultimatum in their own words if that helps clarify the stakes. "
-        "Give the viewer a reason to root for the protagonist and leave open how they might escape the outcome.");
+        "Open with a credible ultimatum already in progress. Make the cost of refusing clear in five seconds. "
+        "In the first 15 seconds show who risks what and one personal reason the hero cannot walk away. "
+        "Let us understand what the opponent gains. Use concrete details and natural, short lines.\n\n"
+        "Make the threatened loss attack the selected social need. Carry out a threat early. In each part, "
+        "alternate mounting costs with real reasons for hope. Let a guide, ally or discovery give the hero "
+        "a plan. Show the hero risk something to act on it. End each unfinished part on a decision or discovery "
+        "that changes what is possible. Earn the selected narrative payoff by resolving the original danger.");
     QString socialNeedId = QStringLiteral("significance");  // 1 of 6 PDF social needs
     QString narrativeMechanismId = QStringLiteral("status_reversal"); // 1 of 8 PDF mechanisms
     int targetDurationSec = 300;                            // 5 min default (minimum 300s)
@@ -73,8 +71,8 @@ struct World3dConfig
     int minSecBegin = 10;                                   // Active when numberOfBegins > 1; complete scenes totaling > minSecBegin
 
     // Clip-type target proportions (must sum to 100)
-    int dialoguePct = 55;           // 2-5s: Advance conflict; alternate speaker and listener
-    int silentEmotionPct = 25;      // 3-6s: Reveal an emotional change without words
+    int dialoguePct = 70;           // 2-5s: Advance conflict; alternate speaker and listener
+    int silentEmotionPct = 10;      // 3-6s: Reveal an emotional change without words
     int environmentDetailPct = 15;  // 1-3s: Establish place, shoes and context
     int otherActionPct = 5;         // 2-5s: Show a decision or meaningful movement
 
