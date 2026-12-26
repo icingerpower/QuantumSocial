@@ -102,6 +102,7 @@ QString readTopPostsPromptSection(const QString &topPostsJsonPath)
 QString optimizeHashtagsForContext(const QString &desc,
                                    const CreativeCaptionService::Context &ctx)
 {
+    if (ctx.story.isWorld3d) return desc;
     const QString seoKeyword = !ctx.keyword.trimmed().isEmpty()
         ? ctx.keyword.trimmed()
         : ctx.productSummary.trimmed();
@@ -117,6 +118,66 @@ QString optimizeHashtagsForContext(const QString &desc,
 }
 
 } // namespace
+
+CreativeCaptionService::StoryContext CreativeCaptionService::readStoryContext(const QDir &generationDir)
+{
+    StoryContext story;
+    QFile dnaFile(generationDir.filePath(QStringLiteral("creative_dna.json")));
+    if (!dnaFile.open(QIODevice::ReadOnly)) return story;
+    const auto dna = QJsonDocument::fromJson(dnaFile.readAll()).object();
+    story.isWorld3d = dna.value(QStringLiteral("generationMethod")).toString() == QLatin1String("world_3d");
+    if (!story.isWorld3d) return story;
+
+    story.title = dna.value(QStringLiteral("title")).toString().trimmed();
+    const QString delivery = dna.value(QStringLiteral("deliveryPart")).toString();
+    story.partLabel = storyPartLabel(delivery);
+    const int part = story.partLabel.isEmpty() ? 0 : delivery.mid(4).toInt();
+
+    QFile manifest(generationDir.filePath(QStringLiteral("world_3d_production.json")));
+    if (!manifest.open(QIODevice::ReadOnly)) return story;
+    const auto state = QJsonDocument::fromJson(manifest.readAll()).object();
+    const auto variants = state.value(QStringLiteral("beginVariants")).toArray();
+    const auto scenes = state.value(QStringLiteral("scenes")).toArray();
+    const int opening = dna.value(QStringLiteral("selectedBeginIndex")).toInt(-1);
+    const auto alternate = opening >= 0 && opening < variants.size()
+        ? variants.at(opening).toObject().value(QStringLiteral("scenes")).toArray() : QJsonArray{};
+    const int prefix = (part <= 1 && !alternate.isEmpty())
+        ? qBound(0, state.value(QStringLiteral("openingPrefixSceneCount")).toInt(), int(scenes.size())) : 0;
+
+    QStringList beats;
+    const auto addBeat = [&](const QJsonObject &scene) {
+        const QString dialogue = scene.value(QStringLiteral("dialogueText")).toString().simplified();
+        const QString speaker = scene.value(QStringLiteral("speakerId")).toString();
+        if (story.openingLine.isEmpty() && !dialogue.isEmpty()) story.openingLine = dialogue;
+        const QString line = dialogue.isEmpty() ? scene.value(QStringLiteral("actionSummary")).toString().simplified()
+            : QStringLiteral("%1: %2").arg(speaker, dialogue);
+        if (!line.isEmpty()) beats << line.left(200);
+    };
+    if (prefix > 0)
+        for (const auto &scene : alternate) addBeat(scene.toObject());
+    for (int i = prefix; i < scenes.size() && beats.size() < 65; ++i)
+    {
+        const auto scene = scenes.at(i).toObject();
+        if (part == 0 || scene.value(QStringLiteral("partNumber")).toInt() == part) addBeat(scene);
+    }
+    story.beats = beats.join(QLatin1Char('\n'));
+    return story;
+}
+
+QString CreativeCaptionService::storyPartLabel(const QString &delivery)
+{
+    const int part = delivery.startsWith(QLatin1String("part")) ? delivery.mid(4).toInt() : 0;
+    return part > 0 ? QObject::tr("PART %1").arg(part) : QString{};
+}
+
+QString CreativeCaptionService::storyHookForPart(const QString &hook, const StoryContext &story)
+{
+    if (story.partLabel.isEmpty() || hook.trimmed().isEmpty()) return hook.trimmed();
+    QString text = hook.trimmed();
+    text.remove(QRegularExpression(QStringLiteral("^part\\s+\\d+\\b[\\s:—–-]*"),
+                                   QRegularExpression::CaseInsensitiveOption));
+    return text.isEmpty() ? story.partLabel : QStringLiteral("%1 — %2").arg(story.partLabel, text);
+}
 
 QString CreativeCaptionService::codeTagFromShortCode(const QString &shortCode)
 {
@@ -339,80 +400,95 @@ QString CreativeCaptionService::buildHookCandidatesPrompt(const Context &ctx,
         : QStringLiteral("Suggest %1 short, catchy hooks and matching post descriptions "
                          "for a %2 social-media creative.\nContext:\n").arg(effectiveCount).arg(fmt);
 
-    const QString effectiveKeyword = !ctx.keyword.trimmed().isEmpty()
-        ? ctx.keyword.trimmed()
-        : ctx.productSummary.trimmed();
-    if (!effectiveKeyword.isEmpty())
+    if (ctx.story.isWorld3d)
     {
-        prompt += QStringLiteral("- Keyword / Product: %1\n").arg(effectiveKeyword);
-    }
-    if (!ctx.productSummary.trimmed().isEmpty()
-        && ctx.productSummary.trimmed().compare(effectiveKeyword, Qt::CaseInsensitive) != 0)
-    {
-        prompt += QStringLiteral("- Product summary: %1\n").arg(ctx.productSummary.trimmed());
-    }
-    if (!ctx.videoIdea.trimmed().isEmpty())
-    {
-        prompt += QStringLiteral("- Current video idea / description: %1\n").arg(ctx.videoIdea.trimmed());
         prompt += QStringLiteral(
-            "Orientation requirement: Ensure the suggested hooks and post descriptions specifically "
-            "reflect, match, and highlight this video's visual action, details, and concept.\n");
-        if (!ctx.hookIdea.trimmed().isEmpty()
-            && ctx.hookIdea.trimmed().compare(ctx.videoIdea.trimmed(), Qt::CaseInsensitive) != 0)
-        {
-            prompt += QStringLiteral("- Overall project hook idea: %1\n").arg(ctx.hookIdea.trimmed());
-        }
+            "This is a fictional serialized drama. Story title: %1. Published part: %2.\n"
+            "Use only facts shown in the delivered cut below. Name the protagonist's concrete choice, the immediate "
+            "threat or humiliation, and what they stand to lose. Use a short first-person headline when natural. "
+            "Start the hook with the published part label when provided. Write one or two short sentences that add "
+            "a specific stake the headline leaves out. Leave the outcome open and avoid spoilers beyond this part. "
+            "Use 2–4 relevant drama or story hashtags. No product styling questions or fashion keywords.\n"
+            "Delivered cut, in scene order:\n%3\n")
+            .arg(ctx.story.title, ctx.story.partLabel, ctx.story.beats);
     }
     else
     {
-        if (!ctx.hookIdea.trimmed().isEmpty())
+        const QString effectiveKeyword = !ctx.keyword.trimmed().isEmpty()
+            ? ctx.keyword.trimmed()
+            : ctx.productSummary.trimmed();
+        if (!effectiveKeyword.isEmpty())
         {
-            prompt += QStringLiteral("- Hook idea: %1\n").arg(ctx.hookIdea.trimmed());
+            prompt += QStringLiteral("- Keyword / Product: %1\n").arg(effectiveKeyword);
         }
-        if (!ctx.videoPrompt.trimmed().isEmpty())
+        if (!ctx.productSummary.trimmed().isEmpty()
+            && ctx.productSummary.trimmed().compare(effectiveKeyword, Qt::CaseInsensitive) != 0)
         {
-            prompt += QStringLiteral("- Rendered video prompt / concept: %1\n").arg(ctx.videoPrompt.trimmed());
+            prompt += QStringLiteral("- Product summary: %1\n").arg(ctx.productSummary.trimmed());
         }
-    }
+        if (!ctx.videoIdea.trimmed().isEmpty())
+        {
+            prompt += QStringLiteral("- Current video idea / description: %1\n").arg(ctx.videoIdea.trimmed());
+            prompt += QStringLiteral(
+                "Orientation requirement: Ensure the suggested hooks and post descriptions specifically "
+                "reflect, match, and highlight this video's visual action, details, and concept.\n");
+            if (!ctx.hookIdea.trimmed().isEmpty()
+                && ctx.hookIdea.trimmed().compare(ctx.videoIdea.trimmed(), Qt::CaseInsensitive) != 0)
+            {
+                prompt += QStringLiteral("- Overall project hook idea: %1\n").arg(ctx.hookIdea.trimmed());
+            }
+        }
+        else
+        {
+            if (!ctx.hookIdea.trimmed().isEmpty())
+            {
+                prompt += QStringLiteral("- Hook idea: %1\n").arg(ctx.hookIdea.trimmed());
+            }
+            if (!ctx.videoPrompt.trimmed().isEmpty())
+            {
+                prompt += QStringLiteral("- Rendered video prompt / concept: %1\n").arg(ctx.videoPrompt.trimmed());
+            }
+        }
 
-    prompt += QStringLiteral(
-        "Style guidance: keep everything tasteful, brand-safe fashion-editorial — "
-        "NOT overtly sexual or lingerie-styled. Confidence and glamour are fine; explicit sexiness is not.\n");
-
-    if (!ctx.keyword.trimmed().isEmpty())
-    {
-        const QString kw = ctx.keyword.trimmed();
-        const QString keywordHashtag = QStringLiteral("#")
-            + QString{kw}.remove(QRegularExpression{QStringLiteral("[^A-Za-z0-9_\\p{L}]"),
-                                                    QRegularExpression::UseUnicodePropertiesOption}).toLower();
         prompt += QStringLiteral(
-            "SEO — non-negotiable: the target keyword is \"%1\". EVERY description must include \"%1\" "
-            "as plain readable text somewhere in the caption AND include %2 as one of its hashtags "
-            "(total hashtags must not exceed 5).\n").arg(kw, keywordHashtag);
+            "Style guidance: keep everything tasteful, brand-safe fashion-editorial — "
+            "NOT overtly sexual or lingerie-styled. Confidence and glamour are fine; explicit sexiness is not.\n");
+
+        if (!ctx.keyword.trimmed().isEmpty())
+        {
+            const QString kw = ctx.keyword.trimmed();
+            const QString keywordHashtag = QStringLiteral("#")
+                + QString{kw}.remove(QRegularExpression{QStringLiteral("[^A-Za-z0-9_\\p{L}]"),
+                                                        QRegularExpression::UseUnicodePropertiesOption}).toLower();
+            prompt += QStringLiteral(
+                "SEO — non-negotiable: the target keyword is \"%1\". EVERY description must include \"%1\" "
+                "as plain readable text somewhere in the caption AND include %2 as one of its hashtags "
+                "(total hashtags must not exceed 5).\n").arg(kw, keywordHashtag);
+        }
+
+        const QStringList prefTags = ctx.hashtagsModel
+            ? ctx.hashtagsModel->hashtags()
+            : ctx.preferredHashtags;
+        prompt += PreferredHashtags::viralHashtagPromptSection(prefTags, effectiveKeyword);
+
+        prompt += QStringLiteral(
+            "VIRAL HOOK GUIDELINES (Maximize 3-Second Retention):\n"
+            "The first 3 seconds decide viral distribution. Write short, punchy hooks (< 8 words each) "
+            "covering distinct psychological triggers (Curiosity Gap, Pattern Interrupt, Transformation, "
+            "Relatable Social Proof, Direct Styling Value). Do NOT repeat the hook verbatim at the start "
+            "of the description.\n");
+
+        if (ctx.favoriteHooksModel)
+        {
+            prompt += ctx.favoriteHooksModel->asPromptSection();
+        }
+        else if (!ctx.favoriteHooksPromptSection.isEmpty())
+        {
+            prompt += ctx.favoriteHooksPromptSection;
+        }
+
+        prompt += readTopPostsPromptSection(ctx.topPostsJsonPath);
     }
-
-    const QStringList prefTags = ctx.hashtagsModel
-        ? ctx.hashtagsModel->hashtags()
-        : ctx.preferredHashtags;
-    prompt += PreferredHashtags::viralHashtagPromptSection(prefTags, effectiveKeyword);
-
-    prompt += QStringLiteral(
-        "VIRAL HOOK GUIDELINES (Maximize 3-Second Retention):\n"
-        "The first 3 seconds decide viral distribution. Write short, punchy hooks (< 8 words each) "
-        "covering distinct psychological triggers (Curiosity Gap, Pattern Interrupt, Transformation, "
-        "Relatable Social Proof, Direct Styling Value). Do NOT repeat the hook verbatim at the start "
-        "of the description.\n");
-
-    if (ctx.favoriteHooksModel)
-    {
-        prompt += ctx.favoriteHooksModel->asPromptSection();
-    }
-    else if (!ctx.favoriteHooksPromptSection.isEmpty())
-    {
-        prompt += ctx.favoriteHooksPromptSection;
-    }
-
-    prompt += readTopPostsPromptSection(ctx.topPostsJsonPath);
 
     if (!ctx.existingHooksToAvoid.isEmpty())
     {
@@ -479,7 +555,7 @@ QList<QPair<QString, QString>> CreativeCaptionService::parseHooksJsonResponse(
     }
 
     const auto appendPair = [&](const QString &rawHook, const QString &rawDesc) {
-        const QString hook = rawHook.trimmed();
+        const QString hook = ctx.story.isWorld3d ? storyHookForPart(rawHook, ctx.story) : rawHook.trimmed();
         QString desc = rawDesc.trimmed();
         if (hook.isEmpty() && desc.isEmpty())
         {
@@ -494,6 +570,8 @@ QList<QPair<QString, QString>> CreativeCaptionService::parseHooksJsonResponse(
             seen.insert(hook.toLower());
         }
         desc = optimizeHashtagsForContext(desc, ctx);
+        if (ctx.story.isWorld3d && !desc.contains(QLatin1Char('#')))
+            desc = (desc + QStringLiteral(" #MiniDrama #StorySeries")).trimmed();
         desc = ensureShortCodeTag(desc, ctx.shortCode);
         parsed << qMakePair(hook, desc);
     };
@@ -523,6 +601,7 @@ CreativeCaptionService::ensurePublishCaption(QDir genDir,
                                              std::shared_ptr<bool> cancelToken)
 {
     SingleCaptionResult out;
+    ctx.story = readStoryContext(genDir);
     QString existingHook;
     QString existingDesc;
     if (readHookDescriptionFile(genDir, &existingHook, &existingDesc)
@@ -559,6 +638,18 @@ CreativeCaptionService::ensurePublishCaption(QDir genDir,
             autoDesc = candidates.first().second;
             out.generatedByCli = true;
         }
+    }
+
+    if (ctx.story.isWorld3d)
+    {
+        if (!existingHook.isEmpty()
+            && existingHook.compare(codeTagFromShortCode(ctx.shortCode), Qt::CaseInsensitive) != 0)
+            autoHook = existingHook;
+        if (autoHook.isEmpty())
+            autoHook = !ctx.story.openingLine.isEmpty() ? ctx.story.openingLine : ctx.story.title;
+        autoHook = storyHookForPart(autoHook, ctx.story);
+        if (autoDesc.isEmpty())
+            autoDesc = QObject::tr("A scene from %1. #MiniDrama #StorySeries").arg(ctx.story.title);
     }
 
     if (autoHook.isEmpty())

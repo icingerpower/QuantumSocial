@@ -762,18 +762,27 @@ void DialogHooks::_regenerateHooks()
             }
         }
 
+        const auto story = m_context.generationDir.isEmpty() ? CreativeCaptionService::StoryContext{}
+            : CreativeCaptionService::readStoryContext(QDir(m_context.generationDir));
         QList<QPair<QString, QString>> newHooks;
         for (const QJsonValue &val : object.value(QStringLiteral("hooks")).toArray())
         {
             const QJsonObject hookObj = val.toObject();
-            const QString hook = hookObj.value(QStringLiteral("hook")).toString().trimmed();
+            const QString rawHook = hookObj.value(QStringLiteral("hook")).toString();
+            const QString hook = story.isWorld3d ? CreativeCaptionService::storyHookForPart(rawHook, story)
+                                               : rawHook.trimmed();
             QString desc = hookObj.value(QStringLiteral("description")).toString().trimmed();
             if (hook.isEmpty() || seenHooks.contains(hook.toLower()))
             {
                 continue;
             }
             seenHooks.insert(hook.toLower());
-            if (m_context.preferredHashtagsModel)
+            if (story.isWorld3d)
+            {
+                if (!desc.contains(QLatin1Char('#')))
+                    desc = (desc + QStringLiteral(" #MiniDrama #StorySeries")).trimmed();
+            }
+            else if (m_context.preferredHashtagsModel)
             {
                 desc = m_context.preferredHashtagsModel->optimizeDescriptionHashtags(desc, m_context.keyword);
             }
@@ -927,6 +936,8 @@ QString DialogHooks::_buildRegenerationPrompt() const
 {
     CreativeCaptionService::Context svcCtx;
     svcCtx.shortCode = m_context.codeTag;
+    if (!m_context.generationDir.isEmpty())
+        svcCtx.story = CreativeCaptionService::readStoryContext(QDir(m_context.generationDir));
     svcCtx.keyword = m_context.keyword;
     svcCtx.hookIdea = m_context.hookIdea;
     svcCtx.formatLabel = m_context.videoFormatLabel;

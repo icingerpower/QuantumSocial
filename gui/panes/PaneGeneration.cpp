@@ -4424,6 +4424,7 @@ bool PaneGeneration::_openHooksDialogForGeneration(int row,
     context.favoriteHooks = m_favoriteHooks ? m_favoriteHooks->hooks() : QStringList{};
     context.codeTag = codeTagFromShortCode(shortCode);
     context.workingDir = tempDir.absolutePath();
+    if (!shortCode.isEmpty()) context.generationDir = genDir.absolutePath();
     context.topPostsJsonPath = WorkingDirectoryManager::instance()->workingDir()
         .filePath(QStringLiteral("account_top_posts.json"));
     context.availableClis = m_availableClis;

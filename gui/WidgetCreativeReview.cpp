@@ -475,8 +475,9 @@ WidgetCreativeReview::WidgetCreativeReview(QWidget *parent)
             m_rows[r].addVideoText = on;
             if (on && m_rows[r].videoOverlayText.trimmed().isEmpty())
             {
-                m_rows[r].videoOverlayText = PanePublishing::cleanShortHookForOverlay(
-                    m_rows[r].creative.hook, m_rows[r].creative.productSummary);
+                const auto &creative = m_rows[r].creative;
+                m_rows[r].videoOverlayText = creative.world3dStory ? creative.storyPartLabel
+                    : PanePublishing::cleanShortHookForOverlay(creative.hook, creative.productSummary);
             }
             m_rows[r].rowThumb = _makeRowThumb(m_rows[r]);
             _rebuildTable(r);
@@ -733,11 +734,12 @@ void WidgetCreativeReview::setCandidates(
         row.aiInitialRank = 0;
         if (c.format == QLatin1String("video"))
         {
-            row.addVideoText = ((extraIdx % 2) == 0);
+            row.addVideoText = !c.world3dStory && ((extraIdx % 2) == 0);
             row.aiSuggestedVideoText = row.addVideoText;
             const auto &styles = PanePublishing::curatedVideoTextStyleIds();
             row.videoTextStyle = styles[extraIdx % styles.size()];
-            row.videoOverlayText = PanePublishing::cleanShortHookForOverlay(c.hook, c.productSummary);
+            row.videoOverlayText = c.world3dStory ? c.storyPartLabel
+                : PanePublishing::cleanShortHookForOverlay(c.hook, c.productSummary);
         }
         row.aiReason = tr("Available unpublished candidate");
         row.targetIndex = (initialPlannedQueue.size() + extraIdx) % m_config.targets.size();

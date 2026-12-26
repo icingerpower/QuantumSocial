@@ -1420,7 +1420,16 @@ QList<PanePublishing::EligibleCreative> PanePublishing::_collectEligibleCreative
             item.referenceUrl = dna.value(QStringLiteral("referenceUrl")).toString();
             item.dnaAccountId = dna.value(QStringLiteral("accountId")).toString();
             item.overlayPolicy = dna.value(QStringLiteral("overlayPolicy")).toString().trimmed().toLower();
+            item.world3dStory = dna.value(QStringLiteral("generationMethod")).toString() == QLatin1String("world_3d");
             item.preserveOriginalAudio = dna.value(QStringLiteral("preserveOriginalAudio")).toBool(false);
+            if (item.world3dStory)
+            {
+                item.storyPartLabel = CreativeCaptionService::storyPartLabel(dna.value(QStringLiteral("deliveryPart")).toString());
+                item.overlayPolicy = QStringLiteral("clean");
+                if (item.hook.trimmed().compare(CreativeCaptionService::codeTagFromShortCode(item.shortCode),
+                                                Qt::CaseInsensitive) == 0)
+                    item.hook.clear();
+            }
             if (dna.value(QStringLiteral("hasBakedImageText")).toBool(false))
             {
                 item.overlayPolicy = QStringLiteral("clean");
@@ -2194,7 +2203,8 @@ QList<PanePublishing::ScheduledItem> PanePublishing::buildDeterministicDefaultQu
                 item.videoTextStyle = defaultVideoTextStyle(plannedVideoOrdinal);
             }
             item.aiSuggestedVideoText = item.addVideoText;
-            item.videoOverlayText = cleanShortHookForOverlay(picked.hook, picked.productSummary);
+            item.videoOverlayText = picked.world3dStory ? picked.storyPartLabel
+                : cleanShortHookForOverlay(picked.hook, picked.productSummary);
             ++plannedVideoOrdinal;
         }
         item.aiReason = QObject::tr("Diversity rotation (%1)").arg(picked.format);
@@ -2704,7 +2714,8 @@ QCoro::Task<QList<PanePublishing::ScheduledItem>> PanePublishing::buildAiPlanned
         item.target = config.targets[accIdx];
         if (item.creative.format == QLatin1String("video"))
         {
-            const bool skipNativeText = item.creative.overlayPolicy == QLatin1String("clean");
+            const bool skipNativeText = item.creative.world3dStory
+                || item.creative.overlayPolicy == QLatin1String("clean");
             item.addVideoText = !skipNativeText && (o.contains(QStringLiteral("addVideoText"))
                 ? o.value(QStringLiteral("addVideoText")).toBool()
                 : defaultVideoTextFlag(plannedVideoOrdinal));
@@ -2714,9 +2725,9 @@ QCoro::Task<QList<PanePublishing::ScheduledItem>> PanePublishing::buildAiPlanned
                 ? normalizeVideoTextStyleId(aiStyle)
                 : defaultVideoTextStyle(plannedVideoOrdinal);
             const QString aiOverlay = o.value(QStringLiteral("videoOverlayText")).toString().trimmed();
-            item.videoOverlayText = !aiOverlay.isEmpty()
-                ? cleanShortHookForOverlay(aiOverlay, item.creative.productSummary)
-                : cleanShortHookForOverlay(item.creative.hook, item.creative.productSummary);
+            item.videoOverlayText = item.creative.world3dStory ? item.creative.storyPartLabel
+                : cleanShortHookForOverlay(aiOverlay.isEmpty() ? item.creative.hook : aiOverlay,
+                                           item.creative.productSummary);
             ++plannedVideoOrdinal;
         }
         item.aiReason = o.value(QStringLiteral("reason")).toString().trimmed();
@@ -2761,10 +2772,11 @@ QCoro::Task<QList<PanePublishing::ScheduledItem>> PanePublishing::buildAiPlanned
             item.target = config.targets[slotNum % config.targets.size()];
             if (picked.format == QLatin1String("video"))
             {
-                item.addVideoText = defaultVideoTextFlag(plannedVideoOrdinal);
+                item.addVideoText = !picked.world3dStory && defaultVideoTextFlag(plannedVideoOrdinal);
                 item.aiSuggestedVideoText = item.addVideoText;
                 item.videoTextStyle = defaultVideoTextStyle(plannedVideoOrdinal);
-                item.videoOverlayText = cleanShortHookForOverlay(picked.hook, picked.productSummary);
+                item.videoOverlayText = picked.world3dStory ? picked.storyPartLabel
+                : cleanShortHookForOverlay(picked.hook, picked.productSummary);
                 ++plannedVideoOrdinal;
             }
             item.aiReason = tr("Diversity rotation (%1)").arg(picked.format);
@@ -3740,7 +3752,8 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
         effectiveCaption = capRes.combinedCaption;
         m_queue[itemIndex].creative.hook = capRes.hook;
         m_queue[itemIndex].creative.caption = effectiveCaption;
-        if (m_queue[itemIndex].addVideoText && m_queue[itemIndex].videoOverlayText.trimmed().isEmpty())
+        if (m_queue[itemIndex].addVideoText && m_queue[itemIndex].videoOverlayText.trimmed().isEmpty()
+            && !item.creative.world3dStory)
         {
             m_queue[itemIndex].videoOverlayText = cleanShortHookForOverlay(
                 capRes.hook, item.creative.productSummary);
@@ -3804,6 +3817,7 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
     {
         req.videoOverlayText = !item.videoOverlayText.trimmed().isEmpty()
             ? item.videoOverlayText.trimmed()
+            : item.creative.world3dStory ? item.creative.storyPartLabel
             : cleanShortHookForOverlay(m_queue[itemIndex].creative.hook, item.creative.productSummary);
         req.videoTextStyle = normalizeVideoTextStyleId(item.videoTextStyle);
     }

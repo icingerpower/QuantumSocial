@@ -22,8 +22,22 @@ class PreferredHashtags;
 class CreativeCaptionService
 {
 public:
+    struct StoryContext
+    {
+        QString title;
+        QString partLabel;
+        QString openingLine;
+        QString beats;
+        bool isWorld3d = false;
+    };
+
+    static StoryContext readStoryContext(const QDir &generationDir);
+    static QString storyPartLabel(const QString &delivery);
+    static QString storyHookForPart(const QString &hook, const StoryContext &story);
+
     struct Context
     {
+        StoryContext story;
         QString shortCode;          // e.g. "QS-0001"
         QString keyword;            // Target SEO keyword
         QString hookIdea;           // Optional project hook idea

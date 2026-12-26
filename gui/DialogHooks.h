@@ -46,6 +46,7 @@ public:
         QStringList favoriteHooks;
         QString codeTag;
         QString workingDir;
+        QString generationDir;
         QString topPostsJsonPath;
         QList<AbstractCli *> availableClis;
         AbstractCli *selectedCli = nullptr;

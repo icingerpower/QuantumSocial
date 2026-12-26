@@ -329,13 +329,11 @@ QString World3dGenerationMethodUi::finalizeWorld3dCreative(
     QString hook = !savedState.hookText.trimmed().isEmpty()
         ? savedState.hookText.trimmed()
         : savedState.title.trimmed();
-    if (cleanPart.startsWith(QLatin1String("part")) && cleanPart != QLatin1String("part1"))
+    if (cleanPart.startsWith(QLatin1String("part")))
     {
-        const QString partPrefix = QStringLiteral("Part %1: ").arg(cleanPart.mid(4));
-        if (!hook.startsWith(partPrefix, Qt::CaseInsensitive))
-        {
-            hook = partPrefix + hook;
-        }
+        CreativeCaptionService::StoryContext captionStory;
+        captionStory.partLabel = CreativeCaptionService::storyPartLabel(cleanPart);
+        hook = CreativeCaptionService::storyHookForPart(hook, captionStory);
     }
     const QString desc = savedState.postDescription.trimmed();
     if (CreativeCaptionService::hasPublishableDescriptionAndHashtags(desc))
