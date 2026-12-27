@@ -50,6 +50,7 @@
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QWheelEvent>
 
 #include <chrono>
@@ -91,6 +92,7 @@ T awaitW3d(QCoro::Task<T> task)
     while (!done && timer.elapsed() < 90000)
     {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        if (!done) QThread::msleep(5);
     }
     if (ep)
     {
@@ -146,6 +148,12 @@ public:
         QImage startImg(160, 288, QImage::Format_RGB32);
         startImg.fill(request.styleId == QLatin1String("manga") ? Qt::white : QColor(40, 50, 80));
         requireW3d(startImg.save(res.startFramePath), "save mock start 3d png");
+        if (request.staging.value("referenceOnly").toBool())
+        {
+            res.endFramePath.clear();
+            res.videoPath.clear();
+            co_return res;
+        }
         QImage endImg(160, 288, QImage::Format_RGB32);
         endImg.fill(QColor(80, 60, 90));
         requireW3d(endImg.save(res.endFramePath), "save mock end 3d png");
@@ -652,6 +660,133 @@ void checkWorld3dWorkflow(const QDir &root)
     qputenv("QS_WORLD3D_ALLOW_SYNTH_VOICE_FALLBACK", "1");
     Mock3dRenderer mockRenderer;
     World3d::Abstract3dRenderer::ScopedOverride rendererGuard(&mockRenderer);
+
+    // Reference checks must never render the episode when the user declines.
+    {
+        World3d::World3dProductionWorkflow preview;
+        preview.setProjectDir(workDir.absoluteFilePath("reference-review"));
+        auto &state = preview.mutableState();
+        state.config.totalParts = 1;
+        state.config.threeDOnly = true;
+        World3d::World3dLocation shop;
+        shop.id = "store";
+        shop.name = "Luxury heels boutique";
+        state.locations << shop;
+        World3d::World3dCharacter customer;
+        customer.id = "buyer";
+        customer.name = "Anna";
+        customer.gender = "female";
+        customer.role = "heroine";
+        customer.baseOutfit = "Grey sweater, jeans, trainers";
+        state.characters << customer;
+        World3d::World3dScene entry;
+        entry.sceneId = "entry";
+        entry.locationId = shop.id;
+        entry.clipType = "silent_emotion";
+        entry.characterIds = {customer.id};
+        entry.actionSummary = "Anna enters the boutique.";
+        auto insert = entry;
+        insert.sceneId = "shoe";
+        insert.hasPeople = false;
+        insert.characterIds.clear();
+        insert.clipType = "env_product";
+        insert.actionSummary = "Burgundy heels on the velvet bench.";
+        auto change = entry;
+        change.sceneId = "new_pair";
+        change.heroineOutfitChangesHere = true;
+        change.outfitStateAfter = "Sweater, jeans, wearing burgundy heels";
+        auto end = entry;
+        end.sceneId = "ending";
+        state.scenes = {entry, insert, change, end};
+        state.world3dSceneSpec["sets"] = QJsonObject{{shop.id, QJsonObject{{"type", "hall"}}}};
+        World3d::prepareStage(state);
+        const auto shot = World3d::stageShot(state, insert);
+        requireW3d(shot["set"].toObject()["type"] == "boutique"
+                   && shot["shot"].toObject()["detail"] == "heels",
+                   "Saved halls migrate to boutiques and shoe inserts never target a chair");
+        const auto clothes = [&](const World3d::World3dScene &sc) {
+            return World3d::stageShot(state, sc)["characters"].toArray().first().toObject()["baseOutfit"].toString();
+        };
+        requireW3d(clothes(entry) == customer.baseOutfit && clothes(change) == change.outfitStateAfter
+                   && clothes(end) == change.outfitStateAfter, "Isolated renders remember wardrobe changes");
+        World3d::World3dProductionWorkflow::RunContext review;
+        int visits = 0;
+        review.reviewStage = [&](const auto &cards, const QString &report) {
+            requireW3d(cards.size() == 3 && !report.isEmpty(), "Sample one per outfit and prop");
+            ++visits;
+            return visits > 1;
+        };
+        const auto before = mockRenderer.renderedScenes.size();
+        requireW3d(!awaitW3d(preview.runStep6Render3dWorld(review)).ok && visits == 1
+                   && mockRenderer.renderedScenes.size() == before + 3 && state.scenes[0].rendered3dClipPath.isEmpty(),
+                   "Declining reference review stops before full rendering");
+        requireW3d(awaitW3d(preview.runStep6Render3dWorld(review)).ok && visits == 2
+                   && mockRenderer.renderedScenes.size() == before + 7, "Reuse references and render after approval");
+        requireW3d(preview.loadManifest() && awaitW3d(preview.runStep6Render3dWorld(review)).ok && visits == 2,
+                   "Reference approval survives resume");
+        auto cake = insert;
+        cake.actionSummary = "A wedding cake decorated with sugar roses.";
+        requireW3d(World3d::stageShot(state, cake)["shot"].toObject()["detail"] == "cake",
+                   "Sugar roses on a cake remain a cake insert");
+        auto item = insert;
+        item.actionSummary.clear();
+        item.visualDescription = "A book on a wooden counter.";
+        requireW3d(World3d::stageShot(state, item)["shot"].toObject()["detail"] == "book",
+                   "Fall back to the visual description when the action is empty");
+        item.actionSummary = "Pricing display on an antique radio.";
+        requireW3d(World3d::stageShot(state, item)["shot"].toObject()["approximateInsert"].toBool(),
+                   "An unknown insert is flagged instead of being mistaken for icing or a document");
+        const auto brief = World3d::designBrief(state, item);
+        const auto initialRevision = World3d::renderRevision(state, item);
+        const QJsonArray shapes{QJsonArray{"box", 0, 40, 0, 80, 60, 12, "#753815", "$25"}};
+        requireW3d(!World3d::applyDesign(state, brief, QJsonArray{QJsonArray{"url", "bad"}})
+                   && World3d::applyDesign(state, brief, shapes)
+                   && !World3d::applyDesign(state, brief, shapes)
+                   && World3d::stageShot(state, item)["shot"].toObject()["model"].toArray() == shapes
+                   && World3d::renderRevision(state, item) != initialRevision,
+                   "A validated model replaces an unknown insert and invalidates only its prior preview");
+        requireW3d(!World3d::stageShot(state, insert)["shot"].toObject().contains("model"),
+                   "Changing the clue with the same scene ID cannot leak the old model");
+        item.actionSummary = "Wall clock reading 4:58.";
+        requireW3d(World3d::stageShot(state, item)["shot"].toObject()["minutes"] == 298,
+                   "Clock insert follows a specified time");
+        item.visualDescription.clear();
+        item.actionSummary = "A tablet playing security footage of the burgundy heels.";
+        auto tablet = World3d::stageShot(state, item)["shot"].toObject();
+        requireW3d(tablet["detail"] == "tablet" && tablet["screen"] == "footwear",
+                   "Security footage stays inside the tablet");
+        item.actionSummary = "A handheld tablet showing timestamped footage of the heels.";
+        tablet = World3d::stageShot(state, item)["shot"].toObject();
+        requireW3d(tablet["handheld"].toBool() && tablet["approximateInsert"].toBool()
+                   && !tablet.contains("timecodes"), "Never invent a missing evidence time");
+        item.actionSummary = "Tablet resting on a stand with timestamped incident reports at 13:15 and 14:25.";
+        item.visualDescription = "Reports at 13:15 and 14:25.";
+        tablet = World3d::stageShot(state, item)["shot"].toObject();
+        requireW3d(!tablet["handheld"].toBool() && !tablet["approximateInsert"].toBool()
+                   && tablet["timecodes"].toArray() == QJsonArray{"13:15", "14:25"},
+                   "Distinct timestamps appear once in the order supplied");
+        item.visualDescription.clear();
+        item.actionSummary = "A tablet with a September assessment and incident logs.";
+        requireW3d(World3d::stageShot(state, item)["shot"].toObject()["screen"] == "records",
+                   "The same tablet supports a different screen without reusing footwear");
+        item.actionSummary = "A tablet shows an unrecognised chart.";
+        requireW3d(World3d::stageShot(state, item)["shot"].toObject()["approximateInsert"].toBool(),
+                   "Unrecognised tablet content needs manual review");
+        item.actionSummary = "A chestnut wool overcoat lapel in front of heels.";
+        requireW3d(World3d::stageShot(state, item)["shot"].toObject()["detail"] == "lapel",
+                   "Clothing in the foreground takes priority over background merchandise");
+        item.actionSummary = "The folded jacket cuff reveals a blue stitch.";
+        requireW3d(World3d::stageShot(state, item)["shot"].toObject()["detail"] == "cuff",
+                   "Clothing evidence uses a macro insert");
+        item.actionSummary = "A book lies open at a page with a handwritten stamp.";
+        auto clue = World3d::stageShot(state, item)["shot"].toObject();
+        requireW3d(clue["evidence"].toBool() && clue["approximateInsert"].toBool(),
+                   "A later clue in the same book needs a separate review");
+        item.actionSummary = "Twelve roses with a card reading For my darling Ruth.";
+        clue = World3d::stageShot(state, item)["shot"].toObject();
+        requireW3d(clue["detail"] == "bouquet" && clue["evidence"].toBool(),
+                   "Sample a bouquet dedication independently of earlier flowers");
+    }
 
     MockWorld3dVideoGen genGemini(QStringLiteral("world3d-test-gemini"), QStringLiteral("Test Gemini"), 10, false);
     MockWorld3dVideoGen genFlow(QStringLiteral("world3d-test-flow"), QStringLiteral("Test Flow"), 20, true);

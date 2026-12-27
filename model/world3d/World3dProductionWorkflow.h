@@ -8,6 +8,7 @@
 #include <QDateTime>
 #include <QObject>
 #include <QString>
+#include <functional>
 
 class AbstractCli;
 class AbstractImageGenerator;
@@ -68,6 +69,7 @@ public:
         TableGenerationSettings *generationSettings = nullptr;
         ResearchStore *researchStore = nullptr;
         QString workingDirPath;
+        std::function<bool(const QList<QPair<QString, QString>> &, const QString &)> reviewStage;
     };
 
     struct StepResult
@@ -149,6 +151,7 @@ signals:
 private:
     QString deliveryClips(QStringList &clips, bool force3dOnly, int part, int openingIndex) const;
     void invalidateOpeningPreviews(bool selectionChanged);
+    QCoro::Task<StepResult> _reviewStage(const RunContext &ctx, int part, int pass = 0);
     QString _journalDir(const RunContext &ctx) const;
     QString _scenesDir() const;
     QString _audioDir() const;

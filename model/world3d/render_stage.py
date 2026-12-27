@@ -1,5 +1,9 @@
 """Render a persisted World3D stage in Chromium WebGL2 using local, versioned assets."""
 import base64
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import secrets
+from threading import Thread
 import io
 import json
 import math
@@ -71,13 +75,15 @@ def resources(payload):
     # Rocketbox characters and animation, converted by Rohit Biradar. Cache MIT notices with assets.
     for notice in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         asset(SOURCE + notice)
-    files = {"stage.js": Path(__file__).with_name("stage.js").read_bytes(),
+    files = {"stage_props.js": Path(__file__).with_name("stage_props.js").read_bytes(),
+             "stage.js": Path(__file__).with_name("stage.js").read_bytes(),
              "studio.hdr": asset(SOURCE + "assets/studio_small_09_1k.hdr")}
     archive = asset(THREE, "ad66d724565ee29a2467277fa84daa5ed0211d6b8d446e9ef29f6bae0cd14144")
     with tarfile.open(fileobj=io.BytesIO(archive)) as package:
         for name in MODULES:
             files[name] = package.extractfile("package/" + name).read()
-    for actor in payload["characters"]:
+    portrait = payload["set"].get("portrait")
+    for actor in payload["characters"] + ([portrait] if portrait else []):
         models = MODELS.get(actor["gender"].lower(), MODELS["female"])
         model = models[actor["modelIndex"] % len(models)] + ".glb"
         actor["model"] = model
@@ -105,6 +111,44 @@ def speech(path, fps):
     return np.clip(np.array(energy) / scale, 0, 1).tolist()
 
 
+@contextmanager
+def asset_server(files):
+    """Serve the fixed in-memory asset map only, without base64 copies of each GLB over Playwright."""
+    token = '/' + secrets.token_urlsafe(24) + '/'
+    html = b'<script type="importmap">{"imports":{"three":"./build/three.module.js"}}</script>'
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if not self.path.startswith(token):
+                self.send_error(404)
+                return
+            name = self.path[len(token):]
+            content = files.get(name) if name else html
+            if content is None:
+                self.send_error(404)
+                return
+            kind = 'text/javascript' if name.endswith('.js') else 'application/octet-stream'
+            self.send_response(200)
+            self.send_header('Content-Type', kind if name else 'text/html')
+            self.send_header('Content-Length', str(len(content)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Security-Policy', "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline'")
+            self.end_headers()
+            self.wfile.write(content)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, args=(.05,), daemon=True)
+        worker.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}{token}'
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def render(payload, directory):
     scene = payload["scene"]
     fps = payload["fps"]
@@ -116,20 +160,7 @@ def render(payload, directory):
     files = resources(payload)
     outputs = {"video": scene_id + "_3d.mp4", "startFrame": scene_id + "_start_3d.png",
                "endFrame": scene_id + "_end_3d.png"}
-    origin = "https://world3d.local/"
-    html = """<script type="importmap">{"imports":{"three":"/build/three.module.js"}}</script>"""
-
-    def serve(route):
-        name = route.request.url.removeprefix(origin)
-        if not name:
-            route.fulfill(body=html, content_type="text/html")
-        elif name in files:
-            mime = "text/javascript" if name.endswith(".js") else "application/octet-stream"
-            route.fulfill(body=files[name], content_type=mime)
-        else:
-            route.abort()
-
-    with tempfile.TemporaryDirectory(dir=directory) as tmp, sync_playwright() as playwright:
+    with tempfile.TemporaryDirectory(dir=directory) as tmp, sync_playwright() as playwright, asset_server(files) as origin:
         args = ["--use-gl=angle", "--use-angle=gl", "--enable-gpu", "--ignore-gpu-blocklist"]
         browser = playwright.chromium.launch(args=args)
         page = browser.new_page()
@@ -137,11 +168,24 @@ def render(payload, directory):
             browser.close()
             browser = playwright.chromium.launch(args=["--enable-unsafe-swiftshader"])
             page = browser.new_page()
-        page.route("**/*", serve)
         page.goto(origin)
-        page.evaluate("async data => { window.draw = await (await import('/stage.js')).stage(data) }", payload)
-        cmd = ["ffmpeg", "-v", "error", "-f", "image2pipe", "-framerate", str(fps), "-i", "-",
-               "-an", "-c:v", "libx264", "-crf", "16", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        page.evaluate("async data => { window.draw = await (await import('./stage.js')).stage(data) }", payload)
+        if payload.get("referenceOnly"):
+            # Inspect the completed printout, not the empty printer slot.
+            progress = 1 if payload['shot']['detail'] == 'terminal' else 0
+            image = page.evaluate("t => draw(0, t)", progress)
+            path = Path(tmp) / outputs["startFrame"]
+            with Image.open(io.BytesIO(base64.b64decode(image.split(",")[1]))) as still:
+                still.save(path)
+            browser.close()
+            final = directory / path.name
+            os.replace(path, final)
+            return {"startFrame": str(final), "durationSec": 0}
+        # Frames arrive serially from WebGL. Avoid starting a second pool of workers
+        # for decoding, colour conversion and encoding on high core-count machines.
+        cmd = ["ffmpeg", "-v", "error", "-filter_threads", "1", "-threads", "1",
+               "-f", "image2pipe", "-framerate", str(fps), "-i", "-",
+               "-an", "-c:v", "libx264", "-threads", "1", "-crf", "16", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                "-movflags", "+faststart", str(Path(tmp) / outputs["video"])]
         with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
             for i in range(frames):

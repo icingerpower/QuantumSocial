@@ -114,7 +114,7 @@ private:
 
     AbstractCli *_cliFromCombo(QComboBox *combo) const;
     AbstractCli *_optionalCliFromCombo(QComboBox *combo) const;
-    World3d::World3dProductionWorkflow::RunContext _buildRunContext() const;
+    World3d::World3dProductionWorkflow::RunContext _buildRunContext();
 
     void _onRunFullPipeline();
     void _onRunStep1To2();
@@ -188,6 +188,7 @@ private:
 
     QComboBox *m_comboStyle = nullptr;
     QLabel *m_labelStyleHint = nullptr;
+    QCheckBox *m_chkReviewStage = nullptr;
     QCheckBox *m_chkHumanValidate = nullptr;
     QStackedWidget *m_filmstripPages = nullptr;
     QLabel *m_labelReviewPart = nullptr;

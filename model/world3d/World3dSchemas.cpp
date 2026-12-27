@@ -522,6 +522,7 @@ QJsonObject World3dConfig::toJson() const
         {QStringLiteral("videoGeneratorIds"), fromStringList(videoGeneratorIds)},
         {QStringLiteral("preferredFaceVideoGeneratorId"), preferredFaceVideoGeneratorId},
         {QStringLiteral("threeDOnly"), effectiveThreeDOnly()},
+        {QStringLiteral("reviewStage"), reviewStage},
         {QStringLiteral("humanValidate3dFirst"), humanValidate3dFirst},
         {QStringLiteral("addSubtitles"), addSubtitles},
         {QStringLiteral("styleId"), styleId},
@@ -567,6 +568,7 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
         ? obj.value(QStringLiteral("preferredFaceVideoGeneratorId")).toString().trimmed()
         : QStringLiteral("grok-cli");
     c.styleId = obj.value(QStringLiteral("styleId")).toString(QStringLiteral("realistic"));
+    c.reviewStage = obj.value(QStringLiteral("reviewStage")).toBool(c.reviewStage);
     c.humanValidate3dFirst = obj.value(QStringLiteral("humanValidate3dFirst")).toBool(c.humanValidate3dFirst);
     c.threeDOnly = (c.styleId.trimmed().toLower() != QLatin1String("realistic"))
         ? true

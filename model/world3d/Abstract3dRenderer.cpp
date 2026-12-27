@@ -70,7 +70,8 @@ QString StageRenderer::scriptPath()
 
 bool StageRenderer::isAvailable(QString *outReason) const
 {
-    if (QFileInfo::exists(QFileInfo(scriptPath()).dir().filePath(QStringLiteral("stage.js")))
+    const auto directory = QFileInfo(scriptPath()).dir();
+    if (directory.exists(QStringLiteral("stage.js")) && directory.exists(QStringLiteral("stage_props.js"))
         && !QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()
         && !QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty()
         && QFileInfo::exists(scriptPath()))
@@ -220,7 +221,9 @@ QCoro::Task<Abstract3dRenderer::RenderResult> StageRenderer::renderScene(RenderR
     res.endFramePath = parsed.value(QStringLiteral("endFrame")).toString();
     res.durationSec = parsed.value(QStringLiteral("durationSec")).toDouble(request.durationSec);
 
-    if (!QFileInfo::exists(res.videoPath) || !QFileInfo::exists(res.startFramePath) || !QFileInfo::exists(res.endFramePath))
+    const bool referenceOnly = request.staging.value("referenceOnly").toBool();
+    if (!QFileInfo::exists(res.startFramePath)
+        || (!referenceOnly && (!QFileInfo::exists(res.videoPath) || !QFileInfo::exists(res.endFramePath))))
     {
         res.error = QObject::tr("3D renderer did not produce all frames and video for %1.").arg(request.sceneId);
     }

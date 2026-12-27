@@ -33,3 +33,10 @@ add_test(NAME story_template COMMAND generation_checks --story-template)
 add_test(NAME world3d COMMAND generation_checks --world3d)
 set_tests_properties(generation_checks wardrobe_review_handoff overnight_story story_template world3d PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 add_test(NAME story_lab COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/story_lab_checks.py")
+
+# Optional, read-only exporter for world3d_samples.py. No publishing or app startup.
+add_executable(world3d_samples EXCLUDE_FROM_ALL world3d_samples.cpp
+    "${REPO}/model/world3d/World3dStage.cpp" "${REPO}/model/world3d/World3dSchemas.cpp"
+    "${REPO}/model/storytelling/DramaDirection.cpp")
+target_include_directories(world3d_samples PRIVATE "${REPO}")
+target_link_libraries(world3d_samples PRIVATE Qt6::Widgets QCoro::Core)

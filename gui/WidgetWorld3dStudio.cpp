@@ -14,6 +14,7 @@
 #include "model/world3d/Abstract3dRenderer.h"
 #include "model/world3d/World3dLearningJournal.h"
 
+#include <QApplication>
 #include <QAudioOutput>
 #include <QCheckBox>
 #include <QComboBox>
@@ -551,6 +552,19 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     m_chkThreeDOnly = new QCheckBox(tr("3D generation only (skip Step 7 realistic/styled image & video regeneration)"), styleBox);
     m_chkThreeDOnly->setObjectName(QStringLiteral("checkWorld3dOnly"));
     styleForm->addRow(m_chkThreeDOnly);
+    m_chkReviewStage = new QCheckBox(tr("Review sets, wardrobe and props before animation"), styleBox);
+    m_chkReviewStage->setObjectName(QStringLiteral("checkWorld3dReviewStage"));
+    m_chkReviewStage->setChecked(true);
+    m_chkReviewStage->setToolTip(tr("Render sample images and ask the QA CLI to check them in groups of six. "
+                                   "Approval starts the 3D animation only."));
+    styleForm->addRow(m_chkReviewStage);
+    connect(m_chkReviewStage, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_updatingUi)
+        {
+            m_workflow->mutableState().config.reviewStage = checked;
+            m_workflow->saveManifest();
+        }
+    });
     m_chkHumanValidate = new QCheckBox(tr("Human validate 3D first"), styleBox);
     m_chkHumanValidate->setObjectName(QStringLiteral("checkWorld3dHumanValidate"));
     m_chkHumanValidate->setChecked(m_workflow->state().config.humanValidate3dFirst);
@@ -1408,6 +1422,7 @@ void WidgetWorld3dStudio::_syncUiFromState()
         m_realisticThreeDOnlyPref = cfg.threeDOnly;
     }
     m_chkThreeDOnly->setChecked(cfg.effectiveThreeDOnly());
+    m_chkReviewStage->setChecked(cfg.reviewStage);
     m_chkHumanValidate->setChecked(cfg.humanValidate3dFirst);
     if (m_chkAddSubtitles)
     {
@@ -1486,6 +1501,7 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
     cfg.threeDOnly = (cfg.styleId.trimmed().toLower() != QLatin1String("realistic"))
         ? true
         : m_chkThreeDOnly->isChecked();
+    cfg.reviewStage = m_chkReviewStage->isChecked();
     cfg.humanValidate3dFirst = m_chkHumanValidate->isChecked();
     cfg.addSubtitles = m_chkAddSubtitles ? m_chkAddSubtitles->isChecked() : true;
     cfg.fashionUpgradeEnabled = m_chkFashionUpgrade->isChecked();
@@ -2312,6 +2328,7 @@ void WidgetWorld3dStudio::_setBusy(bool busy)
     m_comboSelectedBegin->setEnabled(!busy && !m_workflow->state().beginVariants.isEmpty());
     _updateOpeningReviewControls();
     m_chkHumanValidate->setEnabled(!busy && !m_chkThreeDOnly->isChecked());
+    m_chkReviewStage->setEnabled(!busy);
     m_btnStop->setEnabled(busy);
     m_btnRunStep1To2->setEnabled(!busy);
     m_btnRunStep3To5->setEnabled(!busy);
@@ -2359,7 +2376,7 @@ AbstractCli *WidgetWorld3dStudio::_optionalCliFromCombo(QComboBox *combo) const
     return nullptr;
 }
 
-World3d::World3dProductionWorkflow::RunContext WidgetWorld3dStudio::_buildRunContext() const
+World3d::World3dProductionWorkflow::RunContext WidgetWorld3dStudio::_buildRunContext()
 {
     World3d::World3dProductionWorkflow::RunContext ctx;
     ctx.scriptCli = _cliFromCombo(m_comboScriptCli);
@@ -2372,6 +2389,56 @@ World3d::World3dProductionWorkflow::RunContext WidgetWorld3dStudio::_buildRunCon
     ctx.generationSettings = m_generationSettings;
     ctx.researchStore = m_researchStore;
     ctx.workingDirPath = m_workingDirPath;
+    ctx.reviewStage = [this, project = m_projectDir](const QList<QPair<QString, QString>> &cards,
+                                                     const QString &feedback) {
+        if (project != m_projectDir || cards.isEmpty()) return false;
+        QDialog dialog(QApplication::activeModalWidget() ? QApplication::activeModalWidget()
+                                                        : this);
+        dialog.setObjectName(QStringLiteral("dialogWorld3dReferences"));
+        dialog.setWindowTitle(tr("Review sets, wardrobe and props"));
+        dialog.resize(1040, 850);
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *heading = new QLabel(tr("Check clothing, locations and key objects before animation. "
+                                       "You can stop here and resume with the same samples."), &dialog);
+        heading->setWordWrap(true);
+        layout->addWidget(heading);
+        auto *report = new QPlainTextEdit(feedback, &dialog);
+        report->setReadOnly(true);
+        report->setMaximumHeight(105);
+        layout->addWidget(report);
+        auto *scroll = new QScrollArea(&dialog);
+        scroll->setWidgetResizable(true);
+        auto *panel = new QWidget(scroll);
+        auto *grid = new QGridLayout(panel);
+        for (int i = 0; i < cards.size(); ++i)
+        {
+            auto *image = new QLabel(panel);
+            image->setPixmap(QPixmap(cards[i].first).scaledToHeight(464, Qt::SmoothTransformation));
+            image->setAlignment(Qt::AlignCenter);
+            auto *description = new QLabel(panel);
+            description->setTextFormat(Qt::PlainText);
+            description->setText(QString::number(i + 1) + ". " + cards[i].second);
+            description->setWordWrap(true);
+            description->setMaximumWidth(305);
+            grid->addWidget(image, (i / 3) * 2, i % 3, Qt::AlignCenter);
+            grid->addWidget(description, (i / 3) * 2 + 1, i % 3, Qt::AlignTop | Qt::AlignHCenter);
+        }
+        scroll->setWidget(panel);
+        layout->addWidget(scroll, 1);
+        auto *actions = new QHBoxLayout();
+        auto *stop = new QPushButton(tr("Stop before animation"), &dialog);
+        auto *approve = new QPushButton(tr("Approve references and animate"), &dialog);
+        approve->setAutoDefault(false);
+        stop->setDefault(true);
+        actions->addWidget(stop);
+        actions->addStretch();
+        actions->addWidget(approve);
+        layout->addLayout(actions);
+        connect(approve, &QPushButton::clicked, &dialog, &QDialog::accept);
+        connect(stop, &QPushButton::clicked, &dialog, &QDialog::reject);
+        return dialog.exec() == QDialog::Accepted && project == m_projectDir;
+    };
+
     return ctx;
 }
 

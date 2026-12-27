@@ -2,6 +2,8 @@ import * as T from "three";
 import { GLTFLoader } from "./examples/jsm/loaders/GLTFLoader.js";
 import { HDRLoader } from "./examples/jsm/loaders/HDRLoader.js";
 
+import {dressSet, securityView, wardrobe} from "./stage_props.js";
+
 const point = (x, y, z) => new T.Vector3(x, y, z);
 const up = point(0, 1, 0);
 const smooth = t => t * t * (3 - 2 * t);
@@ -17,7 +19,7 @@ function paint(width, height, draw) {
     return texture;
 }
 
-function room(scene, data) {
+function room(scene, data, portrait, feed) {
     const { location, set } = data;
     let seed = set.seed;
     function random() {
@@ -52,7 +54,11 @@ function room(scene, data) {
     const linen = finish(0xece3d6);
     const court = set.type === "court";
     const office = set.type === "office" || court;
-    for (let i = 0; i < 41; ++i)
+    if (/check(?:er)?(?:board|ed) (?:tile|floor)/i.test(location.description)) {
+        const tiles=[finish(0x15181c),finish(0xdad7ce)];
+        for(let i=0;i<16;i++) for(let j=0;j<16;j++)
+            box(-3.75+i*.5,-.042,-2.75+j*.5,.499,.08,.499,tiles[(i+j)%2]);
+    } else for (let i = 0; i < 41; ++i)
         box(0, -.042, -3 + .2 * i, 8, .08, .199, floor);
     box(0, 1.8, -3, 8, 3.6, .1, wall);
     box(-3.9, 1.8, 0, .1, 3.6, 8, wall);
@@ -129,7 +135,7 @@ function room(scene, data) {
                 box(x, 1.76, z + .93, .12, .39, .13, new T.MeshBasicMaterial({color: 0xffe6bb}));
             }
         }
-    } else {
+    } else if (set.type === "residence") {
         box(-3.48, .43, -.4, .72, .86, 3.8, oak);
         box(-3.48, .88, -.4, .77, .05, 3.85, linen);
         for (let i = 0; i < 5; i++)
@@ -167,9 +173,57 @@ function room(scene, data) {
     }
     const table = set.table;
     const [x, y, z] = table;
-    box(x, y - .42, z, 2.55, .8, .79, oak);
-    box(x, y - .045, z, 2.75, .09, .96, office ? oak : linen);
-    box(x, y - .1, z, 2.68, .01, .94, brass);
+    const decor = [location.name, location.description, ...(location.keyProps || [])].join(" ");
+    const curved = /(?:curved|rounded|semicircular|crescent)[^.,]{0,20}(?:counter|desk|bar)/i.test(decor);
+    const marble = /marble/i.test(decor);
+    const medical = /hospital|medical|nurs(?:e|ing)|clinic|pharmacy/i.test(decor);
+    const workbench = /repair|garage|lab(?:oratory)?\b|workshop/i.test(decor);
+    const glassCase = /glass (?:display|counter|case|repair)/i.test(decor);
+    const stone = marble ? finish(/green|jade|emerald/i.test(decor)?0x185845:0xb1aba8,.21,0,paint(512,512,ctx=>{
+        ctx.fillStyle="#ffffff";
+        ctx.fillRect(0,0,512,512);
+        for(let i=0;i<60;i++) {
+            ctx.beginPath();
+            ctx.strokeStyle="rgba(45,70,62,.24)";
+            ctx.lineWidth=.5+random()*4;
+            const y=random()*750;
+            for(let x=0;x<=512;x+=5)
+                ctx.lineTo(x,y-x*.65+Math.sin(x*.027)*21+7*random());
+            ctx.stroke();
+        }
+    })) : null;
+    const base=stone || (medical?finish(0x298181):workbench?finish(0x47535a):oak);
+    const surface=stone || (workbench?finish(0x25292e):office?oak:linen);
+    const trim=medical?linen:workbench?iron:brass;
+    function counter(width,h,depth,height,mat) {
+        const part=new T.BoxGeometry(width,h,depth,curved?40:1);
+        if(curved) {
+            const pos=part.attributes.position;
+            for(let i=0;i<pos.count;i++) {
+                const u=pos.getX(i);
+                pos.setZ(i,pos.getZ(i)+.11-.32*u*u);
+            }
+            part.computeVertexNormals();
+        }
+        mesh(part,mat,x,height,z);
+    }
+    counter(2.55,.8,.79,y-.42,base);
+    counter(2.75,.09,.96,y-.045,surface);
+    counter(2.68,.01,.94,y-.1,trim);
+    if(curved) {
+        counter(2.59,.04,.81,y-.66,trim);
+        counter(2.59,.035,.81,y-.17,trim);
+    }
+    if(glassCase) {
+        const pane=finish(0x7bced1,.1,.33);
+        pane.transparent=true;
+        // The lens must focus on evidence behind the glass, not on the pane.
+        pane.depthWrite=false;
+        pane.opacity=.28;
+        box(x,y+.26,z+.423,2.7,.52,.008,pane);
+        for(const dx of [-1.34,1.34]) box(x+dx,y+.26,z+.423,.022,.52,.022,iron);
+        box(x,y+.52,z+.423,2.7,.02,.02,iron);
+    }
     const folder = box(x - .13, y + .012, z, .29, .022, .36, finish(0x78452d));
     folder.rotation.y = -.25;
     const paper = finish(0xfffaf1, .8, 0, paint(768, 1024, ctx => {
@@ -251,6 +305,7 @@ function room(scene, data) {
         for (let c = 0; c < 3; c++)
             box(x + .485 + c * .028, y + .046, z + .02 + r * .022, .018, .008, .014, finish(0x2f333a, .45, .2));
     box(x + .60, y + .046, z + .055, .022, .008, .014, new T.MeshBasicMaterial({color: 0xcc2b2b}));
+    const deskEnd = scene.children.length;
     // Folded/open local newspaper prop with scene-specific headline when requested
     const newsTex = paint(768, 512, ctx => {
         ctx.fillStyle = "#ece9df";
@@ -343,10 +398,17 @@ function room(scene, data) {
         bulb.position.set(lampX, y + .3, z);
         scene.add(bulb);
     }
+    if (set.fixture && data.shot.detail === "document" && data.characters.length) {
+        // Do not put unrelated legal paperwork and telephone sets on every workbench.
+        for (const prop of scene.children.slice(scene.children.indexOf(folder),deskEnd))
+            prop.visible=false;
+    }
+    const feature = dressSet(scene, data, portrait, paint, feed);
     const detail = data.shot.detail;
     return {
-        focus: ({lock, keys: ring, phone: screen, desk_phone: deskPhone, newspaper, chair: pulledChair || document, document})[detail] || document,
+        focus: feature || ({lock, keys: ring, phone: screen, desk_phone: deskPhone, newspaper, chair: pulledChair || document, document})[detail] || document,
         animate(t) {
+            feature?.userData?.animate?.(t);
             if (!set.unlocked && !data.shot.stillLock && detail === "lock") latch.rotation.z = 1.57 * smooth(Math.min(1, t * 1.6));
             if (pulledChair && data.shot.pullChairNow) {
                 const k = smooth(Math.min(1, t * 1.35));
@@ -398,25 +460,7 @@ async function actor(scene, person, data) {
     function morph(key, value) {
         if (key in shapes) values[shapes[key]] = value;
     }
-    const formal = !!root.getObjectByName("Outfit_formal") && /suit|formal|blazer/i.test(person.baseOutfit);
-    const wear = formal ? "formal" : "original";
-    root.traverse(obj => {
-        if (!obj.isMesh) return;
-        obj.visible = ["Body", "Hair", "Skin_" + wear, "Outfit_" + wear].includes(obj.name);
-        // A skinned mesh's bind-pose bounds can be metres from the animated hips.
-        obj.frustumCulled = false;
-        obj.castShadow = obj.receiveShadow = obj.visible;
-        const mat = obj.material;
-        if (obj.name === "Hair") {
-            mat.side = T.DoubleSide;
-            mat.alphaTest = .38;
-            mat.alphaToCoverage = true;
-            mat.roughness = .78;
-        }
-        if (obj.name.startsWith("Outfit")) {
-            mat.color.lerp(new T.Color(person.primaryColorHex), .44);
-        }
-    });
+    const updateProps = wardrobe(root, person, scene, data, paint);
     scene.add(root);
     mixer.setTime(0);
     const eye = () => eyeL.getWorldPosition(point()).lerp(eyeR.getWorldPosition(point()), .5);
@@ -459,6 +503,7 @@ async function actor(scene, person, data) {
                 handset.rotation.order = "YXZ";
                 handset.rotation.set(-.31, Math.atan2(front.x, front.z), .04);
             }
+            updateProps();
             const level = index => data.speech[index] || 0;
             const amplitude = speaker ? .6 * level(frame) + .2 * (level(frame - 1) + level(frame + 1)) : 0;
             const blink = Math.max(0, 1 - Math.abs((sec - blinkPhase) % 3.2) / .094);
@@ -487,7 +532,45 @@ function frameShot(camera, data, actors, prop, t) {
     camera.fov = 33;
     if (!focus) {
         at = prop.position.clone();
-        if (shot.detail === "lock") {
+        if (shot.detail === "custom" && prop.userData?.distance) {
+            offset = prop.userData.overhead ? point(.02,prop.userData.distance,.14)
+                                             : point(.02,.055,prop.userData.distance);
+        } else if (shot.detail === "room") {
+            at = point(0,1.35,-1.7);
+            offset = point(.38, .25, 4.12);
+            camera.fov = 46;
+        } else if (shot.detail === "heels" || shot.detail === "trainers") {
+            at.y += .079;
+            offset = point(.33,.32,1.04);
+        } else if (shot.detail === "lapel") {
+            at.x += .071;
+            offset = point(.03,.055,1.63);
+        } else if (shot.detail === "cuff") {
+            offset = point(.028,.39,.11);
+        } else if (shot.detail === "tablet") {
+            offset = shot.handheld ? point(.024,.225,.766) : point(.026,.19,.63);
+        } else if (shot.detail === "rope") {
+            offset = point(.79,.18,.64);
+        } else if (shot.detail === "terminal") {
+            at.y += .038;
+            at.z -= .028;
+            offset = point(.034,.49,.265);
+        } else if (shot.detail === "clock") {
+            offset = point(.14,-.12,1.66);
+        } else if (shot.detail === "security_camera") {
+            at.z += .14;
+            offset = point(-.36,-.23,.74);
+        } else if (shot.detail === "card") {
+            offset = point(.03,.06,1.25);
+        } else if (shot.detail === "portrait") {
+            offset = point(.02,0,3.8);
+        } else if (shot.detail === "cake" || shot.detail === "bouquet") {
+            at.y += .21;
+            offset = point(.39,.5,1.77);
+        } else if (shot.detail === "book" || shot.detail === "bread") {
+            at.y += .025;
+            offset = point(.07,1.05,.48).multiplyScalar(shot.detail==="bread"?1.43:1);
+        } else if (shot.detail === "lock") {
             offset = point(.22, .09, .49);
         } else if (shot.detail === "chair") {
             at.y = .42;
@@ -499,6 +582,16 @@ function frameShot(camera, data, actors, prop, t) {
             if (shot.detail === "document") offset.multiplyScalar(2.65);
         }
         offset.x += .065 * travel;
+    } else if (shot.reference && actors.length===1) {
+        at=focus.start.clone().add(point(0,.92,0));
+        offset=point(focus.start.x>0?-1.5:1.5,.09,3.35);
+    } else if (shot.holder && actors.some(a=>a.id===shot.holder)) {
+        const owner=actors.find(a=>a.id===shot.holder);
+        at=owner.eye().add(point(0,-.63,0));
+        offset=point(owner.start.x>0?-1.4:1.4,.15,3.04);
+    } else if (data.set.portrait && actors.length===1 && shot.detail==="portrait" && !data.scene.dialogueText) {
+        at = point(focus.start.x*.55,1.43,-.6);
+        offset = point(focus.start.x*.4,.04,3.65);
     } else if (shot.size === "wide" && actors.length > 1) {
         const bounds = new T.Box3().setFromPoints(actors.map(a => a.start));
         at = bounds.getCenter(point());
@@ -562,7 +655,32 @@ export async function stage(data) {
     rim.position.set(-2, 3, -3);
     scene.add(sun, rim, new T.HemisphereLight(0xf1f6ff, 0xdbc0aa, .62));
     const camera = new T.PerspectiveCamera(33, data.width / data.height, .025, 40);
-    const set = room(scene, data);
+    let portrait;
+    if (data.set.portrait) {
+        const subject = data.set.portrait;
+        const studio = new T.Scene();
+        studio.environment = scene.environment;
+        studio.background = new T.Color(0x825948);
+        studio.add(new T.HemisphereLight(0xfff1de,0xd7bba2,1.3));
+        const key = new T.DirectionalLight(0xffe6bf,1.8);
+        key.position.set(1,2,3);
+        studio.add(key);
+        const sitter = await actor(studio, {...subject,lookAt:"lens"}, {...data, portraitSession:true,
+            set:{marks:{[subject.id]:[0,0,0],lens:[0,0,2]}},
+            shot:{move:"Idle",index:0}, scene:{mood:"triumph"}});
+        sitter.animate(0,0);
+        const centre = sitter.eye();
+        centre.y-=.088;
+        const lens = new T.PerspectiveCamera(29,.75,.03,5);
+        lens.position.copy(centre).add(point(.04,.1,1.1));
+        lens.lookAt(centre);
+        const target = new T.WebGLRenderTarget(384,512);
+        renderer.setRenderTarget(target);
+        renderer.render(studio,lens);
+        renderer.setRenderTarget(null);
+        portrait=target.texture;
+    }
+    const set = room(scene, data, portrait, securityView(renderer, scene, data));
     const actors = await Promise.all(data.characters.map(c => actor(scene, c, data)));
     // Focus at the subject plane. Sample the actual depth buffer so near shoulders
     // and distant walls fall out of focus independently as the lens moves.

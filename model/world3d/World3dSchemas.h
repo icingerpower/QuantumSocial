@@ -95,6 +95,7 @@ struct World3dConfig
 
     // Rendering / pipeline modes
     bool threeDOnly = false;
+    bool reviewStage = true;
     bool humanValidate3dFirst = true;
     bool addSubtitles = true;                               // Burn timed TikTok-style dialogue subtitles (checked by default)
     QString styleId = QStringLiteral("realistic");          // "realistic" | "manga" | "cartoon"

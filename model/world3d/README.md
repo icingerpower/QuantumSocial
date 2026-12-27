@@ -14,16 +14,22 @@ requested [Avatar Studio models](https://github.com/memoriesrohit/avatar-studio)
 under `$XDG_CACHE_HOME/quantumsocial/world3d` (normally
 `~/.cache/quantumsocial/world3d`). The worker downloads additional cast models
 as needed. Asset versions are pinned in `render_stage.py`. The cache includes
-license notices. Chromium loads the stage from local files through a Playwright
-route. It tries hardware acceleration first and falls back to software WebGL.
+license notices. Chromium loads a fixed map of cached assets from a temporary loopback HTTP
+server on a random port with a per-render path. It tries hardware acceleration first and falls back to software WebGL.
 
 ## Review before realistic generation
 
 1. In Setup select Realistic, clear **3D generation only** and leave
    **Human validate 3D first** checked. Review is enabled by default. Each project saves its own choice.
-2. Click **Run / Resume Part 1/N**. The writing steps plan the whole story and
-   break it into scenes for every part. The renderer prepares Part 1 and its
-   alternate openings, then pauses for review.
+2. Click **Run / Resume Part 1/N**. The writing steps plan scenes for all parts.
+   In the desktop app, **Review sets, wardrobe and props before animation**
+   is on by default. Check the sample images for the requested part and its
+   openings. A configured QA CLI can inspect groups of six images and report
+   concerns. If the CLI cannot read images, check them manually. Choose
+   **Stop before animation** to pause or **Approve references and animate**
+   to render the part. Unchanged samples and approvals are reused on resume.
+   This check is separate from **Human validate 3D first**. Single-shot fixes
+   and command-line jobs without an interactive reviewer skip the sample dialog.
 3. Filmstrip opens to **Preview 3D…**. Use the large review window to
    watch the full part. For Part 1, you can also compare, approve, reject, or
    generate openings. Refresh the full part preview after changing the opening.
@@ -44,9 +50,80 @@ the 3D geometry for each shot from this saved data. When changing the rendering
 algorithm or asset mapping, update the renderer revision in `World3dStage.cpp`
 so cached shots are refreshed.
 
-The stage uses a finite cast, motion clips, furniture and four interior layouts.
-The mouth follows speech volume. Review eyelines, hand contacts and facial
-expressions before approving a part.
+The stage includes shoe boutiques, bakeries, florists and libraries alongside
+the court, office, home and hallway layouts. It uses a finite cast and motion
+library. Clothing and merchandise are approximations. The mouth follows speech
+volume. Check hand contacts, clothing, screens, small props and expressions.
+Warnings identify some unsupported inserts. Other omissions can still occur.
+
+With the reference review and a 3D CLI enabled, the app requests small solid
+models for missing fixtures and insert props before rendering the board.
+The model can specify only bounded geometry, colors and short inscriptions.
+Fixtures follow the location across shots. Evidence belongs to one scene and
+is discarded from the render when its description changes. The QA CLI can
+request one redesign of a failed fixture or insert per review. Check the
+resulting images yourself, especially exact text. Clothing, movement and
+hand contact still need human review.
+
+## Checking a script without rendering the whole part
+
+Build the optional exporter once. The plan check reads the project and writes
+`plan.json` in a separate directory. It requires no browser, speech or video
+generation. The plan lists locations, outfits, inserts and known approximations.
+
+```sh
+cmake -S checks -B build-checks -DCMAKE_PREFIX_PATH=/path/to/Qt/6.x/gcc_64
+cmake --build build-checks --target world3d_samples --parallel 1
+python3 checks/world3d_samples.py build-checks/world3d_samples \
+    /path/to/world_3d_production.json /path/to/review --plan-only
+```
+
+For a quick visual check, replace `--plan-only` with
+`--stills-only --shots 0 3 12 18`. This produces one PNG per named shot without
+starting speech synthesis or encoding video. Each render still uses WebGL.
+The desktop review uses the same still renderer and widens character shots to
+show clothing. Different screens, clock times, printouts and approximate inserts
+receive separate review cards. The receipt sample shows the fully printed slip.
+Tablet playback uses an elapsed counter if no clock time is supplied. When a
+scene asks for timestamps without giving them, the review flags the omission.
+
+For a voiced preview, replace `--plan-only` with `--seconds 30`. The last shot
+plays to completion. Use `--shots 0 3 12 18` to sample specific zero-based
+scene indices. The test runner reuses existing voice files or runs local speech
+synthesis and writes `preview.mp4`, `script.txt`, `timeline.json` and first
+frames to the review directory. Use a fresh directory for each comparison.
+The Linux sample runner restricts its process tree to one logical CPU. On Linux
+with a user systemd session and an x86 package temperature sensor, use this
+optional wrapper for a lower CPU limit and automatic pause and resume.
+
+```sh
+python3 checks/world3d_cool_run.py python3 checks/world3d_samples.py \
+    build-checks/world3d_samples /path/to/world_3d_production.json \
+    /path/to/review --stills-only --shots 0 3
+```
+
+The wrapper serializes checks, caps the test at 15% of one logical CPU and
+limits memory to 1700 MiB. It waits for a temperature below 67°C before
+starting, freezes its own service at 76°C and resumes below 67°C. Other apps
+and GPU activity can still heat the machine. The wrapper does not change
+QuantumSocial or control other processes.
+
+To run ten compact, single-location visual trials in a fresh output directory,
+use the optional exporter and the Story Lab Codex CLI. This makes text calls
+and sends the rendered stills for image review. No video provider is needed.
+
+```sh
+python3 checks/world3d_cool_run.py python3 checks/world3d_visual_trials.py \
+    /path/to/review --binary build-checks/world3d_samples \
+    --generate --render first --design --grade --retry
+```
+
+Open `index.html` in the output directory to inspect the scripts, two frames
+per story and first and revised scores. Repeating the command resumes incomplete
+trials. Use a new render label after changing the renderer. Pass
+`--reuse-models first` to hold the original geometry constant in a comparison. The four checks
+measure the visible setting, two outfits and story evidence in stills. They
+do not measure motion, timing or the quality of the finished story.
 
 ## Story Lab
 
