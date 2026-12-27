@@ -19,6 +19,7 @@
 #include "model/videogen/VideoGeneratorGrok.h"
 #include "model/videogen/VideoGeneratorRouter.h"
 #include "model/videos/TableVideos.h"
+#include "model/storytemplates/VideoStoryTemplateStore.h"
 #include "model/world3d/Abstract3dRenderer.h"
 #include "model/world3d/World3dStage.h"
 #include "model/world3d/World3dLearningJournal.h"
@@ -2047,6 +2048,378 @@ void checkWorld3dWorkflow(const QDir &root)
             requireW3d(World3d::World3dLearningJournal::classifyFailure(QStringLiteral("Phone shows stale screen text and spoiler"))
                        == QLatin1String("text_artifact"),
                        "Learning journal classifies stale screen / spoiler under text_artifact");
+
+            // 14e. Spaceship set priority + 4-actor spatial continuity + accurate walker/entrance + safe inserts
+            {
+                World3d::World3dProductionState spState;
+                spState.world3dSceneSpec.insert(
+                    QStringLiteral("layouts"),
+                    QJsonObject{{QStringLiteral("obs_deck"), QJsonObject{{QStringLiteral("type"), QStringLiteral("hall")}}}});
+                World3d::World3dLocation deck;
+                deck.id = QStringLiteral("obs_deck");
+                deck.name = QStringLiteral("Starliner Aurelia Observation Deck");
+                deck.description = QStringLiteral("Futuristic spaceship observation deck with panoramic deep-space viewport and hovering robot servants.");
+                spState.locations << deck;
+
+                World3d::World3dCharacter chMara; chMara.id = QStringLiteral("mara"); chMara.name = QStringLiteral("Mara Vale"); chMara.gender = QStringLiteral("female");
+                World3d::World3dCharacter chOfficer; chOfficer.id = QStringLiteral("officer"); chOfficer.name = QStringLiteral("Officer Vance"); chOfficer.gender = QStringLiteral("male");
+                World3d::World3dCharacter chSterling; chSterling.id = QStringLiteral("sterling"); chSterling.name = QStringLiteral("Mr. Sterling"); chSterling.gender = QStringLiteral("male");
+                World3d::World3dCharacter chSec; chSec.id = QStringLiteral("security"); chSec.name = QStringLiteral("Deck Security Officer"); chSec.gender = QStringLiteral("male");
+                spState.characters << chMara << chOfficer << chSterling << chSec;
+
+                auto mk = [&](const QString &id, bool people, const QString &spk, const QString &lst,
+                              const QStringList &cids, const QString &cam, const QString &act) {
+                    World3d::World3dScene sc;
+                    sc.sceneId = id;
+                    sc.locationId = deck.id;
+                    sc.hasPeople = people;
+                    sc.clipType = people ? (spk.isEmpty() ? QStringLiteral("silent_emotion") : QStringLiteral("dialogue")) : QStringLiteral("env_product");
+                    sc.speakerId = spk;
+                    sc.listenerId = lst;
+                    sc.characterIds = cids;
+                    sc.cameraShot = cam;
+                    sc.actionSummary = act;
+                    sc.dialogueText = spk.isEmpty() ? QString{} : QStringLiteral("Test line.");
+                    return sc;
+                };
+
+                const auto s1 = mk(QStringLiteral("sp_01"), true, QStringLiteral("mara"), QStringLiteral("officer"),
+                                   {QStringLiteral("mara"), QStringLiteral("officer")}, QStringLiteral("medium_wide"),
+                                   QStringLiteral("Mara faces Officer Vance calmly."));
+                const auto s2 = mk(QStringLiteral("sp_02"), false, {}, {}, {}, QStringLiteral("tight detail"),
+                                   QStringLiteral("The hovering robot servant pulls its silver tray of crystal flutes back."));
+                const auto s3 = mk(QStringLiteral("sp_03"), true, QStringLiteral("officer"), QStringLiteral("sterling"),
+                                   {QStringLiteral("officer"), QStringLiteral("sterling"), QStringLiteral("mara")}, QStringLiteral("medium_wide"),
+                                   QStringLiteral("Officer Vance turns toward Mr. Sterling while Mara stands nearby."));
+                const auto s4 = mk(QStringLiteral("sp_04"), true, QStringLiteral("officer"), QStringLiteral("sterling"),
+                                   {QStringLiteral("officer"), QStringLiteral("sterling")}, QStringLiteral("medium_wide"),
+                                   QStringLiteral("Officer Vance gestures toward the viewport as Mr. Sterling steps forward."));
+                const auto s5 = mk(QStringLiteral("sp_05"), false, {}, {}, {}, QStringLiteral("wide_insert"),
+                                   QStringLiteral("The First-Class viewport armchair overlooks deep space."));
+                const auto s6 = mk(QStringLiteral("sp_06"), true, QStringLiteral("officer"), QStringLiteral("security"),
+                                   {QStringLiteral("officer"), QStringLiteral("security")}, QStringLiteral("medium_wide"),
+                                   QStringLiteral("Officer Vance summons help as the Deck Security Officer enters through the airlock."));
+                const auto s7 = mk(QStringLiteral("sp_07"), true, {}, {},
+                                   {QStringLiteral("mara")}, QStringLiteral("close_up"),
+                                   QStringLiteral("Mara holds a calm resolute gaze."));
+                const auto s8 = mk(QStringLiteral("sp_08"), true, {}, {},
+                                   {QStringLiteral("mara"), QStringLiteral("officer"), QStringLiteral("security")}, QStringLiteral("wide_climax"),
+                                   QStringLiteral("The Deck Security Officer steps forward to escort Mara out."));
+
+                spState.scenes << s1 << s2 << s3 << s4 << s5 << s6 << s7 << s8;
+                World3d::prepareStage(spState);
+
+                const auto st1 = World3d::stageShot(spState, s1);
+                requireW3d(st1["set"].toObject()["type"].toString() == QLatin1String("spaceship")
+                           && !st1["set"].toObject()["warm"].toBool(true)
+                           && st1["set"].toObject()["document"].toString() == QLatin1String("STARLINER MANIFEST"),
+                           "Spaceship set overrides generic LLM 'hall' layout and keeps cool manifest staging");
+
+                const auto st2 = World3d::stageShot(spState, s2);
+                requireW3d(st2["shot"].toObject()["detail"].toString() == QLatin1String("robot_tray"),
+                           "Spaceship robot/tray insert frames robot_tray instead of dark console");
+
+                const auto st3 = World3d::stageShot(spState, s3);
+                const auto st3Marks = st3["set"].toObject()["marks"].toObject();
+                const double maraX = st3Marks["mara"].toArray()[0].toDouble();
+                const double sterlingX = st3Marks["sterling"].toArray()[0].toDouble();
+                requireW3d(qAbs(maraX - sterlingX) >= 0.65,
+                           "Speaking to Sterling never teleports Sterling onto Mara's floor mark");
+
+                const auto st4 = World3d::stageShot(spState, s4);
+                QStringList st4Actors;
+                for (const auto &av : st4["characters"].toArray()) st4Actors << av.toObject()["id"].toString();
+                requireW3d(st4Actors.contains(QStringLiteral("mara")),
+                           "Wide shot keeps previously present Mara on stage instead of vanishing her");
+                requireW3d(st4["shot"].toObject()["walker"].toString() == QLatin1String("sterling"),
+                           "When Sterling steps forward during Officer's line, Sterling walks (not Officer)");
+
+                const auto st5 = World3d::stageShot(spState, s5);
+                requireW3d(st5["shot"].toObject()["detail"].toString() == QLatin1String("chair"),
+                           "Spaceship viewport armchair insert targets spaceship viewportChair");
+
+                const auto st6 = World3d::stageShot(spState, s6);
+                requireW3d(st6["shot"].toObject()["walker"].toString() == QLatin1String("security")
+                           && st6["shot"].toObject()["from"].toArray()[2].toDouble() < -2.0,
+                           "When Security enters during Officer's line, Security enters from the airlock (not Officer)");
+
+                const auto st7 = World3d::stageShot(spState, s7);
+                requireW3d(st7["shot"].toObject()["listener"].toString() == QLatin1String("officer"),
+                           "Silent close-up preserves remembered eyeline toward Officer instead of snapping sideways");
+
+                const auto st8 = World3d::stageShot(spState, s8);
+                requireW3d(st8["shot"].toObject()["walker"].toString() == QLatin1String("security"),
+                           "Silent climax action moves Security forward rather than moving Mara backward");
+            }
+        }
+
+        // 15. Subtitle DNA -> World3D duration matching, text-only story first, then part-by-part 3D validation
+        {
+            QTemporaryDir dnaWs;
+            requireW3d(dnaWs.isValid(), "temp workspace for Subtitle DNA -> World3D check");
+            StoryTemplates::VideoStoryTemplateStore tplStore(dnaWs.path());
+
+            StoryTemplates::VideoStoryTemplate tpl;
+            tpl.id = QStringLiteral("sub-dna-90s");
+            tpl.name = QStringLiteral("Comeback 90s Subtitles");
+            tpl.inputMode = QStringLiteral("subtitles_only");
+            tpl.durationSec = 90.0;
+            tpl.socialNeedId = QStringLiteral("acceptance");
+            tpl.narrativeMechanismId = QStringLiteral("secret_revelation");
+            tpl.suggestedPartCount = 2;
+            tpl.hookMechanic = QStringLiteral("Immediate exclusion threat in the first 15s with personal stakes.");
+            tpl.escalationPattern = QStringLiteral("Two escalating snubs paired with two concrete clues.");
+            tpl.cliffhangerPattern = QStringLiteral("Part 1 cuts on an active public entrance move.");
+            StoryTemplates::StoryTemplateScene sc1;
+            sc1.id = QStringLiteral("S01");
+            sc1.partNumber = 1;
+            sc1.sceneKind = QStringLiteral("Hook");
+            sc1.emotionalGoal = QStringLiteral("Tension");
+            sc1.emotionalGoalNote = QStringLiteral("Stakes established immediately.");
+            StoryTemplates::StoryTemplateSubscene sub1;
+            sub1.startSec = 0.0; sub1.endSec = 35.0;
+            sub1.transcript = QStringLiteral("Source line never to copy verbatim.");
+            sub1.speechKind = QStringLiteral("On-camera dialogue");
+            sub1.viewKind = QStringLiteral("Medium Close-Up (MCU)");
+            StoryTemplates::StoryTemplateSubscene sub2;
+            sub2.startSec = 35.0; sub2.endSec = 45.0;
+            sub2.transcript.clear();
+            sub2.speechKind = QStringLiteral("Silent / Music only");
+            sub2.sceneKind = QStringLiteral("Reaction");
+            sub2.viewKind = QStringLiteral("Close-Up (CU)");
+            sc1.subscenes << sub1 << sub2;
+            StoryTemplates::StoryTemplateScene sc2;
+            sc2.id = QStringLiteral("S02");
+            sc2.partNumber = 2;
+            sc2.sceneKind = QStringLiteral("Payoff / Resolution");
+            sc2.emotionalGoal = QStringLiteral("Triumph / Pride");
+            StoryTemplates::StoryTemplateSubscene sub3;
+            sub3.startSec = 45.0; sub3.endSec = 90.0;
+            sub3.transcript = QStringLiteral("Second half source line.");
+            sub3.speechKind = QStringLiteral("On-camera dialogue");
+            sub3.viewKind = QStringLiteral("Close-Up (CU)");
+            sc2.subscenes << sub3;
+            tpl.scenes << sc1 << sc2;
+            tpl.reindexAndSyncBounds(true);
+            requireW3d(tplStore.saveTemplate(tpl), "saved subtitle DNA template for World3D check");
+
+            // Config validation allows 90s when template is attached, still rejects 90s without template
+            World3d::World3dConfig cfgNoTpl;
+            cfgNoTpl.idea = QStringLiteral("Original new story idea");
+            cfgNoTpl.targetDurationSec = 90;
+            cfgNoTpl.videoGeneratorIds = {QStringLiteral("g1")};
+            requireW3d(!World3d::validateConfig(cfgNoTpl).isEmpty(),
+                       "90s without Story DNA template must still be rejected");
+
+            World3d::World3dConfig cfgWithTpl = cfgNoTpl;
+            cfgWithTpl.sourceStoryTemplateId = tpl.id;
+            cfgWithTpl.sourceTemplateDurationSec = 90;
+            requireW3d(World3d::validateConfig(cfgWithTpl).isEmpty(),
+                       "90s matching Subtitle DNA template passes World3D config validation");
+            const auto roundCfg = World3d::World3dConfig::fromJson(cfgWithTpl.toJson());
+            requireW3d(roundCfg.targetDurationSec == 90 && roundCfg.sourceStoryTemplateId == tpl.id,
+                       "World3dConfig JSON round-trip preserves template-matched 90s duration");
+
+            // WidgetWorld3dStudio applies Story DNA template -> matches 90s duration, 2 parts, need/mechanism, proportions & 3D review gate
+            const QString projDir = QDir(dnaWs.path()).filePath(QStringLiteral("proj_dna"));
+            QDir().mkpath(projDir);
+            WidgetWorld3dStudio studio({}, nullptr, nullptr, dnaWs.path(), nullptr, &tplStore);
+            studio.setProjectDir(projDir);
+            auto *comboTpl = studio.findChild<QComboBox *>(QStringLiteral("comboWorld3dStoryTemplate"));
+            auto *btnWriteText = studio.findChild<QPushButton *>(QStringLiteral("buttonWorld3dWriteStoryOnly"));
+            auto *spinDur = studio.findChild<QDoubleSpinBox *>(QStringLiteral("spinWorld3dTargetMinutes"));
+            requireW3d(comboTpl && comboTpl->count() >= 2, "World3D studio populates Story DNA template dropdown");
+            requireW3d(btnWriteText != nullptr, "World3D studio exposes Write Story (Text) button for story-first step");
+
+            requireW3d(studio.applyStoryTemplateById(tpl.id), "studio applied Story DNA template");
+            const auto appliedState = studio.currentState();
+            requireW3d(appliedState.config.targetDurationSec == 90
+                       && appliedState.config.totalParts == 2
+                       && appliedState.config.socialNeedId == QStringLiteral("acceptance")
+                       && appliedState.config.narrativeMechanismId == QStringLiteral("secret_revelation")
+                       && appliedState.config.humanValidate3dFirst
+                       && !appliedState.config.storyTemplateDnaBrief.isEmpty()
+                       && !appliedState.config.storyTemplateDnaBrief.contains(QStringLiteral("never to copy verbatim")),
+                       "applying Story DNA matches subtitle length (90s), parts (2), need/mechanism, 3D validation gate, and anti-copying DNA brief");
+            requireW3d(spinDur && std::abs(spinDur->value() - 1.5) < 0.02,
+                       "target duration spinbox reflects exact 1.50 min (90s) subtitle length");
+
+            // Verify Step 1 (text-only story) injects Story DNA + 90s target without video/3D rendering
+            const QString capturedPromptPath = QDir(dnaWs.path()).filePath(QStringLiteral("dna_step1_prompt.txt"));
+            class CaptureStep1Cli final : public AbstractCli
+            {
+            public:
+                explicit CaptureStep1Cli(QString outPath) : m_outPath(std::move(outPath)) {}
+                QString getName() const override { return QStringLiteral("CaptureStep1Cli"); }
+                QString getDescription() const override { return QStringLiteral("Captures Step 1 prompt"); }
+                bool canGenSvg() const override { return false; }
+                bool canGenImages() const override { return false; }
+                bool canGenVideosFromText() const override { return false; }
+                bool canGenVideoFromImages() const override { return false; }
+                QString getExecutable() const override { return QStringLiteral("python3"); }
+                bool promptViaStdin() const override { return true; }
+                QStringList promptArgs() const override
+                {
+                    return {
+                        QStringLiteral("-c"),
+                        QStringLiteral(
+                            "import json, sys\n"
+                            "p = sys.stdin.read()\n"
+                            "open(sys.argv[1], 'w', encoding='utf-8').write(p)\n"
+                            "print(json.dumps({'title':'Original 90s Adaptation','hook':'Walk out now or lose the studio.',"
+                            "'description':'Part 1','script':'=== PART 1 ===\\nNORA: \"Wait.\"\\n=== PART 2 ===\\nNORA: \"Done.\"'}))"),
+                        m_outPath
+                    };
+                }
+            private:
+                QString m_outPath;
+            };
+            CaptureStep1Cli capCli(capturedPromptPath);
+            World3d::World3dProductionWorkflow dnaWf;
+            dnaWf.setProjectDir(projDir);
+            auto st = appliedState;
+            st.config.idea = QStringLiteral("A quiet architect discovers her partner erased her signature before the unveiling.");
+            st.config.videoGeneratorIds = {QStringLiteral("g1")};
+            dnaWf.setState(st);
+            World3d::World3dProductionWorkflow::RunContext dnaCtx;
+            dnaCtx.scriptCli = &capCli;
+            const auto r1 = awaitW3d(dnaWf.runStep1InitialScript(dnaCtx));
+            requireW3d(r1.ok && dnaWf.state().scenes.isEmpty() && !dnaWf.state().initialScript.isEmpty(),
+                       "Step 1 wrote text-only new story first with zero scenes/3D/video generated");
+            QFile pf(capturedPromptPath);
+            requireW3d(pf.open(QIODevice::ReadOnly), "captured Step 1 prompt file");
+            const QString step1Prompt = QString::fromUtf8(pf.readAll());
+            requireW3d(step1Prompt.contains(QStringLiteral("90-second"))
+                       && step1Prompt.contains(QStringLiteral("STORY DNA TEMPLATE"))
+                       && step1Prompt.contains(QStringLiteral("2 part(s)")),
+                       "Step 1 prompt targets exact 90s subtitle length, 2 parts, and injects abstract Story DNA");
+
+            // 15b. Flash-Forward Cold-Open Begins + Multiple Versions per Intense Scene
+            // (plays intense later scene FIRST as preview, then plays TRUE beginning from scene 0 and REPLAYS intense scene later!)
+            tpl.hasColdOpenPreview = true;
+            tpl.trueBeginSec = 18.0;
+            tpl.coldOpenReplayStartSec = 60.0;
+            tpl.coldOpenReplayEndSec = 78.0;
+            tpl.coldOpenPreviewPattern = QStringLiteral("Preview the false-hope confrontation without spoiling the secret.");
+            requireW3d(tplStore.saveTemplate(tpl), "re-saved template with hasColdOpenPreview=true");
+            requireW3d(studio.applyStoryTemplateById(tpl.id), "re-applied cold-open Story DNA template");
+            const auto ffApplied = studio.currentState();
+            requireW3d(ffApplied.config.enableFlashForwardBegins
+                       && ffApplied.config.numberOfBegins >= 3
+                       && ffApplied.config.intenseSceneVersions >= 2,
+                       "applying cold-open Story DNA auto-enables flash-forward begins & >=2 intense scene versions");
+
+            const QString ffProjDir = QDir(dnaWs.path()).filePath(QStringLiteral("proj_ff_begins"));
+            QDir().mkpath(ffProjDir);
+            World3d::World3dProductionWorkflow ffWf;
+            ffWf.setProjectDir(ffProjDir);
+            auto &ffs = ffWf.mutableState();
+            ffs.config.idea = QStringLiteral("Flash-forward multi-version intense begins check");
+            ffs.config.threeDOnly = true;
+            ffs.config.numberOfBegins = 5;        // Begin 1 (true start) + 2 intense scenes × 2 versions = 5 begins
+            ffs.config.minSecBegin = 5;
+            ffs.config.enableFlashForwardBegins = true;
+            ffs.config.intenseSceneVersions = 2;
+            ffs.openingHooksOptimized = true;
+            World3d::World3dCharacter chHero;
+            chHero.id = QStringLiteral("hero");
+            chHero.name = QStringLiteral("Hero");
+            chHero.role = QStringLiteral("heroine");
+            ffs.characters << chHero;
+            World3d::World3dLocation locMain;
+            locMain.id = QStringLiteral("cabin");
+            locMain.name = QStringLiteral("Main Cabin");
+            ffs.locations << locMain;
+
+            auto makeFfScene = [&](const QString &id, int order, double dur, const QString &mood, const QString &line) {
+                World3d::World3dScene sc;
+                sc.sceneId = id;
+                sc.partNumber = 1;
+                sc.orderIndex = order;
+                sc.clipType = QStringLiteral("dialogue");
+                sc.targetDurationSec = dur;
+                sc.locationId = QStringLiteral("cabin");
+                sc.characterIds = {QStringLiteral("hero")};
+                sc.speakerId = QStringLiteral("hero");
+                sc.hasPeople = true;
+                sc.mood = mood;
+                sc.emotionalBeat = mood;
+                sc.dialogueText = line;
+                sc.actionSummary = line;
+                sc.visualDescription = line;
+                sc.state = QStringLiteral("APPROVED");
+                return sc;
+            };
+            ffs.scenes
+                << makeFfScene(QStringLiteral("s01"), 0, 3.0, QStringLiteral("calm"), QStringLiteral("True beginning: I boarded straight from the tarmac."))
+                << makeFfScene(QStringLiteral("s02"), 1, 3.2, QStringLiteral("setup"), QStringLiteral("I am flying north for my daughter's ceremony."))
+                << makeFfScene(QStringLiteral("s03"), 2, 3.0, QStringLiteral("tension"), QStringLiteral("Sir, this is first class — check your boarding pass!"))
+                << makeFfScene(QStringLiteral("s04"), 3, 3.5, QStringLiteral("humiliation shock"), QStringLiteral("Security! Escort this grease-covered mechanic out now!"))
+                << makeFfScene(QStringLiteral("s05"), 4, 3.2, QStringLiteral("shock confrontation"), QStringLiteral("Mr. Richard, you actually know this broke mechanic?!"))
+                << makeFfScene(QStringLiteral("s06"), 5, 3.5, QStringLiteral("betrayal twist"), QStringLiteral("Haha, your acting is insane — you could be in Hollywood!"))
+                << makeFfScene(QStringLiteral("s07"), 6, 3.2, QStringLiteral("reveal threat"), QStringLiteral("You own this airline? Prove who authorized that rule!"))
+                << makeFfScene(QStringLiteral("s08"), 7, 3.5, QStringLiteral("reveal ultimatum"), QStringLiteral("Chairman, I am so sorry — I will handle this right now!"));
+
+            World3d::World3dProductionWorkflow::RunContext ffCtx;
+            const auto ffGenRes = awaitW3d(ffWf.generateBeginVariants(ffCtx));
+            requireW3d(ffGenRes.ok && ffWf.state().beginVariants.size() == 5,
+                       "generateBeginVariants created 5 begins (Begin 1 true start + 2 intense scenes × 2 versions)");
+            requireW3d(!ffWf.state().beginVariants[0].isFlashForwardPreview(),
+                       "Begin 1 stays true chronological beginning (replace_prefix)");
+            int ffCount = 0;
+            int v1Count = 0;
+            int v2Count = 0;
+            for (int bi = 1; bi < ffWf.state().beginVariants.size(); ++bi)
+            {
+                const auto &bv = ffWf.state().beginVariants[bi];
+                if (bv.isFlashForwardPreview())
+                {
+                    ++ffCount;
+                    requireW3d(!bv.sourceSceneIds.isEmpty(), "flash-forward variant records source intense scene IDs");
+                    if (bv.intenseVersionIndex == 1) ++v1Count;
+                    if (bv.intenseVersionIndex == 2) ++v2Count;
+                }
+            }
+            requireW3d(ffCount == 4 && v1Count == 2 && v2Count == 2,
+                       "generated 4 flash-forward begins covering 2 intense scenes × 2 versions each");
+
+            // Attach dummy clip files and verify deliveryClips for a flash-forward Begin:
+            // prepends preview clips FIRST, then plays ALL 8 chronological scenes from s01 (true beginning)
+            // so the previewed intense scene naturally REPLAYS later in full context!
+            const QString dummyClipDir = QDir(ffProjDir).filePath(QStringLiteral("dummy_clips"));
+            QDir().mkpath(dummyClipDir);
+            auto touchClip = [&](World3d::World3dScene &sc) {
+                const QString p = QDir(dummyClipDir).filePath(sc.sceneId + QStringLiteral(".mp4"));
+                QFile f(p);
+                requireW3d(f.open(QIODevice::WriteOnly), "write dummy clip");
+                f.write("mp4");
+                sc.voiced3dClipPath = p;
+                sc.finalClipPath = p;
+            };
+            for (auto &sc : ffWf.mutableState().scenes) touchClip(sc);
+            for (auto &bv : ffWf.mutableState().beginVariants)
+            {
+                for (auto &sc : bv.scenes) touchClip(sc);
+            }
+
+            const QStringList b1Clips = ffWf.finishedOpeningClips(0);
+            const QStringList b2Clips = ffWf.finishedOpeningClips(1);
+            const int b2PreviewSize = ffWf.state().beginVariants[1].scenes.size();
+            requireW3d(b1Clips.size() == 8 && b1Clips.first().endsWith(QStringLiteral("s01.mp4")),
+                       "Begin 1 plays chronological scenes s01..s08 (8 clips)");
+            requireW3d(b2Clips.size() == b2PreviewSize + 8
+                       && b2Clips.first().endsWith(QStringLiteral("begin2_s01.mp4"))
+                       && b2Clips[b2PreviewSize].endsWith(QStringLiteral("s01.mp4")),
+                       "Flash-forward Begin 2 plays preview FIRST, then true beginning s01..s08 (replaying intense scene later!)");
+
+            // JSON round-trip preserves flash-forward begin metadata
+            const auto rtFfState = World3d::World3dProductionState::fromJson(ffWf.state().toJson());
+            requireW3d(rtFfState.config.enableFlashForwardBegins
+                       && rtFfState.config.intenseSceneVersions == 2
+                       && rtFfState.beginVariants.size() == 5
+                       && rtFfState.beginVariants[1].isFlashForwardPreview()
+                       && !rtFfState.beginVariants[1].sourceSceneIds.isEmpty(),
+                       "World3dProductionState JSON round-trip preserves flash-forward begin variants");
         }
     }
 

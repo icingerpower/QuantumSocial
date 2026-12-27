@@ -20,6 +20,7 @@ struct TemplateSummary
     int sceneCount = 0;
     int subsceneCount = 0;
     QString sourceVideoPath;
+    QString inputMode; // "video" | "subtitles_only"
 };
 
 // Persistent workspace store for Video Story Templates under
@@ -54,6 +55,12 @@ public:
     QString importSrtFile(const QString &templateId,
                           const QString &sourceSrtPath,
                           QString *outError = nullptr) const;
+
+    // Writes raw SRT/VTT text into the template directory as "transcript.srt"
+    // and returns the relative path ("transcript.srt") on success.
+    QString saveSrtContent(const QString &templateId,
+                           const QString &srtContent,
+                           QString *outError = nullptr) const;
 
 signals:
     void templatesChanged();

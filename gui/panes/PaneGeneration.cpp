@@ -8,8 +8,11 @@
 #include "model/research/ProductVideoIndex.h"
 #include "model/research/StrategyEvolution.h"
 #include "model/research/ResearchProject.h"
+#include "model/storytemplates/VideoStoryTemplateStore.h"
 #include "model/videogen/VideoClipProcessing.h"
 #include "model/videos/SocialStatistics.h"
+#include "model/world3d/World3dSchemas.h"
+#include "gui/WidgetWorld3dStudio.h"
 #include "ui_PaneGeneration.h"
 
 #include <algorithm>
@@ -1492,6 +1495,67 @@ bool PaneGeneration::createResearchProject(const QJsonObject &context, const QSt
     ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
     // Open the Generation page directly so the "Generate" button is immediately visible.
     ui->toolBox->setCurrentIndex(1);
+    return true;
+}
+
+void PaneGeneration::setStoryTemplateStore(StoryTemplates::VideoStoryTemplateStore *store)
+{
+    m_storyTemplateStore = store;
+    if (QWidget *ws = m_workspaceWidgets.value(QStringLiteral("world_3d"), nullptr))
+    {
+        if (auto *studio = qobject_cast<WidgetWorld3dStudio *>(ws))
+        {
+            studio->setStoryTemplateStore(store);
+        }
+    }
+}
+
+bool PaneGeneration::createWorld3dProjectFromStoryTemplate(const QString &templateId)
+{
+    if (!m_storyTemplateStore || !m_projects || templateId.trimmed().isEmpty())
+    {
+        return false;
+    }
+    StoryTemplates::VideoStoryTemplate tpl;
+    QString err;
+    if (!m_storyTemplateStore->loadTemplate(templateId, &tpl, &err))
+    {
+        QMessageBox::warning(this, tr("Could not load Story DNA template"), err);
+        return false;
+    }
+
+    const QString projectName = tpl.name.trimmed().isEmpty()
+        ? tr("3D World from Subtitles")
+        : tr("%1 (3D Story)").arg(tpl.name.trimmed());
+    const int row = m_projects->addProjectForMethod(QStringLiteral("world_3d"), projectName);
+    if (row < 0)
+    {
+        return false;
+    }
+
+    const QDir projDir = m_projects->projectDir(row);
+    QDir().mkpath(projDir.absolutePath());
+    World3d::World3dProductionState st;
+    st.config.sourceStoryTemplateId = tpl.id;
+    st.config.sourceStoryTemplateName = tpl.name;
+    st.config.sourceTemplateDurationSec = qMax(15, int(std::lround(tpl.durationSec)));
+    st.config.targetDurationSec = st.config.sourceTemplateDurationSec;
+    st.config.socialNeedId = tpl.socialNeedId.isEmpty() ? QStringLiteral("significance") : tpl.socialNeedId;
+    st.config.narrativeMechanismId = tpl.narrativeMechanismId.isEmpty()
+        ? QStringLiteral("status_reversal")
+        : tpl.narrativeMechanismId;
+    st.config.totalParts = tpl.effectiveSuggestedPartCount();
+    const auto props = tpl.computeWorld3dProportions();
+    st.config.dialoguePct = props.dialoguePct;
+    st.config.silentEmotionPct = props.silentEmotionPct;
+    st.config.environmentDetailPct = props.environmentDetailPct;
+    st.config.otherActionPct = props.otherActionPct;
+    st.config.storyTemplateDnaBrief = tpl.buildWorld3dStoryDnaBrief(st.config.totalParts);
+    st.config.humanValidate3dFirst = true;
+    st.saveToFile(projDir.absoluteFilePath(QStringLiteral("world_3d_production.json")));
+
+    selectProjectRow(row);
+    setWorkspaceViewActive(true);
     return true;
 }
 

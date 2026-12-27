@@ -32,6 +32,7 @@ class QTableWidget;
 class QVideoWidget;
 class ResearchStore;
 class TableGenerationSettings;
+namespace StoryTemplates { class VideoStoryTemplateStore; }
 
 // Embeddable 4-tab studio workspace for Generation Method 4 ("world_3d"):
 //   Tab 1: Setup & Inputs (Idea, 6 Social Needs + tooltips, 8 Narrative Mechanisms + tooltips,
@@ -52,11 +53,14 @@ public:
                                  TableGenerationSettings *generationSettings,
                                  ResearchStore *researchStore,
                                  const QString &workingDirPath,
-                                 QWidget *parent = nullptr);
+                                 QWidget *parent = nullptr,
+                                 StoryTemplates::VideoStoryTemplateStore *storyTemplateStore = nullptr);
     ~WidgetWorld3dStudio() override;
 
     void setProjectDir(const QString &projectDir);
     QString projectDir() const { return m_projectDir; }
+    void setStoryTemplateStore(StoryTemplates::VideoStoryTemplateStore *store);
+    bool applyStoryTemplateById(const QString &templateId);
     void setAvailableClis(const QList<AbstractCli *> &clis);
     void setSelectedPromptCli(const QString &cliName);
     void refreshCatalogProducts();
@@ -88,6 +92,9 @@ private:
     QWidget *_buildFilmstripTab();
 
     void _populateCliCombos();
+    void _populateStoryTemplates();
+    void _onStoryTemplateSelected(int comboIdx);
+    void _updateTargetDurationWidgetBounds();
     void _populateVideoGeneratorCheckboxes();
     void _populatePradizeProducts();
     void _syncUiFromState();
@@ -151,6 +158,7 @@ private:
     QList<AbstractCli *> m_clis;
     TableGenerationSettings *m_generationSettings = nullptr;
     ResearchStore *m_researchStore = nullptr;
+    StoryTemplates::VideoStoryTemplateStore *m_storyTemplateStore = nullptr;
     World3d::World3dProductionWorkflow *m_workflow = nullptr;
     std::unique_ptr<QCoro::Task<void>> m_activeTask;
     std::unique_ptr<QCoro::Task<void>> m_previewTask;
@@ -162,6 +170,7 @@ private:
     QLabel *m_labelStage = nullptr;
     QLabel *m_labelRendererStatus = nullptr;
     QProgressBar *m_progressBar = nullptr;
+    QPushButton *m_btnWriteStoryOnly = nullptr;
     QPushButton *m_btnStoryLab = nullptr;
     QPushButton *m_btnPreviewFinished = nullptr;
     QPushButton *m_btnRunAll = nullptr;
@@ -170,6 +179,8 @@ private:
     QPlainTextEdit *m_logConsole = nullptr;
 
     // Tab 1: Setup & Inputs
+    QComboBox *m_comboStoryTemplate = nullptr;
+    QLabel *m_labelStoryTemplateSummary = nullptr;
     QPlainTextEdit *m_editIdea = nullptr;
     QPlainTextEdit *m_editOpeningIdea = nullptr;
     QComboBox *m_comboSocialNeed = nullptr;
@@ -180,6 +191,8 @@ private:
     QSpinBox *m_spinTotalParts = nullptr;
     QSpinBox *m_spinNumberOfBegins = nullptr;
     QSpinBox *m_spinMinSecBegin = nullptr;
+    QCheckBox *m_chkFlashForwardBegins = nullptr;
+    QSpinBox *m_spinIntenseVersions = nullptr;
     QSpinBox *m_spinDialoguePct = nullptr;
     QSpinBox *m_spinSilentEmotionPct = nullptr;
     QSpinBox *m_spinEnvProductPct = nullptr;

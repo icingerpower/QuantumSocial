@@ -20,7 +20,8 @@ target_compile_definitions(generation_checks PRIVATE
     SOCIAL_STATS_SCRIPT_DIR="${REPO}/model/accounts"
     IMAGE_GEN_SCRIPT_DIR="${REPO}/model/imagegen"
     VIDEO_GEN_SCRIPT_DIR="${REPO}/model/videogen"
-    WORLD3D_SCRIPT_DIR="${REPO}/model/world3d")
+    WORLD3D_SCRIPT_DIR="${REPO}/model/world3d"
+    STORY_TEMPLATES_SCRIPT_DIR="${REPO}/model/storytemplates")
 target_link_libraries(generation_checks PRIVATE Qt6::Widgets Qt6::Multimedia
     Qt6::MultimediaWidgets QCoro::Core)
 enable_testing()
@@ -33,6 +34,8 @@ add_test(NAME story_template COMMAND generation_checks --story-template)
 add_test(NAME world3d COMMAND generation_checks --world3d)
 set_tests_properties(generation_checks wardrobe_review_handoff overnight_story story_template world3d PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 add_test(NAME story_lab COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/story_lab_checks.py")
+add_test(NAME tiktok_shortdrama COMMAND python3 -m unittest -q test_fetch_tiktok_shortdrama
+    WORKING_DIRECTORY "${REPO}/model/storytemplates")
 
 # Optional, read-only exporter for world3d_samples.py. No publishing or app startup.
 add_executable(world3d_samples EXCLUDE_FROM_ALL world3d_samples.cpp

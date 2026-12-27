@@ -114,8 +114,12 @@ DialogStoryLab::DialogStoryLab(const World3d::World3dConfig &config, const QStri
     buttons->addWidget(use);
     buttons->addWidget(close);
 
-    const QJsonObject topic{{"id", "studio"}, {"idea", config.idea}, {"need", config.socialNeedId},
-                            {"mechanism", config.narrativeMechanismId}, {"direction", config.openingIdea}};
+    QJsonObject topic{{"id", "studio"}, {"idea", config.idea}, {"need", config.socialNeedId},
+                      {"mechanism", config.narrativeMechanismId}, {"direction", config.openingIdea}};
+    if (!config.storyTemplateDnaBrief.trimmed().isEmpty())
+    {
+        topic.insert(QStringLiteral("storyDna"), config.storyTemplateDnaBrief.trimmed());
+    }
     const QByteArray input = QJsonDocument(QJsonArray{topic}).toJson();
     const QStringList timing{QStringLiteral("--parts"), QString::number(config.totalParts),
                              QStringLiteral("--seconds"), QString::number(config.targetDurationSec),

@@ -15,10 +15,15 @@ namespace StoryTemplates
 
 struct ExtractionOptions
 {
-    QString sourceVideoPath;
-    QString importedSrtPath;
+    QString sourceVideoPath;      // Optional when subtitleOnlyMode is true or subtitles are supplied alone
+    QString importedSrtPath;      // Optional .srt / .vtt path (required for subtitle-only unless rawSubtitleContent is set)
+    QString rawSubtitleContent;   // Optional raw .srt / .vtt text (e.g. pasted subtitles)
+    bool subtitleOnlyMode = false;// Force subtitle-only extraction even if a previous video path was set
     QString existingTemplateId;   // Optional: overwrite/update existing template ID
     QString customTemplateName;   // Optional display name
+    QString sourceUrl;            // Optional source URL (e.g. TikTok Short Drama link)
+    QString sourceContextHint;    // Optional series synopsis / episode boundary hints for subtitle-only DNA extraction
+    int suggestedPartCountHint = 0; // Optional hint (e.g. number of imported episodes)
     double sceneThreshold = 0.27; // FFmpeg scene change threshold (0.05..0.90)
     double minShotSec = 0.35;     // Minimum shot length in seconds
 };
@@ -69,6 +74,17 @@ public:
                                      bool *outAudioTranscribed = nullptr,
                                      QString *outError = nullptr);
 
+    // Deterministic post-validator & auto-repair for subtitle-only templates:
+    // strips stray [SFX] tags from spoken transcripts, enforces Silent / Music only
+    // on silent subscenes, repairs timeline contiguity (0.0 -> durationSec), normalizes
+    // presets, and returns a list of remaining structural issues (empty when clean).
+    static QStringList validateAndRepairSubtitleTemplate(VideoStoryTemplate &inOutTemplate,
+                                                         const SubtitleTimelineAnalysis &analysis);
+
+    // Deterministic subtitle-only fallback builder when no CLI is selected or CLI fails.
+    static void buildSubtitleFallbackScenes(VideoStoryTemplate &inOutTemplate,
+                                            const SubtitleTimelineAnalysis &analysis);
+
     // Extracts the first JSON object from raw CLI output (handling markdown fences/prose).
     static QJsonObject extractFirstJsonObject(const QString &rawText);
 
@@ -82,8 +98,24 @@ signals:
                            const QString &endFrameRelPath);
 
 private:
+    QCoro::Task<ExtractionResult> _extractFromSubtitlesOnly(ExtractionOptions options, AbstractCli *cli);
+    QCoro::Task<bool> _runSubtitleOnlyAiPipeline(VideoStoryTemplate &tpl,
+                                                 const SubtitleTimelineAnalysis &analysis,
+                                                 const QString &templateDirPath,
+                                                 AbstractCli *cli,
+                                                 QString *outError,
+                                                 const QString &sourceContextHint = {},
+                                                 int suggestedPartCountHint = 0);
     QCoro::Task<QList<SrtCue>> _tryLocalWhisperTranscribe(const QString &audioPath,
                                                           const QString &workDir);
+    QCoro::Task<QJsonObject> _runCliJson(AbstractCli *cli,
+                                         const QString &templateDirPath,
+                                         const QString &prompt,
+                                         const QString &replyFileName,
+                                         const QString &requiredArrayKey,
+                                         const QString &alternateArrayKey,
+                                         QString *outError,
+                                         bool *outHardStop = nullptr);
     QCoro::Task<QJsonObject> _runCliAnalysis(AbstractCli *cli,
                                              const QString &templateDirPath,
                                              const QString &prompt,
@@ -94,6 +126,21 @@ private:
                                  const QList<QStringList> &shotFrameRelPaths,
                                  const QString &audioRelPath,
                                  const QString &replyFileName) const;
+    QString _buildSubtitleStage1ArchitectPrompt(const SubtitleTimelineAnalysis &analysis,
+                                                const QString &replyFileName,
+                                                const QString &sourceContextHint = {},
+                                                int suggestedPartCountHint = 0) const;
+    QString _buildSubtitleStage2DirectorPrompt(const SubtitleTimelineAnalysis &analysis,
+                                               const QJsonObject &stage1Blueprint,
+                                               const QString &replyFileName) const;
+    QString _buildSubtitleSingleStagePrompt(const SubtitleTimelineAnalysis &analysis,
+                                            const QString &replyFileName,
+                                            const QString &sourceContextHint = {},
+                                            int suggestedPartCountHint = 0) const;
+    QString _buildSubtitleRepairPrompt(const SubtitleTimelineAnalysis &analysis,
+                                       const VideoStoryTemplate &draft,
+                                       const QStringList &issues,
+                                       const QString &replyFileName) const;
 
     VideoStoryTemplateStore *m_store = nullptr;
     bool m_cancelled = false;

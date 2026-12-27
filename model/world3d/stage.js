@@ -52,8 +52,113 @@ function room(scene, data, portrait, feed) {
     }));
     const floor = finish(location.floorColorHex, .4, 0, oak.map);
     const linen = finish(0xece3d6);
+    const spaceship = set.type === "spaceship";
     const court = set.type === "court";
     const office = set.type === "office" || court;
+    const hullDark = finish(0x18212e, .32, .68);
+    const hullMid = finish(0x273447, .28, .62);
+    const hullTrim = finish(0x3a4a60, .22, .75);
+    const cyanGlow = new T.MeshBasicMaterial({ color: 0x45e8ff });
+    const amberGlow = new T.MeshBasicMaterial({ color: 0xffa63a });
+    if (spaceship) {
+        // Metallic titanium deck floor with recessed glowing cyan guide strips
+        for (let i = 0; i < 16; ++i)
+            box(0, -.042, -3 + .5 * i, 8, .08, .485, i % 2 ? hullDark : finish(0x1d2736, .34, .64));
+        for (const sx of [-1.45, 1.45])
+            box(sx, .003, .5, .045, .008, 7.2, cyanGlow);
+        // Metallic bulkhead walls & dark ribbed hull ceiling (NO beige plaster or oak)
+        box(0, 1.8, -3, 8, 3.6, .12, hullDark);
+        box(-3.9, 1.8, 0, .12, 3.6, 8, hullDark);
+        box(0, 3.62, 0, 8, .08, 9, hullDark).castShadow = false;
+        // Structural sci-fi hull ribs + horizontal cyan LED strip lighting
+        for (let rx = -3.4; rx <= 3.4; rx += 1.15) {
+            box(rx, 1.8, -2.86, .16, 3.55, .18, hullMid);
+            box(rx, 3.5, .4, .18, .18, 7.6, hullMid);
+        }
+        for (let rz = -2.4; rz <= 3.6; rz += 1.2) {
+            box(-3.76, 1.8, rz, .18, 3.55, .16, hullMid);
+        }
+        box(0, 2.75, -2.89, 7.8, .045, .03, cyanGlow);
+        box(0, .28, -2.89, 7.8, .035, .03, cyanGlow);
+        box(-3.8, 2.75, .4, .03, .045, 7.6, cyanGlow);
+        box(-3.8, .28, .4, .03, .035, 7.6, cyanGlow);
+        // Panoramic deep-space viewport on back upper wall (visible in front/2-shot camera angles!)
+        const spaceCanvas = paint(1536, 768, ctx => {
+            const bg = ctx.createLinearGradient(0, 0, 1536, 768);
+            bg.addColorStop(0, "#02050d");
+            bg.addColorStop(.45, "#071329");
+            bg.addColorStop(.8, "#0f1e3d");
+            bg.addColorStop(1, "#040812");
+            ctx.fillStyle = bg;
+            ctx.fillRect(0, 0, 1536, 768);
+            // Glowing cyan/indigo cosmic nebula bands
+            const neb1 = ctx.createRadialGradient(480, 320, 30, 480, 320, 420);
+            neb1.addColorStop(0, "rgba(45,195,255,0.34)");
+            neb1.addColorStop(.5, "rgba(76,70,210,0.16)");
+            neb1.addColorStop(1, "rgba(0,0,0,0)");
+            ctx.fillStyle = neb1;
+            ctx.fillRect(0, 0, 1536, 768);
+            const neb2 = ctx.createRadialGradient(1120, 430, 20, 1120, 430, 340);
+            neb2.addColorStop(0, "rgba(130,90,255,0.28)");
+            neb2.addColorStop(1, "rgba(0,0,0,0)");
+            ctx.fillStyle = neb2;
+            ctx.fillRect(0, 0, 1536, 768);
+            // Crisp starfield
+            for (let s = 0; s < 420; s++) {
+                const sx = random() * 1536, sy = random() * 768;
+                const r = random() < .12 ? 2.4 : (random() < .35 ? 1.5 : .9);
+                ctx.fillStyle = random() < .2 ? "#9cecff" : (random() < .35 ? "#ffdcb8" : "#ffffff");
+                ctx.beginPath();
+                ctx.arc(sx, sy, r, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            // Luminous ringed planet visible outside the starliner viewport
+            ctx.save();
+            ctx.translate(980, 370);
+            const pGrad = ctx.createRadialGradient(-45, -45, 20, 0, 0, 155);
+            pGrad.addColorStop(0, "#7de6ff");
+            pGrad.addColorStop(.52, "#1f6fa8");
+            pGrad.addColorStop(.85, "#0d2547");
+            pGrad.addColorStop(1, "#040b18");
+            ctx.fillStyle = pGrad;
+            ctx.beginPath();
+            ctx.arc(0, 0, 145, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = "rgba(155,232,255,0.58)";
+            ctx.lineWidth = 14;
+            ctx.beginPath();
+            ctx.ellipse(0, 8, 255, 42, -.24, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.strokeStyle = "rgba(210,248,255,0.35)";
+            ctx.lineWidth = 5;
+            ctx.beginPath();
+            ctx.ellipse(0, 8, 285, 50, -.24, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+        });
+        const spaceMat = new T.MeshBasicMaterial({ map: spaceCanvas, side: T.DoubleSide });
+        // Back panoramic starliner viewport (left of blast door, spanning -3.4 .. +0.7 so EVERY shot sees outer space!)
+        const backView = mesh(new T.PlaneGeometry(4.4, 1.55), spaceMat, -1.25, 1.85, -2.92);
+        backView.castShadow = false;
+        // Heavy titanium viewport frame & mullions around back viewport
+        box(-1.25, 2.66, -2.86, 4.6, .1, .14, hullTrim);
+        box(-1.25, 1.04, -2.86, 4.6, .1, .14, hullTrim);
+        for (const vx of [-3.48, -1.25, 0.98]) box(vx, 1.85, -2.86, .1, 1.72, .14, hullTrim);
+        // Right panoramic deep-space viewport (replaces daytime skyscrapers!)
+        const rightView = mesh(new T.PlaneGeometry(18, 9), spaceMat, 7, 2, -1);
+        rightView.rotation.y = -Math.PI / 2;
+        rightView.castShadow = false;
+        for (let z = -3; z < 5; z += 1.35) box(3.8, 1.8, z, .16, 3.6, .1, hullTrim);
+        for (const y of [.65, 2.75, 3.5]) box(3.8, y, 1, .18, .09, 8, hullTrim);
+        box(3.8, .32, 1, .2, .64, 8, hullDark);
+        // Cool sci-fi cyan accent lights
+        const glowL = new T.PointLight(0x45d8ff, 1.6, 6.5);
+        glowL.position.set(-1.3, 2.6, -2.2);
+        scene.add(glowL);
+        const glowR = new T.PointLight(0x52c8ff, 1.3, 6.5);
+        glowR.position.set(2.4, 2.5, 0.2);
+        scene.add(glowR);
+    } else {
     if (/check(?:er)?(?:board|ed) (?:tile|floor)/i.test(location.description)) {
         const tiles=[finish(0x15181c),finish(0xdad7ce)];
         for(let i=0;i<16;i++) for(let j=0;j<16;j++)
@@ -95,16 +200,29 @@ function room(scene, data, portrait, feed) {
     for (const y of [.5, 2.45, 3.5])
         box(3.8, y, 1, .15, .06, 8, iron);
     box(3.8, .24, 1, .18, .48, 8, wall);
-    const doorX = set.doorX;
-    box(doorX, 1.21, -2.87, 1.29, 2.42, .12, oak);
-    for (const y of [.52, 1.69]) {
-        box(doorX, y, -2.8, .98, y < 1 ? .72 : 1.02, .04, oak);
     }
-    const lock = mesh(new T.CylinderGeometry(.065, .065, .045, 48), brass, doorX + .43, 1.08, -2.75);
-    lock.rotation.x = Math.PI / 2;
-    const latch = box(doorX + .43, 1.08, -2.71, .1, .024, .027, brass);
-    if (set.unlocked) latch.rotation.z = Math.PI / 2;
-    box(doorX + .34, .94, -2.7, .23, .03, .04, brass);
+    const doorX = set.doorX;
+    let lock, latch;
+    if (spaceship) {
+        // Futuristic sliding metallic airlock blast door with glowing status bar
+        box(doorX, 1.24, -2.85, 1.46, 2.52, .16, hullTrim);
+        box(doorX - .33, 1.22, -2.79, .62, 2.36, .08, hullMid);
+        box(doorX + .33, 1.22, -2.79, .62, 2.36, .08, hullMid);
+        box(doorX, 1.22, -2.74, .03, 2.34, .04, hullDark);
+        box(doorX, 2.45, -2.74, 1.2, .055, .04, set.unlocked ? cyanGlow : amberGlow);
+        lock = box(doorX + .68, 1.18, -2.75, .14, .22, .05, hullDark);
+        latch = box(doorX + .68, 1.22, -2.72, .09, .04, .03, set.unlocked ? cyanGlow : amberGlow);
+    } else {
+        box(doorX, 1.21, -2.87, 1.29, 2.42, .12, oak);
+        for (const y of [.52, 1.69]) {
+            box(doorX, y, -2.8, .98, y < 1 ? .72 : 1.02, .04, oak);
+        }
+        lock = mesh(new T.CylinderGeometry(.065, .065, .045, 48), brass, doorX + .43, 1.08, -2.75);
+        lock.rotation.x = Math.PI / 2;
+        latch = box(doorX + .43, 1.08, -2.71, .1, .024, .027, brass);
+        if (set.unlocked) latch.rotation.z = Math.PI / 2;
+        box(doorX + .34, .94, -2.7, .23, .03, .04, brass);
+    }
     const bookColors = [0x20404b, 0x4a2224, 0x44332f, 0x162332, 0xb69b77].map(c => finish(c));
     if (office) {
         for (let i = 0; i < 3; i++)
@@ -141,9 +259,11 @@ function room(scene, data, portrait, feed) {
         for (let i = 0; i < 5; i++)
             box(-3.1, .7, -2 + i * .79, .05, .025, .32, brass);
     }
-    const panels = court ? 22 : 10;
-    for (let i = 0; i < panels; i++)
-        box(-3.7 + i * .2, 1.8, -2.89, .17, 3.6, .08, oak);
+    if (!spaceship) {
+        const panels = court ? 22 : 10;
+        for (let i = 0; i < panels; i++)
+            box(-3.7 + i * .2, 1.8, -2.89, .17, 3.6, .08, oak);
+    }
     for (const prop of (set.furnishings || []).slice(0, 12)) {
         if (!Number.isFinite(prop?.x) || !Number.isFinite(prop.z)) continue;
         const x = T.MathUtils.clamp(prop.x, -3.15, 3.15);
@@ -192,9 +312,9 @@ function room(scene, data, portrait, feed) {
             ctx.stroke();
         }
     })) : null;
-    const base=stone || (medical?finish(0x298181):workbench?finish(0x47535a):oak);
-    const surface=stone || (workbench?finish(0x25292e):office?oak:linen);
-    const trim=medical?linen:workbench?iron:brass;
+    const base = spaceship ? hullMid : (stone || (medical?finish(0x298181):workbench?finish(0x47535a):oak));
+    const surface = spaceship ? hullDark : (stone || (workbench?finish(0x25292e):office?oak:linen));
+    const trim = spaceship ? cyanGlow : (medical?linen:workbench?iron:brass);
     function counter(width,h,depth,height,mat) {
         const part=new T.BoxGeometry(width,h,depth,curved?40:1);
         if(curved) {
@@ -213,6 +333,147 @@ function room(scene, data, portrait, feed) {
     if(curved) {
         counter(2.59,.04,.81,y-.66,trim);
         counter(2.59,.035,.81,y-.17,trim);
+    }
+    let robotServants = [];
+    let viewportChair = null;
+    if (spaceship) {
+        // Translucent glowing holographic starliner command HUD above the metallic console
+        const holoTex = paint(768, 384, ctx => {
+            ctx.fillStyle = "rgba(8, 32, 54, 0.72)";
+            ctx.fillRect(0, 0, 768, 384);
+            ctx.strokeStyle = "#48eaff";
+            ctx.lineWidth = 4;
+            ctx.strokeRect(12, 12, 744, 360);
+            // Orbital trajectory rings
+            ctx.strokeStyle = "rgba(72, 234, 255, 0.65)";
+            ctx.lineWidth = 2;
+            for (const r of [42, 78, 114]) {
+                ctx.beginPath();
+                ctx.arc(210, 192, r, 0, Math.PI * 2);
+                ctx.stroke();
+            }
+            ctx.fillStyle = "#8df4ff";
+            ctx.beginPath();
+            ctx.arc(210, 192, 18, 0, Math.PI * 2);
+            ctx.fill();
+            // Telemetry bars & status text
+            ctx.fillStyle = "#62eeff";
+            ctx.font = "bold 28px monospace";
+            ctx.fillText("STARLINER TELEMETRY", 370, 72);
+            ctx.font = "20px monospace";
+            ctx.fillText("ORBITAL DECK // CLASS-1", 370, 112);
+            ctx.fillText("WARP CORE: NOMINAL 99.8%", 370, 152);
+            for (let b = 0; b < 6; b++) {
+                ctx.fillStyle = b < 5 ? "#3ce6ff" : "#ffa83b";
+                ctx.fillRect(370 + b * 52, 210 + (b % 3) * 18, 38, 120 - (b % 3) * 18);
+            }
+        });
+        const holoMat = new T.MeshBasicMaterial({ map: holoTex, transparent: true, opacity: .82, side: T.DoubleSide });
+        const holo = mesh(new T.PlaneGeometry(1.18, .58), holoMat, x + .45, y + .38, z - .06);
+        holo.rotation.y = -.18;
+        holo.castShadow = false;
+        box(x + .45, y + .04, z - .06, .95, .04, .18, hullTrim);
+
+        // Sleek 3D futuristic robot servants positioned clearly around the observation deck
+        const botWhite = finish(0xd8e2ec, .22, .68);
+        const botJoint = finish(0x283444, .34, .75);
+        const botVisor = finish(0x09131f, .08, .9);
+        const botGlass = finish(0xa8e8ff, .1, .2);
+        botGlass.transparent = true;
+        botGlass.opacity = .55;
+        function buildRobotServant(rx, rz, rotY, phase) {
+            const g = new T.Group();
+            g.position.set(rx, 0, rz);
+            g.rotation.y = rotY;
+            const part = (geo, mat, px, py, pz) => {
+                const m = new T.Mesh(geo, mat);
+                m.position.set(px, py, pz);
+                m.castShadow = m.receiveShadow = true;
+                g.add(m);
+                return m;
+            };
+            // Hovering / wheeled pedestal base with glowing cyan hover ring
+            part(new T.CylinderGeometry(.24, .28, .12, 28), botJoint, 0, .08, 0);
+            const ringG = part(new T.TorusGeometry(.25, .022, 12, 32), cyanGlow, 0, .05, 0);
+            ringG.rotation.x = Math.PI / 2;
+            // Lower chassis column & waist joint
+            part(new T.CylinderGeometry(.14, .21, .68, 24), botWhite, 0, .48, 0);
+            part(new T.CylinderGeometry(.13, .13, .12, 20), botJoint, 0, .86, 0);
+            // Sculpted torso + glowing cyan chest core
+            part(new T.CylinderGeometry(.22, .15, .44, 24), botWhite, 0, 1.14, 0);
+            const core = part(new T.CylinderGeometry(.065, .065, .04, 24), cyanGlow, 0, 1.18, .19);
+            core.rotation.x = Math.PI / 2;
+            // Neck & articulated head group (subtle scanning turn)
+            part(new T.CylinderGeometry(.055, .065, .10, 16), botJoint, 0, 1.40, 0);
+            const head = new T.Group();
+            head.position.set(0, 1.54, 0);
+            const addHead = (geo, mat, px, py, pz) => {
+                const m = new T.Mesh(geo, mat);
+                m.position.set(px, py, pz);
+                m.castShadow = true;
+                head.add(m);
+                return m;
+            };
+            addHead(new T.SphereGeometry(.155, 24, 18), botWhite, 0, 0, 0);
+            addHead(new T.BoxGeometry(.22, .09, .10), botVisor, 0, .01, .115);
+            addHead(new T.BoxGeometry(.055, .024, .02), cyanGlow, -.05, .015, .168);
+            addHead(new T.BoxGeometry(.055, .024, .02), cyanGlow, .05, .015, .168);
+            // Small side sensor ear-fins
+            addHead(new T.CylinderGeometry(.025, .025, .08, 12), botJoint, -.16, .01, 0).rotation.z = Math.PI / 2;
+            addHead(new T.CylinderGeometry(.025, .025, .08, 12), botJoint, .16, .01, 0).rotation.z = Math.PI / 2;
+            g.add(head);
+            // Articulated serving arms holding a gleaming metallic tray + glowing flutes
+            for (const sx of [-1, 1]) {
+                part(new T.SphereGeometry(.065, 16, 12), botJoint, sx * .26, 1.28, 0);
+                const upper = part(new T.CylinderGeometry(.04, .036, .28, 14), botWhite, sx * .27, 1.14, .05);
+                upper.rotation.x = -.35;
+                part(new T.SphereGeometry(.045, 14, 10), botJoint, sx * .27, 1.01, .11);
+                const fore = part(new T.CylinderGeometry(.035, .032, .26, 14), botWhite, sx * .21, 1.02, .23);
+                fore.rotation.x = Math.PI / 2 - .12;
+                fore.rotation.z = sx * .22;
+            }
+            // Serving tray + two luminous futuristic flutes
+            part(new T.CylinderGeometry(.23, .21, .022, 28), hullTrim, 0, 1.04, .36);
+            part(new T.TorusGeometry(.22, .009, 8, 28), cyanGlow, 0, 1.052, .36).rotation.x = Math.PI / 2;
+            for (const gx of [-.075, .075]) {
+                part(new T.CylinderGeometry(.026, .014, .14, 16), botGlass, gx, 1.13, .36);
+                part(new T.CylinderGeometry(.03, .03, .012, 16), hullTrim, gx, 1.06, .36);
+            }
+            scene.add(g);
+            robotServants.push({ group: g, head, baseY: 0, baseRotY: rotY, phase });
+        }
+        // Robot Servant #1 near back-left viewport/console & Robot Servant #2 near right viewport aisle
+        buildRobotServant(-1.95, -1.65, .42, 0.0);
+        buildRobotServant(2.15, -1.25, -.58, 2.1);
+
+        // Sleek First-Class futuristic viewport lounge chair overlooking outer space (used by chair/seat inserts)
+        const chairG = new T.Group();
+        chairG.position.set(-2.38, 0, -.58);
+        chairG.rotation.y = .58;
+        const cPart = (geo, mat, px, py, pz) => {
+            const m = new T.Mesh(geo, mat);
+            m.position.set(px, py, pz);
+            m.castShadow = m.receiveShadow = true;
+            chairG.add(m);
+            return m;
+        };
+        const ivorySeat = finish(0xefeae0, .38, .08);
+        cPart(new T.CylinderGeometry(.26, .34, .10, 28), hullTrim, 0, .05, 0);
+        cPart(new T.TorusGeometry(.31, .016, 10, 32), cyanGlow, 0, .04, 0).rotation.x = Math.PI / 2;
+        cPart(new T.CylinderGeometry(.09, .11, .34, 20), hullMid, 0, .25, 0);
+        cPart(new T.BoxGeometry(.74, .14, .68), ivorySeat, 0, .46, .02);
+        cPart(new T.BoxGeometry(.78, .06, .72), hullTrim, 0, .39, .02);
+        const backShell = cPart(new T.BoxGeometry(.76, .74, .13), hullMid, 0, .84, -.31);
+        backShell.rotation.x = -.16;
+        const backCushion = cPart(new T.BoxGeometry(.66, .66, .10), ivorySeat, 0, .84, -.24);
+        backCushion.rotation.x = -.16;
+        for (const sx of [-.38, .38]) {
+            cPart(new T.BoxGeometry(.09, .24, .56), hullTrim, sx, .58, .02);
+            cPart(new T.BoxGeometry(.07, .05, .52), ivorySeat, sx, .71, .02);
+            cPart(new T.BoxGeometry(.02, .02, .50), cyanGlow, sx * 1.08, .58, .02);
+        }
+        scene.add(chairG);
+        viewportChair = chairG;
     }
     if(glassCase) {
         const pane=finish(0x7bced1,.1,.33);
@@ -405,10 +666,16 @@ function room(scene, data, portrait, feed) {
     }
     const feature = dressSet(scene, data, portrait, paint, feed);
     const detail = data.shot.detail;
+    const chairFocus = pulledChair || viewportChair || document;
+    const robotFocus = robotServants.length ? robotServants[0].group : document;
     return {
-        focus: feature || ({lock, keys: ring, phone: screen, desk_phone: deskPhone, newspaper, chair: pulledChair || document, document})[detail] || document,
+        focus: feature || ({lock, keys: ring, phone: screen, desk_phone: deskPhone, newspaper, chair: chairFocus, robot_tray: robotFocus, document})[detail] || document,
         animate(t) {
             feature?.userData?.animate?.(t);
+            for (const bot of robotServants) {
+                bot.group.position.y = bot.baseY + Math.sin(t * 2.2 + bot.phase) * .022;
+                bot.head.rotation.y = Math.sin(t * 1.1 + bot.phase) * .28;
+            }
             if (!set.unlocked && !data.shot.stillLock && detail === "lock") latch.rotation.z = 1.57 * smooth(Math.min(1, t * 1.6));
             if (pulledChair && data.shot.pullChairNow) {
                 const k = smooth(Math.min(1, t * 1.35));
@@ -431,11 +698,15 @@ async function actor(scene, person, data) {
     const yaw = Math.atan2(direction.x, direction.z);
     const speaker = id === data.scene.speakerId;
     const focus = id === shot.focus;
-    const walking = focus && shot.move === "Walk" && shot.from;
+    const walkerId = shot.walker || shot.focus;
+    const walking = id === walkerId && shot.move === "Walk" && Boolean(shot.from);
     const origin = walking ? point(...shot.from) : start;
     const walkYaw = Math.atan2(start.x - origin.x, start.z - origin.z);
     const strideTime = Math.min(data.durationSec * .85, Math.max(.68, start.distanceTo(origin) / 1.18));
-    let motion = focus ? shot.move : "Idle";
+    let motion = "Idle";
+    if (walking) motion = "Walk";
+    else if (focus) motion = shot.move === "Walk" ? (data.scene.dialogueText ? "Talk" : "Idle") : shot.move;
+    else if (speaker && data.scene.dialogueText) motion = "Talk";
     if (data.set.phoneHolder === id && !walking) motion = "Phone";
     const clip = glb.animations.find(a => a.name === motion) || glb.animations[0];
     // The captured clips have their own unrelated dialogue baked into the jaw
@@ -570,11 +841,23 @@ function frameShot(camera, data, actors, prop, t) {
         } else if (shot.detail === "book" || shot.detail === "bread") {
             at.y += .025;
             offset = point(.07,1.05,.48).multiplyScalar(shot.detail==="bread"?1.43:1);
+        } else if (shot.detail === "robot_tray") {
+            at.y = 1.16;
+            offset = point(.58, .12, 1.28);
         } else if (shot.detail === "lock") {
             offset = point(.22, .09, .49);
         } else if (shot.detail === "chair") {
-            at.y = .42;
-            offset = point(.52, .38, 1.15);
+            if (data.set.type === "spaceship") {
+                at.y = .64;
+                offset = point(.72, .38, 1.46);
+            } else if (data.set.type === "office" || data.set.type === "court") {
+                at.y = .42;
+                offset = point(.52, .38, 1.15);
+            } else {
+                at = point(0, 1.35, -1.7);
+                offset = point(.38, .25, 4.12);
+                camera.fov = 46;
+            }
         } else if (shot.detail === "desk_phone" || shot.detail === "newspaper") {
             offset = point(.10, .48, .28);
         } else {
@@ -640,20 +923,21 @@ export async function stage(data) {
     renderer.toneMappingExposure = .91;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = T.PCFSoftShadowMap;
-    scene.background = new T.Color(0xe4e7e8);
+    const isSpaceship = data.set.type === "spaceship";
+    scene.background = new T.Color(isSpaceship ? 0x050b16 : 0xe4e7e8);
     scene.environment = await new HDRLoader().loadAsync("studio.hdr");
     scene.environment.mapping = T.EquirectangularReflectionMapping;
-    scene.environmentIntensity = .55;
-    const sun = new T.DirectionalLight(data.set.warm ? 0xffd6a2 : 0xffeed9, 1.86);
+    scene.environmentIntensity = isSpaceship ? .45 : .55;
+    const sun = new T.DirectionalLight(isSpaceship ? 0xdcf0ff : (data.set.warm ? 0xffd6a2 : 0xffeed9), isSpaceship ? 1.75 : 1.86);
     sun.position.set(4.8, 3.5, 2.3);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
     Object.assign(sun.shadow.camera, {left: -4, right: 4, top: 4, bottom: -4, near: .1, far: 14});
     sun.shadow.normalBias = .006;
     sun.shadow.bias = -.00012;
-    const rim = new T.DirectionalLight(0xffdfbb, 1.6);
+    const rim = new T.DirectionalLight(isSpaceship ? 0x5cd8ff : 0xffdfbb, isSpaceship ? 1.75 : 1.6);
     rim.position.set(-2, 3, -3);
-    scene.add(sun, rim, new T.HemisphereLight(0xf1f6ff, 0xdbc0aa, .62));
+    scene.add(sun, rim, new T.HemisphereLight(isSpaceship ? 0xcce8ff : 0xf1f6ff, isSpaceship ? 0x26384d : 0xdbc0aa, isSpaceship ? .78 : .62));
     const camera = new T.PerspectiveCamera(33, data.width / data.height, .025, 40);
     let portrait;
     if (data.set.portrait) {

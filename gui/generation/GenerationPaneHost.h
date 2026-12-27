@@ -22,6 +22,7 @@ class SavedPrompts;
 class TableGenerationSettings;
 class TableProjects;
 class TreeProperties;
+namespace StoryTemplates { class VideoStoryTemplateStore; }
 
 // Narrow host facade exposed by PaneGeneration to registered
 // AbstractGenerationMethodUi plugins so each generation method can drive its
@@ -44,6 +45,7 @@ public:
     virtual PreferredHashtags *hashtagsModel() const = 0;
     virtual FavoriteHooks *favoriteHooksModel() const = 0;
     virtual PromptLessons *promptLessonsModel() const = 0;
+    virtual StoryTemplates::VideoStoryTemplateStore *storyTemplateStoreModel() const { return nullptr; }
 
     // CLI access
     virtual QList<AbstractCli *> availableClis() const = 0;

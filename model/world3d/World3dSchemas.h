@@ -65,10 +65,22 @@ struct World3dConfig
         "that changes what is possible. Earn the selected narrative payoff by resolving the original danger.");
     QString socialNeedId = QStringLiteral("significance");  // 1 of 6 PDF social needs
     QString narrativeMechanismId = QStringLiteral("status_reversal"); // 1 of 8 PDF mechanisms
-    int targetDurationSec = 300;                            // 5 min default (minimum 300s)
+    // Optional Story DNA template extracted from subtitles (or video + subtitles).
+    // When set, default targetDurationSec matches the template's subtitles length (min 15s).
+    QString sourceStoryTemplateId;
+    QString sourceStoryTemplateName;
+    QString storyTemplateDnaBrief;
+    int sourceTemplateDurationSec = 0;
+
+    int targetDurationSec = 300;                            // 5 min default without template; matches subtitle length with template
     int totalParts = 1;                                     // Multi-part split (e.g. 9 min / 3 parts: generate Part 1 first)
+
+    bool hasStoryTemplate() const { return !sourceStoryTemplateId.trimmed().isEmpty(); }
+    int minTargetDurationSec() const { return hasStoryTemplate() ? 15 : 300; }
     int numberOfBegins = 1;                                 // Alternate opening variants (1 = single opening)
     int minSecBegin = 10;                                   // Active when numberOfBegins > 1; complete scenes totaling > minSecBegin
+    bool enableFlashForwardBegins = false;                  // When true, generate flash-forward preview begins lifted from later intense scenes (played first, replayed later)
+    int intenseSceneVersions = 1;                           // Alternate versions per picked intense scene (1..4) to multiply testable flash-forward begins
 
     // Clip-type target proportions (must sum to 100)
     int dialoguePct = 70;           // 2-5s: Advance conflict; alternate speaker and listener
@@ -251,13 +263,17 @@ enum class OpeningDecision { Pending, Approved, Rejected };
 struct World3dBeginVariant
 {
     int variantIndex = 1;           // 1-based: Begin 1, Begin 2, Begin 3...
-    QString label;                  // e.g. "Begin 1 (Original)" / "Begin 2 (Cold Open)"
+    QString label;                  // e.g. "Begin 1 (Original)" / "Begin 2 (Flash-Forward #1 v1)"
     QString hookAngle;              // Varied script/camera/action angle (consistent faces & background)
+    QString beginKind = QStringLiteral("replace_prefix"); // "replace_prefix" | "flash_forward_preview"
+    QStringList sourceSceneIds;     // Later intense scene IDs previewed first & replayed later (when flash_forward_preview)
+    int intenseVersionIndex = 1;    // 1-based version number when an intense scene has multiple preview variants
     QList<World3dScene> scenes;     // Complete small scenes whose combined duration is strictly > minSecBegin
     QString preview3dPath;
     QString assembledPath;
     OpeningDecision decision = OpeningDecision::Pending;
 
+    bool isFlashForwardPreview() const { return beginKind == QLatin1String("flash_forward_preview"); }
     double totalDurationSec() const;
     QJsonObject toJson() const;
     static World3dBeginVariant fromJson(const QJsonObject &obj);

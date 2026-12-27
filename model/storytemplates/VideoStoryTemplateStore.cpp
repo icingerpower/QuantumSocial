@@ -121,6 +121,13 @@ QList<TemplateSummary> VideoStoryTemplateStore::listTemplates() const
             obj.value(QStringLiteral("createdAtIso")).toString());
         s.durationSec = obj.value(QStringLiteral("durationSec")).toDouble();
         s.sourceVideoPath = obj.value(QStringLiteral("sourceVideoPath")).toString();
+        s.inputMode = obj.value(QStringLiteral("inputMode")).toString().trimmed();
+        if (s.inputMode.isEmpty())
+        {
+            s.inputMode = s.sourceVideoPath.trimmed().isEmpty()
+                ? QStringLiteral("subtitles_only")
+                : QStringLiteral("video");
+        }
         const QJsonArray scenesArr = obj.value(QStringLiteral("scenes")).toArray();
         s.sceneCount = scenesArr.size();
         for (const auto &v : scenesArr)
@@ -175,7 +182,16 @@ bool VideoStoryTemplateStore::saveTemplate(VideoStoryTemplate &tpl, QString *out
 {
     if (tpl.id.trimmed().isEmpty())
     {
-        tpl.id = createTemplateId(tpl.name.isEmpty() ? QFileInfo(tpl.sourceVideoPath).completeBaseName() : tpl.name);
+        QString base = tpl.name.trimmed();
+        if (base.isEmpty() && !tpl.sourceVideoPath.trimmed().isEmpty())
+        {
+            base = QFileInfo(tpl.sourceVideoPath).completeBaseName();
+        }
+        if (base.isEmpty())
+        {
+            base = QStringLiteral("subtitles");
+        }
+        tpl.id = createTemplateId(base);
     }
     const QString nowIso = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
     if (tpl.createdAtIso.isEmpty())
@@ -264,6 +280,38 @@ QString VideoStoryTemplateStore::importSrtFile(const QString &templateId,
     if (out.write(bytes) != bytes.size() || !out.commit())
     {
         if (outError) *outError = tr("Could not commit SRT copy: %1").arg(out.errorString());
+        return {};
+    }
+    return relName;
+}
+
+QString VideoStoryTemplateStore::saveSrtContent(const QString &templateId,
+                                                const QString &srtContent,
+                                                QString *outError) const
+{
+    if (templateId.trimmed().isEmpty() || srtContent.trimmed().isEmpty())
+    {
+        if (outError) *outError = tr("Missing template ID or subtitle content.");
+        return {};
+    }
+    const QDir dir = templateDir(templateId);
+    if (!QDir().mkpath(dir.absolutePath()))
+    {
+        if (outError) *outError = tr("Could not create template folder.");
+        return {};
+    }
+    const QString relName = QStringLiteral("transcript.srt");
+    const QString dstPath = dir.absoluteFilePath(relName);
+    QSaveFile out(dstPath);
+    if (!out.open(QIODevice::WriteOnly))
+    {
+        if (outError) *outError = tr("Could not write SRT file: %1").arg(out.errorString());
+        return {};
+    }
+    const QByteArray bytes = srtContent.toUtf8();
+    if (out.write(bytes) != bytes.size() || !out.commit())
+    {
+        if (outError) *outError = tr("Could not commit SRT file: %1").arg(out.errorString());
         return {};
     }
     return relName;

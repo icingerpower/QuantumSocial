@@ -593,7 +593,8 @@ const QString STAGING_DIRECTION = QStringLiteral(
     "high angle, low angle and tight reaction shots. Give the listener a playable response. "
     "Use characterIds in focal order and listenerId for an on-site eyeline. Include EVERY addressed character "
     "in characterIds for wide or two-shot scenes so nobody speaks toward an empty wall. "
-    "Motivate a change of position by writing 'steps forward' or 'enters'. "
+    "Motivate a change of position by naming the EXACT actor who moves alongside 'steps forward' or 'enters' "
+    "(e.g. 'Officer Vance stands firm while Deck Security enters through the airlock'). "
     "When a beat depends on a physical prop or action (e.g. pulling out a chair, opening a newspaper), make sure that prop "
     "is explicitly visible in both the action shot and the follow-up shot that references it. "
     "For an insert identify the exact prop (desk/conference telephone keypad vs smartphone screen, folded newspaper headline, "
@@ -615,18 +616,41 @@ const QString STAKES_DIRECTION = QStringLiteral(
 
 QString openingIdeaBrief(const World3dConfig &config)
 {
+    QString out;
     const QString openingIdea = config.openingIdea.trimmed();
-    if (openingIdea.isEmpty())
-    {
-        return {};
-    }
     const auto &need = socialNeedById(config.socialNeedId);
     const auto &mechanism = narrativeMechanismById(config.narrativeMechanismId);
-    return QStringLiteral("\nSTORY AND OPENING DIRECTION:\n%1\n"
-                          "Make the stakes specific to the selected main social need, %2, and its underlying fear: %3. "
-                          "Set up the selected narrative mechanism, %4, through the protagonist's choice and the viewer's hope for what happens next. "
-                          "Set up these stakes in Part 1 and all alternate openings. Each alternate must lead into the same shared consequences. Adapt examples to the story and keep lines short enough for their shots.\n")
-        .arg(openingIdea, need.label, need.underlyingFear, mechanism.label);
+    if (!openingIdea.isEmpty())
+    {
+        out += QStringLiteral("\nSTORY AND OPENING DIRECTION:\n%1\n"
+                              "Make the stakes specific to the selected main social need, %2, and its underlying fear: %3. "
+                              "Set up the selected narrative mechanism, %4, through the protagonist's choice and the viewer's hope for what happens next. "
+                              "Set up these stakes in Part 1 and all alternate openings. Each alternate must lead into the same shared consequences. Adapt examples to the story and keep lines short enough for their shots.\n")
+                   .arg(openingIdea, need.label, need.underlyingFear, mechanism.label);
+    }
+    const QString dnaBrief = config.storyTemplateDnaBrief.trimmed();
+    if (!dnaBrief.isEmpty())
+    {
+        out += QStringLiteral("\n%1\n"
+                              "STRICT ORIGINALITY & CLARITY RULE: Follow the emotional arc, beat pacing, silent-beat placement, and target length (%2s across %3 part(s)) "
+                              "from this Story DNA template for the USER's NEW IDEA — NEVER copy source dialogue, character names, or literal plot specifics.\n"
+                              "SETTING & PROOF CLARITY (MANDATORY): In the first 5 seconds of dialogue, explicitly name the exact venue/event so a viewer watching simple 3D staging IMMEDIATELY knows where the characters are and why access/status matters. "
+                              "NEVER use vague unexplained words like 'a pass', 'my pass', 'VIP pass', or 'credential' inherited from a boarding-pass source — ALWAYS use a concrete, self-explanatory, setting-native proof or stake that needs zero explanation (e.g. 'my wedding invitation', 'the signed restaurant lease', 'my private dining reservation', 'the charity auction bidder paddle', 'my hospital board appointment letter').\n"
+                              "CAST & REACTION CLARITY (MANDATORY): Keep the speaking cast lean (3-4 clearly defined roles) and make every speaker's role unmistakable from their first line — never drop an unexplained bystander mid-scene or introduce a named buyer for two lines who then vanishes without explanation. NEVER have a character react to a laugh, gasp, or remark that did not actually occur in the immediately preceding scene's spoken audio/dialogue!\n"
+                              "NO LIP-SYNCED V.O. SPOILERS (MANDATORY): Every spoken line in the 3D video is lip-synced OUT LOUD to the other character in the room. NEVER write opening '(V.O.)' inner-monologue lines where the protagonist reveals a hidden identity (e.g. 'I own this ship/company') while facing the antagonist — open with natural out-loud dialogue establishing the human stakes, and save the identity reveal for the turning point!\n"
+                              "NATURAL SPEECH, WORLD LOGIC & SHOWABLE 3D PAYOFF (MANDATORY): Write natural, grammatically complete everyday speech — NEVER clipped telegraphic fragments or stiff keyword-stuffed phrasing (no 'Past robot servants waits my booked seat', no 'No. Three hours saving our warp core'). Pick ONE consistent term for the contested seat/table/item throughout the story. Keep the setting's world logic self-consistent (e.g. on a deep-space starliner, use a space-native occasion like docking, nebula viewing, or a maiden voyage rather than mixing deep space with a ground rocket liftoff). Never depend on invisible stains, tiny unrendered props, or silent flashing console text for a twist — land every turning point and the FINAL CLIFFHANGER cleanly through out-loud spoken dialogue!\n")
+                   .arg(dnaBrief)
+                   .arg(config.targetDurationSec)
+                   .arg(qMax(1, config.totalParts));
+    }
+    if (config.enableFlashForwardBegins)
+    {
+        out += QStringLiteral(
+            "\nCHRONOLOGICAL BASE SCRIPT RULE (MANDATORY — Flash-Forward Begins are enabled):\n"
+            "- Write the base script and scenes[0..N] in STRICT CHRONOLOGICAL ORDER starting from the TRUE BEGINNING of the story.\n"
+            "- Do NOT bake a flash-forward / cold-open preview into the start of the base script (Begin 1 must be the pure chronological start; Step 5 will automatically lift intense later scenes into Begin 2, Begin 3, ... so there is NEVER a double flash-forward).\n");
+    }
+    return out;
 }
 
 QString formatCharactersAndLocationsForPrompt(const World3dProductionState &state)
@@ -906,8 +930,15 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
 
     const SocialNeedSpec &need = socialNeedById(m_state.config.socialNeedId);
     const NarrativeMechanismSpec &mech = narrativeMechanismById(m_state.config.narrativeMechanismId);
-    const int targetMinutes = qMax(5, int(std::ceil(m_state.config.targetDurationSec / 60.0)));
-    const int minWords = qMax(650, int(std::round(m_state.config.targetDurationSec * (m_state.config.dialoguePct / 100.0) * 2.5)));
+    const double targetMinutesExact = m_state.config.targetDurationSec / 60.0;
+    const QString targetDurationLabel = m_state.config.hasStoryTemplate()
+        ? QStringLiteral("%1-second (~%2 min)").arg(m_state.config.targetDurationSec).arg(targetMinutesExact, 0, 'f', 1)
+        : QStringLiteral("%1-minute (%2 seconds minimum)").arg(qMax(5, int(std::ceil(targetMinutesExact)))).arg(m_state.config.targetDurationSec);
+    const int computedWords = int(std::round(m_state.config.targetDurationSec * (m_state.config.dialoguePct / 100.0) * 2.2));
+    const int minWords = m_state.config.hasStoryTemplate()
+        ? qMax(25, int(std::round(computedWords * 0.85)))
+        : qMax(650, computedWords);
+    const int maxWords = qMax(minWords + 15, int(std::round(computedWords * 1.15)));
 
     QString fashionDirective;
     if (m_state.config.fashionUpgradeEnabled)
@@ -922,40 +953,46 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     {
         fashionDirective += QStringLiteral(
             "- Multi-Part Structure: Organize the script into %1 sequential parts (~%2 seconds per part). "
-            "Mark each section `=== PART 1 ===`, `=== PART 2 ===`, etc. Keep Part 1 tightly paced (~75-100s of lean, propulsive conflict) "
+            "Mark each section `=== PART 1 ===`, `=== PART 2 ===`, etc. Keep Part 1 tightly paced (~%2s of lean, propulsive conflict) "
             "and deliver the concrete setup/trigger promised by the story hook before Part 1 ends. "
             "End Parts 1..%3 on an ACTIVE point-of-no-return cliffhanger—the protagonist defies the threat on screen, "
             "reveals/teases a specific smoking-gun clue without giving away the full payoff, or gets cornered by a sudden arrival—so viewers MUST watch the next part. "
             "NEVER end a part on a predictable yes/no question (e.g. 'Are you willing to risk everything?') or a motionless object shot!\n")
             .arg(m_state.config.totalParts)
-            .arg(m_state.config.targetDurationSec / m_state.config.totalParts)
+            .arg(qMax(15, m_state.config.targetDurationSec / m_state.config.totalParts))
             .arg(m_state.config.totalParts - 1);
     }
 
+    const QString lengthRule = m_state.config.hasStoryTemplate()
+        ? QStringLiteral("- STRICT DURATION BUDGET: Write %1 to %2 spoken words total (~%3 seconds when spoken with pauses) — NEVER exceed %2 spoken words or pad with extra beats.\n")
+              .arg(minWords).arg(maxWords).arg(m_state.config.targetDurationSec)
+        : QStringLiteral("- Write an emotionally intense, dialogue-driven script with at least ~%1 spoken words so the film reaches at least %2 seconds.\n")
+              .arg(minWords).arg(m_state.config.targetDurationSec);
+
     const QString prompt = QStringLiteral(
-        "You are an elite vertical-drama screenwriter crafting a gripping %1-minute (%2 seconds minimum) "
+        "You are an elite vertical-drama screenwriter crafting a gripping %1 "
         "original dramatic story.\n\n"
-        "USER IDEA:\n%3\n\n"
+        "USER IDEA:\n%2\n\n"
         "PSYCHOLOGICAL STORYTELLING FRAMEWORK (MANDATORY):\n"
         "- Core Formula: Need -> Threat -> Emotional tension -> Action -> Transformation -> Reward.\n"
-        "- Main Social Need: %4 (%5) | Hidden Fear: %6 | Emotional Arc: %7 | Final Reward: %8.\n"
-        "- Narrative Mechanism: %9 — %10 (Audience angle: %11).\n"
-        "%12"
+        "- Main Social Need: %3 (%4) | Hidden Fear: %5 | Emotional Arc: %6 | Final Reward: %7.\n"
+        "- Narrative Mechanism: %8 — %9 (Audience angle: %10).\n"
+        "%11"
         "SCRIPT RULES (STEP 1 — FOCUS ON SPEECH):\n"
-        "- Write an emotionally intense, dialogue-driven script with at least ~%13 spoken words so the film reaches at least %2 seconds.\n"
+        "%12"
         "- Focus on crisp, naturalistic, high-tension spoken dialogue that advances conflict and keeps viewers desperate to know what happens next.\n"
+        "- ALL spoken lines MUST be natural out-loud dialogue in complete, human-sounding sentences (NO '(V.O.)' voiceovers that spoil a secret identity while facing another character on camera, and NO clipped headline fragments). End each part and the script on a sharp SPOKEN line rather than relying on silent flashing screen/console text.\n"
         "- Keep physical staging strictly SIMPLE and grounded (conversations, standing, sitting, turning, handing over a card/item, walking through a door). "
         "NEVER write complex fighting, sword/lightsaber duels, MMA fights, brawls, car chases, or chaotic stunts.\n"
         "- Use concise character names and clearly mark each speaker line as `CHARACTER: \"Dialogue\"` plus brief `[silent beat]` notes.\n\n"
         "Reply ONLY with a JSON object:\n"
         "{\"title\": \"...\", \"hook\": \"...\", \"description\": \"...\", \"script\": \"...\"}\n")
-        .arg(targetMinutes)
-        .arg(m_state.config.targetDurationSec)
-        .arg(m_state.config.idea.trimmed(),
+        .arg(targetDurationLabel,
+             m_state.config.idea.trimmed(),
              need.label, need.tier, need.underlyingFear, need.emotionalArc, need.reward,
              mech.label, mech.drivesEngagement, mech.femaleAudienceAngle,
-             fashionDirective)
-        .arg(minWords) + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
+             fashionDirective,
+             lengthRule) + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
 
     const CliRunResult res = co_await ctx.scriptCli->runPrompt(prompt, m_projectDir);
     if (m_cancelled)
@@ -1043,7 +1080,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             "Check only the first 30 spoken words for the specific loss to each person and the personal bond. "
             "Then check Part 1 alone for the opponent’s gain, the guide or discovery and the hero’s first action. "
             "Repair missing evidence in dialogue rather than relying on later parts or the synopsis.\n"
-            "6. Does every unresolved part end on an ACTIVE, high-suspense point-of-no-return beat (a defiant move taken, a concrete smoking-gun clue teased, or a sudden arrival)—NOT a predictable rhetorical yes/no question? Does Part 1 stay propulsive and deliver the hook's central turning point rather than stalling in one repetitive argument?\n\n"
+            "6. Does every unresolved part end on an ACTIVE, high-suspense point-of-no-return beat (a defiant move taken, a concrete smoking-gun clue teased, or a sudden arrival)—NOT a predictable rhetorical yes/no question? Does Part 1 stay propulsive and deliver the hook's central turning point rather than stalling in one repetitive argument?\n"
+            "7. INSTANT SETTING CLARITY, REACTION CONTINUITY & DURATION BUDGET: Within the first 5 seconds, does a cold viewer in a plain room immediately understand the exact venue/event and what is at stake? Replace any vague unexplained 'pass', 'VIP pass', or 'credential' with a concrete, self-explanatory setting-native object. Ensure every speaking character's role is immediately clear and NEVER reference an un-acted sound or laugh (e.g., 'Even he's laughing!') unless that character actually laughed or mocked aloud in the preceding dialogue. Keep total spoken words tightly aligned with the %1-second target (do NOT bloat a short 45-60s script into 90s+!).\n"
+            "8. NATURAL SPEECH, NO V.O. SPOILERS & SPOKEN ENDING: Verify there are ZERO '(V.O.)' lines that prematurely reveal a hidden identity in front of the antagonist (every line is lip-synced out loud in 3D!). Rewrite any stiff, clipped, or keyword-stuffed fragments into natural full spoken sentences using ONE consistent term for the contested seat/table/item. Verify the world logic is coherent and that every twist—especially the ending—lands through clear SPOKEN dialogue rather than unseen outfit stains, invisible tiny props, or silent flashing console text.\n\n"
             "If nothing meaningful remains to improve, set \"done\": true.\n"
             "Otherwise set \"done\": false and return the full improved script in \"improvedScript\".\n"
             "Reply ONLY with JSON:\n"
@@ -1144,7 +1183,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 "DO NOT call any tools, DO NOT inspect files, and DO NOT run shell commands. Output ONLY raw JSON.\n\n"
                 "Convert the script below into a COMPLETE production specification in strict JSON.\n\n"
                 "STYLE: %1 (%2)\n"
-                "MINIMUM TOTAL DURATION: >= %3 seconds (%4 minutes).\n"
+                "TARGET TOTAL DURATION: %3-%12 seconds (~%4 minutes). Keep total scene duration tightly within %3..%12 seconds — do NOT overshoot with extra filler scenes.\n"
                 "REQUIRED CLIP TYPE PROPORTIONS (by total duration):\n"
                 "- \"dialogue\": %5%% (2-5 sec clips advancing conflict; ALTERNATE speakerId and listenerId across consecutive shots!)\n"
                 "- \"silent_emotion\": %6%% (3-6 sec clips revealing an emotional shift without words; dialogueText=\"\")\n"
@@ -1157,7 +1196,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 "NEVER include fighting, sword/lightsaber duels, MMA, punches, brawls, chases, explosions, or >2 people interacting.\n"
                 "- Set heroineOutfitChangesHere=true on any scene where the main woman changes clothes.\n"
                 "- PACING & CLIFFHANGER: Do not stack consecutive silent reaction/tabletop inserts that slow down a conversation; "
-                "never end an unresolved part on a passive question followed by a motionless object/shoe shot—end on an active defiant move, arrival, or sharp clue reveal.\n"
+                "never end an unresolved part on a passive question followed by a motionless object/shoe shot or an unrendered flashing console/screen readout—end on a crisp SPOKEN turning-point/cliffhanger line or unmistakable active entrance.\n"
+                "- NO LIP-SYNCED V.O. SPOILERS: NEVER put secret-identity '(V.O.)' narration into on-camera dialogueText while facing the antagonist before the reveal scene; all dialogueText must be natural out-loud speech in complete sentences.\n"
                 "- NO PROP SPOILERS: Tabletop documents/phones must NEVER print text that reveals a later-part twist or contradicts the immediately following dialogue.\n"
                 "- MULTI-PART ASSIGNMENT: Set \"partNumber\" (integer 1..%11) on EVERY scene evenly across %11 sequential part(s).\n"
                 "%9\n"
@@ -1181,7 +1221,10 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 .arg(m_state.config.environmentDetailPct)
                 .arg(m_state.config.otherActionPct)
                 .arg(repairBlock, m_state.refinedScript)
-                .arg(m_state.config.totalParts) + STAGING_DIRECTION + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
+                .arg(m_state.config.totalParts)
+                .arg(m_state.config.hasStoryTemplate() && m_state.config.targetDurationSec <= 120
+                         ? int(std::round(m_state.config.targetDurationSec * 1.18))
+                         : int(std::round(m_state.config.targetDurationSec * 1.25))) + STAGING_DIRECTION + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
 
             CliRunResult res;
             for (AbstractCli *cand : cliFallbackOrder)
@@ -1869,6 +1912,29 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     co_return StepResult{true, tr("Inserted %1 fashion-upgrade scene(s).").arg(inserted), {}};
 }
 
+bool World3dProductionWorkflow::hasCurrentStage(int part) const
+{
+    // Do not hash large video files from the UI thread when changing opening selections.
+    for (int i : m_state.sceneIndicesForPart(part))
+    {
+        if (i < m_state.openingPrefixSceneCount && !m_state.beginVariants.isEmpty()
+            && m_state.beginVariants.first().decision == OpeningDecision::Rejected) continue;
+        const auto &scene = m_state.scenes[i];
+        if (scene.renderRevision != renderRevision(m_state, scene)) return false;
+    }
+    if (part == 1)
+    {
+        for (int i = 1; i < m_state.beginVariants.size(); ++i)
+        {
+            const auto &variant = m_state.beginVariants[i];
+            if (variant.decision == OpeningDecision::Rejected) continue;
+            for (const auto &scene : variant.scenes)
+                if (scene.renderRevision != renderRevision(m_state, scene)) return false;
+        }
+    }
+    return true;
+}
+
 QString World3dProductionWorkflow::previewRevision(int part) const
 {
     QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -2021,6 +2087,118 @@ World3dProductionWorkflow::StepResult World3dProductionWorkflow::setOpeningDecis
 
 namespace
 {
+
+QString hookArchetypeForBeginVariant(int variantNumber);
+
+struct IntensePreviewWindow
+{
+    QList<int> sceneIndices;
+    double intensityScore = 0.0;
+    QString primaryLocationId;
+};
+
+// Scores later Part-1 scenes (after the opening prefix) and selects up to maxWindows
+// non-overlapping high-intensity dramatic windows suitable as spoiler-free flash-forward begins
+// that play FIRST at 0.0s and naturally REPLAY LATER in chronological order.
+QList<IntensePreviewWindow> pickIntensePreviewWindows(
+    const QList<World3dScene> &scenes,
+    int prefixCount,
+    int targetMinSec,
+    int maxWindows)
+{
+    QList<int> candidates;
+    for (int i = qMax(1, prefixCount); i < scenes.size(); ++i)
+    {
+        if (scenes[i].partNumber <= 1)
+        {
+            candidates << i;
+        }
+    }
+    if (candidates.isEmpty() || maxWindows <= 0)
+    {
+        return {};
+    }
+
+    auto scoreScene = [](const World3dScene &sc, int posIdx, int totalCount) -> double {
+        double s = 0.0;
+        const QString combined = (sc.mood + QLatin1Char(' ') + sc.emotionalBeat
+                                  + QLatin1Char(' ') + sc.dialogueText + QLatin1Char(' ')
+                                  + sc.actionSummary).toLower();
+        static const QStringList highWords = {
+            QStringLiteral("shock"), QStringLiteral("betray"), QStringLiteral("twist"),
+            QStringLiteral("confront"), QStringLiteral("humiliat"), QStringLiteral("ultimatum"),
+            QStringLiteral("threat"), QStringLiteral("reveal"), QStringLiteral("fired"),
+            QStringLiteral("security"), QStringLiteral("chairman"), QStringLiteral("boss"),
+            QStringLiteral("secret"), QStringLiteral("expose"), QStringLiteral("freeze"),
+            QStringLiteral("gasp"), QStringLiteral("stunned"), QStringLiteral("fury"),
+            QStringLiteral("tension"), QStringLiteral("panic"), QStringLiteral("disbelief"),
+            QStringLiteral("accuse"), QStringLiteral("demand"), QStringLiteral("proof")
+        };
+        for (const QString &w : highWords)
+        {
+            if (combined.contains(w)) s += 2.5;
+        }
+        if (sc.hasPeople) s += 1.5;
+        if (sc.dialogueText.contains(QLatin1Char('!')) || sc.dialogueText.contains(QLatin1Char('?'))) s += 1.5;
+        if (sc.clipType == QLatin1String("silent_emotion")) s += 1.2;
+        if (sc.clipType == QLatin1String("dialogue")) s += 1.0;
+        // Prefer the mid-to-climax escalation zone (40%..92% through the story)
+        const double ratio = totalCount > 1 ? double(posIdx) / double(totalCount - 1) : 0.5;
+        if (ratio >= 0.35 && ratio <= 0.92) s += 2.0;
+        return s;
+    };
+
+    QList<IntensePreviewWindow> scored;
+    for (int ci = 0; ci < candidates.size(); ++ci)
+    {
+        QList<int> win;
+        double dur = 0.0;
+        double scSum = 0.0;
+        for (int cj = ci; cj < candidates.size() && win.size() < 4; ++cj)
+        {
+            const int idx = candidates[cj];
+            win << idx;
+            dur += qMax(1.0, scenes[idx].targetDurationSec);
+            scSum += scoreScene(scenes[idx], idx, int(scenes.size()));
+            if (dur > double(targetMinSec) && win.size() >= 2)
+            {
+                break;
+            }
+        }
+        if (win.size() >= 1)
+        {
+            IntensePreviewWindow w;
+            w.sceneIndices = win;
+            w.intensityScore = scSum / double(win.size()) + (dur > double(targetMinSec) ? 1.5 : 0.0);
+            w.primaryLocationId = scenes[win.first()].locationId;
+            scored << w;
+        }
+    }
+
+    std::sort(scored.begin(), scored.end(), [](const IntensePreviewWindow &a, const IntensePreviewWindow &b) {
+        return a.intensityScore > b.intensityScore;
+    });
+
+    QList<IntensePreviewWindow> picked;
+    QSet<int> usedIndices;
+    for (const auto &w : scored)
+    {
+        bool overlaps = false;
+        for (int idx : w.sceneIndices)
+        {
+            if (usedIndices.contains(idx))
+            {
+                overlaps = true;
+                break;
+            }
+        }
+        if (overlaps) continue;
+        picked << w;
+        for (int idx : w.sceneIndices) usedIndices.insert(idx);
+        if (picked.size() >= maxWindows) break;
+    }
+    return picked;
+}
 
 QString hookArchetypeForBeginVariant(int variantNumber)
 {
@@ -2206,7 +2384,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             "4. CONTINUITY & BACKSTORY LOCK: Keep total duration of complete opening scenes strictly > %8s, preserve exact characterIds (locked Kokoro voices!) and locationId '%9'. "
             "Keep the victim’s specific danger and the personal bond audible in the first 15 seconds. PRESERVE every essential backstory/motivation fact from the current opening (e.g., years sacrificed, night school, what the protagonist earned) so the emotional stakes are never lost. "
             "NEVER repeat an ultimatum or demand already spoken in the shared continuation below—end the final opening scene so it leads naturally and grammatically into the exact next shared line:\n  NEXT SHARED SCENE(S): %10\n"
-            "5. SIMPLE GROUNDED ACTIONS ONLY (no crowds, fights, chases, handheld shake, or screens/monitors).\n\n"
+            "5. SIMPLE GROUNDED ACTIONS ONLY (no crowds, fights, chases, handheld shake, or screens/monitors).\n"
+            "6. OUT-LOUD NATURAL SPEECH ONLY: NEVER put secret-identity '(V.O.)' spoilers (like 'I own this ship/company') into Shot 1 dialogueText while facing the antagonist—Shot 1 is lip-synced out loud! Write natural full spoken sentences, never clipped fragments.\n\n"
             "CURRENT OPENING SCENES:\n%11\n\n"
             "CHARACTERS & LOCATIONS:\n%12\n\n"
             "If the current opening ALREADY obeys every rule above at peak intensity, return {\"changed\": false, \"summary\": \"...\", \"scenes\": []}.\n"
@@ -2506,19 +2685,224 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
     const int firstExtra = hasSavedOpenings ? m_state.beginVariants.last().variantIndex + 1 : 2;
     const int lastBegin = append ? firstExtra + extraCount - 1 : m_state.config.numberOfBegins;
 
+    // Optional Flash-Forward Cold-Open Preview Begins:
+    // Lift later intense scene(s) to play FIRST at 0.0s (with 1..N alternate versions per intense scene!)
+    // and then play the TRUE chronological story from scenes[0] onward so the intense scene replays later.
+    struct FlashForwardSlot
+    {
+        int intenseGroupIdx = 0; // 1-based Intense Scene #1, #2...
+        int versionIdx = 1;      // 1-based Version v1, v2...
+        IntensePreviewWindow window;
+    };
+    QList<FlashForwardSlot> ffSlots;
+    if (m_state.config.enableFlashForwardBegins)
+    {
+        const int versionsPerScene = qBound(1, m_state.config.intenseSceneVersions, 4);
+        const int neededCount = qMax(0, lastBegin - firstExtra + 1);
+        const int neededWindows = qMax(1, (neededCount + versionsPerScene - 1) / versionsPerScene);
+        const auto windows = pickIntensePreviewWindows(m_state.scenes, prefixCount, targetMinSec, neededWindows);
+        for (int wi = 0; wi < windows.size(); ++wi)
+        {
+            for (int ver = 1; ver <= versionsPerScene; ++ver)
+            {
+                ffSlots.append({wi + 1, ver, windows[wi]});
+            }
+        }
+    }
+
     for (int v = firstExtra; v <= lastBegin; ++v)
     {
         if (m_cancelled)
         {
             co_return StepResult{false, tr("Cancelled while generating Begin variants."), {}};
         }
+        const int slotOffset = v - firstExtra;
+        const bool isFlashForward = m_state.config.enableFlashForwardBegins && slotOffset < ffSlots.size();
+
+        World3dBeginVariant alt;
+        alt.variantIndex = v;
+
+        if (isFlashForward)
+        {
+            const auto &slot = ffSlots[slotOffset];
+            alt.beginKind = QStringLiteral("flash_forward_preview");
+            alt.intenseVersionIndex = slot.versionIdx;
+            QList<World3dScene> sourceScenes;
+            for (int idx : slot.window.sceneIndices)
+            {
+                sourceScenes << m_state.scenes[idx];
+                alt.sourceSceneIds << m_state.scenes[idx].sceneId;
+            }
+            const QString ffLocId = !slot.window.primaryLocationId.isEmpty()
+                ? slot.window.primaryLocationId : primaryLocationId;
+            alt.label = tr("Begin %1 (Flash-Forward #%2 v%3)")
+                .arg(v).arg(slot.intenseGroupIdx).arg(slot.versionIdx);
+            alt.hookAngle = (slot.versionIdx == 1)
+                ? tr("Spoiler-free flash-forward preview of intense scene %1 (plays first, replays later)")
+                      .arg(alt.sourceSceneIds.join(QLatin1Char('+')))
+                : tr("Alternate version v%1 of intense scene %2 (plays first, replays later)")
+                      .arg(slot.versionIdx).arg(alt.sourceSceneIds.join(QLatin1Char('+')));
+
+            emit stageProgress(5, 9, tr("Generating flash-forward preview Begin %1/%2 (Intense #%3 v%4)…")
+                                         .arg(v).arg(lastBegin).arg(slot.intenseGroupIdx).arg(slot.versionIdx));
+            emit logMessage(tr("[Begins] Building flash-forward Begin %1/%2 from later intense scene(s) [%3] (version v%4; plays first and replays later)…")
+                                .arg(v).arg(lastBegin).arg(alt.sourceSceneIds.join(QStringLiteral(", "))).arg(slot.versionIdx));
+
+            if (cli)
+            {
+                const QString versionDirective = (slot.versionIdx == 1)
+                    ? QStringLiteral(
+                          "VERSION 1 (DIRECT SPOILER-FREE FLASH-FORWARD TEASER): Keep the exact dramatic peak and lines of the source intense scene below, "
+                          "tightened into punchy 2-3.2s shots (> %1s total) that REDACT/STOP right before the final spoiler resolution so viewers MUST watch the full video to see how we got here and what happens next.")
+                          .arg(targetMinSec)
+                    : QStringLiteral(
+                          "VERSION %1 (ALTERNATE VARIANT OF THIS SAME INTENSE SCENE): Create a genuinely distinct alternate version of this SAME later intense moment "
+                          "(different sharp hook wording, closer confrontation framing, heightened reaction hold, or alternate dramatic emphasis — NEVER duplicate Version 1 verbatim) "
+                          "while keeping the exact SAME characters, voices, and location ('%2') so we can A/B test multiple versions of this intense scene as the opening preview!")
+                          .arg(slot.versionIdx).arg(ffLocId);
+
+                const QString ffPrompt = QStringLiteral(
+                    "DO NOT call any tools, DO NOT inspect files, and DO NOT run shell commands. Output ONLY raw JSON.\n\n"
+                    "Create FLASH-FORWARD COLD-OPEN PREVIEW BEGIN #%1 (Intense Scene #%2, Version %3).\n"
+                    "HOW THIS WORKS: This preview plays FIRST at 0.0s to hook viewers immediately, then cuts directly to the TRUE chronological beginning (Scene 1), "
+                    "and later in the video the full intense scene REPLAYS in chronological context!\n"
+                    "MINIMUM DURATION: STRICTLY GREATER THAN %4 seconds (e.g. %5-%6 seconds), built from COMPLETE small scenes.\n\n"
+                    "%7\n\n"
+                    "HARD FIRST-5-SECONDS & COLD-VIEWER CLARITY RULES:\n"
+                    "- Shot 1 (0.0s-2.8s) MUST have hasPeople=true and targetDurationSec between 1.8 and 3.0s.\n"
+                    "- Include AT LEAST 2 punchy shots within the first 5 seconds.\n"
+                    "- COLD-VIEWER SELF-EXPLANATORY (NON-NEGOTIABLE): Remember this flash-forward plays at 0.0s BEFORE the viewer has seen Scene 1! "
+                    "In the very first 3 seconds of dialogue, explicitly name the exact venue/event and concrete stake so a brand-new viewer in a simple 3D room IMMEDIATELY knows where they are and what is happening "
+                    "(NEVER say vague unexplained 'his pass', 'my pass', or 'that rule' without stating what venue/event/proof it is!).\n"
+                    "- SAME characterIds, faces, outfits, and locationId ('%8') as the source intense scene.\n"
+                    "- SIMPLE GROUNDED ACTIONS ONLY.\n\n"
+                    "LATER INTENSE SCENE TO PREVIEW (WILL REPLAY LATER IN FULL STORY):\n%9\n\n"
+                    "TRUE CHRONOLOGICAL BEGINNING THAT FOLLOWS RIGHT AFTER THIS PREVIEW:\n%10\n\n"
+                    "CHARACTERS & LOCATIONS:\n%11\n\n"
+                    "Reply ONLY with JSON:\n"
+                    "{\"label\": \"Begin %1 (Flash-Forward #%2 v%3)\", \"hookAngle\": \"...\", \"scenes\": ["
+                    "{\"clipType\":\"dialogue|silent_emotion|env_product|other_action\",\"targetDurationSec\":2.5,"
+                    "\"locationId\":\"%8\",\"characterIds\":[\"...\"],\"hasPeople\":true,\"speakerId\":\"...\",\"listenerId\":\"...\","
+                    "\"dialogueText\":\"...\",\"emotionalBeat\":\"...\",\"mood\":\"tension\",\"cameraShot\":\"...\","
+                    "\"actionSummary\":\"...\",\"visualDescription\":\"...\",\"videoPrompt\":\"...\"}]}\n")
+                    .arg(v).arg(slot.intenseGroupIdx).arg(slot.versionIdx)
+                    .arg(targetMinSec).arg(targetMinSec + 1).arg(targetMinSec + 5)
+                    .arg(versionDirective, ffLocId,
+                         formatScenesForPrompt(sourceScenes),
+                         formatScenesForPrompt(m_state.scenes.mid(0, qMin(2, int(m_state.scenes.size())))),
+                         formatCharactersAndLocationsForPrompt(m_state));
+
+                const CliRunResult res = co_await cli->runPrompt(ffPrompt, m_projectDir);
+                if (res.processStarted && res.exitCode == 0)
+                {
+                    const QJsonObject obj = extractJsonObject(res.output);
+                    const QString lbl = obj.value(QStringLiteral("label")).toString().trimmed();
+                    if (!lbl.isEmpty()) alt.label = lbl;
+                    const QString ha = obj.value(QStringLiteral("hookAngle")).toString().trimmed();
+                    if (!ha.isEmpty()) alt.hookAngle = ha;
+                    int sIdx = 0;
+                    for (const QJsonValue &sv : obj.value(QStringLiteral("scenes")).toArray())
+                    {
+                        World3dScene sc = sanitizeOpeningScene(
+                            sv.toObject(),
+                            QStringLiteral("begin%1_s%2").arg(v).arg(sIdx + 1, 2, 10, QLatin1Char('0')),
+                            sIdx, ffLocId, allowedCharIds, m_state.characters);
+                        if (sIdx == 0)
+                        {
+                            sc.targetDurationSec = qBound(1.8, sc.targetDurationSec, 3.0);
+                            if (!sc.hasPeople && !m_state.characters.isEmpty())
+                            {
+                                sc.hasPeople = true;
+                                sc.characterIds = {m_state.characters.first().id};
+                            }
+                        }
+                        alt.scenes << sc;
+                        ++sIdx;
+                    }
+                }
+            }
+
+            // Deterministic offline/fallback clone of the later intense scene (varied framing per version!)
+            if (alt.scenes.isEmpty())
+            {
+                static const QStringList kVariantShots = {
+                    QStringLiteral("tight dramatic close-up slow push-in"),
+                    QStringLiteral("over-the-shoulder sharp confrontation close-up"),
+                    QStringLiteral("low-angle tense medium close-up slow dolly"),
+                    QStringLiteral("rapid reaction close-up with tense focus shift")
+                };
+                const QString cam = kVariantShots[(slot.versionIdx - 1) % kVariantShots.size()];
+                for (int i = 0; i < sourceScenes.size(); ++i)
+                {
+                    World3dScene sc = sourceScenes[i];
+                    sc.sceneId = QStringLiteral("begin%1_s%2").arg(v).arg(i + 1, 2, 10, QLatin1Char('0'));
+                    sc.partNumber = 1;
+                    sc.orderIndex = i;
+                    sc.renderRevision.clear();
+                    sc.voiced3dClipPath.clear();
+                    sc.finalClipPath.clear();
+                    sc.startFrame3dPath.clear();
+                    sc.endFrame3dPath.clear();
+                    sc.state = QStringLiteral("PENDING");
+                    if (i == 0)
+                    {
+                        sc.targetDurationSec = qBound(1.8, sc.targetDurationSec, 3.0);
+                        sc.cameraShot = cam;
+                        if (slot.versionIdx > 1 && !sc.emotionalBeat.isEmpty())
+                        {
+                            sc.emotionalBeat += QStringLiteral(" (alternate cut v%1)").arg(slot.versionIdx);
+                        }
+                    }
+                    sc.videoPrompt = QStringLiteral("%1. %2").arg(sc.cameraShot, sc.visualDescription);
+                    alt.scenes << sc;
+                }
+            }
+
+            // Ensure complete scenes strictly exceed targetMinSec
+            int padIdx = 0;
+            while (alt.totalDurationSec() <= double(targetMinSec) && padIdx < 4)
+            {
+                World3dScene pad;
+                pad.sceneId = QStringLiteral("begin%1_pad%2").arg(v).arg(padIdx + 1);
+                pad.partNumber = 1;
+                pad.orderIndex = int(alt.scenes.size());
+                pad.clipType = QStringLiteral("silent_emotion");
+                pad.targetDurationSec = 3.0;
+                pad.locationId = ffLocId;
+                pad.hasPeople = !m_state.characters.isEmpty();
+                if (!m_state.characters.isEmpty()) pad.characterIds << m_state.characters.first().id;
+                pad.mood = QStringLiteral("tension");
+                pad.cameraShot = QStringLiteral("frozen close-up suspense hold before flashback");
+                pad.actionSummary = QStringLiteral("Stunned silence holds right before cutting back to how it all began.");
+                pad.visualDescription = pad.actionSummary;
+                pad.videoPrompt = pad.cameraShot + QStringLiteral(". ") + pad.actionSummary;
+                alt.scenes << pad;
+                ++padIdx;
+            }
+
+            if (m_state.beginVariants.isEmpty())
+            {
+                m_state.openingPrefixSceneCount = prefixCount;
+                m_state.beginVariants << v1;
+            }
+            m_state.beginVariants << alt;
+            m_state.approved3dRevisions.remove(1);
+            m_state.previewRevisions.remove(1);
+            m_state.previewRevisions.remove(0);
+            saveManifest();
+            emit stateChanged();
+            emit logMessage(tr("[Begins] Ready: %1 (%2 complete scenes, %3s > %4s; previews [%5] and replays later).")
+                                .arg(alt.label).arg(alt.scenes.size())
+                                .arg(alt.totalDurationSec(), 0, 'f', 1).arg(targetMinSec)
+                                .arg(alt.sourceSceneIds.join(QStringLiteral(", "))));
+            continue;
+        }
+
         emit stageProgress(5, 9, tr("Generating intense opening Begin variant %1/%2 (> %3s, complete scenes)…")
                                      .arg(v).arg(lastBegin).arg(targetMinSec));
         emit logMessage(tr("[Begins] Generating alternate Begin %1/%2 (> %3s, intense first 5s + consistent faces & background)…")
                             .arg(v).arg(lastBegin).arg(targetMinSec));
 
-        World3dBeginVariant alt;
-        alt.variantIndex = v;
         alt.label = tr("Begin %1").arg(v);
 
         if (cli)
@@ -5702,9 +6086,12 @@ QString World3dProductionWorkflow::deliveryClips(
         if (openingIndex < 0 || openingIndex >= m_state.beginVariants.size()
             || m_state.beginVariants[openingIndex].decision == OpeningDecision::Rejected)
             return tr("Restore an opening or generate a new one for Part 1.");
-        startMainIdx = qMin(m_state.openingPrefixSceneCount, int(m_state.scenes.size()));
-        const auto opening = openingIndex == 0 ? m_state.scenes.mid(0, startMainIdx)
-            : m_state.beginVariants[openingIndex].scenes;
+        const auto &variant = m_state.beginVariants[openingIndex];
+        const bool isFlashForward = variant.isFlashForwardPreview();
+        startMainIdx = isFlashForward ? 0 : qMin(m_state.openingPrefixSceneCount, int(m_state.scenes.size()));
+        const auto opening = (openingIndex == 0 && !isFlashForward)
+            ? m_state.scenes.mid(0, startMainIdx)
+            : variant.scenes;
         if (opening.isEmpty()) return tr("This opening has no shots.");
         for (const auto &scene : opening)
         {
@@ -5847,7 +6234,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::as
     bool prefixFullyApproved = true;
     if (useSelectedBegin)
     {
-        for (const auto &bsc : m_state.beginVariants[openingIndex].scenes)
+        const auto &variant = m_state.beginVariants[openingIndex];
+        for (const auto &bsc : variant.scenes)
         {
             const QString c = pickApprovedClip(bsc);
             if (c.isEmpty())
@@ -5858,7 +6246,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::as
             clips << c;
             totalSec += (bsc.actualDurationSec > 0.2 ? bsc.actualDurationSec : bsc.targetDurationSec);
         }
-        startMainIdx = qMin(m_state.openingPrefixSceneCount, int(m_state.scenes.size()));
+        startMainIdx = variant.isFlashForwardPreview()
+            ? 0
+            : qMin(m_state.openingPrefixSceneCount, int(m_state.scenes.size()));
     }
 
     if (prefixFullyApproved)

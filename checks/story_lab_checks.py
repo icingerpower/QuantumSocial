@@ -383,6 +383,29 @@ class LabChecks(unittest.TestCase):
         self.assertIn("resolved", second)
         self.assertTrue(row["passed"])
 
+    def test_story_dna_and_short_subtitle_duration_supported(self):
+        self.args.seconds = 45
+        self.args.parts = 2
+        self.args.modes = ["direct"]
+        self.args.repairs = 0
+        topic = dict(self.topic, storyDna="STORY DNA TEMPLATE: ~45 seconds across 2 part(s).")
+        short_part = 'NORA: "Leave the keys on the desk or lose the lease."\nMARA: "That lease is in my name."'
+        short_script = f"=== PART 1 ===\n{short_part}\n=== PART 2 ===\n{short_part}"
+        seen = []
+
+        def respond(provider, prompt):
+            seen.append(prompt)
+            for k, (start, _) in lab.ROLES.items():
+                if prompt.startswith(start):
+                    return ratings(k), None
+            return {"title": "Short DNA Adaptation", "script": short_script}, None
+
+        with patch.object(lab, "call", side_effect=respond), contextlib.redirect_stderr(io.StringIO()):
+            rows = lab.run_topic(topic, self.args)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["passed"])
+        self.assertTrue(any("STORY DNA TEMPLATE: ~45 seconds across 2 part(s)." in p for p in seen))
+
 
 if __name__ == "__main__":
     unittest.main()

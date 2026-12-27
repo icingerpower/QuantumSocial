@@ -37,8 +37,11 @@ QJsonObject buildSet(const World3dLocation &location, const QJsonObject &spec)
     const bool explicitWarm = matches(lightSource, "golden|warm|sunset|amber|candle");
     const bool warm = explicitWarm && !explicitCool;
     const bool conference = matches(text, "conference|boardroom|deposition|meeting");
+    const bool isSpaceship = matches(text, "spaceship|starship|spacecraft|starliner|orbital|shuttle|interstellar|sci[- ]?fi|futuristic|warp|observation deck|flight deck|command bridge|airlock");
     QString type = "residence";
-    if (matches(text, "courtroom|hearing room|judge.s|chambers"))
+    if (isSpaceship)
+        type = "spaceship";
+    else if (matches(text, "courtroom|hearing room|judge.s|chambers"))
         type = "court";
     else if (matches(text, "office|firm|library|conference|boardroom|deposition"))
         type = "office";
@@ -46,15 +49,16 @@ QJsonObject buildSet(const World3dLocation &location, const QJsonObject &spec)
         type = "hall";
     const auto layout = spec["layouts"].toObject().value(location.id).toObject();
     const auto kind = layout["type"].toString();
-    if (QStringList{"court", "office", "residence", "hall"}.contains(kind)) type = kind;
+    if (!isSpaceship && QStringList{"court", "office", "residence", "hall", "spaceship"}.contains(kind)) type = kind;
+    const bool finalWarm = (type == "spaceship") ? false : warm;
     QString wood = matches(spec["worldPalette"].toString(), "dark|cool|slate") ? "#513025" : "#805037";
     if (matches(layout["wood"].toString(), "^#[0-9a-f]{6}$")) wood = layout["wood"].toString();
     const double tableX = qBound(-1., layout["tableX"].toDouble(), 1.);
     const double depth = qBound(1., layout["depth"].toDouble(1.12), 2.);
     const double doorX = qBound(1.3, layout["doorX"].toDouble(1.65 + (seed % 8) * .1), 2.8);
-    QJsonObject result{{"seed", seed}, {"type", type}, {"warm", warm}, {"conference", conference},
+    QJsonObject result{{"seed", seed}, {"type", type}, {"warm", finalWarm}, {"conference", conference},
                        {"wood", wood}, {"doorX", doorX}, {"table", QJsonArray{tableX, .82, -depth}},
-                       {"document", type == "court" ? "SWORN AFFIDAVIT" : "CASE FILE"}};
+                       {"document", type == "spaceship" ? "STARLINER MANIFEST" : (type == "court" ? "SWORN AFFIDAVIT" : "CASE FILE")}};
     for (const QString &field : {"document", "phoneTitle", "phoneText"})
         if (!layout[field].toString().isEmpty()) result.insert(field, layout[field]);
     if (layout["lines"].isArray()) result.insert("lines", layout["lines"]);
@@ -76,7 +80,7 @@ QJsonObject buildSet(const World3dLocation &location, const QJsonObject &spec)
 QString movement(const World3dScene &scene)
 {
     const QString action = scene.actionSummary;
-    if (matches(action, "walks|paces|steps (forward|into|toward)|enters|approaches"))
+    if (matches(action, "walks|paces|steps (forward|into|toward|back|away)|backs away|retreats|enters|approaches"))
         return "Walk";
     if (matches(action, "on the phone|mid-call|phone (to|against|at) (his|her) ear|answers the call"))
         return "Phone";
@@ -85,6 +89,104 @@ QString movement(const World3dScene &scene)
     if (matches(action, "ponders|considers|chin in")) return "Think";
     if (matches(action, "confidence|confident|assertive|arms crossed")) return "Confident";
     return scene.dialogueText.isEmpty() ? "Idle" : "Talk";
+}
+
+int scoreActorInClause(const QString &clause, const World3dCharacter &ch)
+{
+    int score = 0;
+    const QString name = ch.name.trimmed();
+    if (!name.isEmpty() && clause.contains(name, Qt::CaseInsensitive))
+        score += 10;
+    if (!ch.id.isEmpty() && matches(clause, QStringLiteral("\\b%1\\b").arg(QRegularExpression::escape(ch.id))))
+        score += 6;
+    static const QSet<QString> kGenericTokens{
+        QStringLiteral("mr"), QStringLiteral("mrs"), QStringLiteral("ms"), QStringLiteral("dr"),
+        QStringLiteral("the"), QStringLiteral("chief"), QStringLiteral("deck"), QStringLiteral("officer"),
+        QStringLiteral("first"), QStringLiteral("class"), QStringLiteral("cabin")
+    };
+    const QStringList words = name.split(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}]+")), Qt::SkipEmptyParts);
+    for (const QString &w : words)
+    {
+        const QString lw = w.toLower();
+        if (lw.size() < 3 || kGenericTokens.contains(lw))
+            continue;
+        if (matches(clause, QStringLiteral("\\b%1\\b").arg(QRegularExpression::escape(w))))
+            score += 5;
+    }
+    const QString identity = (ch.id + QLatin1Char(' ') + ch.name + QLatin1Char(' ') + ch.role).toLower();
+    if (matches(clause, "\\b(security|guard)\\b") && matches(identity, "\\b(security|guard)\\b"))
+        score += 4;
+    else if (matches(clause, "\\bofficer\\b") && matches(identity, "\\bofficer\\b") && !matches(identity, "\\bsecurity\\b"))
+        score += 2;
+    return score;
+}
+
+QString resolveClauseActor(const World3dProductionState &state,
+                           const QJsonObject &marks,
+                           const QStringList &candidateIds,
+                           const QString &clause,
+                           const QString &fallbackId)
+{
+    QString bestId;
+    int bestScore = 0;
+    auto consider = [&](const QString &id) {
+        if (id.isEmpty() || !marks.contains(id)) return;
+        const auto *ch = state.findCharacter(id);
+        if (!ch) return;
+        const int s = scoreActorInClause(clause, *ch);
+        if (s > bestScore)
+        {
+            bestScore = s;
+            bestId = id;
+        }
+    };
+    for (const QString &id : candidateIds) consider(id);
+    if (bestScore == 0)
+    {
+        for (const auto &ch : state.characters) consider(ch.id);
+    }
+    return bestScore > 0 ? bestId : fallbackId;
+}
+
+bool resolveWalkAction(const World3dProductionState &state,
+                       const World3dScene &scene,
+                       const QJsonObject &marks,
+                       const QString &fallbackId,
+                       QString *outWalkerId,
+                       bool *outIsEntrance,
+                       bool *outIsRetreat)
+{
+    static const QRegularExpression kClauseSplit(
+        QStringLiteral(R"([.,;—–]+|\b(?:as|while|when|then)\b)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QString kWalkPat = QStringLiteral(
+        "enters|steps into|walks in|walks|paces|steps (forward|toward|back|away)|backs away|retreats|approaches");
+    QStringList candidates = scene.characterIds;
+    if (!scene.speakerId.isEmpty() && !candidates.contains(scene.speakerId)) candidates << scene.speakerId;
+    if (!scene.listenerId.isEmpty() && !candidates.contains(scene.listenerId)) candidates << scene.listenerId;
+
+    const QStringList clauses = scene.actionSummary.split(kClauseSplit, Qt::SkipEmptyParts);
+    QString matchedClause;
+    for (const QString &raw : clauses)
+    {
+        const QString c = raw.trimmed();
+        if (matches(c, kWalkPat))
+        {
+            matchedClause = c;
+            if (matches(c, "enters|steps into|walks in"))
+                break;
+        }
+    }
+    if (matchedClause.isEmpty())
+        matchedClause = scene.actionSummary;
+
+    const QString walker = resolveClauseActor(state, marks, candidates, matchedClause, fallbackId);
+    if (walker.isEmpty() || !marks.contains(walker))
+        return false;
+    if (outWalkerId) *outWalkerId = walker;
+    if (outIsEntrance) *outIsEntrance = matches(matchedClause, "enters|steps into|walks in");
+    if (outIsRetreat) *outIsRetreat = matches(matchedClause, "steps (back|away)|backs away|retreats");
+    return true;
 }
 }
 
@@ -124,15 +226,21 @@ void prepareStage(World3dProductionState &state)
         const QString place = location.name + ' ' + location.description;
         const QString layout = spec["layouts"].toObject()[location.id].toObject()["type"].toString();
         QString type;
-        if (matches(place, "florist|flower (shop|store|stall|market)|floral boutique")) type = "florist";
+        if (matches(place, "spaceship|starship|spacecraft|starliner|orbital|shuttle|interstellar|sci[- ]?fi|futuristic|warp|observation deck|flight deck|command bridge|airlock")) type = "spaceship";
+        else if (matches(place, "florist|flower (shop|store|stall|market)|floral boutique")) type = "florist";
         else if (matches(place, "bakery|bakeshop|patisserie|pastry shop|cake shop")) type = "bakery";
         else if (matches(place, "library|bookshop|bookstore")) type = "library";
         else if (footwearStore && (footwearShop(location) || matches(place, "boutique|showroom|fitting (room|lounge)|sales (floor|counter)"))
                  && !matches(location.name, "executive office|regional office")) type = "boutique";
-        else if (QStringList{"boutique", "florist", "bakery", "library"}.contains(layout)) type = layout;
+        else if (QStringList{"boutique", "florist", "bakery", "library", "spaceship"}.contains(layout)) type = layout;
         if (!type.isEmpty())
         {
             set["type"] = type;
+            if (type == QLatin1String("spaceship"))
+            {
+                set["warm"] = false;
+                set["document"] = QStringLiteral("STARLINER MANIFEST");
+            }
             if (matches(location.name, "portrait|tribute|gallery") && !portraitId.isEmpty())
             {
                 auto portrait = state.findCharacter(portraitId)->toJson();
@@ -158,8 +266,8 @@ void prepareStage(World3dProductionState &state)
         {
             if (marks.contains(id) || !cast.contains(id)) continue;
             const int n = marks.size();
-            const double x = (n % 2 ? 1 : -1) * (.53 + .77 * (n / 2));
-            marks.insert(id, QJsonArray{x, 0, n < 2 ? 0 : -.36});
+            const double x = (n % 2 ? 1 : -1) * (.53 + .72 * (n / 2));
+            marks.insert(id, QJsonArray{x, 0, n < 2 ? 0 : -.32});
         }
         set.insert("marks", marks);
         sets.insert(scene.locationId, set);
@@ -172,6 +280,8 @@ void prepareStage(World3dProductionState &state)
     QJsonObject blocking;
     auto sequence = [&](const QList<World3dScene> &scenes) {
         QMap<QString, QJsonObject> positions;
+        QMap<QString, QStringList> presentByLocation;
+        QMap<QString, QString> lastPartnerByLocationActor;
         QSet<QString> unlocked;
         QSet<QString> chairPulledOut;
         QSet<QString> openRopes;
@@ -183,6 +293,8 @@ void prepareStage(World3dProductionState &state)
             if (!positions.contains(location))
                 positions[location] = sets.value(location).toObject()["marks"].toObject();
             auto &marks = positions[location];
+            auto &present = presentByLocation[location];
+            const QStringList presentBefore = present;
             QJsonObject cues;
             if (scene.heroineOutfitChangesHere && !scene.outfitStateAfter.trimmed().isEmpty())
             {
@@ -214,24 +326,73 @@ void prepareStage(World3dProductionState &state)
                         "(puts|sets|places|leaves|lays).*phone|phone.*(counter|desk|table)"))
                 phoneHolder.remove(location);
             if (phoneHolder.contains(location)) cues.insert("phoneHolder", phoneHolder.value(location));
-            if (motion == "Walk")
+
+            // Track everyone currently present at this location so characters stay visible
+            // across wide shots instead of popping out of existence between cuts.
+            if (scene.hasPeople)
             {
-                auto start = marks.value(who).toArray();
-                if (start.size() == 3)
+                QStringList mentioned = scene.characterIds;
+                if (!scene.speakerId.isEmpty() && !mentioned.contains(scene.speakerId)) mentioned << scene.speakerId;
+                if (!scene.listenerId.isEmpty() && !mentioned.contains(scene.listenerId)) mentioned << scene.listenerId;
+                for (const QString &cid : mentioned)
                 {
-                    auto end = start;
-                    if (matches(scene.actionSummary, "enters|steps into"))
-                    {
-                        start = QJsonArray{sets.value(location).toObject()["doorX"], 0, -2.35};
-                    }
-                    else
-                    {
-                        end[0] = start[0].toDouble() * .76;
-                        end[2] = start[2].toDouble() > .25 ? 0. : .49;
-                    }
-                    marks.insert(who, end);
-                    cues.insert("from", start);
+                    if (marks.contains(cid) && cid != portraitId && !present.contains(cid))
+                        present << cid;
                 }
+                if (!scene.speakerId.isEmpty() && !scene.listenerId.isEmpty() && scene.speakerId != scene.listenerId)
+                {
+                    lastPartnerByLocationActor[location + QLatin1Char(':') + scene.speakerId] = scene.listenerId;
+                    lastPartnerByLocationActor[location + QLatin1Char(':') + scene.listenerId] = scene.speakerId;
+                }
+                else if (mentioned.size() >= 2 && mentioned[0] != mentioned[1])
+                {
+                    lastPartnerByLocationActor[location + QLatin1Char(':') + mentioned[0]] = mentioned[1];
+                    lastPartnerByLocationActor[location + QLatin1Char(':') + mentioned[1]] = mentioned[0];
+                }
+                if (scene.listenerId.isEmpty() && !who.isEmpty())
+                {
+                    const QString remembered = lastPartnerByLocationActor.value(location + QLatin1Char(':') + who);
+                    if (!remembered.isEmpty() && remembered != who && marks.contains(remembered))
+                        cues.insert("lookAt", remembered);
+                }
+            }
+
+            if (motion == "Walk" && scene.hasPeople)
+            {
+                QString walkerId;
+                bool isEntrance = false;
+                bool isRetreat = false;
+                if (resolveWalkAction(state, scene, marks, who, &walkerId, &isEntrance, &isRetreat))
+                {
+                    auto start = marks.value(walkerId).toArray();
+                    if (start.size() == 3)
+                    {
+                        auto end = start;
+                        // Only enter from the door if this actor was NOT already standing in the room.
+                        if (isEntrance && !presentBefore.contains(walkerId))
+                        {
+                            start = QJsonArray{sets.value(location).toObject()["doorX"], 0, -2.35};
+                        }
+                        else if (isRetreat)
+                        {
+                            end[2] = qMax(-0.36, start[2].toDouble() - 0.22);
+                        }
+                        else
+                        {
+                            end[2] = qMin(0.24, start[2].toDouble() + 0.20);
+                        }
+                        marks.insert(walkerId, end);
+                        cues.insert("walker", walkerId);
+                        cues.insert("from", start);
+                    }
+                }
+            }
+            if (!present.isEmpty())
+                cues.insert("present", QJsonArray::fromStringList(present));
+            if (scene.hasPeople && matches(scene.actionSummary, "walks out|storms out|exits the (room|deck|hall)|leaves the (room|deck|hall)"))
+            {
+                const QString leaver = resolveClauseActor(state, marks, present, scene.actionSummary, QString{});
+                if (!leaver.isEmpty()) present.removeAll(leaver);
             }
             if (marks != sets.value(location).toObject()["marks"].toObject()) cues.insert("marks", marks);
             if (!cues.isEmpty()) blocking.insert(scene.sceneId, cues);
@@ -265,7 +426,7 @@ bool needsDesign(const QJsonObject &staging, const World3dScene &scene)
     const auto set = staging["set"].toObject();
     const auto shot = staging["shot"].toObject();
     if (scene.hasPeople)
-        return !set.contains("fixture") && !QStringList{"boutique", "bakery", "florist", "library", "court"}
+        return !set.contains("fixture") && !QStringList{"boutique", "bakery", "florist", "library", "court", "spaceship"}
                 .contains(set["type"].toString());
     // Existing animated props retain their own framing and timing.
     return shot["detail"] == "room" || shot["detail"] == "document";
@@ -334,31 +495,39 @@ QJsonObject stageShot(const World3dProductionState &state, const World3dScene &s
     }
     const QString portraitId = set.value("portrait").toObject()["id"].toString();
     if (!portraitId.isEmpty()) ids.removeAll(portraitId);
-    // Keep dialogue pairs within a usable camera lane even in a large ensemble.
-    if (!ids.isEmpty() && !scene.listenerId.isEmpty() && scene.listenerId != portraitId
-        && scene.listenerId != ids.first() && marks.contains(scene.listenerId))
-    {
-        auto pairMarks = marks;
-        auto a = marks[ids.first()].toArray();
-        auto b = marks[scene.listenerId].toArray();
-        if (a.size() == 3 && b.size() == 3 &&
-            (qAbs(a[0].toDouble() - b[0].toDouble()) > 1.65 || qAbs(a[0].toDouble()) > 2.2))
-        {
-            a[0] = a[0].toDouble() < b[0].toDouble() ? -.62 : .62;
-            b[0] = -a[0].toDouble();
-            pairMarks[ids.first()] = a;
-            pairMarks[scene.listenerId] = b;
-            set["marks"] = pairMarks;
-        }
-    }
     const QString focus = ids.value(0);
-    const QString listener = marks.contains(scene.listenerId) && scene.listenerId != portraitId && scene.listenerId != focus
+    QString listener = marks.contains(scene.listenerId) && scene.listenerId != portraitId && scene.listenerId != focus
         ? scene.listenerId : ids.value(1);
+    if (listener.isEmpty() && cues.contains("lookAt"))
+    {
+        const QString remembered = cues["lookAt"].toString();
+        if (marks.contains(remembered) && remembered != portraitId && remembered != focus)
+            listener = remembered;
+    }
     const bool wide = matches(camera, "two.shot|wide|full shot|establishing|master shot");
     const bool shoulder = !wide && !listener.isEmpty() && matches(camera, "shoulder|\\bOTS\\b");
     // Ensure an addressed listener is present in both OTS and wide/two-shot framing so
     // characters never speak toward an empty floor mark in a wide room.
     if ((shoulder || wide) && !listener.isEmpty() && !ids.contains(listener)) ids << listener;
+    // Keep all actors currently present in the room visible in wide shots so characters
+    // never vanish and reappear across consecutive cuts.
+    if (wide && scene.hasPeople)
+    {
+        for (const QJsonValue &pv : cues["present"].toArray())
+        {
+            const QString pid = pv.toString();
+            if (marks.contains(pid) && pid != portraitId && !ids.contains(pid))
+                ids << pid;
+        }
+    }
+    // If another actor is walking/entering in this shot, ensure they are spawned.
+    const QString walkerId = cues["walker"].toString();
+    if (!walkerId.isEmpty() && scene.hasPeople && marks.contains(walkerId) && walkerId != portraitId
+        && (wide || !matches(camera, "tight|extreme|\\bECU\\b|close|portrait|\\bCU\\b"))
+        && !ids.contains(walkerId))
+    {
+        ids << walkerId;
+    }
     QString size = "medium";
     if (wide) size = "wide";
     else if (matches(camera, "tight|extreme|\\bECU\\b")) size = "tight";
@@ -368,12 +537,17 @@ QJsonObject stageShot(const World3dProductionState &state, const World3dScene &s
     QString detail = "document";
     const auto item = (scene.actionSummary.trimmed().isEmpty() ? scene.visualDescription : scene.actionSummary)
                       + ' ' + scene.productName + ' ' + scene.productType;
-    if (!scene.hasPeople && matches(item, R"(\btablet\b)") && !matches(item, "tablet of|pill|medicine"))
+    const QString setType = set["type"].toString();
+    const bool hasChairs = (setType == QLatin1String("office") || setType == QLatin1String("court") || setType == QLatin1String("spaceship"));
+    if (!scene.hasPeople && setType == QLatin1String("spaceship")
+        && matches(item, R"(\b(droid|droids|robot|robots|servant|servants|tray|flutes?|champagne)\b)"))
+        detail = "robot_tray";
+    else if (!scene.hasPeople && matches(item, R"(\btablet\b)") && !matches(item, "tablet of|pill|medicine"))
         detail = "tablet";
     else if (!scene.hasPeople && matches(item, R"(\b(lapels?|coat collar)\b)")) detail = "lapel";
     else if (!scene.hasPeople && matches(item, R"(\b(jacket|blouse|coat|shirt|sleeve|wool|folded|silk|knitted) cuffs?\b)"))
         detail = "cuff";
-    else if (matches(item, "chair.*(wheel|base|arm|backrest)|pulled[- ]out.*chair|executive chair")) detail = "chair";
+    else if (hasChairs && matches(item, "chair.*(wheel|base|arm|backrest)|pulled[- ]out.*chair|executive chair|armchair|viewport (seat|chair)|lounge chair")) detail = "chair";
     else if (matches(item, R"(\b(cakes?|icing|frosting)\b)") || (set["type"] == "bakery" && matches(item, "sugar rose|upper tier"))) detail = "cake";
     else if (matches(item, "payment terminal|receipt printer|card reader")) detail = "terminal";
     else if (!scene.hasPeople && matches(item, "velvet rope|stanchion") && !matches(item, "reservation card")) detail = "rope";
@@ -387,7 +561,7 @@ QJsonObject stageShot(const World3dProductionState &state, const World3dScene &s
     else if (matches(item, "wall clock|clock face|clock.*hands?")) detail = "clock";
     else if (matches(item, "(security|surveillance|cctv) camera")) detail = "security_camera";
     else if (matches(action, "door|deadbolt|lock turns|hallway")) detail = "lock";
-    else if ((!scene.hasPeople || scene.clipType == QLatin1String("env_product"))
+    else if (hasChairs && (!scene.hasPeople || scene.clipType == QLatin1String("env_product"))
              && matches(action, "chair.*(wheel|base|arm|backrest)|pulled[- ]out.*chair|executive chair"))
         detail = "chair";
     else if (matches(action, "newspaper|front[- ]?page|headline|daily chronicle|newsprint"))
@@ -409,8 +583,8 @@ QJsonObject stageShot(const World3dProductionState &state, const World3dScene &s
             newspaperHeadline = qm.captured(1).simplified();
         }
     }
-    double angle = .76 + (index % 4) * .11;
-    if (matches(camera, "profile|side angle")) angle = .31;
+    double angle = (size == QLatin1String("tight")) ? .78 : (size == QLatin1String("close") ? .82 : .86);
+    if (matches(camera, "profile|side angle")) angle = .38;
     if (matches(camera, "three.quarter")) angle = .88;
     const bool locked = matches(camera, "static|locked") ||
         (camera.isEmpty() && matches(spec["cameraStyle"].toString(), "static|locked"));
@@ -507,6 +681,7 @@ QJsonObject stageShot(const World3dProductionState &state, const World3dScene &s
     }
     if (!newspaperHeadline.isEmpty()) shot.insert("newspaperHeadline", newspaperHeadline);
     if (cues.contains("from")) shot.insert("from", cues["from"]);
+    if (!walkerId.isEmpty()) shot.insert("walker", walkerId);
     if (detail == "lock" && !scene.hasPeople && !matches(action, "turn|unlock|rotat|retract"))
         shot.insert("stillLock", true);
     QJsonArray actors;
@@ -557,7 +732,7 @@ QString renderRevision(const World3dProductionState &state, const World3dScene &
     QJsonObject inputs = stageShot(state, scene);
     if (const auto *location = state.findLocation(scene.locationId))
         inputs.insert("location", location->toJson());
-    inputs.insert("renderer", 8);
+    inputs.insert("renderer", 9);
     inputs.insert("style", state.config.styleId);
     inputs.insert("subtitles", state.config.addSubtitles);
     inputs.insert("duration", scene.targetDurationSec);

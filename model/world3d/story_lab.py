@@ -37,16 +37,16 @@ def save(path, data):
     tmp.replace(path)
 
 
-def parts(script, count):
+def parts(script, count, min_words=25):
     chunks = PART.split(script)
-    if chunks[1::2] != [str(i + 1) for i in range(count)] or any(len(s.split()) < 25 for s in chunks[2::2]):
+    if chunks[1::2] != [str(i + 1) for i in range(count)] or any(len(s.split()) < min_words for s in chunks[2::2]):
         raise ValueError("Missing or short part")
     return [s.strip() for s in chunks[2::2]]
 
 
-def check_episode(result):
+def check_episode(result, min_words=25):
     episode = result["episode"]
-    if not isinstance(episode, str) or PART.search(episode) or len(episode.split()) < 25:
+    if not isinstance(episode, str) or PART.search(episode) or len(episode.split()) < min_words:
         raise ValueError("Invalid replacement episode")
 
 
@@ -106,12 +106,21 @@ class Trial:
         self.args = args
         self.path = args.output / topic["id"]
         self.path.mkdir(parents=True, exist_ok=True)
+        self.min_part_words = 25 if args.seconds >= 180 else min(
+            25, max(8, round(args.seconds * max(20, args.dialogue) / 100 * 2.5 / max(1, args.parts) * 0.35)))
+        dna_block = ("\n" + topic["storyDna"].strip()) if topic.get("storyDna", "").strip() else ""
         self.brief = (f'Idea: {topic["idea"]}\nSocial need: {topic["need"]}\n'
                       f'Narrative mechanism: {topic["mechanism"]}\n'
-                      f'{args.parts} parts, {args.seconds}s total.\n' + topic.get("direction", ""))
+                      f'{args.parts} parts, {args.seconds}s total.\n' + topic.get("direction", "") + dna_block)
         self.format = (f'Write an original {args.parts}-part English vertical drama. Aim for '
-                       f'{round(args.seconds * args.dialogue / 100 * 2.5 / args.parts)} spoken words per part. '
+                       f'{max(15, round(args.seconds * args.dialogue / 100 * 2.5 / args.parts))} spoken words per part. '
                        + FORMAT)
+
+    def _parts(self, script):
+        return parts(script, self.args.parts, self.min_part_words)
+
+    def _check_episode(self, result):
+        check_episode(result, self.min_part_words)
 
     def ask(self, step, prompt, fields, provider=None, validate=None):
         provider = provider or self.args.writer
@@ -120,7 +129,7 @@ class Trial:
         def check(result):
             validate_fields(result, fields)
             if "script" in fields:
-                parts(result["script"], self.args.parts)
+                self._parts(result["script"])
             if validate:
                 validate(result)
 
@@ -160,7 +169,7 @@ class Trial:
         return self.ask(mode, "\n".join([self.format, self.brief, direction]), ["title", "script"])
 
     def assess(self, mode, draft):
-        scenes = parts(draft["script"], self.args.parts)
+        scenes = self._parts(draft["script"])
         first = viewer_text(scenes[0])
         return {"opening": self.read(mode, "opening", viewer_text(scenes[0], seconds=15)),
                 "episode": self.read(mode, "episode", first),
@@ -230,7 +239,7 @@ class Trial:
         first = "=== PART 1 ===\n" + opening.strip() + "\n" + body.strip()
 
         def validate_tail(r):
-            parts(first + "\n" + r["tail"], self.args.parts)
+            self._parts(first + "\n" + r["tail"])
         prompt = (self.brief + f"\nPart 1 below is locked. Write ONLY Parts 2 to {self.args.parts} "
                   f"with about {words + 30} spoken words each. Continue the exact last action. "
                   "Escalate pressure, let each setback reveal an opportunity. Pay off every planted detail "
@@ -263,7 +272,7 @@ class Trial:
                     "Speak like real people under stress. No jargon or speeches. Use NAME: \"speech\" and [brief visible "
                     "action] on separate lines, no heading. Sketch how the final payoff will work in 40 words. "
                     'Return {"episode":"...", "payoff":"..."}.\n' + self.brief)
-            pilots.append(self.ask(f"pilot-{i+1}", task, ["episode", "payoff"], validate=check_episode))
+            pilots.append(self.ask(f"pilot-{i+1}", task, ["episode", "payoff"], validate=self._check_episode))
         random.Random(self.topic["id"]).shuffle(pilots)
         options = dict(zip("ABC", pilots))
         task = ("Choose the one pilot you'd actually watch to the end. Prefer the one you understand in seconds, "
@@ -291,7 +300,7 @@ class Trial:
         """Check what the actors can convey before the first cut, then edit for continuity."""
         story = self.audition()
         notes = story["reviews"]
-        first = parts(story["script"], self.args.parts)[0]
+        first = self._parts(story["script"])[0]
         task = ("Act out three different ways to open this scene. The audience has no context. "
                 "Two or three very short spoken lines each, 28 to 34 words total per version. "
                 "Start with a devastating ultimatum, including a specific personal penalty for disobedience. "
@@ -326,7 +335,7 @@ class Trial:
         story = self.run("revised")
         script = story["script"]
         notes = story["reviews"]
-        first = parts(script, self.args.parts)[0]
+        first = self._parts(script)[0]
         task = ("You're directing this scene. Which little human detail or line hurts the most? Keep it. "
                 "Find a way to make that very detail give the protagonist a way to fight back. "
                 "Pitch one surgical change that will make the ending personal, urgent and surprising without "
@@ -346,7 +355,7 @@ class Trial:
                 "their setup, facts and handoff exactly. "
                 'Return {"episode":"..."}.\n' + self.brief + "\nDirector: " + json.dumps(plan, ensure_ascii=False)
                 + "\n" + script)
-        episode = self.ask("recut", task, ["episode"], validate=check_episode)["episode"]
+        episode = self.ask("recut", task, ["episode"], validate=self._check_episode)["episode"]
         draft = replace_episode(story, episode)
         return summarize(self.topic, "recut", draft, self.assess("recut", draft))
 
@@ -374,7 +383,7 @@ class Trial:
         if self.args.parts < 2:
             raise ValueError("Pickups requires at least two parts")
         story = self.grounded()
-        scenes = parts(story["script"], self.args.parts)
+        scenes = self._parts(story["script"])
         lines = scenes[0].splitlines()
         opening, episode = (story["reviews"][k] for k in ("opening", "episode"))
         prompt = ("Final dialogue pickups for a short drama. The actors can redo up to five lines in Part 1. "
@@ -412,7 +421,7 @@ class Trial:
 
     def clarity(self):
         story = self.pickups()
-        first = parts(story["script"], self.args.parts)[0]
+        first = self._parts(story["script"])[0]
         task = ("You're directing the first fifteen seconds. Two actors. Two or three very short lines of "
                 "dialogue in 30 to 33 spoken words TOTAL. Give me the strongest realistic take. "
                 "Line one: a precise ultimatum with immediate, devastating consequences for BOTH people at risk. "
@@ -447,7 +456,7 @@ class Trial:
         if mode == "continuity":
             story = self.run("clarity")
             def read_first(script):
-                return viewer_text(parts(script, self.args.parts)[0])
+                return viewer_text(self._parts(script)[0])
 
             draft, answers = story_room.continuity(self, story, read_first(story["script"]), read_first)
             result = summarize(self.topic, mode, draft, self.assess(mode, draft))
@@ -458,9 +467,9 @@ class Trial:
                 raise ValueError("The story room needs at least two parts")
             draft, advice = story_room.edit(self, self.run("revised"))
             if mode == "listener":
-                first = parts(draft["script"], self.args.parts)[0]
+                first = self._parts(draft["script"])[0]
                 recall = story_room.listen(self, "room", viewer_text(first, 15), viewer_text(first))
-                draft = story_room.repair(self, draft, recall, replace_episode, check_episode)
+                draft = story_room.repair(self, draft, recall, replace_episode, self._check_episode)
             result = summarize(self.topic, mode, draft, self.assess(mode, draft))
             result["specialists"] = advice
             if mode == "listener":
@@ -525,7 +534,7 @@ class Trial:
         if reverse:
             contestants.reverse()
         labels = {chr(65 + i): r for i, r in enumerate(contestants)}
-        excerpts = {label: viewer_text(parts(r["script"], self.args.parts)[0])
+        excerpts = {label: viewer_text(self._parts(r["script"])[0])
                     for label, r in labels.items()}
         prompt = ("These are different cuts of Part 1. Read each independently as a first-time viewer. "
                   "Which would make you actively seek Part 2? Consider whether you can explain the injustice "
@@ -544,7 +553,7 @@ class Trial:
     def edit(self, previous):
         """Fix the opening independently and let an editor build towards a specific payoff."""
         feedback = previous["reviews"]
-        first = parts(previous["script"], self.args.parts)[0]
+        first = self._parts(previous["script"])[0]
         pitch = self.ask("closeup",
             "Write just TWO lines of dialogue in 30 to 32 words TOTAL. No visual insert. "
             "1. A believable boss/relative makes a demand with a deadline, personal gain and devastating or humiliating penalty. "
@@ -610,7 +619,7 @@ class Trial:
                       "the last an irresistible turn. Repair the weakest points without adding plot holes. "
                       'Return {"episode":"..."} with speaker lines and [visible action], no heading.\n'
                       + brief + "\n" + script)
-            result = self.ask(mode + "-edit", prompt, ["episode"], validate=check_episode)
+            result = self.ask(mode + "-edit", prompt, ["episode"], validate=self._check_episode)
             draft = replace_episode(previous, result["episode"])
         return summarize(self.topic, mode, draft, self.assess(mode, draft))
 
@@ -838,7 +847,9 @@ def main():
     if (not topics or not isinstance(topics, list)
             or not all(isinstance(t, dict) and all(isinstance(t.get(k), str) and t[k].strip()
                         for k in ("id", "idea", "need", "mechanism"))
-                       and isinstance(t.get("direction", ""), str) and re.fullmatch(r"[a-zA-Z0-9_-]+", t["id"]) for t in topics)
+                       and isinstance(t.get("direction", ""), str)
+                       and isinstance(t.get("storyDna", ""), str)
+                       and re.fullmatch(r"[a-zA-Z0-9_-]+", t["id"]) for t in topics)
             or len({t["id"] for t in topics}) != len(topics)):
         parser.error("Expected unique topic IDs, ideas, needs and mechanisms")
     if min(args.parts, args.seconds) < 1 or not 0 <= args.dialogue <= 100:

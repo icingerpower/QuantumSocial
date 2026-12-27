@@ -8,6 +8,8 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
@@ -19,6 +21,9 @@
 #include <QHeaderView>
 #include <QHideEvent>
 #include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
@@ -29,17 +34,21 @@
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPointer>
+#include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QScrollArea>
 #include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStyle>
 #include <QTabWidget>
+#include <QTemporaryFile>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -114,13 +123,31 @@ public:
         }
     }
 
+    void setSubtitleBeatCard(bool active,
+                             const QString &emotionLine = {},
+                             const QString &quoteText = {},
+                             const QString &directingLine = {},
+                             const QColor &accentColor = QColor(55, 115, 200))
+    {
+        m_cardActive = active;
+        m_cardEmotionLine = emotionLine;
+        m_cardQuote = quoteText;
+        m_cardDirecting = directingLine;
+        m_cardAccent = accentColor;
+        setCursor(active ? Qt::ArrowCursor : Qt::PointingHandCursor);
+        setToolTip(active
+            ? QObject::tr("Subtitle-only story beat preview (no source video attached)")
+            : QObject::tr("Click video to Play / Pause (Space)"));
+        update();
+    }
+
 protected:
     void paintEvent(QPaintEvent *) override
     {
         QPainter p(this);
         p.fillRect(rect(), QColor(18, 19, 22));
 
-        if (!m_frame.isNull())
+        if (!m_frame.isNull() && !m_cardActive)
         {
             const QSize scaled = m_frame.size().scaled(size(), Qt::KeepAspectRatio);
             const QRect target((width() - scaled.width()) / 2,
@@ -129,7 +156,7 @@ protected:
             p.setRenderHint(QPainter::SmoothPixmapTransform, true);
             p.drawImage(target, m_frame);
         }
-        else if (!m_poster.isNull())
+        else if (!m_poster.isNull() && !m_cardActive)
         {
             const QSize scaled = m_poster.size().scaled(size(), Qt::KeepAspectRatio);
             const QRect target((width() - scaled.width()) / 2,
@@ -138,11 +165,61 @@ protected:
             p.setRenderHint(QPainter::SmoothPixmapTransform, true);
             p.drawPixmap(target, m_poster);
         }
+        else if (m_cardActive)
+        {
+            p.setRenderHint(QPainter::Antialiasing, true);
+            // Subtle accent left stripe and card frame
+            const QRect cardRect = rect().adjusted(10, 36, -10, -10);
+            p.setBrush(QColor(26, 29, 36));
+            p.setPen(QColor(52, 58, 70));
+            p.drawRoundedRect(cardRect, 6, 6);
+            p.setBrush(m_cardAccent);
+            p.setPen(Qt::NoPen);
+            p.drawRoundedRect(QRect(cardRect.left(), cardRect.top(), 4, cardRect.height()), 2, 2);
+
+            const QRect inner = cardRect.adjusted(14, 10, -12, -10);
+            int y = inner.top();
+
+            if (!m_cardEmotionLine.isEmpty())
+            {
+                QFont f = font();
+                f.setBold(true);
+                p.setFont(f);
+                p.setPen(m_cardAccent.lighter(135));
+                const QRect r(inner.left(), y, inner.width(), 20);
+                p.drawText(r, Qt::AlignLeft | Qt::AlignVCenter,
+                           p.fontMetrics().elidedText(m_cardEmotionLine, Qt::ElideRight, r.width()));
+                y += 24;
+            }
+
+            const int footerHeight = m_cardDirecting.isEmpty() ? 0 : 38;
+            const QRect quoteRect(inner.left(), y, inner.width(), qMax(24, inner.bottom() - y - footerHeight));
+            QFont qf = font();
+            qf.setPointSize(qf.pointSize() + 1);
+            const bool isSilent = m_cardQuote.isEmpty();
+            qf.setItalic(isSilent);
+            p.setFont(qf);
+            p.setPen(isSilent ? QColor(165, 175, 195) : QColor(242, 245, 250));
+            const QString displayQuote = isSilent
+                ? QObject::tr("[Silent Visual Beat — no spoken dialogue]")
+                : QStringLiteral("“%1”").arg(m_cardQuote);
+            p.drawText(quoteRect, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, displayQuote);
+
+            if (!m_cardDirecting.isEmpty())
+            {
+                QFont df = font();
+                df.setPointSize(qMax(8, df.pointSize() - 1));
+                p.setFont(df);
+                p.setPen(QColor(160, 168, 182));
+                const QRect footRect(inner.left(), inner.bottom() - footerHeight + 4, inner.width(), footerHeight - 4);
+                p.drawText(footRect, Qt::AlignLeft | Qt::AlignBottom | Qt::TextWordWrap, m_cardDirecting);
+            }
+        }
         else
         {
             p.setPen(QColor(150, 155, 165));
-            p.drawText(rect(), Qt::AlignCenter,
-                       QObject::tr("Open a video and click Extract to preview scenes & clips"));
+            p.drawText(rect(), Qt::AlignCenter | Qt::TextWordWrap,
+                       QObject::tr("Open a video (+ optional .srt) OR import / paste .srt subtitles only,\nthen click Extract Scenes."));
         }
 
         if (!m_badge.isEmpty())
@@ -153,19 +230,20 @@ protected:
             p.setFont(f);
             const QFontMetrics fm(f);
             const QRect textRect = fm.boundingRect(m_badge);
-            const QRect pill(8, 8, textRect.width() + 14, textRect.height() + 8);
+            const QRect pill(8, 8, qMin(width() - 16, textRect.width() + 14), textRect.height() + 8);
             p.setRenderHint(QPainter::Antialiasing, true);
             p.setBrush(QColor(0, 0, 0, 175));
             p.setPen(Qt::NoPen);
             p.drawRoundedRect(pill, 4, 4);
             p.setPen(QColor(242, 244, 248));
-            p.drawText(pill, Qt::AlignCenter, m_badge);
+            p.drawText(pill, Qt::AlignCenter,
+                       fm.elidedText(m_badge, Qt::ElideRight, pill.width() - 8));
         }
     }
 
     void mousePressEvent(QMouseEvent *event) override
     {
-        if (event->button() == Qt::LeftButton && m_onClicked)
+        if (!m_cardActive && event->button() == Qt::LeftButton && m_onClicked)
         {
             m_onClicked();
         }
@@ -176,6 +254,11 @@ private:
     QImage m_frame;
     QPixmap m_poster;
     QString m_badge;
+    bool m_cardActive = false;
+    QString m_cardEmotionLine;
+    QString m_cardQuote;
+    QString m_cardDirecting;
+    QColor m_cardAccent = QColor(55, 115, 200);
     std::function<void()> m_onClicked;
 };
 
@@ -300,6 +383,7 @@ PaneVideoStoryTemplate::PaneVideoStoryTemplate(StoryTemplates::VideoStoryTemplat
     _buildUi();
     _setupShortcuts();
     setAvailableClis(availableClis);
+    _onInputModeChanged();
 
     const QString lastId = QSettings().value(SETTING_LAST_TEMPLATE_ID).toString();
     _refreshTemplateCombo(lastId);
@@ -435,14 +519,24 @@ void PaneVideoStoryTemplate::_buildUi()
     m_comboCli = new QComboBox(this);
     m_comboCli->setObjectName(QStringLiteral("comboStoryTemplateCli"));
     m_comboCli->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    m_comboCli->setMinimumContentsLength(14);
-    m_comboCli->setToolTip(tr("AI CLI used to group camera cuts into scenes/subscenes and analyze emotions, speech, and camera views."));
+    m_comboCli->setMinimumContentsLength(12);
+    m_comboCli->setToolTip(tr("AI CLI used to deduce scenes/subscenes and analyze emotions, speech, and shot grammar."));
     connect(m_comboCli, &QComboBox::currentIndexChanged, this, [this](int) {
         if (AbstractCli *cli = selectedCli())
         {
             QSettings().setValue(SETTING_STORY_TEMPLATE_CLI, cli->getName());
         }
     });
+
+    m_comboInputMode = new QComboBox(this);
+    m_comboInputMode->setObjectName(QStringLiteral("comboStoryTemplateInputMode"));
+    m_comboInputMode->addItem(tr("Video + Subtitles"), QStringLiteral("video"));
+    m_comboInputMode->addItem(tr("Subtitles Only"), QStringLiteral("subtitles_only"));
+    m_comboInputMode->setToolTip(tr(
+        "Video + Subtitles: detect FFmpeg camera cuts & visual frames (with optional .srt).\n"
+        "Subtitles Only: deduce scenes, silent visual beats, emotions & archetypal shot grammar from .srt/.vtt alone (avoids copying source visuals)."));
+    connect(m_comboInputMode, &QComboBox::currentIndexChanged,
+            this, &PaneVideoStoryTemplate::_onInputModeChanged);
 
     m_btnOpenVideo = new QPushButton(tr("Open Video…"), this);
     m_btnOpenVideo->setObjectName(QStringLiteral("buttonOpenTemplateVideo"));
@@ -451,10 +545,21 @@ void PaneVideoStoryTemplate::_buildUi()
 
     m_btnImportSrt = new QPushButton(tr("Import .srt…"), this);
     m_btnImportSrt->setObjectName(QStringLiteral("buttonImportTemplateSrt"));
-    m_btnImportSrt->setToolTip(tr("Optional: import a SubRip (.srt) subtitle file before or after extraction."));
+    m_btnImportSrt->setToolTip(tr("Import a SubRip (.srt) or WebVTT (.vtt) file — works standalone (Subtitles Only) or paired with a video."));
     connect(m_btnImportSrt, &QPushButton::clicked, this, &PaneVideoStoryTemplate::_onImportSrt);
 
-    auto *lblSens = new QLabel(tr("Cut sensitivity:"), this);
+    m_btnPasteSrt = new QPushButton(tr("Paste .srt…"), this);
+    m_btnPasteSrt->setObjectName(QStringLiteral("buttonPasteTemplateSrt"));
+    m_btnPasteSrt->setToolTip(tr("Paste raw .srt / .vtt subtitles directly to deduce a story template without needing a video file."));
+    connect(m_btnPasteSrt, &QPushButton::clicked, this, &PaneVideoStoryTemplate::_onPasteSrt);
+
+    m_btnImportTiktok = new QPushButton(tr("Import URL…"), this);
+    m_btnImportTiktok->setObjectName(QStringLiteral("buttonImportTiktokStory"));
+    m_btnImportTiktok->setToolTip(
+        tr("Fetch timed subtitles from a TikTok Short Drama / video URL (dedicated TikTok Chrome session that pauses cleanly for login) OR a YouTube story URL (auto-detects compilation loops and flash-forward cold-open previews)."));
+    connect(m_btnImportTiktok, &QPushButton::clicked, this, &PaneVideoStoryTemplate::_onImportTiktokUrl);
+
+    m_labelSensitivity = new QLabel(tr("Cuts:"), this);
     m_spinSensitivity = new QDoubleSpinBox(this);
     m_spinSensitivity->setObjectName(QStringLiteral("spinCutSensitivity"));
     m_spinSensitivity->setRange(0.08, 0.70);
@@ -470,7 +575,7 @@ void PaneVideoStoryTemplate::_buildUi()
 
     m_btnReanalyze = new QPushButton(tr("Re-analyze"), this);
     m_btnReanalyze->setObjectName(QStringLiteral("buttonReanalyzeTemplate"));
-    m_btnReanalyze->setToolTip(tr("Re-run the selected CLI on existing camera cuts & transcript (no re-detection)."));
+    m_btnReanalyze->setToolTip(tr("Re-run the selected CLI on existing camera cuts or subtitles."));
     connect(m_btnReanalyze, &QPushButton::clicked, this, &PaneVideoStoryTemplate::_onReanalyzeClicked);
 
     m_btnCancel = new QPushButton(tr("Cancel"), this);
@@ -480,10 +585,12 @@ void PaneVideoStoryTemplate::_buildUi()
 
     topRow->addWidget(lblCli);
     topRow->addWidget(m_comboCli);
-    topRow->addSpacing(8);
+    topRow->addWidget(m_comboInputMode);
     topRow->addWidget(m_btnOpenVideo);
     topRow->addWidget(m_btnImportSrt);
-    topRow->addWidget(lblSens);
+    topRow->addWidget(m_btnPasteSrt);
+    topRow->addWidget(m_btnImportTiktok);
+    topRow->addWidget(m_labelSensitivity);
     topRow->addWidget(m_spinSensitivity);
     topRow->addWidget(m_btnExtract);
     topRow->addWidget(m_btnReanalyze);
@@ -523,6 +630,19 @@ void PaneVideoStoryTemplate::_buildUi()
         _scheduleAutoSave();
     });
 
+    m_btnCreateWorld3d = new QPushButton(tr("→ 3D Story…"), this);
+    m_btnCreateWorld3d->setObjectName(QStringLiteral("buttonCreateWorld3dFromTemplate"));
+    m_btnCreateWorld3d->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #0f766e; color: white; font-weight: 600; padding: 2px 8px; border-radius: 4px; }"));
+    m_btnCreateWorld3d->setToolTip(tr(
+        "Create a new 3D World project using this Story DNA (matches subtitles length by default: "
+        "write new story text-only first, validate in 3D, then generate part by part)."));
+    connect(m_btnCreateWorld3d, &QPushButton::clicked, this, [this]() {
+        if (m_template.id.isEmpty()) return;
+        _flushAutoSave();
+        emit createWorld3dFromTemplateRequested(m_template.id);
+    });
+
     m_btnOpenFolder = new QPushButton(tr("Folder"), this);
     m_btnOpenFolder->setToolTip(tr("Open template directory (clips, keyframes, template.json, transcript.srt)"));
     connect(m_btnOpenFolder, &QPushButton::clicked, this, &PaneVideoStoryTemplate::_onOpenTemplateFolder);
@@ -547,6 +667,7 @@ void PaneVideoStoryTemplate::_buildUi()
 
     tplRow->addWidget(m_comboTemplates);
     tplRow->addWidget(m_editTemplateName);
+    tplRow->addWidget(m_btnCreateWorld3d);
     tplRow->addWidget(m_btnOpenFolder);
     tplRow->addWidget(m_btnDeleteTemplate);
     tplRow->addWidget(m_labelSourceInfo, 1);
@@ -738,20 +859,22 @@ void PaneVideoStoryTemplate::_buildUi()
                 m_btnPlayPause->setText(st == QMediaPlayer::PlayingState ? tr("Pause") : tr("Play"));
             });
 
-    // Transport controls
-    auto *ctrlRow = new QHBoxLayout();
+    // Transport controls (hidden automatically for subtitle-only templates)
+    m_videoControlsWidget = new QWidget(playerPanel);
+    auto *ctrlRow = new QHBoxLayout(m_videoControlsWidget);
+    ctrlRow->setContentsMargins(0, 0, 0, 0);
     ctrlRow->setSpacing(3);
 
-    m_btnPlayPause = new QPushButton(tr("Play"), playerPanel);
+    m_btnPlayPause = new QPushButton(tr("Play"), m_videoControlsWidget);
     m_btnPlayPause->setStyleSheet(compactBtnStyle);
     m_btnPlayPause->setMaximumWidth(56);
     connect(m_btnPlayPause, &QPushButton::clicked, this, &PaneVideoStoryTemplate::_togglePlayPause);
 
-    m_chkLoop = new QCheckBox(tr("Loop"), playerPanel);
+    m_chkLoop = new QCheckBox(tr("Loop"), m_videoControlsWidget);
     m_chkLoop->setChecked(true);
     m_chkLoop->setToolTip(tr("Automatically loop the selected scene/subscene segment."));
 
-    m_chkFullVideo = new QCheckBox(tr("Full"), playerPanel);
+    m_chkFullVideo = new QCheckBox(tr("Full"), m_videoControlsWidget);
     m_chkFullVideo->setToolTip(tr("Play the entire video freely without clamping to the selected scene/subscene."));
     connect(m_chkFullVideo, &QCheckBox::toggled, this, [this](bool full) {
         if (full && m_mediaDurationMs > 0)
@@ -767,7 +890,7 @@ void PaneVideoStoryTemplate::_buildUi()
         }
     });
 
-    m_btnMute = new QPushButton(tr("Mute"), playerPanel);
+    m_btnMute = new QPushButton(tr("Mute"), m_videoControlsWidget);
     m_btnMute->setStyleSheet(compactBtnStyle);
     m_btnMute->setCheckable(true);
     m_btnMute->setMaximumWidth(52);
@@ -776,7 +899,7 @@ void PaneVideoStoryTemplate::_buildUi()
         m_btnMute->setText(muted ? tr("Muted") : tr("Mute"));
     });
 
-    m_sliderSeek = new QSlider(Qt::Horizontal, playerPanel);
+    m_sliderSeek = new QSlider(Qt::Horizontal, m_videoControlsWidget);
     m_sliderSeek->setMinimumWidth(40);
     m_sliderSeek->setRange(0, 0);
     connect(m_sliderSeek, &QSlider::sliderPressed, this, [this]() { m_scrubbing = true; });
@@ -789,10 +912,10 @@ void PaneVideoStoryTemplate::_buildUi()
         m_mediaPlayer->setPosition(qint64(m_sliderSeek->value()));
     });
 
-    m_labelPlayerTime = new QLabel(QStringLiteral("00:00.0/00:00.0"), playerPanel);
+    m_labelPlayerTime = new QLabel(QStringLiteral("00:00.0/00:00.0"), m_videoControlsWidget);
     m_labelPlayerTime->setStyleSheet(QStringLiteral("font-family: monospace;"));
 
-    m_btnOpenClip = new QPushButton(tr("Clip"), playerPanel);
+    m_btnOpenClip = new QPushButton(tr("Clip"), m_videoControlsWidget);
     m_btnOpenClip->setStyleSheet(compactBtnStyle);
     m_btnOpenClip->setToolTip(tr("Open the sliced small .mp4 clip in the system video player."));
     connect(m_btnOpenClip, &QPushButton::clicked, this, &PaneVideoStoryTemplate::_onOpenSelectedClipExternally);
@@ -804,13 +927,15 @@ void PaneVideoStoryTemplate::_buildUi()
     ctrlRow->addWidget(m_sliderSeek, 1);
     ctrlRow->addWidget(m_labelPlayerTime);
     ctrlRow->addWidget(m_btnOpenClip);
-    playerLay->addLayout(ctrlRow);
+    playerLay->addWidget(m_videoControlsWidget);
 
-    // Keyframe Strip (Start / Mid / End thumbnails of selected subscene)
-    auto *kfRow = new QHBoxLayout();
+    // Keyframe Strip (Start / Mid / End thumbnails of selected subscene; hidden for subtitle-only templates)
+    m_keyframesWidget = new QWidget(playerPanel);
+    auto *kfRow = new QHBoxLayout(m_keyframesWidget);
+    kfRow->setContentsMargins(0, 0, 0, 0);
     kfRow->setSpacing(4);
-    auto makeThumbLabel = [playerPanel](const QString &tip) {
-        auto *lbl = new QLabel(playerPanel);
+    auto makeThumbLabel = [this](const QString &tip) {
+        auto *lbl = new QLabel(m_keyframesWidget);
         lbl->setFixedSize(72, 42);
         lbl->setAlignment(Qt::AlignCenter);
         lbl->setStyleSheet(QStringLiteral("background: #1a1b1f; border: 1px solid #353840; border-radius: 3px; color: #888;"));
@@ -820,12 +945,12 @@ void PaneVideoStoryTemplate::_buildUi()
     m_labelThumbStart = makeThumbLabel(tr("Start keyframe of selected subscene"));
     m_labelThumbMid = makeThumbLabel(tr("Middle keyframe of selected subscene"));
     m_labelThumbEnd = makeThumbLabel(tr("End keyframe of selected subscene"));
-    kfRow->addWidget(new QLabel(tr("Frames:"), playerPanel));
+    kfRow->addWidget(new QLabel(tr("Frames:"), m_keyframesWidget));
     kfRow->addWidget(m_labelThumbStart);
     kfRow->addWidget(m_labelThumbMid);
     kfRow->addWidget(m_labelThumbEnd);
     kfRow->addStretch(1);
-    playerLay->addLayout(kfRow);
+    playerLay->addWidget(m_keyframesWidget);
 
     // --- Inspector Tabs (Selected Scene/Subscene + Overview/Full Transcript) ---
     m_inspectorTabs = new QTabWidget(rightSplitter);
@@ -982,6 +1107,16 @@ void PaneVideoStoryTemplate::_buildUi()
     connect(m_editEmotionalArc, &QLineEdit::textEdited, this, &PaneVideoStoryTemplate::_onOverviewFieldChanged);
     ovForm->addRow(tr("Emotional arc:"), m_editEmotionalArc);
 
+    m_labelStoryDnaMeta = new QLabel(overviewPage);
+    m_labelStoryDnaMeta->setWordWrap(true);
+    m_labelStoryDnaMeta->setStyleSheet(QStringLiteral("color: palette(link); font-size: 11px;"));
+    ovForm->addRow(tr("World3D DNA:"), m_labelStoryDnaMeta);
+
+    m_editHookMechanic = new QLineEdit(overviewPage);
+    m_editHookMechanic->setPlaceholderText(tr("Abstract 0–15s hook mechanic (threat, stakes & personal bond)…"));
+    connect(m_editHookMechanic, &QLineEdit::textEdited, this, &PaneVideoStoryTemplate::_onOverviewFieldChanged);
+    ovForm->addRow(tr("Hook mechanic:"), m_editHookMechanic);
+
     m_editOverallSummary = new QPlainTextEdit(overviewPage);
     m_editOverallSummary->setMaximumHeight(64);
     connect(m_editOverallSummary, &QPlainTextEdit::textChanged,
@@ -1051,11 +1186,18 @@ void PaneVideoStoryTemplate::_refreshTemplateCombo(const QString &selectId)
     for (int i = 0; i < summaries.size(); ++i)
     {
         const auto &s = summaries[i];
-        const QString label = QStringLiteral("%1 (%2 scenes / %3 shots · %4)")
-            .arg(s.name)
-            .arg(s.sceneCount)
-            .arg(s.subsceneCount)
-            .arg(StoryTemplates::SrtParser::formatCompactTimestamp(s.durationSec));
+        const bool isSubOnly = (s.inputMode == QLatin1String("subtitles_only") || s.sourceVideoPath.trimmed().isEmpty());
+        const QString label = isSubOnly
+            ? QStringLiteral("%1 (Subtitles · %2 scenes / %3 beats · %4)")
+                  .arg(s.name)
+                  .arg(s.sceneCount)
+                  .arg(s.subsceneCount)
+                  .arg(StoryTemplates::SrtParser::formatCompactTimestamp(s.durationSec))
+            : QStringLiteral("%1 (%2 scenes / %3 shots · %4)")
+                  .arg(s.name)
+                  .arg(s.sceneCount)
+                  .arg(s.subsceneCount)
+                  .arg(StoryTemplates::SrtParser::formatCompactTimestamp(s.durationSec));
         m_comboTemplates->addItem(label, s.id);
         if (s.id == targetId)
         {
@@ -1093,6 +1235,8 @@ bool PaneVideoStoryTemplate::loadTemplateById(const QString &templateId)
     m_iconCache.clear();
     m_template = loaded;
     m_pendingVideoPath = loaded.sourceVideoPath;
+    m_pendingRawSrt.clear();
+    m_pendingCustomName.clear();
     m_pendingSrtPath = loaded.srtRelPath.isEmpty()
         ? QString{}
         : m_store->resolveAssetPath(loaded.id, loaded.srtRelPath);
@@ -1102,25 +1246,40 @@ bool PaneVideoStoryTemplate::loadTemplateById(const QString &templateId)
 
     m_updatingUi = true;
     m_editTemplateName->setText(m_template.name);
-    const QString videoBase = QFileInfo(m_template.sourceVideoPath).fileName();
-    m_labelSourceInfo->setText(
-        QStringLiteral("%1 · %2x%3 · %4%5")
-            .arg(videoBase.isEmpty() ? tr("(no video)") : videoBase)
-            .arg(m_template.width)
-            .arg(m_template.height)
-            .arg(StoryTemplates::SrtParser::formatCompactTimestamp(m_template.durationSec),
-                 m_template.transcriptSource.isEmpty()
-                     ? QString{}
-                     : QStringLiteral(" · transcript: %1").arg(m_template.transcriptSource)));
+    if (m_template.isSubtitleOnly())
+    {
+        const int idx = m_comboInputMode->findData(QStringLiteral("subtitles_only"));
+        if (idx >= 0) m_comboInputMode->setCurrentIndex(idx);
+        m_labelSourceInfo->setText(
+            tr("Subtitles only · %1 cues · %2")
+                .arg(m_template.transcriptCues.size())
+                .arg(StoryTemplates::SrtParser::formatCompactTimestamp(m_template.durationSec)));
+    }
+    else
+    {
+        const int idx = m_comboInputMode->findData(QStringLiteral("video"));
+        if (idx >= 0) m_comboInputMode->setCurrentIndex(idx);
+        const QString videoBase = QFileInfo(m_template.sourceVideoPath).fileName();
+        m_labelSourceInfo->setText(
+            QStringLiteral("%1 · %2x%3 · %4%5")
+                .arg(videoBase.isEmpty() ? tr("(no video)") : videoBase)
+                .arg(m_template.width)
+                .arg(m_template.height)
+                .arg(StoryTemplates::SrtParser::formatCompactTimestamp(m_template.durationSec),
+                     m_template.transcriptSource.isEmpty()
+                         ? QString{}
+                         : QStringLiteral(" · transcript: %1").arg(m_template.transcriptSource)));
+    }
     _refreshTemplateCombo(m_template.id);
     m_updatingUi = false;
 
+    _applyMediaVisibilityForCurrentTemplate();
     _syncOverviewTab();
     _rebuildTree(m_template.scenes.isEmpty() ? -1 : 0,
                  (!m_template.scenes.isEmpty() && !m_template.scenes[0].subscenes.isEmpty()) ? 0 : -1);
 
     // Pre-load source video ONCE so clicking scenes/subscenes seeks instantaneously.
-    if (QFileInfo::exists(m_template.sourceVideoPath))
+    if (!m_template.isSubtitleOnly() && QFileInfo::exists(m_template.sourceVideoPath))
     {
         QString firstPoster;
         if (!m_template.scenes.isEmpty() && !m_template.scenes[0].subscenes.isEmpty())
@@ -1128,13 +1287,38 @@ bool PaneVideoStoryTemplate::loadTemplateById(const QString &templateId)
             firstPoster = m_template.scenes[0].subscenes[0].midFrameRelPath;
         }
         _loadMediaSourceIfNeeded(m_template.sourceVideoPath, firstPoster);
+        // Quietly slice any missing small clips in the background without blocking UI.
+        _startBackgroundClipSlicing(m_template);
     }
-
-    // Quietly slice any missing small clips in the background without blocking UI.
-    _startBackgroundClipSlicing(m_template);
+    else
+    {
+        _updateSubtitleBeatCard();
+    }
 
     emit templateSelected(m_template.id);
     return true;
+}
+
+void PaneVideoStoryTemplate::setInputMode(const QString &mode)
+{
+    if (!m_comboInputMode)
+    {
+        return;
+    }
+    const int idx = m_comboInputMode->findData(mode);
+    if (idx >= 0 && idx != m_comboInputMode->currentIndex())
+    {
+        m_comboInputMode->setCurrentIndex(idx);
+    }
+    else
+    {
+        _onInputModeChanged();
+    }
+}
+
+QString PaneVideoStoryTemplate::inputMode() const
+{
+    return m_comboInputMode ? m_comboInputMode->currentData().toString() : QStringLiteral("video");
 }
 
 void PaneVideoStoryTemplate::setTemplateForTesting(const StoryTemplates::VideoStoryTemplate &tpl)
@@ -1147,10 +1331,18 @@ void PaneVideoStoryTemplate::setTemplateForTesting(const StoryTemplates::VideoSt
     m_pendingVideoPath = tpl.sourceVideoPath;
     m_updatingUi = true;
     m_editTemplateName->setText(tpl.name);
+    const int modeIdx = m_comboInputMode->findData(
+        tpl.isSubtitleOnly() ? QStringLiteral("subtitles_only") : QStringLiteral("video"));
+    if (modeIdx >= 0) m_comboInputMode->setCurrentIndex(modeIdx);
     m_updatingUi = false;
+    _applyMediaVisibilityForCurrentTemplate();
     _syncOverviewTab();
     _rebuildTree(m_template.scenes.isEmpty() ? -1 : 0,
                  (!m_template.scenes.isEmpty() && !m_template.scenes[0].subscenes.isEmpty()) ? 0 : -1);
+    if (m_template.isSubtitleOnly())
+    {
+        _updateSubtitleBeatCard();
+    }
 }
 
 QIcon PaneVideoStoryTemplate::_cachedThumbnailIcon(const QString &relPath)
@@ -1452,6 +1644,10 @@ void PaneVideoStoryTemplate::_syncInspectorFromSelection()
         _updateKeyframesStrip(-1, -1);
     }
     m_updatingUi = false;
+    if (m_template.isSubtitleOnly())
+    {
+        _updateSubtitleBeatCard();
+    }
 }
 
 void PaneVideoStoryTemplate::_syncOverviewTab()
@@ -1459,6 +1655,31 @@ void PaneVideoStoryTemplate::_syncOverviewTab()
     m_updatingUi = true;
     m_editLanguage->setText(m_template.language);
     m_editEmotionalArc->setText(m_template.emotionalArcSummary);
+    if (m_labelStoryDnaMeta)
+    {
+        if (m_template.scenes.isEmpty())
+        {
+            m_labelStoryDnaMeta->setText(tr("—"));
+        }
+        else
+        {
+            const auto props = m_template.computeWorld3dProportions();
+            const QString need = m_template.socialNeedId.isEmpty() ? QStringLiteral("significance") : m_template.socialNeedId;
+            const QString mech = m_template.narrativeMechanismId.isEmpty() ? QStringLiteral("status_reversal") : m_template.narrativeMechanismId;
+            m_labelStoryDnaMeta->setText(
+                tr("Need: %1 · Mechanism: %2 · Suggested parts: %3 · Shot mix: %4% dial / %5% silent / %6% detail / %7% action")
+                    .arg(need, mech)
+                    .arg(m_template.effectiveSuggestedPartCount())
+                    .arg(props.dialoguePct)
+                    .arg(props.silentEmotionPct)
+                    .arg(props.environmentDetailPct)
+                    .arg(props.otherActionPct));
+        }
+    }
+    if (m_editHookMechanic)
+    {
+        m_editHookMechanic->setText(m_template.hookMechanic);
+    }
     m_editOverallSummary->setPlainText(m_template.overallSummary);
     m_textFullSrt->setPlainText(
         m_template.transcriptCues.isEmpty()
@@ -1507,14 +1728,22 @@ void PaneVideoStoryTemplate::_updateEditActionStates()
     _selectedIndices(&sIdx, &subIdx);
 
     const bool hasTpl = !m_template.id.isEmpty();
+    const bool tplHasVideo = hasTpl && !m_template.isSubtitleOnly() && QFileInfo::exists(m_template.sourceVideoPath);
     const bool validSub = (sIdx >= 0 && sIdx < m_template.scenes.size()
                            && subIdx >= 0 && subIdx < m_template.scenes[sIdx].subscenes.size());
     const bool canMerge = validSub && (subIdx > 0 || sIdx > 0);
     const bool canPromote = validSub && (subIdx > 0);
     const bool canJoinPrev = validSub && (sIdx > 0);
 
-    m_btnExtract->setEnabled(!m_busy && (!m_pendingVideoPath.isEmpty() || !m_template.sourceVideoPath.isEmpty()));
-    m_btnReanalyze->setEnabled(!m_busy && hasTpl && !m_template.scenes.isEmpty());
+    const bool subOnlyMode = (inputMode() == QLatin1String("subtitles_only"));
+    const bool hasSubtitlesReady = !m_pendingSrtPath.isEmpty()
+        || !m_pendingRawSrt.trimmed().isEmpty()
+        || !m_template.transcriptCues.isEmpty();
+    const bool hasVideoReady = !m_pendingVideoPath.isEmpty() || !m_template.sourceVideoPath.isEmpty();
+
+    m_btnExtract->setEnabled(!m_busy && (subOnlyMode ? hasSubtitlesReady : (hasVideoReady || hasSubtitlesReady)));
+    m_btnReanalyze->setEnabled(!m_busy && hasTpl && (!m_template.scenes.isEmpty() || !m_template.transcriptCues.isEmpty()));
+    if (m_btnCreateWorld3d) m_btnCreateWorld3d->setEnabled(!m_busy && hasTpl && !m_template.scenes.isEmpty());
     m_btnOpenFolder->setEnabled(hasTpl);
     m_btnDeleteTemplate->setEnabled(!m_busy && hasTpl);
 
@@ -1522,12 +1751,12 @@ void PaneVideoStoryTemplate::_updateEditActionStates()
     m_btnSplitPlayhead->setEnabled(!m_busy && validSub);
     m_btnPromoteScene->setEnabled(!m_busy && canPromote);
     m_btnJoinPrevScene->setEnabled(!m_busy && canJoinPrev);
-    m_btnSnapStart->setEnabled(!m_busy && validSub);
-    m_btnSnapEnd->setEnabled(!m_busy && validSub);
+    m_btnSnapStart->setEnabled(!m_busy && validSub && tplHasVideo);
+    m_btnSnapEnd->setEnabled(!m_busy && validSub && tplHasVideo);
     m_btnDeleteSub->setEnabled(!m_busy && validSub);
     m_btnUndo->setEnabled(!m_busy && !m_undoStack.isEmpty());
     m_btnRedo->setEnabled(!m_busy && !m_redoStack.isEmpty());
-    m_btnOpenClip->setEnabled(validSub);
+    m_btnOpenClip->setEnabled(validSub && tplHasVideo);
 }
 
 // =============================================================================
@@ -1590,6 +1819,13 @@ void PaneVideoStoryTemplate::_playSelectedSegment(bool autoPlay)
             : sc.subscenes[0].startFrameRelPath;
     }
 
+    if (m_template.isSubtitleOnly())
+    {
+        _updateSubtitleBeatCard();
+        return;
+    }
+
+    m_videoSurface->setSubtitleBeatCard(false);
     m_videoSurface->setOverlayBadge(badge);
 
     // Prefer seeking inside the already-loaded source video (zero decoder teardown lag!).
@@ -1745,8 +1981,122 @@ qint64 PaneVideoStoryTemplate::_currentPlayheadMs() const
 }
 
 // =============================================================================
-// Extraction, Open Video & Import SRT
+// Extraction, Input Mode, Open Video, Import & Paste SRT
 // =============================================================================
+
+void PaneVideoStoryTemplate::_onInputModeChanged()
+{
+    const bool subOnly = (inputMode() == QLatin1String("subtitles_only"));
+    if (m_btnOpenVideo) m_btnOpenVideo->setVisible(!subOnly);
+    if (m_labelSensitivity) m_labelSensitivity->setVisible(!subOnly);
+    if (m_spinSensitivity) m_spinSensitivity->setVisible(!subOnly);
+    if (m_btnExtract)
+    {
+        m_btnExtract->setToolTip(subOnly
+            ? tr("Deduce scenes, silent visual beats, emotions & archetypal shot grammar from subtitles only (2-stage AI workflow).")
+            : tr("Detect camera cuts with FFmpeg and extract scenes, emotions & shot grammar from video + optional subtitles."));
+    }
+    _applyMediaVisibilityForCurrentTemplate();
+    _updateEditActionStates();
+}
+
+void PaneVideoStoryTemplate::_applyMediaVisibilityForCurrentTemplate()
+{
+    const bool tplSubOnly = m_template.id.isEmpty()
+        ? (inputMode() == QLatin1String("subtitles_only"))
+        : m_template.isSubtitleOnly();
+
+    if (m_videoControlsWidget)
+    {
+        m_videoControlsWidget->setVisible(!tplSubOnly);
+    }
+    if (m_keyframesWidget)
+    {
+        m_keyframesWidget->setVisible(!tplSubOnly);
+    }
+    if (m_tree)
+    {
+        m_tree->setColumnHidden(COL_CLIP, tplSubOnly);
+    }
+    if (m_btnSnapStart) m_btnSnapStart->setVisible(!tplSubOnly);
+    if (m_btnSnapEnd) m_btnSnapEnd->setVisible(!tplSubOnly);
+    if (m_btnSplitPlayhead)
+    {
+        m_btnSplitPlayhead->setToolTip(tplSubOnly
+            ? tr("Split selected subscene at its midpoint (Ctrl+K)")
+            : tr("Split selected subscene at the current video playhead timestamp (Ctrl+K)"));
+    }
+
+    if (tplSubOnly && !m_template.scenes.isEmpty())
+    {
+        _updateSubtitleBeatCard();
+    }
+    else if (!tplSubOnly && m_videoSurface)
+    {
+        m_videoSurface->setSubtitleBeatCard(false);
+    }
+}
+
+void PaneVideoStoryTemplate::_updateSubtitleBeatCard()
+{
+    if (!m_videoSurface)
+    {
+        return;
+    }
+    if (!m_template.isSubtitleOnly() || m_template.scenes.isEmpty())
+    {
+        m_videoSurface->setSubtitleBeatCard(false);
+        return;
+    }
+
+    int sIdx = -1;
+    int subIdx = -1;
+    _selectedIndices(&sIdx, &subIdx);
+    if (sIdx < 0 || sIdx >= m_template.scenes.size())
+    {
+        sIdx = 0;
+        subIdx = m_template.scenes[0].subscenes.isEmpty() ? -1 : 0;
+    }
+
+    const auto &sc = m_template.scenes[sIdx];
+    if (subIdx >= 0 && subIdx < sc.subscenes.size())
+    {
+        const auto &sub = sc.subscenes[subIdx];
+        const QString badge = QStringLiteral("%1 · %2 · %3")
+            .arg(sub.id, formatSpanText(sub.startSec, sub.endSec), tr("Subtitles Only"));
+        const QString emotionLine = QStringLiteral("%1 · %2%3")
+            .arg(sub.emotionalGoal.isEmpty() ? tr("Beat") : sub.emotionalGoal,
+                 sub.sceneKind.isEmpty() ? tr("Scene") : sub.sceneKind,
+                 sub.speaker.isEmpty() || sub.speaker == QLatin1String("None")
+                     ? QString{}
+                     : QStringLiteral("  [%1]").arg(sub.speaker));
+        QStringList dirParts;
+        if (!sub.viewKind.isEmpty()) dirParts << sub.viewKind;
+        if (!sub.cameraMotion.isEmpty()) dirParts << sub.cameraMotion;
+        QString dirLine = dirParts.join(QStringLiteral(" · "));
+        if (!sub.actionSummary.isEmpty())
+        {
+            dirLine = dirLine.isEmpty()
+                ? sub.actionSummary
+                : dirLine + QStringLiteral(" — ") + sub.actionSummary;
+        }
+        m_videoSurface->setOverlayBadge(badge);
+        m_videoSurface->setSubtitleBeatCard(
+            true, emotionLine, sub.transcript, dirLine, emotionTintColor(sub.emotionalGoal));
+    }
+    else
+    {
+        const QString badge = QStringLiteral("%1 · %2 · %3")
+            .arg(sc.id, formatSpanText(sc.startSec, sc.endSec), tr("Subtitles Only"));
+        const QString emotionLine = QStringLiteral("%1 · %2%3")
+            .arg(sc.emotionalGoal.isEmpty() ? tr("Scene") : sc.emotionalGoal,
+                 sc.sceneKind.isEmpty() ? tr("Beat") : sc.sceneKind,
+                 sc.title.isEmpty() ? QString{} : QStringLiteral(" — ") + sc.title);
+        m_videoSurface->setOverlayBadge(badge);
+        m_videoSurface->setSubtitleBeatCard(
+            true, emotionLine, sc.phraseTranscript, sc.emotionalGoalNote, emotionTintColor(sc.emotionalGoal));
+    }
+}
 
 void PaneVideoStoryTemplate::_onOpenVideo()
 {
@@ -1764,6 +2114,12 @@ void PaneVideoStoryTemplate::_onOpenVideo()
     const QFileInfo fi(path);
     QSettings().setValue(SETTING_LAST_VIDEO_DIR, fi.absolutePath());
     m_pendingVideoPath = fi.absoluteFilePath();
+    m_pendingRawSrt.clear();
+    m_pendingCustomName.clear();
+    m_pendingSourceUrl.clear();
+    m_pendingSourceContextHint.clear();
+    m_pendingSuggestedPartCountHint = 0;
+    setInputMode(QStringLiteral("video"));
 
     // Zero-extra-click convenience: auto-detect sibling .srt with matching base name if present.
     const QString siblingSrt = fi.absoluteDir().absoluteFilePath(fi.completeBaseName() + QStringLiteral(".srt"));
@@ -1782,7 +2138,10 @@ void PaneVideoStoryTemplate::_onOpenVideo()
 
     m_labelSourceInfo->setText(fi.fileName());
     m_hasActiveSegment = false;
+    m_videoSurface->setSubtitleBeatCard(false);
     m_videoSurface->setOverlayBadge(fi.fileName());
+    if (m_videoControlsWidget) m_videoControlsWidget->setVisible(true);
+    if (m_keyframesWidget) m_keyframesWidget->setVisible(true);
     _loadMediaSourceIfNeeded(m_pendingVideoPath);
     m_mediaPlayer->play();
     _updateEditActionStates();
@@ -1811,11 +2170,20 @@ void PaneVideoStoryTemplate::_onImportSrt()
         return;
     }
 
+    QSettings().setValue(SETTING_LAST_VIDEO_DIR, QFileInfo(path).absolutePath());
     m_pendingSrtPath = path;
+    m_pendingRawSrt.clear();
+    m_pendingCustomName.clear();
+    m_pendingSourceUrl.clear();
+    m_pendingSourceContextHint.clear();
+    m_pendingSuggestedPartCountHint = 0;
     _clearWarningBanner();
 
-    // If a template is already open, align the imported .srt immediately (zero extra clicks!).
-    if (!m_template.id.isEmpty() && !m_template.scenes.isEmpty() && m_store)
+    const bool currentlyInVideoMode = (inputMode() == QLatin1String("video"));
+    const bool hasOpenVideoTemplate = !m_template.id.isEmpty() && !m_template.isSubtitleOnly() && !m_template.scenes.isEmpty();
+
+    // If working with an existing video template in Video mode, align cues live onto existing camera cuts.
+    if (currentlyInVideoMode && hasOpenVideoTemplate && m_store)
     {
         _pushUndoSnapshot();
         QString copyErr;
@@ -1834,11 +2202,485 @@ void PaneVideoStoryTemplate::_onImportSrt()
             tr("Imported %1 cues from %2 — transcripts updated (click Re-analyze to re-group scenes/emotions).")
                 .arg(cues.size()).arg(QFileInfo(path).fileName()));
     }
-    else
+    else if (currentlyInVideoMode && !m_pendingVideoPath.isEmpty() && QFileInfo::exists(m_pendingVideoPath))
     {
         m_labelStatus->setText(
-            tr("Loaded %1 subtitle cues from %2 — will be used during extraction.")
+            tr("Loaded %1 subtitle cues from %2 — paired with video for extraction.")
                 .arg(cues.size()).arg(QFileInfo(path).fileName()));
+    }
+    else
+    {
+        // Zero-friction subtitle-only workflow: no video required!
+        setInputMode(QStringLiteral("subtitles_only"));
+        const double totalDur = cues.last().endSec;
+        m_labelSourceInfo->setText(
+            tr("Subtitles: %1 (%2 cues · %3)")
+                .arg(QFileInfo(path).fileName())
+                .arg(cues.size())
+                .arg(StoryTemplates::SrtParser::formatCompactTimestamp(totalDur)));
+        m_labelStatus->setText(
+            tr("Loaded %1 subtitle cues from %2 (Subtitles Only). Click Extract Scenes to deduce scenes & beats.")
+                .arg(cues.size()).arg(QFileInfo(path).fileName()));
+    }
+    _updateEditActionStates();
+}
+
+void PaneVideoStoryTemplate::_onPasteSrt()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Paste Subtitles (.srt / .vtt)"));
+    dlg.resize(560, 400);
+
+    auto *lay = new QVBoxLayout(&dlg);
+    auto *nameRow = new QHBoxLayout();
+    nameRow->addWidget(new QLabel(tr("Template name (optional):"), &dlg));
+    auto *editName = new QLineEdit(&dlg);
+    editName->setPlaceholderText(tr("e.g. Comeback Micro-Drama"));
+    nameRow->addWidget(editName, 1);
+    lay->addLayout(nameRow);
+
+    auto *hint = new QLabel(
+        tr("Paste SubRip (.srt) or WebVTT (.vtt) timed subtitles below. No video file is required — "
+           "the extractor will deduce dramatic scenes, silent visual beats, speakers, emotions & archetypal shot grammar."),
+        &dlg);
+    hint->setWordWrap(true);
+    lay->addWidget(hint);
+
+    auto *textEdit = new QPlainTextEdit(&dlg);
+    textEdit->setStyleSheet(QStringLiteral("font-family: monospace;"));
+    textEdit->setPlaceholderText(QStringLiteral("1\n00:00:00,000 --> 00:00:02,500\nFirst subtitle line...\n"));
+    if (!m_pendingRawSrt.isEmpty())
+    {
+        textEdit->setPlainText(m_pendingRawSrt);
+    }
+    lay->addWidget(textEdit, 1);
+
+    auto *buttons = new QDialogButtonBox(&dlg);
+    auto *btnExtractNow = buttons->addButton(tr("Extract Scenes Now"), QDialogButtonBox::AcceptRole);
+    btnExtractNow->setDefault(true);
+    auto *btnLoadOnly = buttons->addButton(tr("Load Only"), QDialogButtonBox::ActionRole);
+    buttons->addButton(QDialogButtonBox::Cancel);
+    lay->addWidget(buttons);
+
+    bool extractImmediately = false;
+    connect(btnExtractNow, &QPushButton::clicked, &dlg, [&]() {
+        extractImmediately = true;
+        dlg.accept();
+    });
+    connect(btnLoadOnly, &QPushButton::clicked, &dlg, [&]() {
+        extractImmediately = false;
+        dlg.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    if (dlg.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+
+    const QString raw = textEdit->toPlainText().trimmed();
+    QString parseErr;
+    const auto cues = StoryTemplates::SrtParser::parse(raw, &parseErr);
+    if (cues.isEmpty())
+    {
+        _showWarningBanner(parseErr.isEmpty() ? tr("Pasted text contained no valid .srt/.vtt cues.") : parseErr);
+        return;
+    }
+
+    _clearWarningBanner();
+    m_pendingSrtPath.clear();
+    m_pendingVideoPath.clear();
+    m_pendingRawSrt = raw;
+    m_pendingCustomName = editName->text().trimmed();
+    m_pendingSourceUrl.clear();
+    m_pendingSourceContextHint.clear();
+    m_pendingSuggestedPartCountHint = 0;
+    setInputMode(QStringLiteral("subtitles_only"));
+
+    const double totalDur = cues.last().endSec;
+    m_labelSourceInfo->setText(
+        tr("Pasted subtitles (%1 cues · %2)")
+            .arg(cues.size())
+            .arg(StoryTemplates::SrtParser::formatCompactTimestamp(totalDur)));
+    m_labelStatus->setText(
+        tr("Loaded %1 pasted cues (Subtitles Only). Click Extract Scenes to deduce scenes & beats.")
+            .arg(cues.size()));
+    _updateEditActionStates();
+
+    if (extractImmediately)
+    {
+        _onExtractClicked();
+    }
+}
+
+namespace
+{
+QString resolveTiktokShortDramaScriptPath()
+{
+#ifdef STORY_TEMPLATES_SCRIPT_DIR
+    const QString compiled = QDir(QString::fromUtf8(STORY_TEMPLATES_SCRIPT_DIR))
+        .absoluteFilePath(QStringLiteral("fetch_tiktok_shortdrama_subtitles.py"));
+    if (QFileInfo::exists(compiled))
+    {
+        return compiled;
+    }
+#endif
+    const QString rel = QDir::current().absoluteFilePath(
+        QStringLiteral("model/storytemplates/fetch_tiktok_shortdrama_subtitles.py"));
+    if (QFileInfo::exists(rel))
+    {
+        return rel;
+    }
+    return {};
+}
+} // namespace
+
+void PaneVideoStoryTemplate::_onImportTiktokUrl()
+{
+    if (m_busy)
+    {
+        return;
+    }
+
+    const QString scriptPath = resolveTiktokShortDramaScriptPath();
+    if (scriptPath.isEmpty())
+    {
+        _showWarningBanner(tr("TikTok Short Drama worker script (fetch_tiktok_shortdrama_subtitles.py) was not found."));
+        return;
+    }
+
+    const QString defaultProfileDir = QDir(QDir::homePath())
+        .absoluteFilePath(QStringLiteral(".cache/quantumsocial/story-template-tiktok"));
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Import Story DNA from TikTok or YouTube URL"));
+    dlg.resize(660, 500);
+
+    auto *lay = new QVBoxLayout(&dlg);
+
+    auto *intro = new QLabel(
+        tr("Paste a TikTok Short Drama link (https://www.tiktok.com/shortdrama/episode/.../1), TikTok video link, or YouTube story link (https://www.youtube.com/watch?v=...).\n"
+           "TikTok uses a dedicated Chrome profile separate from your publishing account and pauses automatically for login/verification. YouTube automatically trims loop compilations and detects flash-forward cold-open previews."),
+        &dlg);
+    intro->setWordWrap(true);
+    lay->addWidget(intro);
+
+    auto *form = new QFormLayout();
+    auto *editUrl = new QLineEdit(&dlg);
+    editUrl->setObjectName(QStringLiteral("editTiktokStoryUrl"));
+    editUrl->setPlaceholderText(QStringLiteral("https://www.tiktok.com/shortdrama/episode/.../1  or  https://www.youtube.com/watch?v=..."));
+    if (!m_pendingSourceUrl.isEmpty())
+    {
+        editUrl->setText(m_pendingSourceUrl);
+    }
+    else if (!m_template.sourceUrl.isEmpty())
+    {
+        editUrl->setText(m_template.sourceUrl);
+    }
+    form->addRow(tr("TikTok URL:"), editUrl);
+
+    auto *epRow = new QHBoxLayout();
+    auto *spinStartEp = new QSpinBox(&dlg);
+    spinStartEp->setRange(1, 999);
+    spinStartEp->setValue(1);
+    auto *spinMaxEps = new QSpinBox(&dlg);
+    spinMaxEps->setRange(0, 100);
+    spinMaxEps->setValue(3);
+    spinMaxEps->setSpecialValueText(tr("All accessible"));
+    spinMaxEps->setToolTip(tr("Number of consecutive episodes to fetch (0 = all accessible episodes). For 3D Story DNA, 1–5 episodes is usually ideal."));
+    epRow->addWidget(new QLabel(tr("Start episode:"), &dlg));
+    epRow->addWidget(spinStartEp);
+    epRow->addSpacing(12);
+    epRow->addWidget(new QLabel(tr("Episodes to fetch:"), &dlg));
+    epRow->addWidget(spinMaxEps);
+    epRow->addStretch(1);
+    form->addRow(tr("Episode range:"), epRow);
+
+    // Auto-sync start episode when user pastes /shortdrama/episode/<id>/<ep>
+    connect(editUrl, &QLineEdit::textChanged, &dlg, [spinStartEp](const QString &txt) {
+        static const QRegularExpression re(QStringLiteral("/shortdrama/episode/\\d+/(\\d+)"),
+                                           QRegularExpression::CaseInsensitiveOption);
+        const auto m = re.match(txt.trimmed());
+        if (m.hasMatch())
+        {
+            const int ep = m.captured(1).toInt();
+            if (ep >= 1 && ep <= 999)
+            {
+                spinStartEp->setValue(ep);
+            }
+        }
+    });
+
+    auto *comboLang = new QComboBox(&dlg);
+    comboLang->addItem(tr("Auto (Original captions)"), QString{});
+    comboLang->addItem(tr("English (en)"), QStringLiteral("en"));
+    comboLang->addItem(tr("French (fr)"), QStringLiteral("fr"));
+    comboLang->addItem(tr("Spanish (es)"), QStringLiteral("es"));
+    comboLang->addItem(tr("German (de)"), QStringLiteral("de"));
+    comboLang->addItem(tr("Portuguese (pt)"), QStringLiteral("pt"));
+    comboLang->addItem(tr("Italian (it)"), QStringLiteral("it"));
+    form->addRow(tr("Subtitle language:"), comboLang);
+
+    auto *sessionRow = new QHBoxLayout();
+    auto *lblProfile = new QLabel(defaultProfileDir, &dlg);
+    lblProfile->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    lblProfile->setStyleSheet(QStringLiteral("color: palette(mid); font-size: 11px;"));
+    auto *btnLoginSession = new QPushButton(tr("Login / Switch TikTok Session…"), &dlg);
+    btnLoginSession->setToolTip(
+        tr("Opens the dedicated Story Template Chrome session so you can log in or switch TikTok accounts without affecting your publishing profile."));
+    sessionRow->addWidget(lblProfile, 1);
+    sessionRow->addWidget(btnLoginSession);
+    form->addRow(tr("Dedicated session:"), sessionRow);
+
+    auto *chkAutoExtract = new QCheckBox(
+        tr("Automatically extract Video Story DNA with the selected AI CLI once subtitles are downloaded"), &dlg);
+    chkAutoExtract->setChecked(true);
+    form->addRow(QString{}, chkAutoExtract);
+    lay->addLayout(form);
+
+    auto *logConsole = new QPlainTextEdit(&dlg);
+    logConsole->setReadOnly(true);
+    logConsole->setStyleSheet(QStringLiteral("font-family: monospace; font-size: 11px;"));
+    logConsole->setPlaceholderText(tr("Live TikTok worker logs (login pause notices, episode pagination, ad handling, subtitle downloads)…"));
+    lay->addWidget(logConsole, 1);
+
+    auto *btnBox = new QDialogButtonBox(&dlg);
+    auto *btnFetch = btnBox->addButton(tr("Fetch Subtitles"), QDialogButtonBox::AcceptRole);
+    btnFetch->setDefault(true);
+    auto *btnCancel = btnBox->addButton(QDialogButtonBox::Cancel);
+    lay->addWidget(btnBox);
+
+    QProcess proc(&dlg);
+    QByteArray stdoutBuf;
+    QJsonObject fetchedPayload;
+    bool runningLoginOnly = false;
+    bool fetchSucceeded = false;
+
+    auto setDialogBusy = [&](bool busy) {
+        editUrl->setEnabled(!busy);
+        spinStartEp->setEnabled(!busy);
+        spinMaxEps->setEnabled(!busy);
+        comboLang->setEnabled(!busy);
+        btnLoginSession->setEnabled(!busy);
+        btnFetch->setEnabled(!busy);
+        btnCancel->setText(busy ? tr("Stop") : tr("Cancel"));
+    };
+
+    auto startWorker = [&](bool loginOnly) {
+        const QString url = editUrl->text().trimmed();
+        if (!loginOnly && url.isEmpty())
+        {
+            logConsole->appendPlainText(tr("Please enter a TikTok Short Drama or video URL first."));
+            return;
+        }
+        stdoutBuf.clear();
+        fetchedPayload = QJsonObject{};
+        runningLoginOnly = loginOnly;
+        fetchSucceeded = false;
+
+        QJsonObject req{
+            {QStringLiteral("url"), url},
+            {QStringLiteral("startEpisode"), spinStartEp->value()},
+            {QStringLiteral("maxEpisodes"), spinMaxEps->value()},
+            {QStringLiteral("preferredLanguage"), comboLang->currentData().toString()},
+            {QStringLiteral("profileDir"), defaultProfileDir},
+            {QStringLiteral("loginOnly"), loginOnly},
+        };
+
+        auto *reqFile = new QTemporaryFile(QDir::tempPath() + QStringLiteral("/qs_tiktok_story_XXXXXX.json"), &proc);
+        if (!reqFile->open())
+        {
+            logConsole->appendPlainText(tr("Failed to create temporary request file."));
+            return;
+        }
+        reqFile->write(QJsonDocument(req).toJson(QJsonDocument::Compact));
+        reqFile->flush();
+        const QString reqPath = reqFile->fileName();
+        reqFile->close();
+
+        logConsole->appendPlainText(loginOnly
+            ? tr("--- Opening dedicated TikTok Chrome session for login/account switch ---")
+            : tr("--- Fetching timed subtitles from %1 ---").arg(url));
+        setDialogBusy(true);
+        proc.start(QStringLiteral("python3"), {scriptPath, reqPath});
+    };
+
+    connect(&proc, &QProcess::readyReadStandardError, &dlg, [&]() {
+        const QString chunk = QString::fromUtf8(proc.readAllStandardError());
+        for (const QString &line : chunk.split(QLatin1Char('\n'), Qt::SkipEmptyParts))
+        {
+            logConsole->appendPlainText(line);
+        }
+    });
+    connect(&proc, &QProcess::readyReadStandardOutput, &dlg, [&]() {
+        stdoutBuf.append(proc.readAllStandardOutput());
+    });
+    connect(&proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), &dlg,
+            [&](int exitCode, QProcess::ExitStatus exitStatus) {
+        stdoutBuf.append(proc.readAllStandardOutput());
+        const QString errTail = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        if (!errTail.isEmpty())
+        {
+            logConsole->appendPlainText(errTail);
+        }
+        setDialogBusy(false);
+
+        if (exitStatus != QProcess::NormalExit)
+        {
+            logConsole->appendPlainText(tr("Worker stopped."));
+            return;
+        }
+
+        // Parse last JSON line on stdout
+        const QList<QByteArray> lines = stdoutBuf.trimmed().split('\n');
+        QJsonObject obj;
+        for (int i = lines.size() - 1; i >= 0; --i)
+        {
+            const QJsonDocument doc = QJsonDocument::fromJson(lines[i].trimmed());
+            if (doc.isObject())
+            {
+                obj = doc.object();
+                break;
+            }
+        }
+
+        if (runningLoginOnly)
+        {
+            logConsole->appendPlainText(tr("TikTok session window closed (%1). You can now click Fetch Subtitles.")
+                                            .arg(obj.value(QStringLiteral("stoppedReason")).toString()));
+            return;
+        }
+
+        if (exitCode != 0 || !obj.value(QStringLiteral("ok")).toBool())
+        {
+            const QString err = obj.value(QStringLiteral("error")).toString();
+            logConsole->appendPlainText(tr("Fetch failed: %1")
+                                            .arg(err.isEmpty() ? tr("exit code %1").arg(exitCode) : err));
+            return;
+        }
+
+        fetchedPayload = obj;
+        fetchSucceeded = true;
+        dlg.accept();
+    });
+
+    connect(btnLoginSession, &QPushButton::clicked, &dlg, [&]() { startWorker(true); });
+    connect(btnFetch, &QPushButton::clicked, &dlg, [&]() { startWorker(false); });
+    connect(btnCancel, &QPushButton::clicked, &dlg, [&]() {
+        if (proc.state() != QProcess::NotRunning)
+        {
+            proc.terminate();
+            if (!proc.waitForFinished(3000))
+            {
+                proc.kill();
+                proc.waitForFinished(1000);
+            }
+            setDialogBusy(false);
+            return;
+        }
+        dlg.reject();
+    });
+
+    if (dlg.exec() != QDialog::Accepted || !fetchSucceeded)
+    {
+        if (proc.state() != QProcess::NotRunning)
+        {
+            proc.kill();
+            proc.waitForFinished(1000);
+        }
+        return;
+    }
+
+    const QString srtContent = fetchedPayload.value(QStringLiteral("srtContent")).toString().trimmed();
+    QString parseErr;
+    const auto cues = StoryTemplates::SrtParser::parse(srtContent, &parseErr);
+    if (cues.isEmpty())
+    {
+        _showWarningBanner(parseErr.isEmpty()
+                               ? tr("TikTok fetch succeeded but produced no parseable subtitles.")
+                               : parseErr);
+        return;
+    }
+
+    const QString seriesTitle = fetchedPayload.value(QStringLiteral("seriesTitle")).toString().trimmed();
+    const QString seriesDesc = fetchedPayload.value(QStringLiteral("seriesDescription")).toString().trimmed();
+    const QJsonArray fetchedEps = fetchedPayload.value(QStringLiteral("fetchedEpisodes")).toArray();
+    const QJsonArray themesArr = fetchedPayload.value(QStringLiteral("seriesThemes")).toArray();
+    const QString canonicalUrl = fetchedPayload.value(QStringLiteral("url")).toString().trimmed();
+
+    QStringList themeNames;
+    for (const QJsonValue &v : themesArr)
+    {
+        const QString t = v.toString().trimmed();
+        if (!t.isEmpty()) themeNames << t;
+    }
+
+    QStringList epBoundaryLines;
+    int firstEp = 0;
+    int lastEp = 0;
+    for (int i = 0; i < fetchedEps.size(); ++i)
+    {
+        const QJsonObject eo = fetchedEps[i].toObject();
+        const int epNum = eo.value(QStringLiteral("episodeNumber")).toInt(i + 1);
+        const double off = eo.value(QStringLiteral("offsetSec")).toDouble(0.0);
+        const double dur = eo.value(QStringLiteral("durationSec")).toDouble(0.0);
+        if (firstEp == 0) firstEp = epNum;
+        lastEp = epNum;
+        epBoundaryLines << QStringLiteral("- Part %1 (Source Episode %2): %3s - %4s")
+                               .arg(i + 1)
+                               .arg(epNum)
+                               .arg(off, 0, 'f', 1)
+                               .arg(off + dur, 0, 'f', 1);
+    }
+
+    QStringList ctxLines;
+    if (!seriesTitle.isEmpty()) ctxLines << QStringLiteral("Source Series Type/Title (do not copy name): %1").arg(seriesTitle);
+    if (!themeNames.isEmpty()) ctxLines << QStringLiteral("Genre/Themes: %1").arg(themeNames.join(QStringLiteral(", ")));
+    if (!seriesDesc.isEmpty()) ctxLines << QStringLiteral("Synopsis context (abstract only): %1").arg(seriesDesc);
+    if (!epBoundaryLines.isEmpty())
+    {
+        ctxLines << QStringLiteral("Episode timeline boundaries:");
+        ctxLines << epBoundaryLines;
+    }
+
+    QString tplName = seriesTitle;
+    if (fetchedEps.size() > 1 && firstEp > 0 && lastEp >= firstEp)
+    {
+        tplName = tplName.isEmpty()
+            ? QStringLiteral("TikTok Drama Ep %1-%2").arg(firstEp).arg(lastEp)
+            : QStringLiteral("%1 (Ep %2-%3)").arg(tplName).arg(firstEp).arg(lastEp);
+    }
+    else if (tplName.isEmpty())
+    {
+        tplName = QStringLiteral("TikTok Story");
+    }
+
+    _clearWarningBanner();
+    m_pendingSrtPath.clear();
+    m_pendingVideoPath.clear();
+    m_pendingRawSrt = srtContent;
+    m_pendingCustomName = tplName;
+    m_pendingSourceUrl = canonicalUrl;
+    m_pendingSourceContextHint = ctxLines.join(QLatin1Char('\n'));
+    m_pendingSuggestedPartCountHint = qBound(1, static_cast<int>(fetchedEps.size()), 10);
+    setInputMode(QStringLiteral("subtitles_only"));
+
+    const double totalDur = cues.last().endSec;
+    m_labelSourceInfo->setText(
+        tr("TikTok: %1 (%2 ep · %3 cues · %4)")
+            .arg(tplName)
+            .arg(qMax(1, static_cast<int>(fetchedEps.size())))
+            .arg(cues.size())
+            .arg(StoryTemplates::SrtParser::formatCompactTimestamp(totalDur)));
+    m_labelStatus->setText(
+        tr("Fetched %1 episode(s) (%2 cues) from TikTok. Ready to extract Story DNA.")
+            .arg(qMax(1, static_cast<int>(fetchedEps.size())))
+            .arg(cues.size()));
+    _updateEditActionStates();
+
+    if (chkAutoExtract->isChecked())
+    {
+        _onExtractClicked();
     }
 }
 
@@ -1848,7 +2690,10 @@ void PaneVideoStoryTemplate::_onExportSrt()
     {
         return;
     }
-    const QString suggested = QDir(QFileInfo(m_template.sourceVideoPath).absolutePath())
+    const QString baseDir = !m_template.sourceVideoPath.trimmed().isEmpty()
+        ? QFileInfo(m_template.sourceVideoPath).absolutePath()
+        : QSettings().value(SETTING_LAST_VIDEO_DIR, QDir::homePath()).toString();
+    const QString suggested = QDir(baseDir)
         .absoluteFilePath((m_template.name.isEmpty() ? QStringLiteral("transcript") : m_template.name)
                           + QStringLiteral(".srt"));
     const QString path = QFileDialog::getSaveFileName(
@@ -1874,24 +2719,65 @@ void PaneVideoStoryTemplate::_onExtractClicked()
     {
         return;
     }
+
+    const bool subOnlyMode = (inputMode() == QLatin1String("subtitles_only"));
     const QString videoPath = !m_pendingVideoPath.isEmpty() ? m_pendingVideoPath : m_template.sourceVideoPath;
-    if (videoPath.isEmpty() || !QFileInfo::exists(videoPath))
+    const bool hasVideo = !videoPath.isEmpty() && QFileInfo::exists(videoPath);
+    const bool hasPendingSrtFile = !m_pendingSrtPath.isEmpty() && QFileInfo::exists(m_pendingSrtPath);
+    const bool hasPendingRawSrt = !m_pendingRawSrt.trimmed().isEmpty();
+    const bool hasTemplateCues = !m_template.transcriptCues.isEmpty();
+
+    const bool runSubtitlesOnly = subOnlyMode || (!hasVideo && (hasPendingSrtFile || hasPendingRawSrt));
+
+    StoryTemplates::ExtractionOptions opts;
+    if (runSubtitlesOnly)
     {
-        _onOpenVideo();
-        return;
+        if (!hasPendingSrtFile && !hasPendingRawSrt && !hasTemplateCues)
+        {
+            _onImportSrt();
+            return;
+        }
+        opts.subtitleOnlyMode = true;
+        opts.customTemplateName = m_pendingCustomName;
+        opts.sourceUrl = m_pendingSourceUrl;
+        opts.sourceContextHint = m_pendingSourceContextHint;
+        opts.suggestedPartCountHint = m_pendingSuggestedPartCountHint;
+        if (hasPendingSrtFile)
+        {
+            opts.importedSrtPath = m_pendingSrtPath;
+        }
+        else if (hasPendingRawSrt)
+        {
+            opts.rawSubtitleContent = m_pendingRawSrt;
+        }
+        else
+        {
+            opts.rawSubtitleContent = StoryTemplates::SrtParser::toSrt(m_template.transcriptCues);
+            if (opts.customTemplateName.isEmpty() && !m_template.name.isEmpty())
+            {
+                opts.customTemplateName = m_template.name + QStringLiteral(" (Subtitles)");
+            }
+        }
+    }
+    else
+    {
+        if (!hasVideo)
+        {
+            _onOpenVideo();
+            return;
+        }
+        opts.subtitleOnlyMode = false;
+        opts.sourceVideoPath = videoPath;
+        opts.importedSrtPath = m_pendingSrtPath;
+        opts.sceneThreshold = m_spinSensitivity->value();
+        opts.minShotSec = 0.35;
     }
 
     _flushAutoSave();
     m_clipSlicer->cancel();
     _clearWarningBanner();
 
-    StoryTemplates::ExtractionOptions opts;
-    opts.sourceVideoPath = videoPath;
-    opts.importedSrtPath = m_pendingSrtPath;
-    opts.sceneThreshold = m_spinSensitivity->value();
-    opts.minShotSec = 0.35;
-
-    _setBusy(true, tr("Starting extraction…"));
+    _setBusy(true, runSubtitlesOnly ? tr("Deducing scenes from subtitles…") : tr("Starting extraction…"));
     m_activeExtractTask = std::make_unique<QCoro::Task<void>>(_taskExtract(opts, selectedCli()));
 }
 
@@ -1948,10 +2834,20 @@ QCoro::Task<void> PaneVideoStoryTemplate::_taskExtract(StoryTemplates::Extractio
     }
 
     loadTemplateById(res.storyTemplate.id);
-    m_labelStatus->setText(
-        tr("Ready: %1 scenes, %2 subscenes (slicing clips in background…)")
-            .arg(res.storyTemplate.scenes.size())
-            .arg(res.storyTemplate.totalSubsceneCount()));
+    if (res.storyTemplate.isSubtitleOnly())
+    {
+        m_labelStatus->setText(
+            tr("Ready (Subtitles Only): %1 scenes, %2 beats.")
+                .arg(res.storyTemplate.scenes.size())
+                .arg(res.storyTemplate.totalSubsceneCount()));
+    }
+    else
+    {
+        m_labelStatus->setText(
+            tr("Ready: %1 scenes, %2 subscenes (slicing clips in background…)")
+                .arg(res.storyTemplate.scenes.size())
+                .arg(res.storyTemplate.totalSubsceneCount()));
+    }
 }
 
 QCoro::Task<void> PaneVideoStoryTemplate::_taskReanalyze(StoryTemplates::VideoStoryTemplate tpl, AbstractCli *cli)
@@ -2126,6 +3022,10 @@ void PaneVideoStoryTemplate::_onDeleteTemplateClicked()
         m_tree->clear();
         m_editTemplateName->clear();
         m_labelSourceInfo->clear();
+        m_videoSurface->clearFrame();
+        m_videoSurface->setOverlayBadge({});
+        m_videoSurface->setSubtitleBeatCard(false);
+        _applyMediaVisibilityForCurrentTemplate();
         _syncInspectorFromSelection();
         _syncOverviewTab();
         _updateEditActionStates();
@@ -2197,29 +3097,43 @@ void PaneVideoStoryTemplate::_onTreeContextMenu(const QPoint &pos)
     const bool validSub = (sIdx >= 0 && sIdx < m_template.scenes.size()
                            && subIdx >= 0 && subIdx < m_template.scenes[sIdx].subscenes.size());
 
+    const bool hasVideo = !m_template.isSubtitleOnly() && QFileInfo::exists(m_template.sourceVideoPath);
     QMenu menu(this);
-    menu.addAction(tr("Play Selected"), this, [this]() { _playSelectedSegment(true); });
+    if (hasVideo)
+    {
+        menu.addAction(tr("Play Selected"), this, [this]() { _playSelectedSegment(true); });
+    }
     if (validSub)
     {
-        menu.addAction(tr("Open Small Clip Externally"), this, &PaneVideoStoryTemplate::_onOpenSelectedClipExternally);
-        menu.addSeparator();
+        if (hasVideo)
+        {
+            menu.addAction(tr("Open Small Clip Externally"), this, &PaneVideoStoryTemplate::_onOpenSelectedClipExternally);
+            menu.addSeparator();
+        }
         QAction *actMerge = menu.addAction(tr("Merge with Previous Subscene (Ctrl+M)"),
                                            this, &PaneVideoStoryTemplate::_onMergeWithPrevious);
         actMerge->setEnabled(subIdx > 0 || sIdx > 0);
-        menu.addAction(tr("Split at Playhead (Ctrl+K)"), this, &PaneVideoStoryTemplate::_onSplitAtPlayhead);
+        menu.addAction(hasVideo ? tr("Split at Playhead (Ctrl+K)") : tr("Split at Midpoint (Ctrl+K)"),
+                       this, &PaneVideoStoryTemplate::_onSplitAtPlayhead);
         QAction *actPromote = menu.addAction(tr("Promote to New Scene (New Phrase)"),
                                              this, &PaneVideoStoryTemplate::_onPromoteToNewScene);
         actPromote->setEnabled(subIdx > 0);
         QAction *actJoin = menu.addAction(tr("Join Previous Scene (Same Phrase)"),
                                           this, &PaneVideoStoryTemplate::_onJoinPreviousScene);
         actJoin->setEnabled(sIdx > 0);
-        menu.addSeparator();
-        menu.addAction(tr("Set Start = Playhead"), this, &PaneVideoStoryTemplate::_onSnapStartToPlayhead);
-        menu.addAction(tr("Set End = Playhead"), this, &PaneVideoStoryTemplate::_onSnapEndToPlayhead);
+        if (hasVideo)
+        {
+            menu.addSeparator();
+            menu.addAction(tr("Set Start = Playhead"), this, &PaneVideoStoryTemplate::_onSnapStartToPlayhead);
+            menu.addAction(tr("Set End = Playhead"), this, &PaneVideoStoryTemplate::_onSnapEndToPlayhead);
+        }
         menu.addSeparator();
         menu.addAction(tr("Remove Subscene"), this, &PaneVideoStoryTemplate::_onDeleteSelectedSubscene);
     }
-    menu.exec(m_tree->viewport()->mapToGlobal(pos));
+    if (!menu.isEmpty())
+    {
+        menu.exec(m_tree->viewport()->mapToGlobal(pos));
+    }
 }
 
 void PaneVideoStoryTemplate::_onInspectorFieldChanged()
@@ -2272,6 +3186,10 @@ void PaneVideoStoryTemplate::_onInspectorFieldChanged()
     }
 
     _updateSingleTreeNode(sIdx, subIdx);
+    if (m_template.isSubtitleOnly())
+    {
+        _updateSubtitleBeatCard();
+    }
     _scheduleAutoSave();
 }
 
@@ -2283,6 +3201,10 @@ void PaneVideoStoryTemplate::_onOverviewFieldChanged()
     }
     m_template.language = m_editLanguage->text().trimmed();
     m_template.emotionalArcSummary = m_editEmotionalArc->text().trimmed();
+    if (m_editHookMechanic)
+    {
+        m_template.hookMechanic = m_editHookMechanic->text().trimmed();
+    }
     m_template.overallSummary = m_editOverallSummary->toPlainText().trimmed();
     _scheduleAutoSave();
 }
@@ -2568,8 +3490,11 @@ void PaneVideoStoryTemplate::_onDeleteSelectedSubscene()
 void PaneVideoStoryTemplate::_setBusy(bool busy, const QString &statusText)
 {
     m_busy = busy;
+    m_comboInputMode->setEnabled(!busy);
     m_btnOpenVideo->setEnabled(!busy);
     m_btnImportSrt->setEnabled(!busy);
+    m_btnPasteSrt->setEnabled(!busy);
+    if (m_btnImportTiktok) m_btnImportTiktok->setEnabled(!busy);
     m_comboCli->setEnabled(!busy);
     m_comboTemplates->setEnabled(!busy);
     m_spinSensitivity->setEnabled(!busy);

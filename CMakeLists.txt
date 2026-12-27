@@ -69,7 +69,8 @@ target_compile_definitions(QuantumSocial PRIVATE
     SOCIAL_STATS_SCRIPT_DIR="${CMAKE_SOURCE_DIR}/model/accounts"
     IMAGE_GEN_SCRIPT_DIR="${CMAKE_SOURCE_DIR}/model/imagegen"
     VIDEO_GEN_SCRIPT_DIR="${CMAKE_SOURCE_DIR}/model/videogen"
-    WORLD3D_SCRIPT_DIR="${CMAKE_SOURCE_DIR}/model/world3d")
+    WORLD3D_SCRIPT_DIR="${CMAKE_SOURCE_DIR}/model/world3d"
+    STORY_TEMPLATES_SCRIPT_DIR="${CMAKE_SOURCE_DIR}/model/storytemplates")
 
 set_target_properties(QuantumSocial PROPERTIES
     MACOSX_BUNDLE_GUI_IDENTIFIER my.example.com

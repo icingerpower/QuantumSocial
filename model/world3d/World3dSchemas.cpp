@@ -504,10 +504,16 @@ QJsonObject World3dConfig::toJson() const
         {QStringLiteral("openingIdea"), openingIdea},
         {QStringLiteral("socialNeedId"), socialNeedId},
         {QStringLiteral("narrativeMechanismId"), narrativeMechanismId},
+        {QStringLiteral("sourceStoryTemplateId"), sourceStoryTemplateId},
+        {QStringLiteral("sourceStoryTemplateName"), sourceStoryTemplateName},
+        {QStringLiteral("storyTemplateDnaBrief"), storyTemplateDnaBrief},
+        {QStringLiteral("sourceTemplateDurationSec"), sourceTemplateDurationSec},
         {QStringLiteral("targetDurationSec"), targetDurationSec},
         {QStringLiteral("totalParts"), totalParts},
         {QStringLiteral("numberOfBegins"), numberOfBegins},
         {QStringLiteral("minSecBegin"), minSecBegin},
+        {QStringLiteral("enableFlashForwardBegins"), enableFlashForwardBegins},
+        {QStringLiteral("intenseSceneVersions"), intenseSceneVersions},
         {QStringLiteral("dialoguePct"), dialoguePct},
         {QStringLiteral("silentEmotionPct"), silentEmotionPct},
         {QStringLiteral("environmentDetailPct"), environmentDetailPct},
@@ -546,10 +552,17 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
     c.openingIdea = obj.value(QStringLiteral("openingIdea")).toString(c.openingIdea);
     c.socialNeedId = obj.value(QStringLiteral("socialNeedId")).toString(QStringLiteral("significance"));
     c.narrativeMechanismId = obj.value(QStringLiteral("narrativeMechanismId")).toString(QStringLiteral("status_reversal"));
-    c.targetDurationSec = qMax(300, obj.value(QStringLiteral("targetDurationSec")).toInt(300));
+    c.sourceStoryTemplateId = obj.value(QStringLiteral("sourceStoryTemplateId")).toString().trimmed();
+    c.sourceStoryTemplateName = obj.value(QStringLiteral("sourceStoryTemplateName")).toString().trimmed();
+    c.storyTemplateDnaBrief = obj.value(QStringLiteral("storyTemplateDnaBrief")).toString().trimmed();
+    c.sourceTemplateDurationSec = qMax(0, obj.value(QStringLiteral("sourceTemplateDurationSec")).toInt(0));
+    const int minDur = c.minTargetDurationSec();
+    c.targetDurationSec = qMax(minDur, obj.value(QStringLiteral("targetDurationSec")).toInt(minDur));
     c.totalParts = qBound(1, obj.value(QStringLiteral("totalParts")).toInt(1), 10);
-    c.numberOfBegins = qBound(1, obj.value(QStringLiteral("numberOfBegins")).toInt(1), 5);
+    c.numberOfBegins = qBound(1, obj.value(QStringLiteral("numberOfBegins")).toInt(1), 12);
     c.minSecBegin = qBound(3, obj.value(QStringLiteral("minSecBegin")).toInt(10), 60);
+    c.enableFlashForwardBegins = obj.value(QStringLiteral("enableFlashForwardBegins")).toBool(false);
+    c.intenseSceneVersions = qBound(1, obj.value(QStringLiteral("intenseSceneVersions")).toInt(1), 4);
     c.dialoguePct = obj.value(QStringLiteral("dialoguePct")).toInt(c.dialoguePct);
     c.silentEmotionPct = obj.value(QStringLiteral("silentEmotionPct")).toInt(c.silentEmotionPct);
     c.environmentDetailPct = obj.value(QStringLiteral("environmentDetailPct")).toInt(c.environmentDetailPct);
@@ -832,6 +845,9 @@ QJsonObject World3dBeginVariant::toJson() const
         {QStringLiteral("variantIndex"), variantIndex},
         {QStringLiteral("label"), label},
         {QStringLiteral("hookAngle"), hookAngle},
+        {QStringLiteral("beginKind"), beginKind},
+        {QStringLiteral("sourceSceneIds"), fromStringList(sourceSceneIds)},
+        {QStringLiteral("intenseVersionIndex"), qMax(1, intenseVersionIndex)},
         {QStringLiteral("scenes"), arr},
         {QStringLiteral("preview3dPath"), preview3dPath},
         {QStringLiteral("assembledPath"), assembledPath},
@@ -845,6 +861,10 @@ World3dBeginVariant World3dBeginVariant::fromJson(const QJsonObject &obj)
     bv.variantIndex = qMax(1, obj.value(QStringLiteral("variantIndex")).toInt(1));
     bv.label = obj.value(QStringLiteral("label")).toString();
     bv.hookAngle = obj.value(QStringLiteral("hookAngle")).toString();
+    bv.beginKind = obj.value(QStringLiteral("beginKind")).toString(QStringLiteral("replace_prefix")).trimmed();
+    if (bv.beginKind.isEmpty()) bv.beginKind = QStringLiteral("replace_prefix");
+    bv.sourceSceneIds = toStringList(obj.value(QStringLiteral("sourceSceneIds")).toArray());
+    bv.intenseVersionIndex = qMax(1, obj.value(QStringLiteral("intenseVersionIndex")).toInt(1));
     for (const QJsonValue &v : obj.value(QStringLiteral("scenes")).toArray())
     {
         bv.scenes << World3dScene::fromJson(v.toObject());
@@ -1098,6 +1118,8 @@ QJsonObject World3dProductionState::toCreativeDna(const QString &shortCode,
         {QStringLiteral("idea"), config.idea},
         {QStringLiteral("socialNeedId"), config.socialNeedId},
         {QStringLiteral("narrativeMechanismId"), config.narrativeMechanismId},
+        {QStringLiteral("sourceStoryTemplateId"), config.sourceStoryTemplateId},
+        {QStringLiteral("sourceStoryTemplateName"), config.sourceStoryTemplateName},
         {QStringLiteral("styleId"), config.styleId},
         {QStringLiteral("threeDOnly"), config.threeDOnly},
         {QStringLiteral("fashionUpgradeEnabled"), config.fashionUpgradeEnabled},
@@ -1149,7 +1171,7 @@ bool World3dProductionState::isPartRendered(int partNumber) const
         {
             const auto &opening = beginVariants[active].scenes;
             if (opening.isEmpty() || !std::all_of(opening.cbegin(), opening.cend(), rendered)) return false;
-            start = openingPrefixSceneCount;
+            start = beginVariants[active].isFlashForwardPreview() ? 0 : openingPrefixSceneCount;
         }
     }
     for (int idx : indices)
@@ -1190,9 +1212,12 @@ QStringList validateConfig(const World3dConfig &config)
     {
         issues << QObject::tr("Idea is mandatory and cannot be empty.");
     }
-    if (config.targetDurationSec < 300)
+    const int minDurSec = config.minTargetDurationSec();
+    if (config.targetDurationSec < minDurSec)
     {
-        issues << QObject::tr("Target duration must be at least 5 minutes (300 seconds).");
+        issues << (config.hasStoryTemplate()
+                       ? QObject::tr("Target duration must be at least %1 seconds when using a Story DNA template.").arg(minDurSec)
+                       : QObject::tr("Target duration must be at least 5 minutes (300 seconds)."));
     }
     if (config.totalParts < 1)
     {

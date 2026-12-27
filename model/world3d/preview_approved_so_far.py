@@ -58,13 +58,15 @@ def main():
     start_idx = 0
     prefix_complete = True
     if begins and prefix_n > 0 and 1 <= begin_idx <= len(begins):
-        for sc in begins[begin_idx - 1].get("scenes", []):
+        chosen = begins[begin_idx - 1]
+        for sc in chosen.get("scenes", []):
             c = clip_of(sc)
             if not c:
                 prefix_complete = False
                 break
             clips.append((sc.get("sceneId", "?"), c))
-        start_idx = min(prefix_n, len(scenes))
+        # Flash-forward previews prepend before the true beginning (scene 0) and replay later!
+        start_idx = 0 if chosen.get("beginKind") == "flash_forward_preview" else min(prefix_n, len(scenes))
 
     if prefix_complete:
         for sc in scenes[start_idx:]:

@@ -64,11 +64,14 @@ public:
     const StoryTemplates::VideoStoryTemplate &currentTemplate() const { return m_template; }
     bool loadTemplateById(const QString &templateId);
     void setTemplateForTesting(const StoryTemplates::VideoStoryTemplate &tpl);
+    void setInputMode(const QString &mode);
+    QString inputMode() const;
     void stopPlayback();
 
 signals:
     void templateSelected(const QString &templateId);
     void templateModified(const QString &templateId);
+    void createWorld3dFromTemplateRequested(const QString &templateId);
 
 protected:
     void hideEvent(QHideEvent *event) override;
@@ -100,8 +103,13 @@ private:
     QPixmap _cachedThumbnailPixmap(const QString &relPath, const QSize &targetSize);
 
     // User actions
+    void _onInputModeChanged();
+    void _applyMediaVisibilityForCurrentTemplate();
+    void _updateSubtitleBeatCard();
     void _onOpenVideo();
     void _onImportSrt();
+    void _onPasteSrt();
+    void _onImportTiktokUrl();
     void _onExportSrt();
     void _onExtractClicked();
     void _onReanalyzeClicked();
@@ -156,6 +164,11 @@ private:
     StoryTemplates::VideoStoryTemplate m_template;
     QString m_pendingVideoPath;
     QString m_pendingSrtPath;
+    QString m_pendingRawSrt;
+    QString m_pendingCustomName;
+    QString m_pendingSourceUrl;
+    QString m_pendingSourceContextHint;
+    int m_pendingSuggestedPartCountHint = 0;
     bool m_updatingUi = false;
     bool m_busy = false;
     bool m_hasDirtyChanges = false;
@@ -191,8 +204,12 @@ private:
 
     // Top bar widgets
     QComboBox *m_comboCli = nullptr;
+    QComboBox *m_comboInputMode = nullptr;
     QPushButton *m_btnOpenVideo = nullptr;
     QPushButton *m_btnImportSrt = nullptr;
+    QPushButton *m_btnPasteSrt = nullptr;
+    QPushButton *m_btnImportTiktok = nullptr;
+    QLabel *m_labelSensitivity = nullptr;
     QDoubleSpinBox *m_spinSensitivity = nullptr;
     QPushButton *m_btnExtract = nullptr;
     QPushButton *m_btnReanalyze = nullptr;
@@ -202,6 +219,7 @@ private:
     QComboBox *m_comboTemplates = nullptr;
     QLineEdit *m_editTemplateName = nullptr;
     QLabel *m_labelSourceInfo = nullptr;
+    QPushButton *m_btnCreateWorld3d = nullptr;
     QPushButton *m_btnOpenFolder = nullptr;
     QPushButton *m_btnDeleteTemplate = nullptr;
     QProgressBar *m_progressBar = nullptr;
@@ -223,6 +241,8 @@ private:
 
     // Right side: Video Player
     StoryTemplates::TemplateVideoSurface *m_videoSurface = nullptr;
+    QWidget *m_videoControlsWidget = nullptr;
+    QWidget *m_keyframesWidget = nullptr;
     QVideoSink *m_videoSink = nullptr;
     QAudioOutput *m_audioOutput = nullptr;
     QMediaPlayer *m_mediaPlayer = nullptr;
@@ -260,6 +280,8 @@ private:
     // Overview & Full Transcript tab
     QLineEdit *m_editLanguage = nullptr;
     QLineEdit *m_editEmotionalArc = nullptr;
+    QLabel *m_labelStoryDnaMeta = nullptr;
+    QLineEdit *m_editHookMechanic = nullptr;
     QPlainTextEdit *m_editOverallSummary = nullptr;
     QPlainTextEdit *m_textFullSrt = nullptr;
     QPushButton *m_btnExportSrt = nullptr;

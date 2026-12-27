@@ -84,6 +84,7 @@ QJsonObject StoryTemplateScene::toJson() const
     return QJsonObject{
         {QStringLiteral("id"), id},
         {QStringLiteral("title"), title},
+        {QStringLiteral("partNumber"), qMax(1, partNumber)},
         {QStringLiteral("startSec"), startSec},
         {QStringLiteral("endSec"), endSec},
         {QStringLiteral("phraseTranscript"), phraseTranscript},
@@ -100,6 +101,7 @@ StoryTemplateScene StoryTemplateScene::fromJson(const QJsonObject &obj)
     StoryTemplateScene sc;
     sc.id = obj.value(QStringLiteral("id")).toString();
     sc.title = obj.value(QStringLiteral("title")).toString();
+    sc.partNumber = qMax(1, obj.value(QStringLiteral("partNumber")).toInt(1));
     sc.startSec = obj.value(QStringLiteral("startSec")).toDouble();
     sc.endSec = obj.value(QStringLiteral("endSec")).toDouble();
     sc.phraseTranscript = obj.value(QStringLiteral("phraseTranscript")).toString();
@@ -200,6 +202,310 @@ QStringList VideoStoryTemplate::cameraMotionPresets()
         QStringLiteral("Tracking / Follow"),
         QStringLiteral("Whip Cut / Fast Move"),
     };
+}
+
+QStringList VideoStoryTemplate::socialNeedIds()
+{
+    return {
+        QStringLiteral("significance"),
+        QStringLiteral("approval"),
+        QStringLiteral("acceptance"),
+        QStringLiteral("intelligence"),
+        QStringLiteral("pity"),
+        QStringLiteral("strength"),
+    };
+}
+
+QStringList VideoStoryTemplate::narrativeMechanismIds()
+{
+    return {
+        QStringLiteral("revenge"),
+        QStringLiteral("hidden_identity"),
+        QStringLiteral("status_reversal"),
+        QStringLiteral("injustice"),
+        QStringLiteral("forbidden_desire"),
+        QStringLiteral("secret_revelation"),
+        QStringLiteral("social_recognition"),
+        QStringLiteral("cliffhanger"),
+    };
+}
+
+QString VideoStoryTemplate::normalizeSocialNeedId(const QString &value)
+{
+    const QString low = value.trimmed().toLower().replace(QLatin1Char(' '), QLatin1Char('_'));
+    if (low.isEmpty()) return {};
+    for (const QString &id : socialNeedIds())
+    {
+        if (low == id || low.contains(id))
+        {
+            return id;
+        }
+    }
+    if (low.contains(QLatin1String("status")) || low.contains(QLatin1String("humiliat")) || low.contains(QLatin1String("respect")))
+        return QStringLiteral("significance");
+    if (low.contains(QLatin1String("belong")) || low.contains(QLatin1String("exclus")))
+        return QStringLiteral("acceptance");
+    if (low.contains(QLatin1String("validat")) || low.contains(QLatin1String("reject")))
+        return QStringLiteral("approval");
+    if (low.contains(QLatin1String("smart")) || low.contains(QLatin1String("clever")) || low.contains(QLatin1String("compet")))
+        return QStringLiteral("intelligence");
+    if (low.contains(QLatin1String("suffer")) || low.contains(QLatin1String("sympath")) || low.contains(QLatin1String("injust")))
+        return QStringLiteral("pity");
+    if (low.contains(QLatin1String("power")) || low.contains(QLatin1String("comeback")))
+        return QStringLiteral("strength");
+    return {};
+}
+
+QString VideoStoryTemplate::normalizeNarrativeMechanismId(const QString &value)
+{
+    const QString low = value.trimmed().toLower().replace(QLatin1Char(' '), QLatin1Char('_'))
+                            .replace(QLatin1Char('-'), QLatin1Char('_'));
+    if (low.isEmpty()) return {};
+    for (const QString &id : narrativeMechanismIds())
+    {
+        if (low == id || low.contains(id))
+        {
+            return id;
+        }
+    }
+    if (low.contains(QLatin1String("reversal")) || low.contains(QLatin1String("underestim")))
+        return QStringLiteral("status_reversal");
+    if (low.contains(QLatin1String("secret")) || low.contains(QLatin1String("twist")) || low.contains(QLatin1String("reveal")))
+        return QStringLiteral("secret_revelation");
+    if (low.contains(QLatin1String("identity")) || low.contains(QLatin1String("hidden")))
+        return QStringLiteral("hidden_identity");
+    if (low.contains(QLatin1String("recog")) || low.contains(QLatin1String("merit")))
+        return QStringLiteral("social_recognition");
+    if (low.contains(QLatin1String("unfair")) || low.contains(QLatin1String("betray")))
+        return QStringLiteral("injustice");
+    if (low.contains(QLatin1String("forbid")) || low.contains(QLatin1String("desire")))
+        return QStringLiteral("forbidden_desire");
+    if (low.contains(QLatin1String("cliff")))
+        return QStringLiteral("cliffhanger");
+    if (low.contains(QLatin1String("reveng")) || low.contains(QLatin1String("justic")))
+        return QStringLiteral("revenge");
+    return {};
+}
+
+VideoStoryTemplate::TemplateClipProportions VideoStoryTemplate::computeWorld3dProportions() const
+{
+    TemplateClipProportions out;
+    double dialSec = 0.0;
+    double silentEmoSec = 0.0;
+    double envDetailSec = 0.0;
+    double otherActSec = 0.0;
+
+    for (const auto &sc : scenes)
+    {
+        for (const auto &sub : sc.subscenes)
+        {
+            const double d = qMax(0.1, sub.durationSec());
+            const bool isSilent = sub.transcript.trimmed().isEmpty()
+                || sub.speechKind.compare(QStringLiteral("Silent / Music only"), Qt::CaseInsensitive) == 0;
+            if (!isSilent)
+            {
+                dialSec += d;
+            }
+            else
+            {
+                const QString vk = sub.viewKind.toLower();
+                const QString sk = sub.sceneKind.toLower();
+                if (vk.contains(QLatin1String("insert")) || vk.contains(QLatin1String("detail"))
+                    || vk.contains(QLatin1String("wide")) || vk.contains(QLatin1String("establish"))
+                    || sk.contains(QLatin1String("product")) || sk.contains(QLatin1String("b-roll")))
+                {
+                    envDetailSec += d;
+                }
+                else if (sk.contains(QLatin1String("reaction")) || vk.contains(QLatin1String("close")))
+                {
+                    silentEmoSec += d;
+                }
+                else
+                {
+                    otherActSec += d;
+                }
+            }
+        }
+    }
+
+    const double total = dialSec + silentEmoSec + envDetailSec + otherActSec;
+    if (total <= 0.1)
+    {
+        return out;
+    }
+
+    // Round cleanly to integer percentages summing to 100.
+    int vals[4] = {
+        int(std::lround(100.0 * dialSec / total)),
+        int(std::lround(100.0 * silentEmoSec / total)),
+        int(std::lround(100.0 * envDetailSec / total)),
+        int(std::lround(100.0 * otherActSec / total))
+    };
+    int sum = vals[0] + vals[1] + vals[2] + vals[3];
+    while (sum != 100)
+    {
+        int bestIdx = 0;
+        for (int i = 1; i < 4; ++i)
+        {
+            if (sum > 100 ? (vals[i] > vals[bestIdx]) : (vals[i] < vals[bestIdx]))
+            {
+                bestIdx = i;
+            }
+        }
+        vals[bestIdx] += (sum > 100) ? -1 : 1;
+        sum = vals[0] + vals[1] + vals[2] + vals[3];
+    }
+    out.dialoguePct = qMax(0, vals[0]);
+    out.silentEmotionPct = qMax(0, vals[1]);
+    out.environmentDetailPct = qMax(0, vals[2]);
+    out.otherActionPct = qMax(0, vals[3]);
+    const int fixSum = out.dialoguePct + out.silentEmotionPct + out.environmentDetailPct + out.otherActionPct;
+    if (fixSum != 100)
+    {
+        out.dialoguePct += (100 - fixSum);
+    }
+    return out;
+}
+
+int VideoStoryTemplate::effectiveSuggestedPartCount() const
+{
+    int maxScenePart = 1;
+    for (const auto &sc : scenes)
+    {
+        maxScenePart = qMax(maxScenePart, sc.partNumber);
+    }
+    if (suggestedPartCount > 1)
+    {
+        return qBound(1, qMax(suggestedPartCount, maxScenePart), 10);
+    }
+    if (maxScenePart > 1)
+    {
+        return qBound(1, maxScenePart, 10);
+    }
+    if (durationSec >= 180.0)
+    {
+        return qBound(1, int(std::lround(durationSec / 90.0)), 10);
+    }
+    return 1;
+}
+
+QString VideoStoryTemplate::buildWorld3dStoryDnaBrief(int overridePartCount) const
+{
+    const int totalSec = qMax(15, int(std::lround(durationSec)));
+    const int parts = overridePartCount > 0 ? qBound(1, overridePartCount, 10) : effectiveSuggestedPartCount();
+    const TemplateClipProportions props = computeWorld3dProportions();
+
+    QStringList lines;
+    lines << QStringLiteral("STORY DNA TEMPLATE (ABSTRACT BLUEPRINT — MATCH LENGTH, PACING & EMOTIONAL ARC WITHOUT COPYING SOURCE PLOT/NAMES/DIALOGUE):");
+    lines << QStringLiteral("- Target total length: ~%1 seconds (%2), structured into %3 part(s).")
+                 .arg(totalSec)
+                 .arg(SrtParser::formatCompactTimestamp(totalSec))
+                 .arg(parts);
+    const QString need = normalizeSocialNeedId(socialNeedId);
+    const QString mech = normalizeNarrativeMechanismId(narrativeMechanismId);
+    if (!need.isEmpty() || !mech.isEmpty())
+    {
+        lines << QStringLiteral("- Psychological core: Social Need=%1 | Narrative Mechanism=%2.")
+                     .arg(need.isEmpty() ? QStringLiteral("significance") : need,
+                          mech.isEmpty() ? QStringLiteral("status_reversal") : mech);
+    }
+    if (!emotionalArcSummary.trimmed().isEmpty())
+    {
+        lines << QStringLiteral("- Emotional arc: %1").arg(emotionalArcSummary.trimmed());
+    }
+    if (!hookMechanic.trimmed().isEmpty())
+    {
+        lines << QStringLiteral("- Opening hook mechanic (0-15s): %1").arg(hookMechanic.trimmed());
+    }
+    if (!escalationPattern.trimmed().isEmpty())
+    {
+        lines << QStringLiteral("- Cost & hope escalation cadence: %1").arg(escalationPattern.trimmed());
+    }
+    if (!cliffhangerPattern.trimmed().isEmpty())
+    {
+        lines << QStringLiteral("- Turning point / part-ending mechanic: %1").arg(cliffhangerPattern.trimmed());
+    }
+    if (hasColdOpenPreview || !coldOpenPreviewPattern.trimmed().isEmpty())
+    {
+        lines << QStringLiteral("- Flash-forward cold-open preview: YES (opens with a later intense scene%1; true chronological beginning at %2s).")
+                     .arg(coldOpenReplayEndSec > coldOpenReplayStartSec
+                              ? QStringLiteral(" replaying at %1s-%2s")
+                                    .arg(coldOpenReplayStartSec, 0, 'f', 1)
+                                    .arg(coldOpenReplayEndSec, 0, 'f', 1)
+                              : QString{},
+                          QString::number(trueBeginSec, 'f', 1));
+        if (!coldOpenPreviewPattern.trimmed().isEmpty())
+        {
+            lines << QStringLiteral("- Cold-open preview formula: %1").arg(coldOpenPreviewPattern.trimmed());
+        }
+    }
+    if (!intensePreviewCandidates.isEmpty())
+    {
+        lines << QStringLiteral("- Intense preview begin candidates: %1").arg(intensePreviewCandidates.join(QStringLiteral(" | ")));
+    }
+    lines << QStringLiteral("- Measured shot mix: %1% dialogue, %2% silent emotion, %3% environment/detail, %4% silent action.")
+                 .arg(props.dialoguePct)
+                 .arg(props.silentEmotionPct)
+                 .arg(props.environmentDetailPct)
+                 .arg(props.otherActionPct);
+
+    if (!scenes.isEmpty())
+    {
+        lines << QStringLiteral("- Abstract beat skeleton (%1 macro scenes — adapt every beat to the NEW user idea):").arg(scenes.size());
+        const int maxListed = qMin(scenes.size(), 24);
+        for (int i = 0; i < maxListed; ++i)
+        {
+            const auto &sc = scenes[i];
+            int speechBeats = 0;
+            int silentBeats = 0;
+            QStringList shotKinds;
+            for (const auto &sub : sc.subscenes)
+            {
+                const bool isSilent = sub.transcript.trimmed().isEmpty()
+                    || sub.speechKind.compare(QStringLiteral("Silent / Music only"), Qt::CaseInsensitive) == 0;
+                if (isSilent) ++silentBeats;
+                else ++speechBeats;
+                if (!sub.viewKind.isEmpty() && !shotKinds.contains(sub.viewKind) && shotKinds.size() < 3)
+                {
+                    shotKinds << sub.viewKind;
+                }
+            }
+            const int mappedPart = (parts <= 1)
+                ? 1
+                : qBound(1,
+                         (sc.partNumber > 1 && sc.partNumber <= parts)
+                             ? sc.partNumber
+                             : (1 + int(std::floor((sc.startSec / qMax(1.0, durationSec)) * parts))),
+                         parts);
+            QString beatLine = QStringLiteral("  %1 [Part %2 | %3-%4 (%5s)] %6 | Goal: %7 | %8 spoken + %9 silent beat(s)")
+                .arg(sc.id.isEmpty() ? QStringLiteral("S%1").arg(i + 1, 2, 10, QLatin1Char('0')) : sc.id)
+                .arg(mappedPart)
+                .arg(SrtParser::formatCompactTimestamp(sc.startSec),
+                     SrtParser::formatCompactTimestamp(sc.endSec),
+                     QString::number(sc.durationSec(), 'f', 1),
+                     sc.sceneKind.isEmpty() ? QStringLiteral("Beat") : sc.sceneKind,
+                     sc.emotionalGoal.isEmpty() ? QStringLiteral("Tension") : sc.emotionalGoal)
+                .arg(speechBeats)
+                .arg(silentBeats);
+            if (!shotKinds.isEmpty())
+            {
+                beatLine += QStringLiteral(" | Shots: %1").arg(shotKinds.join(QStringLiteral(", ")));
+            }
+            if (!sc.emotionalGoalNote.trimmed().isEmpty())
+            {
+                beatLine += QStringLiteral(" | Why it works: %1").arg(sc.emotionalGoalNote.trimmed());
+            }
+            lines << beatLine;
+        }
+        if (scenes.size() > maxListed)
+        {
+            lines << QStringLiteral("  … (%1 additional beats following the same escalating cadence to %2s)")
+                         .arg(scenes.size() - maxListed)
+                         .arg(totalSec);
+        }
+    }
+
+    return lines.join(QLatin1Char('\n'));
 }
 
 QString VideoStoryTemplate::normalizePreset(const QString &value, const QStringList &presets)
@@ -529,6 +835,9 @@ QJsonObject VideoStoryTemplate::toJson() const
     {
         scenesArr.append(sc.toJson());
     }
+    const QString resolvedMode = !inputMode.trimmed().isEmpty()
+        ? inputMode.trimmed()
+        : (sourceVideoPath.trimmed().isEmpty() ? QStringLiteral("subtitles_only") : QStringLiteral("video"));
     return QJsonObject{
         {QStringLiteral("schemaVersion"), schemaVersion},
         {QStringLiteral("id"), id},
@@ -536,6 +845,8 @@ QJsonObject VideoStoryTemplate::toJson() const
         {QStringLiteral("createdAtIso"), createdAtIso},
         {QStringLiteral("updatedAtIso"), updatedAtIso},
         {QStringLiteral("sourceVideoPath"), sourceVideoPath},
+        {QStringLiteral("sourceUrl"), sourceUrl},
+        {QStringLiteral("inputMode"), resolvedMode},
         {QStringLiteral("durationSec"), durationSec},
         {QStringLiteral("width"), width},
         {QStringLiteral("height"), height},
@@ -547,6 +858,18 @@ QJsonObject VideoStoryTemplate::toJson() const
         {QStringLiteral("transcriptSource"), transcriptSource},
         {QStringLiteral("overallSummary"), overallSummary},
         {QStringLiteral("emotionalArcSummary"), emotionalArcSummary},
+        {QStringLiteral("socialNeedId"), socialNeedId},
+        {QStringLiteral("narrativeMechanismId"), narrativeMechanismId},
+        {QStringLiteral("hookMechanic"), hookMechanic},
+        {QStringLiteral("escalationPattern"), escalationPattern},
+        {QStringLiteral("cliffhangerPattern"), cliffhangerPattern},
+        {QStringLiteral("suggestedPartCount"), qMax(1, suggestedPartCount)},
+        {QStringLiteral("hasColdOpenPreview"), hasColdOpenPreview},
+        {QStringLiteral("trueBeginSec"), trueBeginSec},
+        {QStringLiteral("coldOpenReplayStartSec"), coldOpenReplayStartSec},
+        {QStringLiteral("coldOpenReplayEndSec"), coldOpenReplayEndSec},
+        {QStringLiteral("coldOpenPreviewPattern"), coldOpenPreviewPattern},
+        {QStringLiteral("intensePreviewCandidates"), QJsonArray::fromStringList(intensePreviewCandidates)},
         {QStringLiteral("transcriptCues"), cuesArr},
         {QStringLiteral("scenes"), scenesArr},
     };
@@ -561,6 +884,14 @@ VideoStoryTemplate VideoStoryTemplate::fromJson(const QJsonObject &obj)
     tpl.createdAtIso = obj.value(QStringLiteral("createdAtIso")).toString();
     tpl.updatedAtIso = obj.value(QStringLiteral("updatedAtIso")).toString();
     tpl.sourceVideoPath = obj.value(QStringLiteral("sourceVideoPath")).toString();
+    tpl.sourceUrl = obj.value(QStringLiteral("sourceUrl")).toString().trimmed();
+    tpl.inputMode = obj.value(QStringLiteral("inputMode")).toString().trimmed();
+    if (tpl.inputMode.isEmpty())
+    {
+        tpl.inputMode = tpl.sourceVideoPath.trimmed().isEmpty()
+            ? QStringLiteral("subtitles_only")
+            : QStringLiteral("video");
+    }
     tpl.durationSec = obj.value(QStringLiteral("durationSec")).toDouble();
     tpl.width = obj.value(QStringLiteral("width")).toInt();
     tpl.height = obj.value(QStringLiteral("height")).toInt();
@@ -572,6 +903,22 @@ VideoStoryTemplate VideoStoryTemplate::fromJson(const QJsonObject &obj)
     tpl.transcriptSource = obj.value(QStringLiteral("transcriptSource")).toString();
     tpl.overallSummary = obj.value(QStringLiteral("overallSummary")).toString();
     tpl.emotionalArcSummary = obj.value(QStringLiteral("emotionalArcSummary")).toString();
+    tpl.socialNeedId = normalizeSocialNeedId(obj.value(QStringLiteral("socialNeedId")).toString());
+    tpl.narrativeMechanismId = normalizeNarrativeMechanismId(obj.value(QStringLiteral("narrativeMechanismId")).toString());
+    tpl.hookMechanic = obj.value(QStringLiteral("hookMechanic")).toString().trimmed();
+    tpl.escalationPattern = obj.value(QStringLiteral("escalationPattern")).toString().trimmed();
+    tpl.cliffhangerPattern = obj.value(QStringLiteral("cliffhangerPattern")).toString().trimmed();
+    tpl.suggestedPartCount = qBound(1, obj.value(QStringLiteral("suggestedPartCount")).toInt(1), 10);
+    tpl.hasColdOpenPreview = obj.value(QStringLiteral("hasColdOpenPreview")).toBool(false);
+    tpl.trueBeginSec = qMax(0.0, obj.value(QStringLiteral("trueBeginSec")).toDouble(0.0));
+    tpl.coldOpenReplayStartSec = qMax(0.0, obj.value(QStringLiteral("coldOpenReplayStartSec")).toDouble(0.0));
+    tpl.coldOpenReplayEndSec = qMax(0.0, obj.value(QStringLiteral("coldOpenReplayEndSec")).toDouble(0.0));
+    tpl.coldOpenPreviewPattern = obj.value(QStringLiteral("coldOpenPreviewPattern")).toString().trimmed();
+    for (const auto &v : obj.value(QStringLiteral("intensePreviewCandidates")).toArray())
+    {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty()) tpl.intensePreviewCandidates.append(s);
+    }
     for (const auto &v : obj.value(QStringLiteral("transcriptCues")).toArray())
     {
         if (v.isObject())

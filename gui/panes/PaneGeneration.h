@@ -42,6 +42,7 @@ class QTreeWidgetItem;
 class QVideoWidget;
 
 namespace Storytelling { class StoryProductionWorkflow; }
+namespace StoryTemplates { class VideoStoryTemplateStore; }
 
 class AbstractCli;
 class QDataWidgetMapper;
@@ -109,8 +110,11 @@ public:
     TableGenerationSettings *generationSettings() const { return m_generationSettings; }
     ResearchStore *researchStore() const { return m_researchStore; }
     void setResearchStore(ResearchStore *store) { m_researchStore = store; }
+    void setStoryTemplateStore(StoryTemplates::VideoStoryTemplateStore *store);
+    StoryTemplates::VideoStoryTemplateStore *storyTemplateStoreModel() const override { return m_storyTemplateStore; }
     void refreshCatalogProducts();
     bool createResearchProject(const QJsonObject &context, const QString &imagePath);
+    bool createWorld3dProjectFromStoryTemplate(const QString &templateId);
 
     // GenerationPaneHost overrides
     QWidget *paneWidget() override { return this; }
@@ -301,6 +305,7 @@ private:
     FavoriteVideoPrompts *m_favoriteVideoPrompts;
     CreatorSearchKeywords *m_creatorSearchKeywords;
     ResearchStore *m_researchStore = nullptr;
+    StoryTemplates::VideoStoryTemplateStore *m_storyTemplateStore = nullptr;
     SavedPrompts *m_savedPrompts;
     // The hook text currently shown in m_labelGenerationHook — kept so the
     // "Favorite this hook" button knows what to save without re-reading the

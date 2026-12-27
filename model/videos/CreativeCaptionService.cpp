@@ -139,8 +139,11 @@ CreativeCaptionService::StoryContext CreativeCaptionService::readStoryContext(co
     const auto variants = state.value(QStringLiteral("beginVariants")).toArray();
     const auto scenes = state.value(QStringLiteral("scenes")).toArray();
     const int opening = dna.value(QStringLiteral("selectedBeginIndex")).toInt(-1);
-    const auto alternate = opening >= 0 && opening < variants.size()
-        ? variants.at(opening).toObject().value(QStringLiteral("scenes")).toArray() : QJsonArray{};
+    const auto variantObj = opening >= 0 && opening < variants.size()
+        ? variants.at(opening).toObject() : QJsonObject{};
+    const auto alternate = variantObj.value(QStringLiteral("scenes")).toArray();
+    const bool isFlashForward = variantObj.value(QStringLiteral("beginKind")).toString()
+        == QLatin1String("flash_forward_preview");
     const int prefix = (part <= 1 && !alternate.isEmpty())
         ? qBound(0, state.value(QStringLiteral("openingPrefixSceneCount")).toInt(), int(scenes.size())) : 0;
 
@@ -155,7 +158,7 @@ CreativeCaptionService::StoryContext CreativeCaptionService::readStoryContext(co
     };
     if (prefix > 0)
         for (const auto &scene : alternate) addBeat(scene.toObject());
-    for (int i = prefix; i < scenes.size() && beats.size() < 65; ++i)
+    for (int i = isFlashForward ? 0 : prefix; i < scenes.size() && beats.size() < 65; ++i)
     {
         const auto scene = scenes.at(i).toObject();
         if (part == 0 || scene.value(QStringLiteral("partNumber")).toInt() == part) addBeat(scene);

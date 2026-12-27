@@ -13,6 +13,7 @@
 #include <QJsonDocument>
 #include <QPointer>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 
@@ -333,6 +334,57 @@ bool VideoStoryExtractor::applyCliAnalysisJson(const QJsonObject &analysisObj,
     {
         inOutTemplate.emotionalArcSummary = arc;
     }
+    const QString need = VideoStoryTemplate::normalizeSocialNeedId(
+        analysisObj.value(QStringLiteral("socialNeedId")).toString());
+    if (!need.isEmpty())
+    {
+        inOutTemplate.socialNeedId = need;
+    }
+    const QString mech = VideoStoryTemplate::normalizeNarrativeMechanismId(
+        analysisObj.value(QStringLiteral("narrativeMechanismId")).toString());
+    if (!mech.isEmpty())
+    {
+        inOutTemplate.narrativeMechanismId = mech;
+    }
+    const QString hookMech = analysisObj.value(QStringLiteral("hookMechanic")).toString().trimmed();
+    if (!hookMech.isEmpty())
+    {
+        inOutTemplate.hookMechanic = hookMech;
+    }
+    const QString escPat = analysisObj.value(QStringLiteral("escalationPattern")).toString().trimmed();
+    if (!escPat.isEmpty())
+    {
+        inOutTemplate.escalationPattern = escPat;
+    }
+    const QString cliffPat = analysisObj.value(QStringLiteral("cliffhangerPattern")).toString().trimmed();
+    if (!cliffPat.isEmpty())
+    {
+        inOutTemplate.cliffhangerPattern = cliffPat;
+    }
+    const int sugParts = analysisObj.value(QStringLiteral("suggestedPartCount")).toInt(0);
+    if (sugParts >= 1)
+    {
+        inOutTemplate.suggestedPartCount = qBound(1, sugParts, 10);
+    }
+    if (analysisObj.contains(QStringLiteral("hasColdOpenPreview")))
+    {
+        inOutTemplate.hasColdOpenPreview = analysisObj.value(QStringLiteral("hasColdOpenPreview")).toBool(inOutTemplate.hasColdOpenPreview);
+    }
+    const QString coldPat = analysisObj.value(QStringLiteral("coldOpenPreviewPattern")).toString().trimmed();
+    if (!coldPat.isEmpty())
+    {
+        inOutTemplate.coldOpenPreviewPattern = coldPat;
+    }
+    const QJsonArray candArr = analysisObj.value(QStringLiteral("intensePreviewCandidates")).toArray();
+    if (!candArr.isEmpty())
+    {
+        inOutTemplate.intensePreviewCandidates.clear();
+        for (const QJsonValue &cv : candArr)
+        {
+            const QString s = cv.toString().trimmed();
+            if (!s.isEmpty()) inOutTemplate.intensePreviewCandidates.append(s);
+        }
+    }
 
     // Optional CLI-provided timed cues (used when no .srt / Whisper cues existed).
     if (inOutTemplate.transcriptCues.isEmpty())
@@ -379,6 +431,7 @@ bool VideoStoryExtractor::applyCliAnalysisJson(const QJsonObject &analysisObj,
         const QJsonObject scObj = scVal.toObject();
         StoryTemplateScene sc;
         sc.title = scObj.value(QStringLiteral("title")).toString().trimmed();
+        sc.partNumber = qMax(1, scObj.value(QStringLiteral("partNumber")).toInt(1));
         sc.phraseTranscript = scObj.value(QStringLiteral("phraseTranscript")).toString().trimmed();
         sc.emotionalGoal = VideoStoryTemplate::normalizePreset(
             scObj.value(QStringLiteral("emotionalGoal")).toString(), emotionPresets);
@@ -401,8 +454,12 @@ bool VideoStoryExtractor::applyCliAnalysisJson(const QJsonObject &analysisObj,
             {
                 continue;
             }
+            const QString normalizedSpeechKind = VideoStoryTemplate::normalizePreset(
+                subObj.value(QStringLiteral("speechKind")).toString(), speechPresets);
+            const bool explicitSilent = normalizedSpeechKind.compare(
+                QStringLiteral("Silent / Music only"), Qt::CaseInsensitive) == 0;
             sub.transcript = subObj.value(QStringLiteral("transcript")).toString().trimmed();
-            if (sub.transcript.isEmpty() && !inOutTemplate.transcriptCues.isEmpty())
+            if (sub.transcript.isEmpty() && !explicitSilent && !inOutTemplate.transcriptCues.isEmpty())
             {
                 sub.transcript = SrtParser::transcriptForRange(
                     inOutTemplate.transcriptCues, sub.startSec, sub.endSec);
@@ -416,8 +473,7 @@ bool VideoStoryExtractor::applyCliAnalysisJson(const QJsonObject &analysisObj,
                     : sc.emotionalGoal;
             }
             sub.emotionalGoalNote = subObj.value(QStringLiteral("emotionalGoalNote")).toString().trimmed();
-            sub.speechKind = VideoStoryTemplate::normalizePreset(
-                subObj.value(QStringLiteral("speechKind")).toString(), speechPresets);
+            sub.speechKind = normalizedSpeechKind;
             if (sub.speechKind.isEmpty())
             {
                 sub.speechKind = sub.transcript.isEmpty()
@@ -740,18 +796,626 @@ QString VideoStoryExtractor::_buildAnalysisPrompt(
              replyFileName);
 }
 
-QCoro::Task<QJsonObject> VideoStoryExtractor::_runCliAnalysis(
+QStringList VideoStoryExtractor::validateAndRepairSubtitleTemplate(
+    VideoStoryTemplate &inOutTemplate,
+    const SubtitleTimelineAnalysis &analysis)
+{
+    QStringList issues;
+    if (inOutTemplate.scenes.isEmpty())
+    {
+        issues << QStringLiteral("Template contains no scenes.");
+        return issues;
+    }
+
+    const auto emotionPresets = VideoStoryTemplate::emotionalGoalPresets();
+    const auto speechPresets = VideoStoryTemplate::speechKindPresets();
+    const auto scenePresets = VideoStoryTemplate::sceneKindPresets();
+    const auto viewPresets = VideoStoryTemplate::viewKindPresets();
+    const auto motionPresets = VideoStoryTemplate::cameraMotionPresets();
+
+    QList<StoryTemplateSubscene *> flatSubs;
+    for (StoryTemplateScene &sc : inOutTemplate.scenes)
+    {
+        sc.emotionalGoal = VideoStoryTemplate::normalizePreset(sc.emotionalGoal, emotionPresets);
+        sc.sceneKind = VideoStoryTemplate::normalizePreset(sc.sceneKind, scenePresets);
+        for (StoryTemplateSubscene &sub : sc.subscenes)
+        {
+            QStringList leakedSfx;
+            const QString cleanedSpoken = SrtParser::stripSfxTags(sub.transcript, &leakedSfx);
+            sub.transcript = cleanedSpoken;
+            if (!leakedSfx.isEmpty())
+            {
+                const QString sfxNote = leakedSfx.join(QLatin1Char(' '));
+                if (!sub.actionSummary.contains(sfxNote, Qt::CaseInsensitive))
+                {
+                    sub.actionSummary = sub.actionSummary.trimmed().isEmpty()
+                        ? sfxNote
+                        : sub.actionSummary.trimmed() + QStringLiteral(" ") + sfxNote;
+                }
+            }
+
+            sub.emotionalGoal = VideoStoryTemplate::normalizePreset(sub.emotionalGoal, emotionPresets);
+            if (sub.emotionalGoal.isEmpty())
+            {
+                sub.emotionalGoal = sc.emotionalGoal.isEmpty()
+                    ? QStringLiteral("Neutral / Transition")
+                    : sc.emotionalGoal;
+            }
+            sub.speechKind = VideoStoryTemplate::normalizePreset(sub.speechKind, speechPresets);
+            if (sub.transcript.isEmpty())
+            {
+                sub.speechKind = QStringLiteral("Silent / Music only");
+                if (sub.speaker.trimmed().isEmpty())
+                {
+                    sub.speaker = QStringLiteral("None");
+                }
+                if (sub.speechTone.trimmed().isEmpty())
+                {
+                    sub.speechTone = QStringLiteral("Silent");
+                }
+            }
+            else if (sub.speechKind.isEmpty()
+                     || sub.speechKind.compare(QStringLiteral("Silent / Music only"), Qt::CaseInsensitive) == 0)
+            {
+                sub.speechKind = QStringLiteral("On-camera dialogue");
+            }
+            sub.sceneKind = VideoStoryTemplate::normalizePreset(sub.sceneKind, scenePresets);
+            if (sub.sceneKind.isEmpty())
+            {
+                sub.sceneKind = sc.sceneKind.isEmpty() ? QStringLiteral("Setup / Context") : sc.sceneKind;
+            }
+            sub.viewKind = VideoStoryTemplate::normalizePreset(sub.viewKind, viewPresets);
+            if (sub.viewKind.isEmpty())
+            {
+                sub.viewKind = QStringLiteral("Medium Shot (MS)");
+            }
+            sub.cameraMotion = VideoStoryTemplate::normalizePreset(sub.cameraMotion, motionPresets);
+            if (sub.cameraMotion.isEmpty())
+            {
+                sub.cameraMotion = QStringLiteral("Static");
+            }
+
+            flatSubs.append(&sub);
+        }
+    }
+
+    if (flatSubs.isEmpty())
+    {
+        issues << QStringLiteral("Template contains no subscenes.");
+        return issues;
+    }
+
+    // Repair timeline contiguity cleanly from 0.00 to durationSec (no gaps/overlaps).
+    const double targetDur = qMax(analysis.durationSec, inOutTemplate.durationSec);
+    flatSubs.first()->startSec = 0.0;
+    for (int i = 0; i + 1 < flatSubs.size(); ++i)
+    {
+        StoryTemplateSubscene *cur = flatSubs[i];
+        StoryTemplateSubscene *nxt = flatSubs[i + 1];
+        if (cur->endSec <= cur->startSec + 0.05)
+        {
+            cur->endSec = std::round((cur->startSec + 0.10) * 100.0) / 100.0;
+        }
+        if (std::abs(nxt->startSec - cur->endSec) > 0.005)
+        {
+            const double seam = (nxt->startSec < cur->endSec)
+                ? std::round(0.5 * (cur->endSec + nxt->startSec) * 100.0) / 100.0
+                : std::round(cur->endSec * 100.0) / 100.0;
+            cur->endSec = qMax(cur->startSec + 0.05, seam);
+            nxt->startSec = cur->endSec;
+        }
+    }
+    StoryTemplateSubscene *last = flatSubs.last();
+    last->endSec = std::round(qMax(targetDur, last->startSec + 0.10) * 100.0) / 100.0;
+
+    inOutTemplate.durationSec = last->endSec;
+    inOutTemplate.reindexAndSyncBounds(true);
+
+    // Check 1: Word fidelity against source SPEECH events.
+    QStringList srcWords;
+    for (const SubtitleTimelineEvent &ev : analysis.events)
+    {
+        if (ev.kind == SubtitleEventKind::Speech)
+        {
+            srcWords.append(SrtParser::extractNormalizedWords(ev.spokenText));
+        }
+    }
+    QStringList outWords;
+    for (const StoryTemplateSubscene *sub : flatSubs)
+    {
+        outWords.append(SrtParser::extractNormalizedWords(sub->transcript));
+    }
+    if (srcWords.size() >= 6)
+    {
+        const int matched = SrtParser::longestCommonSubsequenceLength(srcWords, outWords);
+        const double recall = double(matched) / double(srcWords.size());
+        const double precision = outWords.isEmpty() ? 0.0 : double(matched) / double(outWords.size());
+        if (recall < 0.85)
+        {
+            issues << QStringLiteral("Low spoken word recall (%1%): restore missing verbatim words from source SPEECH events.")
+                          .arg(qRound(recall * 100.0));
+        }
+        if (precision < 0.82)
+        {
+            issues << QStringLiteral("Possible invented or duplicated spoken words (precision %1%): keep subscene transcripts strictly verbatim.")
+                          .arg(qRound(precision * 100.0));
+        }
+    }
+
+    // Check 2: Major silent visual beats (>= 1.8s) must not be swallowed into speech.
+    for (const SubtitleTimelineEvent &ev : analysis.events)
+    {
+        if (ev.kind == SubtitleEventKind::Speech || ev.durationSec() < 1.80)
+        {
+            continue;
+        }
+        bool coveredBySilent = false;
+        for (const StoryTemplateSubscene *sub : flatSubs)
+        {
+            if (!sub->transcript.isEmpty())
+            {
+                continue;
+            }
+            const double ov = qMin(sub->endSec, ev.endSec) - qMax(sub->startSec, ev.startSec);
+            if (ov >= 0.50 * ev.durationSec())
+            {
+                coveredBySilent = true;
+                break;
+            }
+        }
+        if (!coveredBySilent)
+        {
+            issues << QStringLiteral("Missed silent visual beat E%1 [%2s-%3s]: create a dedicated Silent / Music only subscene with empty transcript.")
+                          .arg(ev.id, 2, 10, QLatin1Char('0'))
+                          .arg(QString::number(ev.startSec, 'f', 2),
+                               QString::number(ev.endSec, 'f', 2));
+        }
+    }
+
+    // Check 3: Detect merged multi-speaker subscenes.
+    static const QRegularExpression multiDashRe(QStringLiteral(R"((?:^|\s)[-–—]\s+\S.*[-–—]\s+\S)"));
+    for (const StoryTemplateSubscene *sub : flatSubs)
+    {
+        if (sub->speaker.contains(QLatin1Char('/'))
+            || sub->speaker.contains(QStringLiteral(" and "), Qt::CaseInsensitive)
+            || multiDashRe.match(sub->transcript).hasMatch())
+        {
+            issues << QStringLiteral("Merged speakers in subscene %1 (%2): split each speaker turn into its own subscene.")
+                          .arg(sub->id, sub->speaker);
+        }
+    }
+
+    return issues;
+}
+
+void VideoStoryExtractor::buildSubtitleFallbackScenes(
+    VideoStoryTemplate &inOutTemplate,
+    const SubtitleTimelineAnalysis &analysis)
+{
+    inOutTemplate.scenes.clear();
+    if (analysis.utterances.isEmpty())
+    {
+        return;
+    }
+
+    // Group stitched utterances into dramatic scenes using major silence gaps,
+    // explicit time/location jumps, and natural ~10s pacing breaks.
+    int speakerToggle = 0;
+    for (int i = 0; i < analysis.utterances.size(); ++i)
+    {
+        const SubtitleUtterance &u = analysis.utterances[i];
+        StoryTemplateSubscene sub;
+        sub.startSec = u.startSec;
+        sub.endSec = u.endSec;
+
+        if (u.kind == SubtitleEventKind::SilentGap || u.kind == SubtitleEventKind::SfxOnly)
+        {
+            sub.transcript.clear();
+            sub.speechKind = QStringLiteral("Silent / Music only");
+            sub.speaker = QStringLiteral("None");
+            sub.speechTone = QStringLiteral("Silent");
+            sub.emotionalGoal = (i == 0)
+                ? QStringLiteral("Curiosity")
+                : QStringLiteral("Suspense / Anticipation");
+            sub.emotionalGoalNote = (u.kind == SubtitleEventKind::SfxOnly)
+                ? QStringLiteral("Sound/stage beat shifts attention visually without dialogue.")
+                : QStringLiteral("Wordless beat lets viewers absorb the reaction or visual transition.");
+            sub.sceneKind = (i == 0) ? QStringLiteral("Hook") : QStringLiteral("Reaction");
+            sub.viewKind = (u.kind == SubtitleEventKind::SfxOnly)
+                ? QStringLiteral("Insert / Detail Shot")
+                : QStringLiteral("Close-Up (CU)");
+            sub.cameraMotion = (i == 0) ? QStringLiteral("Tracking / Follow") : QStringLiteral("Static");
+            sub.actionSummary = !u.sfxTags.isEmpty()
+                ? QStringLiteral("Inferred visual beat matching cue: %1").arg(u.sfxTags.join(QLatin1Char(' ')))
+                : (u.hint.isEmpty() ? QStringLiteral("Inferred silent visual beat / reaction hold.") : u.hint);
+        }
+        else
+        {
+            if (u.flags.contains(QStringLiteral("EXPLICIT_SPEAKER_CHANGE")))
+            {
+                speakerToggle = (speakerToggle + 1) % 2;
+            }
+            sub.transcript = u.text;
+            sub.speechKind = u.flags.contains(QStringLiteral("EXCLAMATION"))
+                ? QStringLiteral("Reaction / Exclamation")
+                : QStringLiteral("On-camera dialogue");
+            sub.speaker = (speakerToggle == 0) ? QStringLiteral("Speaker A") : QStringLiteral("Speaker B");
+            sub.speechTone = u.flags.contains(QStringLiteral("QUESTION"))
+                ? QStringLiteral("questioning")
+                : (u.flags.contains(QStringLiteral("EXCLAMATION")) ? QStringLiteral("emphatic") : QStringLiteral("conversational"));
+            sub.emotionalGoal = (i <= 1) ? QStringLiteral("Curiosity") : QStringLiteral("Tension");
+            sub.emotionalGoalNote = QStringLiteral("Deduced from subtitle pacing and dialogue structure (fallback without AI CLI).");
+            sub.sceneKind = (i <= 1) ? QStringLiteral("Hook") : QStringLiteral("Setup / Context");
+            sub.viewKind = u.flags.contains(QStringLiteral("EXPLICIT_SPEAKER_CHANGE"))
+                ? QStringLiteral("Over-the-Shoulder (OTS)")
+                : QStringLiteral("Medium Close-Up (MCU)");
+            sub.cameraMotion = QStringLiteral("Static");
+            sub.actionSummary = QStringLiteral("Archetypal dialogue delivery inferred from timed subtitles.");
+            if (!u.sfxTags.isEmpty())
+            {
+                sub.actionSummary += QStringLiteral(" ") + u.sfxTags.join(QLatin1Char(' '));
+            }
+        }
+
+        bool startNewScene = inOutTemplate.scenes.isEmpty();
+        if (!startNewScene)
+        {
+            const StoryTemplateScene &curSc = inOutTemplate.scenes.last();
+            const bool curHasSpeech = !curSc.phraseTranscript.trimmed().isEmpty()
+                || std::any_of(curSc.subscenes.begin(), curSc.subscenes.end(),
+                               [](const StoryTemplateSubscene &s) { return !s.transcript.trimmed().isEmpty(); });
+            const bool prevWasMajorSilent = !curSc.subscenes.isEmpty()
+                && curSc.subscenes.last().transcript.isEmpty()
+                && curSc.subscenes.last().durationSec() >= 2.00;
+            const bool currIsTimeJump = u.flags.contains(QStringLiteral("TIME_OR_SCENE_JUMP"));
+            const double curSceneDur = curSc.subscenes.isEmpty()
+                ? 0.0
+                : (u.endSec - curSc.subscenes.first().startSec);
+
+            if (u.kind == SubtitleEventKind::Speech && curHasSpeech && (prevWasMajorSilent || currIsTimeJump))
+            {
+                startNewScene = true;
+            }
+            else if (u.kind == SubtitleEventKind::Speech && curHasSpeech && curSceneDur >= 11.0
+                     && curSc.subscenes.size() >= 2)
+            {
+                startNewScene = true;
+            }
+        }
+
+        if (startNewScene)
+        {
+            StoryTemplateScene sc;
+            sc.subscenes.append(sub);
+            inOutTemplate.scenes.append(sc);
+        }
+        else
+        {
+            inOutTemplate.scenes.last().subscenes.append(sub);
+        }
+    }
+
+    // Assign broad arc scene kinds across generated scenes.
+    const int n = inOutTemplate.scenes.size();
+    for (int sIdx = 0; sIdx < n; ++sIdx)
+    {
+        auto &sc = inOutTemplate.scenes[sIdx];
+        if (sIdx == 0)
+        {
+            sc.title = QStringLiteral("Opening Hook");
+            sc.sceneKind = QStringLiteral("Hook");
+            sc.emotionalGoal = QStringLiteral("Curiosity");
+        }
+        else if (sIdx == n - 1 && n >= 2)
+        {
+            sc.title = QStringLiteral("Payoff / Closing");
+            sc.sceneKind = QStringLiteral("Payoff / Resolution");
+            sc.emotionalGoal = QStringLiteral("Satisfaction / Payoff");
+        }
+        else if (sIdx == n - 2 && n >= 4)
+        {
+            sc.title = QStringLiteral("Turning Point");
+            sc.sceneKind = QStringLiteral("Transformation / Reveal");
+            sc.emotionalGoal = QStringLiteral("Surprise / Twist");
+        }
+        else
+        {
+            sc.title = QStringLiteral("Story Beat %1").arg(sIdx + 1);
+            sc.sceneKind = QStringLiteral("Conflict / Confrontation");
+            sc.emotionalGoal = QStringLiteral("Tension");
+        }
+    }
+
+    inOutTemplate.durationSec = analysis.durationSec;
+    inOutTemplate.overallSummary = QStringLiteral("Subtitle-only structure extracted deterministically (no AI CLI).");
+    inOutTemplate.emotionalArcSummary = QStringLiteral("Curiosity -> Tension -> Payoff");
+    if (inOutTemplate.socialNeedId.isEmpty()) inOutTemplate.socialNeedId = QStringLiteral("significance");
+    if (inOutTemplate.narrativeMechanismId.isEmpty()) inOutTemplate.narrativeMechanismId = QStringLiteral("status_reversal");
+    inOutTemplate.suggestedPartCount = inOutTemplate.effectiveSuggestedPartCount();
+    validateAndRepairSubtitleTemplate(inOutTemplate, analysis);
+}
+
+QString VideoStoryExtractor::_buildSubtitleStage1ArchitectPrompt(
+    const SubtitleTimelineAnalysis &analysis,
+    const QString &replyFileName,
+    const QString &sourceContextHint,
+    int suggestedPartCountHint) const
+{
+    QString contextBlock;
+    if (!sourceContextHint.trimmed().isEmpty() || suggestedPartCountHint > 1)
+    {
+        contextBlock = QStringLiteral("\nSOURCE SERIES & EPISODE BOUNDARY CONTEXT (for structure & partNumber alignment only — NEVER copy proper names/brands):\n");
+        if (!sourceContextHint.trimmed().isEmpty())
+        {
+            contextBlock += sourceContextHint.trimmed() + QStringLiteral("\n");
+        }
+        if (suggestedPartCountHint > 1)
+        {
+            contextBlock += QStringLiteral("Suggested multi-part split: %1 parts matching the source episode boundaries above.\n")
+                                .arg(qBound(1, suggestedPartCountHint, 10));
+        }
+        contextBlock += QStringLiteral("\n");
+    }
+
+    return QStringLiteral(
+        "You are a Senior Story Structure & Screenplay Analyst. Deduce the hidden dramatic & retention DNA from SUBTITLES ONLY "
+        "(no video file is used, intentionally so we capture the transferable emotional & narrative architecture without copying visuals).\n\n"
+        "%9%1\n\n"
+        "Write ONE strict JSON object to '%2' (or output ONLY that JSON object as plain text, no markdown fences):\n"
+        "{\n"
+        "  \"language\": \"English\",\n"
+        "  \"formatType\": \"multi-speaker micro-drama | direct-to-camera monologue | two-person twist skit | etc.\",\n"
+        "  \"socialNeedId\": \"one of [%7]\",\n"
+        "  \"narrativeMechanismId\": \"one of [%8]\",\n"
+        "  \"suggestedPartCount\": 1,\n"
+        "  \"hookMechanic\": \"Abstract first-15s/30-word hook formula: immediate threat/ultimatum, both sides' concrete risk, and personal bond (NO copied names/details)\",\n"
+        "  \"escalationPattern\": \"Abstract pattern of how costs escalate and how actionable clues/hope appear\",\n"
+        "  \"cliffhangerPattern\": \"Abstract turning-point or part-ending cliffhanger mechanic (active point-of-no-return move, not passive questions)\",\n"
+        "  \"hasColdOpenPreview\": false,\n"
+        "  \"coldOpenPreviewPattern\": \"If the video opens with a flash-forward slice of a later intense scene (or which later intense scene makes the best spoiler-free preview), describe the abstract formula\",\n"
+        "  \"intensePreviewCandidates\": [\"1-2 abstract intense climax/twist beats from later in this arc that would make compelling flash-forward preview begins\"],\n"
+        "  \"castRoles\": [\n"
+        "    {\"role\": \"Protagonist\", \"traits\": \"archetypal role description without proper names\"}\n"
+        "  ],\n"
+        "  \"overallSummary\": \"1-2 sentence reusable narrative pattern summary\",\n"
+        "  \"emotionalArcSummary\": \"Beat1 -> Beat2 -> Beat3 -> Payoff\",\n"
+        "  \"silentBeatInterpretations\": [\n"
+        "    {\"eventId\": \"E01\", \"startSec\": 0.0, \"endSec\": 2.4, \"visualPurpose\": \"concrete archetypal visual beat occurring during this silence/SFX\"}\n"
+        "  ],\n"
+        "  \"speakerAttribution\": [\n"
+        "    {\"eventId\": \"E02\", \"speaker\": \"Protagonist\", \"speechKind\": \"On-camera dialogue\", \"tone\": \"tone\"}\n"
+        "  ],\n"
+        "  \"macroScenes\": [\n"
+        "    {\n"
+        "      \"sceneNumber\": 1,\n"
+        "      \"partNumber\": 1,\n"
+        "      \"title\": \"Short dramatic beat title\",\n"
+        "      \"startSec\": 0.0,\n"
+        "      \"endSec\": 12.3,\n"
+        "      \"settingArchetype\": \"Archetypal setting & lighting mood (no copied proper names/brands/numbers)\",\n"
+        "      \"emotionalGoal\": \"one of [%3]\",\n"
+        "      \"emotionalGoalNote\": \"Psychological retention mechanism of why this beat works\",\n"
+        "      \"sceneKind\": \"one of [%4]\",\n"
+        "      \"includedEventIds\": [\"E01\", \"E02\"],\n"
+        "      \"directorialNote\": \"How pacing, shot progression, and camera movement should escalate across this scene\"\n"
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        "STRICT STAGE-1 RULES:\n"
+        "1. Group choppy mid-sentence auto-caption fragments into the SAME macro scene.\n"
+        "2. Attach short silent reaction/transition beats (<= 5s) INSIDE the dramatic scene they resolve, set up, or bridge — "
+        "do NOT create empty standalone scenes with no dialogue unless a silent montage exceeds 6 seconds.\n"
+        "3. Aim for cohesive dramatic scenes (~4-7 scenes for a 30-60s script, scaling naturally for longer pieces).\n"
+        "4. For scripts >= 180s, set suggestedPartCount (~1 part per 75-110s) and assign partNumber (1..suggestedPartCount) so every unfinished part ends on an active point-of-no-return turning point; for scripts < 180s set suggestedPartCount=1.\n"
+        "5. Account for EVERY timeline event E01..E%5 in strict order, covering 0.00 to %6s without gaps.\n"
+        "6. Keep castRoles, settingArchetype, hookMechanic, escalationPattern, and cliffhangerPattern strictly archetypal/reusable (NO copied proper names, cities, brands, or specific dollar figures). "
+        "When the source uses a venue-specific proof/entry item (like an airplane boarding pass), describe its functional role (e.g., 'venue-native booking/proof of rightful access') rather than leaving generic 'pass' jargon that would sound confusing in a different building.\n")
+        .arg(analysis.formatForPrompt(),
+             replyFileName,
+             VideoStoryTemplate::emotionalGoalPresets().join(QStringLiteral(", ")),
+             VideoStoryTemplate::sceneKindPresets().join(QStringLiteral(", ")),
+             QStringLiteral("%1").arg(analysis.events.size(), 2, 10, QLatin1Char('0')),
+             QString::number(analysis.durationSec, 'f', 2),
+             VideoStoryTemplate::socialNeedIds().join(QStringLiteral(", ")),
+             VideoStoryTemplate::narrativeMechanismIds().join(QStringLiteral(", ")),
+             contextBlock);
+}
+
+QString VideoStoryExtractor::_buildSubtitleStage2DirectorPrompt(
+    const SubtitleTimelineAnalysis &analysis,
+    const QJsonObject &stage1Blueprint,
+    const QString &replyFileName) const
+{
+    const QString blueprintJson = QString::fromUtf8(
+        QJsonDocument(stage1Blueprint).toJson(QJsonDocument::Indented));
+
+    return QStringLiteral(
+        "You are a Film Director converting Stage 1's dramatic blueprint and the exact subtitle timeline into the final reusable Video Story Template JSON.\n\n"
+        "ORIGINAL PREPROCESSED TIMELINE:\n%1\n\n"
+        "STAGE 1 DRAMATIC BLUEPRINT:\n%2\n\n"
+        "STRICT STAGE-2 DIRECTING & PRECISION RULES:\n"
+        "1. Preserve Stage 1's cohesive `macroScenes` (including `partNumber`), DNA fields (`socialNeedId`, `narrativeMechanismId`, `suggestedPartCount`, "
+        "`hookMechanic`, `escalationPattern`, `cliffhangerPattern`), and consistent `castRoles` speaker names. Do NOT split short silent pauses into empty scenes.\n"
+        "2. Inside each Scene, build concrete timed `subscenes` (inferred directorial shots):\n"
+        "   - Every SILENT_GAP and SFX_ONLY event MUST be its own subscene with `speechKind`: \"Silent / Music only\" and `transcript`: \"\" "
+        "(describe the inferred visual action & sound cue in `actionSummary`).\n"
+        "   - Every speaker turn change (especially EXPLICIT_SPEAKER_CHANGE) MUST be its own subscene with intentional shot/reverse-shot coverage "
+        "(`Over-the-Shoulder (OTS)`, `Close-Up (CU)`, `Medium Close-Up (MCU)`, `Two-Shot`, `Insert / Detail Shot`). NEVER merge two speakers into one subscene.\n"
+        "   - Merge consecutive mid-sentence choppy fragments by the SAME speaker into ONE subscene, unless an emotional turn or punchline warrants a deliberate closer cut.\n"
+        "   - Use PURPOSEFUL `cameraMotion` variety across the arc (`Push-in / Zoom in` on realizations/escalations, `Tracking / Follow` on entrances/movement, "
+        "`Pan / Tilt` on reveals/crowd reactions, `Handheld` on raw confrontation, `Static` on composed/deadpan holds) — ALWAYS use exact canonical labels.\n"
+        "   - Keep every `actionSummary` strictly SIMPLE and 3D-filmable (conversations, standing, turning, handing over an object, entering a room, glancing at a phone — NEVER fighting, brawls, car chases, or stunts).\n"
+        "3. 100% VERBATIM TRANSCRIPT FIDELITY:\n"
+        "   - Every spoken word from every SPEECH event E01..E%3 MUST appear verbatim and in chronological order across subscene `transcript` fields.\n"
+        "   - Never drop words, never invent spoken words, and never put `[SFX]` brackets inside `transcript`.\n"
+        "4. CONTIGUOUS TIMESTAMPS:\n"
+        "   - Subscenes must form an unbroken chain from 0.00 to %4s (`sub[i].endSec == sub[i+1].startSec`).\n"
+        "5. ANTI-COPYING ORIGINALITY:\n"
+        "   - Keep `transcript` verbatim for rhythm study, BUT keep `actionSummary`, `subjectsDescription`, `backgroundDescription`, `hookMechanic`, `escalationPattern`, and `cliffhangerPattern` archetypal and reusable "
+        "(NO copied proper names, cities, brands, or specific dollar amounts from the transcript).\n\n"
+        "CONTROLLED VOCABULARIES (use these exact canonical labels):\n"
+        "- emotionalGoal: [%5]\n"
+        "- speechKind: [%6]\n"
+        "- sceneKind: [%7]\n"
+        "- viewKind: [%8]\n"
+        "- cameraMotion: [%9]\n\n"
+        "Write ONE strict JSON object to '%10' (or output ONLY that JSON object as plain text, no markdown fences):\n"
+        "{\n"
+        "  \"audioTranscribed\": true,\n"
+        "  \"language\": \"English\",\n"
+        "  \"socialNeedId\": \"significance\",\n"
+        "  \"narrativeMechanismId\": \"status_reversal\",\n"
+        "  \"suggestedPartCount\": 1,\n"
+        "  \"hookMechanic\": \"Abstract 0-15s hook mechanic\",\n"
+        "  \"escalationPattern\": \"Abstract cost/hope escalation cadence\",\n"
+        "  \"cliffhangerPattern\": \"Abstract turning-point/part-ending mechanic\",\n"
+        "  \"overallSummary\": \"1-2 sentence reusable story pattern summary\",\n"
+        "  \"emotionalArcSummary\": \"e.g. Curiosity -> Tension -> Discovery -> Triumph\",\n"
+        "  \"scenes\": [\n"
+        "    {\n"
+        "      \"title\": \"Short dramatic beat title\",\n"
+        "      \"partNumber\": 1,\n"
+        "      \"phraseTranscript\": \"Combined verbatim spoken text across this scene's subscenes\",\n"
+        "      \"emotionalGoal\": \"Curiosity\",\n"
+        "      \"emotionalGoalNote\": \"Psychological retention mechanism of why this beat works\",\n"
+        "      \"sceneKind\": \"Hook\",\n"
+        "      \"subscenes\": [\n"
+        "        {\n"
+        "          \"startSec\": 0.0,\n"
+        "          \"endSec\": 2.4,\n"
+        "          \"transcript\": \"Exact verbatim spoken slice (EMPTY string if silent/SFX-only beat)\",\n"
+        "          \"emotionalGoal\": \"Curiosity\",\n"
+        "          \"emotionalGoalNote\": \"Specific emotional goal of this shot\",\n"
+        "          \"speechKind\": \"On-camera dialogue\",\n"
+        "          \"speaker\": \"Protagonist / Antagonist / Ally / Narrator / None\",\n"
+        "          \"speechTone\": \"measured, candid, urgent, silent, etc.\",\n"
+        "          \"sceneKind\": \"Hook\",\n"
+        "          \"actionSummary\": \"Simple grounded 3D-filmable visual staging inferred from timing & dialogue (reusable, no copied names/brands)\",\n"
+        "          \"viewKind\": \"Medium Close-Up (MCU)\",\n"
+        "          \"cameraMotion\": \"Push-in / Zoom in\",\n"
+        "          \"subjectsDescription\": \"Archetypal character role, expression & body language\",\n"
+        "          \"backgroundDescription\": \"Archetypal setting & lighting mood\"\n"
+        "        }\n"
+        "      ]\n"
+        "    }\n"
+        "  ]\n"
+        "}\n")
+        .arg(analysis.formatForPrompt(),
+             blueprintJson,
+             QStringLiteral("%1").arg(analysis.events.size(), 2, 10, QLatin1Char('0')),
+             QString::number(analysis.durationSec, 'f', 2),
+             VideoStoryTemplate::emotionalGoalPresets().join(QStringLiteral(", ")),
+             VideoStoryTemplate::speechKindPresets().join(QStringLiteral(", ")),
+             VideoStoryTemplate::sceneKindPresets().join(QStringLiteral(", ")),
+             VideoStoryTemplate::viewKindPresets().join(QStringLiteral(", ")),
+             VideoStoryTemplate::cameraMotionPresets().join(QStringLiteral(", ")),
+             replyFileName);
+}
+
+QString VideoStoryExtractor::_buildSubtitleSingleStagePrompt(
+    const SubtitleTimelineAnalysis &analysis,
+    const QString &replyFileName,
+    const QString &sourceContextHint,
+    int suggestedPartCountHint) const
+{
+    QString contextBlock;
+    if (!sourceContextHint.trimmed().isEmpty() || suggestedPartCountHint > 1)
+    {
+        contextBlock = QStringLiteral("SOURCE SERIES & EPISODE BOUNDARY CONTEXT (structure/partNumber alignment only — NEVER copy proper names):\n")
+            + sourceContextHint.trimmed() + QStringLiteral("\n\n");
+    }
+    return QStringLiteral(
+        "You are an expert Story Structure Analyst & Film Director building an ORIGINAL, REUSABLE Video Story Template from SUBTITLES ONLY "
+        "(no video file is provided, intentionally so we capture the emotional & dramatic skeleton without copying the original visuals).\n\n"
+        "%10%1\n\n"
+        "STRICT DEDUCTION & TEMPLATE RULES:\n"
+        "1. SCENE BOUNDARIES: Group choppy mid-sentence fragments into cohesive dramatic scenes (~4-7 scenes for a 30-60s piece). "
+        "Attach short silent reaction/transition pauses (<= 5s) inside the scene they resolve or bridge (avoid empty standalone scenes).\n"
+        "2. SUBSCENES: Every SILENT_GAP and SFX_ONLY event MUST be its own subscene with `speechKind`: \"Silent / Music only\" and `transcript`: \"\". "
+        "Every speaker turn change (EXPLICIT_SPEAKER_CHANGE) MUST be its own subscene (never merge two speakers). Vary `cameraMotion` purposefully across turns.\n"
+        "3. VERBATIM TRANSCRIPT: Preserve EVERY spoken word from SPEECH events E01..E%2 verbatim and in chronological order. Never include `[SFX]` tags inside `transcript`.\n"
+        "4. CONTIGUOUS TIMESTAMPS: Cover 0.00 to %3s continuously with zero gaps and zero overlaps.\n"
+        "5. ORIGINALITY: Keep `actionSummary`, `subjectsDescription`, and `backgroundDescription` archetypal and reusable (NO copied proper names, cities, brands, or dollar figures).\n\n"
+        "CONTROLLED VOCABULARIES:\n"
+        "- emotionalGoal: [%4]\n"
+        "- speechKind: [%5]\n"
+        "- sceneKind: [%6]\n"
+        "- viewKind: [%7]\n"
+        "- cameraMotion: [%8]\n\n"
+        "Write ONE strict JSON object with a non-empty \"scenes\" array to '%9' (or output ONLY that JSON object, no markdown fences).\n")
+        .arg(analysis.formatForPrompt(),
+             QStringLiteral("%1").arg(analysis.events.size(), 2, 10, QLatin1Char('0')),
+             QString::number(analysis.durationSec, 'f', 2),
+             VideoStoryTemplate::emotionalGoalPresets().join(QStringLiteral(", ")),
+             VideoStoryTemplate::speechKindPresets().join(QStringLiteral(", ")),
+             VideoStoryTemplate::sceneKindPresets().join(QStringLiteral(", ")),
+             VideoStoryTemplate::viewKindPresets().join(QStringLiteral(", ")),
+             VideoStoryTemplate::cameraMotionPresets().join(QStringLiteral(", ")),
+             replyFileName,
+             contextBlock);
+}
+
+QString VideoStoryExtractor::_buildSubtitleRepairPrompt(
+    const SubtitleTimelineAnalysis &analysis,
+    const VideoStoryTemplate &draft,
+    const QStringList &issues,
+    const QString &replyFileName) const
+{
+    QJsonObject draftSummary{
+        {QStringLiteral("language"), draft.language},
+        {QStringLiteral("overallSummary"), draft.overallSummary},
+        {QStringLiteral("emotionalArcSummary"), draft.emotionalArcSummary},
+        {QStringLiteral("scenes"), draft.toJson().value(QStringLiteral("scenes"))},
+    };
+    const QString draftJson = QString::fromUtf8(QJsonDocument(draftSummary).toJson(QJsonDocument::Indented));
+
+    return QStringLiteral(
+        "You are a Story Template Quality Editor. Fix ONLY the specific validation defects listed below while preserving the rest of the template.\n\n"
+        "VALIDATION DEFECTS TO FIX:\n- %1\n\n"
+        "SOURCE PREPROCESSED TIMELINE:\n%2\n\n"
+        "CURRENT DRAFT TEMPLATE:\n%3\n\n"
+        "Keep every spoken word verbatim in order, keep every SILENT_GAP/SFX_ONLY as its own `Silent / Music only` subscene with empty `transcript`, "
+        "keep speakers separated across turns, keep timestamps contiguous from 0.00 to %4s, and keep visual descriptions archetypal (no copied names/brands).\n"
+        "Write the repaired JSON object (same schema with \"scenes\" array) to '%5' (or output ONLY that JSON object).\n")
+        .arg(issues.join(QStringLiteral("\n- ")),
+             analysis.formatForPrompt(),
+             draftJson,
+             QString::number(analysis.durationSec, 'f', 2),
+             replyFileName);
+}
+
+QCoro::Task<QJsonObject> VideoStoryExtractor::_runCliJson(
     AbstractCli *cli,
     const QString &templateDirPath,
     const QString &prompt,
     const QString &replyFileName,
-    QString *outError)
+    const QString &requiredArrayKey,
+    const QString &alternateArrayKey,
+    QString *outError,
+    bool *outHardStop)
 {
+    if (outHardStop) *outHardStop = false;
     if (!cli)
     {
         if (outError) *outError = tr("No AI CLI selected.");
         co_return {};
     }
+
+    auto hasExpectedKey = [&](const QJsonObject &obj) {
+        if (obj.isEmpty())
+        {
+            return false;
+        }
+        if (!requiredArrayKey.isEmpty() && !obj.value(requiredArrayKey).toArray().isEmpty())
+        {
+            return true;
+        }
+        if (!alternateArrayKey.isEmpty() && !obj.value(alternateArrayKey).toArray().isEmpty())
+        {
+            return true;
+        }
+        return false;
+    };
 
     QString activePrompt = prompt;
     for (int attempt = 1; attempt <= 2; ++attempt)
@@ -772,11 +1436,11 @@ QCoro::Task<QJsonObject> VideoStoryExtractor::_runCliAnalysis(
 
         const QString fileReply = readAndRemoveReplyFile(templateDirPath, cli, replyFileName);
         QJsonObject parsed = extractFirstJsonObject(fileReply);
-        if (parsed.isEmpty())
+        if (!hasExpectedKey(parsed))
         {
             parsed = extractFirstJsonObject(res.output);
         }
-        if (!parsed.isEmpty() && !parsed.value(QStringLiteral("scenes")).toArray().isEmpty())
+        if (hasExpectedKey(parsed))
         {
             co_return parsed;
         }
@@ -784,6 +1448,7 @@ QCoro::Task<QJsonObject> VideoStoryExtractor::_runCliAnalysis(
         const CliErrorKind errKind = cli->classifyError(res.errorOutput + QLatin1Char('\n') + res.output);
         if (errKind == CliErrorKind::AuthRequired)
         {
+            if (outHardStop) *outHardStop = true;
             if (outError)
             {
                 *outError = tr("%1 requires authentication. Please log in and retry.").arg(cli->getName());
@@ -792,6 +1457,7 @@ QCoro::Task<QJsonObject> VideoStoryExtractor::_runCliAnalysis(
         }
         if (errKind == CliErrorKind::QuotaExceeded)
         {
+            if (outHardStop) *outHardStop = true;
             if (outError)
             {
                 *outError = tr("%1 hit its quota/rate limit. Select another CLI and retry.").arg(cli->getName());
@@ -804,7 +1470,7 @@ QCoro::Task<QJsonObject> VideoStoryExtractor::_runCliAnalysis(
             emit progressChanged(72, tr("Retrying %1 for strict JSON output...").arg(cli->getName()));
             activePrompt = prompt + QStringLiteral(
                 "\n\nPREVIOUS ATTEMPT FAILED VALIDATION: Output ONLY ONE valid JSON object with a non-empty "
-                "\"scenes\" array (no prose or markdown outside the JSON).");
+                "\"%1\" array (no prose or markdown outside the JSON).").arg(requiredArrayKey);
         }
         else if (outError)
         {
@@ -819,6 +1485,326 @@ QCoro::Task<QJsonObject> VideoStoryExtractor::_runCliAnalysis(
     co_return {};
 }
 
+QCoro::Task<QJsonObject> VideoStoryExtractor::_runCliAnalysis(
+    AbstractCli *cli,
+    const QString &templateDirPath,
+    const QString &prompt,
+    const QString &replyFileName,
+    QString *outError)
+{
+    co_return co_await _runCliJson(
+        cli, templateDirPath, prompt, replyFileName,
+        QStringLiteral("scenes"), QString{}, outError, nullptr);
+}
+
+QCoro::Task<bool> VideoStoryExtractor::_runSubtitleOnlyAiPipeline(
+    VideoStoryTemplate &tpl,
+    const SubtitleTimelineAnalysis &analysis,
+    const QString &templateDirPath,
+    AbstractCli *cli,
+    QString *outError,
+    const QString &sourceContextHint,
+    int suggestedPartCountHint)
+{
+    if (!cli)
+    {
+        if (outError) *outError = tr("No AI CLI selected.");
+        co_return false;
+    }
+
+    // Stage 1: Story & Scene Architect (deduce cast roles, silent visual beats, cohesive macro scenes).
+    emit progressChanged(22, tr("Stage 1/2: Deducing story beats, speakers & silent gaps with %1...")
+                                  .arg(cli->getName()));
+    const QString s1Reply = QStringLiteral("story_template_subtitles_stage1.json");
+    const QString s1Prompt = _buildSubtitleStage1ArchitectPrompt(
+        analysis, s1Reply, sourceContextHint, suggestedPartCountHint);
+    QString s1Error;
+    bool hardStop = false;
+    const QJsonObject s1Obj = co_await _runCliJson(
+        cli, templateDirPath, s1Prompt, s1Reply,
+        QStringLiteral("macroScenes"), QStringLiteral("scenes"), &s1Error, &hardStop);
+    if (m_cancelled)
+    {
+        co_return false;
+    }
+    if (hardStop)
+    {
+        if (outError) *outError = s1Error;
+        co_return false;
+    }
+
+    QJsonObject finalAnalysisObj;
+    QString s2Error;
+
+    // Fast path: if CLI directly emitted a full "scenes" payload (e.g., single-shot CLI/mock), use it directly.
+    if (!s1Obj.value(QStringLiteral("scenes")).toArray().isEmpty()
+        && s1Obj.value(QStringLiteral("macroScenes")).toArray().isEmpty())
+    {
+        finalAnalysisObj = s1Obj;
+    }
+    else if (!s1Obj.value(QStringLiteral("macroScenes")).toArray().isEmpty())
+    {
+        // Stage 2: Shot Director & Template Builder (turn blueprint + timeline into timed subscenes).
+        emit progressChanged(56, tr("Stage 2/2: Directing shots, pacing & emotional tags with %1...")
+                                      .arg(cli->getName()));
+        const QString s2Reply = QStringLiteral("story_template_subtitles_stage2.json");
+        const QString s2Prompt = _buildSubtitleStage2DirectorPrompt(analysis, s1Obj, s2Reply);
+        finalAnalysisObj = co_await _runCliJson(
+            cli, templateDirPath, s2Prompt, s2Reply,
+            QStringLiteral("scenes"), QString{}, &s2Error, &hardStop);
+        if (m_cancelled)
+        {
+            co_return false;
+        }
+        if (hardStop)
+        {
+            if (outError) *outError = s2Error;
+            co_return false;
+        }
+    }
+
+    // Graceful degradation: if 2-stage didn't produce scenes (and not auth/quota), try single-stage preprocessed prompt.
+    if (finalAnalysisObj.isEmpty() && !hardStop)
+    {
+        emit progressChanged(68, tr("Running single-pass subtitle deduction with %1...").arg(cli->getName()));
+        const QString singleReply = QStringLiteral("story_template_subtitles_single.json");
+        const QString singlePrompt = _buildSubtitleSingleStagePrompt(
+            analysis, singleReply, sourceContextHint, suggestedPartCountHint);
+        QString singleErr;
+        finalAnalysisObj = co_await _runCliJson(
+            cli, templateDirPath, singlePrompt, singleReply,
+            QStringLiteral("scenes"), QString{}, &singleErr, &hardStop);
+        if (m_cancelled)
+        {
+            co_return false;
+        }
+        if (finalAnalysisObj.isEmpty())
+        {
+            if (outError)
+            {
+                *outError = !singleErr.isEmpty() ? singleErr : (!s2Error.isEmpty() ? s2Error : s1Error);
+            }
+            co_return false;
+        }
+    }
+
+    QString parseErr;
+    VideoStoryTemplate candidate = tpl;
+    // Inherit Stage 1 Story DNA fields in case Stage 2 omitted any top-level DNA key.
+    if (!s1Obj.isEmpty())
+    {
+        const QString s1Need = VideoStoryTemplate::normalizeSocialNeedId(
+            s1Obj.value(QStringLiteral("socialNeedId")).toString());
+        if (!s1Need.isEmpty()) candidate.socialNeedId = s1Need;
+        const QString s1Mech = VideoStoryTemplate::normalizeNarrativeMechanismId(
+            s1Obj.value(QStringLiteral("narrativeMechanismId")).toString());
+        if (!s1Mech.isEmpty()) candidate.narrativeMechanismId = s1Mech;
+        if (!s1Obj.value(QStringLiteral("hookMechanic")).toString().trimmed().isEmpty())
+            candidate.hookMechanic = s1Obj.value(QStringLiteral("hookMechanic")).toString().trimmed();
+        if (!s1Obj.value(QStringLiteral("escalationPattern")).toString().trimmed().isEmpty())
+            candidate.escalationPattern = s1Obj.value(QStringLiteral("escalationPattern")).toString().trimmed();
+        if (!s1Obj.value(QStringLiteral("cliffhangerPattern")).toString().trimmed().isEmpty())
+            candidate.cliffhangerPattern = s1Obj.value(QStringLiteral("cliffhangerPattern")).toString().trimmed();
+        const int s1Parts = s1Obj.value(QStringLiteral("suggestedPartCount")).toInt(0);
+        if (s1Parts >= 1) candidate.suggestedPartCount = qBound(1, s1Parts, 10);
+        if (s1Obj.value(QStringLiteral("hasColdOpenPreview")).toBool(false))
+            candidate.hasColdOpenPreview = true;
+        const QString s1ColdPat = s1Obj.value(QStringLiteral("coldOpenPreviewPattern")).toString().trimmed();
+        if (!s1ColdPat.isEmpty()) candidate.coldOpenPreviewPattern = s1ColdPat;
+        const QJsonArray s1Cands = s1Obj.value(QStringLiteral("intensePreviewCandidates")).toArray();
+        if (!s1Cands.isEmpty())
+        {
+            candidate.intensePreviewCandidates.clear();
+            for (const QJsonValue &cv : s1Cands)
+            {
+                const QString s = cv.toString().trimmed();
+                if (!s.isEmpty()) candidate.intensePreviewCandidates.append(s);
+            }
+        }
+    }
+    if (!applyCliAnalysisJson(finalAnalysisObj, candidate, nullptr, &parseErr))
+    {
+        if (outError) *outError = parseErr;
+        co_return false;
+    }
+    if (candidate.socialNeedId.isEmpty()) candidate.socialNeedId = QStringLiteral("significance");
+    if (candidate.narrativeMechanismId.isEmpty()) candidate.narrativeMechanismId = QStringLiteral("status_reversal");
+    if (candidate.suggestedPartCount < 1) candidate.suggestedPartCount = candidate.effectiveSuggestedPartCount();
+
+    // Deterministic post-validation & auto-repair (0ms).
+    emit progressChanged(84, tr("Validating transcript fidelity, silent beats & timeline contiguity..."));
+    QStringList issues = validateAndRepairSubtitleTemplate(candidate, analysis);
+
+    // Conditional surgical repair pass ONLY when validation detects a real defect.
+    if (!issues.isEmpty() && !m_cancelled)
+    {
+        emit progressChanged(88, tr("Refining %1 detected subtitle alignment issue(s) with %2...")
+                                      .arg(issues.size()).arg(cli->getName()));
+        const QString repairReply = QStringLiteral("story_template_subtitles_repair.json");
+        const QString repairPrompt = _buildSubtitleRepairPrompt(analysis, candidate, issues, repairReply);
+        QString repairErr;
+        bool repairHardStop = false;
+        const QJsonObject repairedObj = co_await _runCliJson(
+            cli, templateDirPath, repairPrompt, repairReply,
+            QStringLiteral("scenes"), QString{}, &repairErr, &repairHardStop);
+        if (!m_cancelled && !repairedObj.isEmpty())
+        {
+            VideoStoryTemplate repaired = candidate;
+            if (applyCliAnalysisJson(repairedObj, repaired, nullptr, nullptr))
+            {
+                const QStringList repairedIssues = validateAndRepairSubtitleTemplate(repaired, analysis);
+                if (repairedIssues.size() <= issues.size())
+                {
+                    candidate = repaired;
+                    issues = repairedIssues;
+                }
+            }
+        }
+    }
+
+    tpl = candidate;
+    tpl.inputMode = QStringLiteral("subtitles_only");
+    tpl.extractorCli = cli->getName();
+    co_return true;
+}
+
+QCoro::Task<ExtractionResult> VideoStoryExtractor::_extractFromSubtitlesOnly(
+    ExtractionOptions options, AbstractCli *cli)
+{
+    ExtractionResult result;
+
+    QString parseErr;
+    QList<SrtCue> cues;
+    QString baseName = options.customTemplateName.trimmed();
+    QString rawText = options.rawSubtitleContent;
+
+    if (!options.importedSrtPath.trimmed().isEmpty() && QFileInfo::exists(options.importedSrtPath))
+    {
+        emit progressChanged(5, tr("Parsing subtitle file..."));
+        cues = SrtParser::parseFile(options.importedSrtPath, &parseErr);
+        if (baseName.isEmpty())
+        {
+            baseName = QFileInfo(options.importedSrtPath).completeBaseName();
+        }
+    }
+    else if (!rawText.trimmed().isEmpty())
+    {
+        emit progressChanged(5, tr("Parsing pasted subtitles..."));
+        cues = SrtParser::parse(rawText, &parseErr);
+        if (baseName.isEmpty())
+        {
+            baseName = QStringLiteral("Subtitles Story");
+        }
+    }
+    else
+    {
+        result.errorMessage = tr("Import a subtitle file (.srt / .vtt) or paste subtitles before extracting.");
+        co_return result;
+    }
+
+    if (cues.isEmpty())
+    {
+        result.errorMessage = parseErr.isEmpty()
+            ? tr("No valid timed cues were found in the subtitle file.")
+            : parseErr;
+        co_return result;
+    }
+
+    emit progressChanged(12, tr("Analyzing subtitle pacing, speaker turns & silent beats (%1 cues)...")
+                                  .arg(cues.size()));
+    const SubtitleTimelineAnalysis analysis = SrtParser::analyzeTimeline(cues);
+
+    VideoStoryTemplate tpl;
+    tpl.id = options.existingTemplateId.trimmed().isEmpty()
+        ? m_store->createTemplateId(baseName.isEmpty() ? QStringLiteral("subtitles") : baseName)
+        : options.existingTemplateId.trimmed();
+    tpl.name = baseName.isEmpty() ? tpl.id : baseName;
+    tpl.sourceVideoPath.clear();
+    tpl.sourceUrl = options.sourceUrl.trimmed();
+    tpl.inputMode = QStringLiteral("subtitles_only");
+    tpl.durationSec = analysis.durationSec;
+    if (analysis.coldOpen.detected)
+    {
+        tpl.hasColdOpenPreview = true;
+        tpl.trueBeginSec = analysis.coldOpen.trueBeginSec;
+        tpl.coldOpenReplayStartSec = analysis.coldOpen.replayStartSec;
+        tpl.coldOpenReplayEndSec = analysis.coldOpen.replayEndSec;
+    }
+    if (options.suggestedPartCountHint >= 1)
+    {
+        tpl.suggestedPartCount = qBound(1, options.suggestedPartCountHint, 10);
+    }
+    tpl.width = 0;
+    tpl.height = 0;
+    tpl.fps = 0.0;
+    tpl.hasAudio = false;
+    tpl.extractorCli = cli ? cli->getName() : QString{};
+    tpl.transcriptCues = cues;
+    tpl.transcriptSource = QStringLiteral("srt");
+
+    const QDir tplDir = m_store->templateDir(tpl.id);
+    QDir().mkpath(tplDir.absolutePath());
+
+    if (!options.importedSrtPath.trimmed().isEmpty() && QFileInfo::exists(options.importedSrtPath))
+    {
+        QString copyErr;
+        const QString relSrt = m_store->importSrtFile(tpl.id, options.importedSrtPath, &copyErr);
+        if (!relSrt.isEmpty())
+        {
+            tpl.srtRelPath = relSrt;
+        }
+    }
+    else
+    {
+        QString writeErr;
+        const QString relSrt = m_store->saveSrtContent(tpl.id, SrtParser::toSrt(cues), &writeErr);
+        if (!relSrt.isEmpty())
+        {
+            tpl.srtRelPath = relSrt;
+        }
+    }
+
+    bool cliSuccess = false;
+    QString cliError;
+    if (cli)
+    {
+        cliSuccess = co_await _runSubtitleOnlyAiPipeline(
+            tpl, analysis, tplDir.absolutePath(), cli, &cliError,
+            options.sourceContextHint, options.suggestedPartCountHint);
+        if (m_cancelled)
+        {
+            result.cancelled = true;
+            co_return result;
+        }
+    }
+
+    if (!cliSuccess)
+    {
+        result.usedFallbackWithoutCli = true;
+        buildSubtitleFallbackScenes(tpl, analysis);
+        const QString msg = cli
+            ? tr("AI CLI subtitle deduction failed (%1). Built deterministic scenes from subtitle gaps & turns — you can edit or click Re-analyze.")
+                  .arg(cliError.isEmpty() ? tr("unknown error") : cliError)
+            : tr("No AI CLI selected. Built deterministic scenes from subtitle gaps & turns.");
+        result.warningMessage = msg;
+        emit warningRaised(msg);
+    }
+
+    emit progressChanged(94, tr("Saving subtitle-only story template..."));
+    QString saveErr;
+    if (!m_store->saveTemplate(tpl, &saveErr))
+    {
+        result.errorMessage = saveErr;
+        co_return result;
+    }
+
+    emit progressChanged(100, tr("Deduced %1 scenes (%2 beats) from subtitles.")
+                                   .arg(tpl.scenes.size()).arg(tpl.totalSubsceneCount()));
+    result.ok = true;
+    result.storyTemplate = tpl;
+    co_return result;
+}
+
 QCoro::Task<ExtractionResult> VideoStoryExtractor::extract(ExtractionOptions options, AbstractCli *cli)
 {
     ExtractionResult result;
@@ -829,9 +1815,22 @@ QCoro::Task<ExtractionResult> VideoStoryExtractor::extract(ExtractionOptions opt
         result.errorMessage = tr("Template store is not initialized.");
         co_return result;
     }
-    if (options.sourceVideoPath.trimmed().isEmpty() || !QFileInfo::exists(options.sourceVideoPath))
+
+    const bool hasVideo = !options.subtitleOnlyMode
+        && !options.sourceVideoPath.trimmed().isEmpty()
+        && QFileInfo::exists(options.sourceVideoPath);
+    const bool hasSubtitles = (!options.importedSrtPath.trimmed().isEmpty()
+                               && QFileInfo::exists(options.importedSrtPath))
+        || !options.rawSubtitleContent.trimmed().isEmpty();
+
+    if (options.subtitleOnlyMode || (!hasVideo && hasSubtitles))
     {
-        result.errorMessage = tr("Video file does not exist.");
+        co_return co_await _extractFromSubtitlesOnly(std::move(options), cli);
+    }
+
+    if (!hasVideo)
+    {
+        result.errorMessage = tr("Provide a video file (with optional subtitles) or a subtitle file (.srt / .vtt).");
         co_return result;
     }
 
@@ -860,6 +1859,7 @@ QCoro::Task<ExtractionResult> VideoStoryExtractor::extract(ExtractionOptions opt
         ? videoFi.completeBaseName()
         : options.customTemplateName.trimmed();
     tpl.sourceVideoPath = videoFi.absoluteFilePath();
+    tpl.inputMode = QStringLiteral("video");
     tpl.durationSec = cuts.metadata.durationSec;
     tpl.width = cuts.metadata.width;
     tpl.height = cuts.metadata.height;
@@ -1068,6 +2068,68 @@ QCoro::Task<ExtractionResult> VideoStoryExtractor::reanalyzeAnnotations(
         co_return result;
     }
 
+    // Subtitle-only templates run the dedicated 2-stage Architect -> Director subtitle workflow.
+    if (currentTemplate.isSubtitleOnly())
+    {
+        QList<SrtCue> cues = currentTemplate.transcriptCues;
+        if (cues.isEmpty())
+        {
+            // Synthesize timed cues from existing subscene transcripts if user edited them manually.
+            for (const auto &sc : currentTemplate.scenes)
+            {
+                for (const auto &sub : sc.subscenes)
+                {
+                    if (!sub.transcript.trimmed().isEmpty())
+                    {
+                        SrtCue c;
+                        c.index = cues.size() + 1;
+                        c.startSec = sub.startSec;
+                        c.endSec = sub.endSec;
+                        c.text = sub.transcript.trimmed();
+                        cues.append(c);
+                    }
+                }
+            }
+        }
+        if (cues.isEmpty())
+        {
+            result.errorMessage = tr("Template has no subtitles to re-analyze. Import an .srt / .vtt file first.");
+            co_return result;
+        }
+        currentTemplate.transcriptCues = cues;
+        const SubtitleTimelineAnalysis analysis = SrtParser::analyzeTimeline(cues);
+        const QDir tplDir = m_store->templateDir(currentTemplate.id);
+        QDir().mkpath(tplDir.absolutePath());
+
+        QString cliError;
+        const bool ok = co_await _runSubtitleOnlyAiPipeline(
+            currentTemplate, analysis, tplDir.absolutePath(), cli, &cliError);
+        if (m_cancelled)
+        {
+            result.cancelled = true;
+            co_return result;
+        }
+        if (!ok)
+        {
+            result.errorMessage = cliError.isEmpty() ? tr("Subtitle re-analysis failed.") : cliError;
+            co_return result;
+        }
+
+        QString saveErr;
+        if (!m_store->saveTemplate(currentTemplate, &saveErr))
+        {
+            result.errorMessage = saveErr;
+            co_return result;
+        }
+
+        emit progressChanged(100, tr("Re-analysis complete (%1 scenes, %2 beats).")
+                                       .arg(currentTemplate.scenes.size())
+                                       .arg(currentTemplate.totalSubsceneCount()));
+        result.ok = true;
+        result.storyTemplate = currentTemplate;
+        co_return result;
+    }
+
     const QDir tplDir = m_store->templateDir(currentTemplate.id);
     QDir().mkpath(tplDir.absoluteFilePath(QStringLiteral("frames")));
     const QString workDirPath = tplDir.absoluteFilePath(QStringLiteral("work"));
@@ -1185,7 +2247,7 @@ QCoro::Task<ExtractionResult> VideoStoryExtractor::reanalyzeAnnotations(
 
 QCoro::Task<bool> VideoStoryExtractor::ensureClipsAndKeyframes(VideoStoryTemplate tpl)
 {
-    if (!m_store || tpl.id.isEmpty() || !QFileInfo::exists(tpl.sourceVideoPath))
+    if (!m_store || tpl.id.isEmpty() || tpl.isSubtitleOnly() || !QFileInfo::exists(tpl.sourceVideoPath))
     {
         co_return false;
     }

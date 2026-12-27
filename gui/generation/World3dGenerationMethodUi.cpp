@@ -73,7 +73,8 @@ QWidget *World3dGenerationMethodUi::createWorkspaceWidget(
         host.generationSettingsModel(),
         host.researchStoreModel(),
         wd,
-        parent);
+        parent,
+        host.storyTemplateStoreModel());
     studio->setObjectName(QStringLiteral("widgetEmbeddedWorld3dStudio"));
 
     QObject::connect(

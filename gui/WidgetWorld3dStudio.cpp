@@ -7,6 +7,7 @@
 
 #include "AbstractCli.h"
 #include "model/research/ResearchStore.h"
+#include "model/storytemplates/VideoStoryTemplateStore.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
 #include "model/videogen/VideoGeneratorGrok.h"
@@ -163,12 +164,14 @@ WidgetWorld3dStudio::WidgetWorld3dStudio(const QList<AbstractCli *> &availableCl
                                          TableGenerationSettings *generationSettings,
                                          ResearchStore *researchStore,
                                          const QString &workingDirPath,
-                                         QWidget *parent)
+                                         QWidget *parent,
+                                         StoryTemplates::VideoStoryTemplateStore *storyTemplateStore)
     : QWidget(parent)
     , m_workingDirPath(workingDirPath)
     , m_clis(availableClis)
     , m_generationSettings(generationSettings)
     , m_researchStore(researchStore)
+    , m_storyTemplateStore(storyTemplateStore)
     , m_workflow(new World3d::World3dProductionWorkflow(this))
 {
     auto *rootLay = new QVBoxLayout(this);
@@ -196,6 +199,14 @@ WidgetWorld3dStudio::WidgetWorld3dStudio(const QList<AbstractCli *> &availableCl
         m_labelRendererStatus->setToolTip(rendErr);
     }
     hdr->addWidget(m_labelRendererStatus);
+
+    m_btnWriteStoryOnly = new QPushButton(tr("Write Story (Text)"), this);
+    m_btnWriteStoryOnly->setObjectName(QStringLiteral("buttonWorld3dWriteStoryOnly"));
+    m_btnWriteStoryOnly->setToolTip(tr(
+        "Step 1–2 only: write and refine the new original story text (no 3D or video rendering yet) "
+        "so you can validate the story first before rendering 3D."));
+    hdr->addWidget(m_btnWriteStoryOnly);
+    connect(m_btnWriteStoryOnly, &QPushButton::clicked, this, &WidgetWorld3dStudio::_onRunStep1To2);
 
     m_btnStoryLab = new QPushButton(tr("Story Lab…"), this);
     m_btnStoryLab->setObjectName(QStringLiteral("buttonWorld3dStoryLab"));
@@ -276,6 +287,12 @@ WidgetWorld3dStudio::WidgetWorld3dStudio(const QList<AbstractCli *> &availableCl
     });
 
     _populateCliCombos();
+    _populateStoryTemplates();
+    if (m_storyTemplateStore)
+    {
+        connect(m_storyTemplateStore, &StoryTemplates::VideoStoryTemplateStore::templatesChanged,
+                this, &WidgetWorld3dStudio::_populateStoryTemplates);
+    }
     _populateVideoGeneratorCheckboxes();
     _populatePradizeProducts();
     _updatePsychologyTooltips();
@@ -382,6 +399,22 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     auto *storyBox = new QGroupBox(tr("Story Core & Storytelling Psychology"), body);
     auto *storyForm = new QFormLayout(storyBox);
 
+    m_comboStoryTemplate = new QComboBox(storyBox);
+    m_comboStoryTemplate->setObjectName(QStringLiteral("comboWorld3dStoryTemplate"));
+    m_comboStoryTemplate->setToolTip(tr(
+        "Optional: reuse the emotional arc, pacing, shot mix, and target length from a saved "
+        "Video Story Template (including subtitle-only DNA). Writes a brand-new original story "
+        "first without copying source dialogue, then renders 3D part-by-part for validation."));
+    connect(m_comboStoryTemplate, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, &WidgetWorld3dStudio::_onStoryTemplateSelected);
+    storyForm->addRow(tr("Story DNA template:"), m_comboStoryTemplate);
+
+    m_labelStoryTemplateSummary = new QLabel(storyBox);
+    m_labelStoryTemplateSummary->setWordWrap(true);
+    m_labelStoryTemplateSummary->setStyleSheet(QStringLiteral("color: #0f766e; font-size: 11px;"));
+    m_labelStoryTemplateSummary->setVisible(false);
+    storyForm->addRow(QString{}, m_labelStoryTemplateSummary);
+
     m_editIdea = new QPlainTextEdit(storyBox);
     m_editIdea->setObjectName(QStringLiteral("plainTextWorld3dIdea"));
     m_editIdea->setFixedHeight(78);
@@ -440,6 +473,18 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     m_spinTargetMinutes->setValue(5.0);
     m_spinTargetMinutes->setSuffix(tr(" min (min 5.0 min)"));
     storyForm->addRow(tr("Target duration:"), m_spinTargetMinutes);
+    connect(m_spinTargetMinutes, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double mins) {
+        if (m_updatingUi) return;
+        const auto &cfg = m_workflow->state().config;
+        if (!cfg.hasStoryTemplate()) return;
+        const int sec = qMax(15, int(std::lround(mins * 60.0)));
+        const bool matches = (cfg.sourceTemplateDurationSec >= 15 && std::abs(sec - cfg.sourceTemplateDurationSec) <= 1);
+        const int displaySec = matches ? cfg.sourceTemplateDurationSec : sec;
+        const QSignalBlocker b(m_spinTargetMinutes);
+        m_spinTargetMinutes->setSuffix(matches
+            ? tr(" min (%1s — matches subtitles)").arg(displaySec)
+            : tr(" min (%1s)").arg(displaySec));
+    });
 
     auto *partsBeginsRow = new QWidget(storyBox);
     auto *pbLay = new QHBoxLayout(partsBeginsRow);
@@ -456,11 +501,11 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
 
     m_spinNumberOfBegins = new QSpinBox(partsBeginsRow);
     m_spinNumberOfBegins->setObjectName(QStringLiteral("spinWorld3dNumberOfBegins"));
-    m_spinNumberOfBegins->setRange(1, 5);
+    m_spinNumberOfBegins->setRange(1, 12);
     m_spinNumberOfBegins->setValue(1);
     m_spinNumberOfBegins->setToolTip(tr(
         "Number of alternate opening versions to generate (>1 enables Min sec begin). "
-        "Each version varies script, camera, and actions while keeping character faces & background consistent so you can pick the best begin."));
+        "Combine with Flash-forward intense scene begins + Versions/intense scene to test multiple cuts of intense later scenes as opening previews."));
 
     m_spinMinSecBegin = new QSpinBox(partsBeginsRow);
     m_spinMinSecBegin->setObjectName(QStringLiteral("spinWorld3dMinSecBegin"));
@@ -481,10 +526,48 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     pbLay->addStretch(1);
     storyForm->addRow(tr("Parts & Alternate Begins:"), partsBeginsRow);
 
+    auto *ffRow = new QWidget(storyBox);
+    auto *ffLay = new QHBoxLayout(ffRow);
+    ffLay->setContentsMargins(0, 0, 0, 0);
+    ffLay->setSpacing(10);
+
+    m_chkFlashForwardBegins = new QCheckBox(tr("Flash-forward intense scene begins"), ffRow);
+    m_chkFlashForwardBegins->setObjectName(QStringLiteral("checkWorld3dFlashForwardBegins"));
+    m_chkFlashForwardBegins->setToolTip(tr(
+        "When enabled, Begin 2+ lift intense later scenes to play FIRST as spoiler-free previews, then start from the true chronological beginning and replay those scenes later."));
+
+    m_spinIntenseVersions = new QSpinBox(ffRow);
+    m_spinIntenseVersions->setObjectName(QStringLiteral("spinWorld3dIntenseSceneVersions"));
+    m_spinIntenseVersions->setRange(1, 4);
+    m_spinIntenseVersions->setValue(1);
+    m_spinIntenseVersions->setEnabled(false);
+    m_spinIntenseVersions->setToolTip(tr(
+        "How many alternate versions to generate for EACH picked intense scene (e.g. 2 intense scenes × 2 versions = 4 flash-forward preview begins)."));
+
+    ffLay->addWidget(m_chkFlashForwardBegins);
+    ffLay->addWidget(new QLabel(tr("Versions / intense scene:"), ffRow));
+    ffLay->addWidget(m_spinIntenseVersions);
+    ffLay->addStretch(1);
+    storyForm->addRow(tr("Flash-Forward Previews:"), ffRow);
+
+    connect(m_chkFlashForwardBegins, &QCheckBox::toggled,
+            this, &WidgetWorld3dStudio::_updateBeginAndPartControls);
+
     connect(m_spinNumberOfBegins, qOverload<int>(&QSpinBox::valueChanged),
             this, &WidgetWorld3dStudio::_updateBeginAndPartControls);
-    connect(m_spinTotalParts, qOverload<int>(&QSpinBox::valueChanged),
-            this, &WidgetWorld3dStudio::_updateBeginAndPartControls);
+    connect(m_spinTotalParts, qOverload<int>(&QSpinBox::valueChanged), this, [this](int newParts) {
+        if (!m_updatingUi && m_storyTemplateStore && m_workflow->state().config.hasStoryTemplate())
+        {
+            StoryTemplates::VideoStoryTemplate tpl;
+            if (m_storyTemplateStore->loadTemplate(m_workflow->state().config.sourceStoryTemplateId, &tpl))
+            {
+                m_workflow->mutableState().config.totalParts = newParts;
+                m_workflow->mutableState().config.storyTemplateDnaBrief = tpl.buildWorld3dStoryDnaBrief(newParts);
+                m_workflow->saveManifest();
+            }
+        }
+        _updateBeginAndPartControls();
+    });
 
     lay->addWidget(storyBox);
 
@@ -1382,11 +1465,206 @@ void WidgetWorld3dStudio::_populatePradizeProducts()
     }
 }
 
+void WidgetWorld3dStudio::setStoryTemplateStore(StoryTemplates::VideoStoryTemplateStore *store)
+{
+    if (m_storyTemplateStore == store)
+    {
+        return;
+    }
+    if (m_storyTemplateStore)
+    {
+        disconnect(m_storyTemplateStore, nullptr, this, nullptr);
+    }
+    m_storyTemplateStore = store;
+    if (m_storyTemplateStore)
+    {
+        connect(m_storyTemplateStore, &StoryTemplates::VideoStoryTemplateStore::templatesChanged,
+                this, &WidgetWorld3dStudio::_populateStoryTemplates);
+    }
+    _populateStoryTemplates();
+}
+
+void WidgetWorld3dStudio::_populateStoryTemplates()
+{
+    if (!m_comboStoryTemplate)
+    {
+        return;
+    }
+    const QString selectedId = m_workflow->state().config.sourceStoryTemplateId;
+    const QSignalBlocker blocker(m_comboStoryTemplate);
+    m_comboStoryTemplate->clear();
+    m_comboStoryTemplate->addItem(tr("(None — write from scratch, min 5.0 min)"), QString{});
+
+    int matchIdx = 0;
+    if (m_storyTemplateStore)
+    {
+        for (const auto &s : m_storyTemplateStore->listTemplates())
+        {
+            const bool subOnly = (s.inputMode == QLatin1String("subtitles_only") || s.sourceVideoPath.trimmed().isEmpty());
+            const QString label = tr("%1 (%2 · %3 scenes · %4)")
+                .arg(s.name,
+                     subOnly ? tr("Subtitles") : tr("Video"),
+                     QString::number(s.sceneCount),
+                     StoryTemplates::SrtParser::formatCompactTimestamp(s.durationSec));
+            m_comboStoryTemplate->addItem(label, s.id);
+            if (!selectedId.isEmpty() && s.id == selectedId)
+            {
+                matchIdx = m_comboStoryTemplate->count() - 1;
+            }
+        }
+    }
+    if (!selectedId.isEmpty() && matchIdx == 0)
+    {
+        const QString savedName = m_workflow->state().config.sourceStoryTemplateName.isEmpty()
+            ? selectedId
+            : m_workflow->state().config.sourceStoryTemplateName;
+        m_comboStoryTemplate->addItem(tr("%1 (saved snapshot)").arg(savedName), selectedId);
+        matchIdx = m_comboStoryTemplate->count() - 1;
+    }
+    m_comboStoryTemplate->setCurrentIndex(matchIdx);
+}
+
+bool WidgetWorld3dStudio::applyStoryTemplateById(const QString &templateId)
+{
+    auto &cfg = m_workflow->mutableState().config;
+    const QString cleanId = templateId.trimmed();
+    if (cleanId.isEmpty())
+    {
+        cfg.sourceStoryTemplateId.clear();
+        cfg.sourceStoryTemplateName.clear();
+        cfg.storyTemplateDnaBrief.clear();
+        cfg.sourceTemplateDurationSec = 0;
+        if (cfg.targetDurationSec < 300)
+        {
+            cfg.targetDurationSec = 300;
+        }
+        m_workflow->saveManifest();
+        _syncUiFromState();
+        return true;
+    }
+    if (!m_storyTemplateStore)
+    {
+        return false;
+    }
+    StoryTemplates::VideoStoryTemplate tpl;
+    QString err;
+    if (!m_storyTemplateStore->loadTemplate(cleanId, &tpl, &err))
+    {
+        _appendLog(tr("Could not load Story DNA template '%1': %2").arg(cleanId, err));
+        return false;
+    }
+
+    const int matchedSec = qMax(15, int(std::lround(tpl.durationSec)));
+    const int suggestedParts = tpl.effectiveSuggestedPartCount();
+    const auto props = tpl.computeWorld3dProportions();
+
+    cfg.sourceStoryTemplateId = tpl.id;
+    cfg.sourceStoryTemplateName = tpl.name;
+    cfg.sourceTemplateDurationSec = matchedSec;
+    cfg.targetDurationSec = matchedSec; // Match subtitles length by default!
+    cfg.totalParts = suggestedParts;
+    if (!tpl.socialNeedId.isEmpty())
+    {
+        cfg.socialNeedId = tpl.socialNeedId;
+    }
+    if (!tpl.narrativeMechanismId.isEmpty())
+    {
+        cfg.narrativeMechanismId = tpl.narrativeMechanismId;
+    }
+    cfg.dialoguePct = props.dialoguePct;
+    cfg.silentEmotionPct = props.silentEmotionPct;
+    cfg.environmentDetailPct = props.environmentDetailPct;
+    cfg.otherActionPct = props.otherActionPct;
+    cfg.storyTemplateDnaBrief = tpl.buildWorld3dStoryDnaBrief(cfg.totalParts);
+    cfg.humanValidate3dFirst = true;
+    if (tpl.hasColdOpenPreview)
+    {
+        cfg.enableFlashForwardBegins = true;
+        cfg.numberOfBegins = qMax(cfg.numberOfBegins, 3);
+        cfg.intenseSceneVersions = qMax(cfg.intenseSceneVersions, 2);
+    }
+
+    m_workflow->saveManifest();
+    _syncUiFromState();
+    _appendLog(tr("Applied Story DNA '%1' (%2s, %3 part(s), %4%% dialogue). "
+                  "Enter your new Idea, run 'Write Story (Text)' or 'Story Lab…' first, "
+                  "then validate each part in 3D.")
+                   .arg(tpl.name)
+                   .arg(matchedSec)
+                   .arg(suggestedParts)
+                   .arg(props.dialoguePct));
+    return true;
+}
+
+void WidgetWorld3dStudio::_onStoryTemplateSelected(int comboIdx)
+{
+    if (m_updatingUi || !m_comboStoryTemplate || comboIdx < 0)
+    {
+        return;
+    }
+    const QString id = m_comboStoryTemplate->itemData(comboIdx).toString().trimmed();
+    if (id == m_workflow->state().config.sourceStoryTemplateId)
+    {
+        return;
+    }
+    applyStoryTemplateById(id);
+}
+
+void WidgetWorld3dStudio::_updateTargetDurationWidgetBounds()
+{
+    if (!m_spinTargetMinutes)
+    {
+        return;
+    }
+    const auto &cfg = m_workflow->state().config;
+    const QSignalBlocker b(m_spinTargetMinutes);
+    if (cfg.hasStoryTemplate())
+    {
+        m_spinTargetMinutes->setRange(0.25, 30.0);
+        m_spinTargetMinutes->setSingleStep(0.25);
+        m_spinTargetMinutes->setDecimals(2);
+        const double mins = qBound(0.25, cfg.targetDurationSec / 60.0, 30.0);
+        m_spinTargetMinutes->setValue(mins);
+        m_spinTargetMinutes->setSuffix(
+            tr(" min (%1s — matches subtitles)").arg(cfg.targetDurationSec));
+    }
+    else
+    {
+        m_spinTargetMinutes->setRange(5.0, 30.0);
+        m_spinTargetMinutes->setSingleStep(0.5);
+        m_spinTargetMinutes->setDecimals(1);
+        m_spinTargetMinutes->setValue(qMax(5.0, cfg.targetDurationSec / 60.0));
+        m_spinTargetMinutes->setSuffix(tr(" min (min 5.0 min)"));
+    }
+}
+
 void WidgetWorld3dStudio::_syncUiFromState()
 {
     m_updatingUi = true;
     const auto &st = m_workflow->state();
     const auto &cfg = st.config;
+
+    _populateStoryTemplates();
+    if (m_labelStoryTemplateSummary)
+    {
+        if (cfg.hasStoryTemplate())
+        {
+            const QString tplName = cfg.sourceStoryTemplateName.isEmpty()
+                ? cfg.sourceStoryTemplateId
+                : cfg.sourceStoryTemplateName;
+            m_labelStoryTemplateSummary->setText(
+                tr("DNA active: %1 · Target matches subtitles (%2s) · %3 part(s) · Flow: 1) Write Story (Text) → 2) Validate 3D → 3) Generate parts 1..%3")
+                    .arg(tplName)
+                    .arg(cfg.targetDurationSec)
+                    .arg(cfg.totalParts));
+            m_labelStoryTemplateSummary->setVisible(true);
+        }
+        else
+        {
+            m_labelStoryTemplateSummary->clear();
+            m_labelStoryTemplateSummary->setVisible(false);
+        }
+    }
 
     if (m_editIdea->toPlainText() != cfg.idea)
     {
@@ -1404,10 +1682,12 @@ void WidgetWorld3dStudio::_syncUiFromState()
     {
         m_comboMechanism->setCurrentIndex(idx);
     }
-    m_spinTargetMinutes->setValue(qMax(5.0, cfg.targetDurationSec / 60.0));
+    _updateTargetDurationWidgetBounds();
     m_spinTotalParts->setValue(qBound(1, cfg.totalParts, 10));
-    m_spinNumberOfBegins->setValue(qBound(1, cfg.numberOfBegins, 5));
+    m_spinNumberOfBegins->setValue(qBound(1, cfg.numberOfBegins, 12));
     m_spinMinSecBegin->setValue(qBound(3, cfg.minSecBegin, 60));
+    if (m_chkFlashForwardBegins) m_chkFlashForwardBegins->setChecked(cfg.enableFlashForwardBegins);
+    if (m_spinIntenseVersions) m_spinIntenseVersions->setValue(qBound(1, cfg.intenseSceneVersions, 4));
     m_spinDialoguePct->setValue(cfg.dialoguePct);
     m_spinSilentEmotionPct->setValue(cfg.silentEmotionPct);
     m_spinEnvProductPct->setValue(cfg.environmentDetailPct);
@@ -1489,10 +1769,21 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
     cfg.openingIdea = m_editOpeningIdea->toPlainText().trimmed();
     cfg.socialNeedId = m_comboSocialNeed->currentData().toString();
     cfg.narrativeMechanismId = m_comboMechanism->currentData().toString();
-    cfg.targetDurationSec = qMax(300, int(std::lround(m_spinTargetMinutes->value() * 60.0)));
+    const int spinSec = int(std::lround(m_spinTargetMinutes->value() * 60.0));
+    if (cfg.hasStoryTemplate() && cfg.sourceTemplateDurationSec >= 15
+        && std::abs(spinSec - cfg.sourceTemplateDurationSec) <= 1)
+    {
+        cfg.targetDurationSec = cfg.sourceTemplateDurationSec;
+    }
+    else
+    {
+        cfg.targetDurationSec = qMax(cfg.minTargetDurationSec(), spinSec);
+    }
     cfg.totalParts = m_spinTotalParts->value();
     cfg.numberOfBegins = m_spinNumberOfBegins->value();
     cfg.minSecBegin = m_spinMinSecBegin->value();
+    if (m_chkFlashForwardBegins) cfg.enableFlashForwardBegins = m_chkFlashForwardBegins->isChecked();
+    if (m_spinIntenseVersions) cfg.intenseSceneVersions = m_spinIntenseVersions->value();
     cfg.dialoguePct = m_spinDialoguePct->value();
     cfg.silentEmotionPct = m_spinSilentEmotionPct->value();
     cfg.environmentDetailPct = m_spinEnvProductPct->value();
@@ -1661,6 +1952,10 @@ void WidgetWorld3dStudio::_updateBeginAndPartControls()
     {
         m_spinMinSecBegin->setEnabled(m_spinNumberOfBegins->value() > 1);
     }
+    if (m_spinIntenseVersions && m_chkFlashForwardBegins)
+    {
+        m_spinIntenseVersions->setEnabled(m_chkFlashForwardBegins->isChecked());
+    }
 
     const auto &st = m_workflow->state();
     const int parts = qMax(1, m_spinTotalParts ? m_spinTotalParts->value() : st.config.totalParts);
@@ -1772,6 +2067,7 @@ void WidgetWorld3dStudio::_update3dReviewMode()
     for (int tab = 0; tab < 3; ++tab)
         m_tabs->setTabEnabled(tab, part == 0);
 
+    if (m_btnWriteStoryOnly) m_btnWriteStoryOnly->setEnabled(!m_busy && part == 0);
     m_btnStoryLab->setEnabled(!m_busy && part == 0);
     m_btnRunAll->setEnabled(!m_busy && part == 0 && _nextUnfinishedPart() > 0);
     m_btnOpen3dReview->setEnabled(!m_busy);
@@ -1819,7 +2115,7 @@ void WidgetWorld3dStudio::_openStoryLab()
     const auto need = topic.value("need").toString();
     const auto mechanism = topic.value("mechanism").toString();
     const auto script = row.value("script").toString().trimmed();
-    if (parts < 1 || parts > 10 || seconds < 300 || seconds > 1800 || idea.isEmpty() || script.isEmpty()
+    if (parts < 1 || parts > 10 || seconds < cfg.minTargetDurationSec() || seconds > 1800 || idea.isEmpty() || script.isEmpty()
         || m_comboSocialNeed->findData(need) < 0 || m_comboMechanism->findData(mechanism) < 0
         || script.count(QStringLiteral("=== PART ")) != parts)
     {
@@ -2030,7 +2326,8 @@ void WidgetWorld3dStudio::_open3dReview()
         const bool showingOpening = part == 1 && selected >= 0 && selected < openings.size();
         const auto decision = showingOpening ? openings[selected].decision : World3d::OpeningDecision::Pending;
         const bool rejected = decision == World3d::OpeningDecision::Rejected;
-        const bool current = !state.previewRevisions.value(part).isEmpty();
+        const bool current = !state.previewRevisions.value(part).isEmpty()
+            && m_workflow->hasCurrentStage(part);
         const QString path = showingOpening ? openings[selected].preview3dPath : state.partPreview3dPaths.value(part);
         const bool playable = QFileInfo::exists(path) && (showingOpening || current);
         {
@@ -2323,6 +2620,7 @@ void WidgetWorld3dStudio::_setBusy(bool busy)
     m_busy = busy;
     m_btnStoryLab->setEnabled(!busy && _pending3dReviewPart() == 0);
     m_editOpeningIdea->setReadOnly(busy);
+    if (m_btnWriteStoryOnly) m_btnWriteStoryOnly->setEnabled(!busy && _pending3dReviewPart() == 0);
     m_btnRunAll->setEnabled(!busy && _nextUnfinishedPart() > 0);
     m_btnGenerateExtraBegins->setEnabled(!busy && !m_workflow->state().scenes.isEmpty());
     m_comboSelectedBegin->setEnabled(!busy && !m_workflow->state().beginVariants.isEmpty());
@@ -2471,7 +2769,14 @@ int WidgetWorld3dStudio::_selectedGenerationPart()
 
 void WidgetWorld3dStudio::_onRunStep1To2()
 {
+    if (m_busy) return;
     _syncConfigFromUi();
+    const QStringList issues = World3d::validateConfig(m_workflow->state().config);
+    if (!issues.isEmpty())
+    {
+        QMessageBox::warning(this, tr("Check 3D World Inputs"), issues.join(QStringLiteral("\n")));
+        return;
+    }
     m_workflow->saveManifest();
     m_activeTask = std::make_unique<QCoro::Task<void>>(_taskRunStep1To2());
 }
@@ -2658,7 +2963,16 @@ QCoro::Task<void> WidgetWorld3dStudio::_taskRunStep1To2()
     }
     _setBusy(false);
     _syncUiFromState();
-    _appendLog(res.ok ? tr("Steps 1-2 finished.") : tr("Steps 1-2 failed: %1").arg(res.message));
+    if (res.ok)
+    {
+        m_tabs->setCurrentIndex(1);
+        _appendLog(tr("New story ready (text only). Review/edit it here, then click Run / Resume Part 1/%1 to render 3D for validation.")
+                       .arg(m_workflow->state().config.totalParts));
+    }
+    else
+    {
+        _appendLog(tr("Steps 1-2 failed: %1").arg(res.message));
+    }
 }
 
 QCoro::Task<void> WidgetWorld3dStudio::_taskRunStep3To5()

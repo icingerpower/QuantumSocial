@@ -122,6 +122,7 @@ public:
     QStringList finishedOpeningClips(int openingIndex) const;
     StepResult approve3dPart(int part);
     QString previewRevision(int part) const;
+    bool hasCurrentStage(int part) const;
     StepResult check3dApproval(int part) const;
     void selectBeginVariant(int variantIndex);
     StepResult setOpeningDecision(int variantIndex, OpeningDecision decision);

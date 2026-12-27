@@ -113,6 +113,7 @@ MainWindow::MainWindow(QWidget *parent)
                                               m_promptLessons, m_favoriteHooks,
                                               m_favoriteVideoPrompts, m_savedPrompts, this,
                                               m_creatorSearchKeywords, researchStore);
+    paneGeneration->setStoryTemplateStore(m_storyTemplateStore);
     paneGeneration->setAvailableClis(m_availableClis);
     ui->tabWidget->addTab(paneGeneration, tr("Generation"));
     auto *panePublishing = new PanePublishing(m_accounts, paneGeneration->projectsModel(),
@@ -157,6 +158,13 @@ MainWindow::MainWindow(QWidget *parent)
     connect(research, &PaneResearch::createProjectRequested, this,
             [this, paneGeneration](const QJsonObject &context, const QString &image) {
         if (paneGeneration->createResearchProject(context, image)) ui->tabWidget->setCurrentWidget(paneGeneration);
+    });
+    connect(paneVideoStoryTemplate, &PaneVideoStoryTemplate::createWorld3dFromTemplateRequested, this,
+            [this, paneGeneration](const QString &templateId) {
+        if (paneGeneration->createWorld3dProjectFromStoryTemplate(templateId))
+        {
+            ui->tabWidget->setCurrentWidget(paneGeneration);
+        }
     });
     connect(research, &PaneResearch::autoBatchRequested, this,
             [this, paneGeneration](const QJsonObject &batchSpec) {

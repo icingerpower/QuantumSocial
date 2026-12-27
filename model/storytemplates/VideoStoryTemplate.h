@@ -52,6 +52,7 @@ struct StoryTemplateScene
 {
     QString id;              // e.g. "S01"
     QString title;           // Short scene beat label
+    int partNumber = 1;      // 1-based part index for multi-part stories
     double startSec = 0.0;
     double endSec = 0.0;
 
@@ -79,11 +80,19 @@ struct VideoStoryTemplate
     QString updatedAtIso;
 
     QString sourceVideoPath;
+    QString sourceUrl;           // Optional source URL (e.g. TikTok Short Drama link)
+    QString inputMode;           // "video" | "subtitles_only"
     double durationSec = 0.0;
     int width = 0;
     int height = 0;
     double fps = 0.0;
     bool hasAudio = false;
+
+    bool hasSourceVideo() const { return !sourceVideoPath.trimmed().isEmpty(); }
+    bool isSubtitleOnly() const
+    {
+        return inputMode == QLatin1String("subtitles_only") || sourceVideoPath.trimmed().isEmpty();
+    }
 
     QString language;
     QString extractorCli;
@@ -91,6 +100,30 @@ struct VideoStoryTemplate
     QString transcriptSource;    // "srt" | "whisper" | "cli" | "manual" | ""
     QString overallSummary;
     QString emotionalArcSummary;
+
+    // World3D-aligned Story DNA (abstract retention mechanics for original adaptation).
+    QString socialNeedId;         // significance|approval|acceptance|intelligence|pity|strength
+    QString narrativeMechanismId; // revenge|hidden_identity|status_reversal|injustice|forbidden_desire|secret_revelation|social_recognition|cliffhanger
+    QString hookMechanic;         // Abstract first-15s/30-word hook, ultimatum, stakes & bond mechanic
+    QString escalationPattern;    // Abstract escalating-cost & hope/clue cadence
+    QString cliffhangerPattern;   // Abstract active point-of-no-return turn / part-ending mechanic
+    int suggestedPartCount = 1;
+
+    // Flash-forward cold-open preview DNA (when a video opens with a later intense scene that replays later).
+    bool hasColdOpenPreview = false;
+    double trueBeginSec = 0.0;
+    double coldOpenReplayStartSec = 0.0;
+    double coldOpenReplayEndSec = 0.0;
+    QString coldOpenPreviewPattern;      // Abstract formula of why the lifted intense scene hooks viewers spoiler-free
+    QStringList intensePreviewCandidates; // Ranked intense moments suitable as alternate flash-forward preview begins
+
+    struct TemplateClipProportions
+    {
+        int dialoguePct = 70;
+        int silentEmotionPct = 10;
+        int environmentDetailPct = 15;
+        int otherActionPct = 5;
+    };
 
     QList<SrtCue> transcriptCues;
     QList<StoryTemplateScene> scenes;
@@ -101,9 +134,23 @@ struct VideoStoryTemplate
     static QStringList sceneKindPresets();
     static QStringList viewKindPresets();
     static QStringList cameraMotionPresets();
+    static QStringList socialNeedIds();
+    static QStringList narrativeMechanismIds();
 
     // Normalized matching against presets (keeps custom text if no preset matches).
     static QString normalizePreset(const QString &value, const QStringList &presets);
+    static QString normalizeSocialNeedId(const QString &value);
+    static QString normalizeNarrativeMechanismId(const QString &value);
+
+    // Computes World3D clip-type proportions (sum == 100) directly from this template's timed beats.
+    TemplateClipProportions computeWorld3dProportions() const;
+
+    // Returns a sensible default part count based on extracted DNA / duration (1..10).
+    int effectiveSuggestedPartCount() const;
+
+    // Builds an abstract, anti-copying Story DNA blueprint (no source dialogue/names)
+    // ready for World3D Step 1-4 and Story Lab.
+    QString buildWorld3dStoryDnaBrief(int overridePartCount = 0) const;
 
     // Recomputes IDs (S01 / S01.1), scene time spans, and scene phrase transcripts.
     void reindexAndSyncBounds(bool refreshScenePhrases = false);
