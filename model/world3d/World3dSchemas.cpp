@@ -438,6 +438,40 @@ void assignLockedCharacterVoices(QList<World3dCharacter> &characters)
     }
 }
 
+QString buildLockedVoiceProfile(const World3dCharacter &character)
+{
+    const VoiceOption &opt = voiceOptionById(character.voiceId);
+    const QString g = character.gender.trimmed().toLower();
+    const bool isMale = (g == QLatin1String("male") || g == QLatin1String("m")
+                         || g.contains(QLatin1String("man")) || g.contains(QLatin1String("boy"))
+                         || opt.gender == QLatin1String("male"));
+    const QString ageLow = character.ageGroup.trimmed().toLower();
+    const bool isYoung = ageLow.contains(QLatin1String("young")) || ageLow.contains(QLatin1String("child"))
+                         || opt.tone.contains(QLatin1String("young"));
+    const bool isSenior = ageLow.contains(QLatin1String("senior")) || ageLow.contains(QLatin1String("older"))
+                          || ageLow.contains(QLatin1String("elder"));
+    const bool isBritish = character.voiceLang.trimmed().toLower().startsWith(QLatin1String("en-gb"))
+                           || opt.lang == QLatin1String("en-gb");
+
+    const QString ageLabel = isYoung ? QStringLiteral("23-year-old")
+        : (isSenior ? QStringLiteral("60-year-old") : QStringLiteral("35-year-old"));
+    const QString accent = isBritish ? QStringLiteral("British") : QStringLiteral("American");
+    const QString reg = isMale
+        ? (isYoung ? QStringLiteral("male tenor") : QStringLiteral("male baritone"))
+        : (isYoung ? QStringLiteral("female mezzo-soprano") : QStringLiteral("female alto"));
+    const QString toneDesc = opt.tone.trimmed().isEmpty()
+        ? (character.role == QLatin1String("antagonist")
+               ? QStringLiteral("sharp condescending authority")
+               : QStringLiteral("grounded expressive poise"))
+        : opt.tone.trimmed();
+    const QString who = character.name.trimmed().isEmpty() ? character.id : character.name.trimmed();
+
+    return QStringLiteral(
+        "LOCKED VOICE PROFILE for %1 (keep identical across every cut): %2 %3 %4, %5 tone, "
+        "clear natural cinematic English diction, steady resonant pitch, dry quiet room acoustics, NO background music.")
+        .arg(who, ageLabel, accent, reg, toneDesc);
+}
+
 QString normalizeClipType(const QString &raw)
 {
     const QString s = raw.trimmed().toLower();
@@ -530,6 +564,7 @@ QJsonObject World3dConfig::toJson() const
         {QStringLiteral("threeDOnly"), effectiveThreeDOnly()},
         {QStringLiteral("reviewStage"), reviewStage},
         {QStringLiteral("humanValidate3dFirst"), humanValidate3dFirst},
+        {QStringLiteral("useNativeFlowAudio"), useNativeFlowAudio},
         {QStringLiteral("addSubtitles"), addSubtitles},
         {QStringLiteral("styleId"), styleId},
         {QStringLiteral("fashionUpgradeEnabled"), fashionUpgradeEnabled},
@@ -583,6 +618,7 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
     c.styleId = obj.value(QStringLiteral("styleId")).toString(QStringLiteral("realistic"));
     c.reviewStage = obj.value(QStringLiteral("reviewStage")).toBool(c.reviewStage);
     c.humanValidate3dFirst = obj.value(QStringLiteral("humanValidate3dFirst")).toBool(c.humanValidate3dFirst);
+    c.useNativeFlowAudio = obj.value(QStringLiteral("useNativeFlowAudio")).toBool(true);
     c.threeDOnly = (c.styleId.trimmed().toLower() != QLatin1String("realistic"))
         ? true
         : obj.value(QStringLiteral("threeDOnly")).toBool(false);
@@ -964,6 +1000,7 @@ QJsonObject World3dProductionState::toJson() const
         {QStringLiteral("beginVariants"), beginVarArr},
         {QStringLiteral("selectedBeginIndex"), selectedBeginIndex},
         {QStringLiteral("totalTweaksUsed"), totalTweaksUsed},
+        {QStringLiteral("flowProjectUrl"), flowProjectUrl},
         {QStringLiteral("musicBedPath"), musicBedPath},
         {QStringLiteral("preview3dVideoPath"), preview3dVideoPath},
         {QStringLiteral("assembledVideoPath"), assembledVideoPath},
@@ -1024,6 +1061,7 @@ World3dProductionState World3dProductionState::fromJson(const QJsonObject &obj)
     }
     st.selectedBeginIndex = qMax(0, obj.value(QStringLiteral("selectedBeginIndex")).toInt(0));
     st.totalTweaksUsed = obj.value(QStringLiteral("totalTweaksUsed")).toInt(0);
+    st.flowProjectUrl = obj.value(QStringLiteral("flowProjectUrl")).toString().trimmed();
     st.musicBedPath = obj.value(QStringLiteral("musicBedPath")).toString();
     st.preview3dVideoPath = obj.value(QStringLiteral("preview3dVideoPath")).toString();
     st.assembledVideoPath = obj.value(QStringLiteral("assembledVideoPath")).toString();

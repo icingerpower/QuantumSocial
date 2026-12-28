@@ -3158,15 +3158,186 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_s
     co_return StepResult{true, {}, scene.voiceAudioPath};
 }
 
+QString extractFlowProjectRootUrl(const QString &rawUrl)
+{
+    static const QRegularExpression kFlowProjRe(
+        QStringLiteral(R"(^(https?://[^/]+/tools/flow/project/[^/?#]+))"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch m = kFlowProjRe.match(rawUrl.trimmed());
+    return m.hasMatch() ? m.captured(1) : QString{};
+}
+
+// A failed probe is inconclusive, never permission to substitute a preview voice.
+static QCoro::Task<QJsonObject> flowSpeechBounds(const QString &path)
+{
+    const QString py = QStandardPaths::findExecutable(QStringLiteral("python3"));
+    const QString script = storyDialogueScriptPath();
+    if (py.isEmpty() || !QFileInfo::exists(script)) co_return QJsonObject{};
+
+    QProcess proc;
+    proc.setWorkingDirectory(QFileInfo(path).absolutePath());
+    proc.start(py, {script, QStringLiteral("detect_video_speech_bounds")});
+    if (!proc.waitForStarted(4000)) co_return QJsonObject{};
+    const QJsonObject request{{QStringLiteral("videoPath"), QFileInfo(path).absoluteFilePath()}};
+    proc.write(QJsonDocument(request).toJson(QJsonDocument::Compact));
+    proc.closeWriteChannel();
+    QElapsedTimer timer;
+    timer.start();
+    while (proc.state() != QProcess::NotRunning && timer.elapsed() < 20000)
+        co_await QCoro::sleepFor(std::chrono::milliseconds(40));
+    if (proc.state() != QProcess::NotRunning)
+    {
+        proc.kill();
+        proc.waitForFinished(1000);
+        co_return QJsonObject{};
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) co_return QJsonObject{};
+    co_return QJsonDocument::fromJson(proc.readAllStandardOutput()).object();
+}
+
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_composeSceneAudioAndOverlay(
     const World3dScene &scene,
     double sceneStartOffsetSec,
     const QString &inputVideoPath,
-    const QString &outputVideoPath)
+    const QString &outputVideoPath,
+    bool keepNativeAudio)
 {
     if (!QFileInfo::exists(inputVideoPath))
     {
         co_return StepResult{false, tr("Missing input video for audio composition: %1").arg(inputVideoPath), {}};
+    }
+
+    const auto inputMeta = co_await VideoClipProcessing::probeMetadata(inputVideoPath);
+    const bool preserveFlowAudio = keepNativeAudio
+                                   && inputVideoPath != scene.rendered3dClipPath
+                                   && inputMeta.error.isEmpty()
+                                   && inputMeta.hasAudio;
+
+    const bool needsPortraitCrop = (inputMeta.error.isEmpty()
+                                    && inputMeta.width > 0
+                                    && inputMeta.height > 0
+                                    && inputMeta.width > inputMeta.height);
+    const bool needsPortraitUpscale = (!needsPortraitCrop
+                                       && inputVideoPath != scene.rendered3dClipPath
+                                       && inputMeta.error.isEmpty()
+                                       && inputMeta.width >= 240
+                                       && inputMeta.height >= 480
+                                       && inputMeta.width < 720);
+
+    const bool hasDialogue = !scene.dialogueText.trimmed().isEmpty();
+    if (keepNativeAudio && hasDialogue && !preserveFlowAudio)
+        co_return StepResult{false, tr("Flow returned no readable audio track."), {}};
+
+    if (preserveFlowAudio)
+    {
+        // Keep Google Flow's native acted voices, lip-sync, and room/prop SFX intact!
+        // Auto-trim dead leading/trailing silence around actual spoken audio so cuts stay snappy
+        // without clipping final syllables, and time burned-in subtitles to Flow's real speech bounds.
+        double keepStart = 0.0;
+        double keepEnd = inputMeta.durationSec > 0.2 ? inputMeta.durationSec : qMax(2.0, scene.targetDurationSec);
+        double speechStartRel = 0.05;
+        double speechEndRel = qMax(0.8, keepEnd - 0.10);
+        if (hasDialogue)
+        {
+            const auto bounds = co_await flowSpeechBounds(inputVideoPath);
+            if (!bounds.value("speechDetected").toBool())
+                co_return StepResult{false, bounds.isEmpty()
+                    ? tr("Could not verify Flow audio.") : tr("No speech detected in the Flow clip."), {}};
+            const double ts = bounds.value("trimStartSec").toDouble();
+            const double te = bounds.value("trimEndSec").toDouble(keepEnd);
+            if (te - ts >= 1.2)
+            {
+                keepStart = ts;
+                keepEnd = te;
+                speechStartRel = qMax(0.04, bounds.value("speechStartSec").toDouble(ts) - ts);
+                speechEndRel = qMax(speechStartRel + 0.5, bounds.value("speechEndSec").toDouble(te) - ts + 0.18);
+            }
+        }
+        else if (scene.targetDurationSec > 1.2 && keepEnd > scene.targetDurationSec + 0.45)
+        {
+            keepEnd = qMin(keepEnd, qMax(2.0, scene.targetDurationSec + 0.25));
+        }
+
+        const double keepDur = qMax(1.0, keepEnd - keepStart);
+        const QString preparedPath = QDir(_videosDir()).absoluteFilePath(
+            QStringLiteral("%1_native_prep.mp4").arg(scene.sceneId));
+        QStringList prepArgs;
+        prepArgs << QStringLiteral("-y") << QStringLiteral("-v") << QStringLiteral("error")
+                 << QStringLiteral("-ss") << QString::number(keepStart, 'f', 3)
+                 << QStringLiteral("-i") << inputVideoPath
+                 << QStringLiteral("-t") << QString::number(keepDur, 'f', 3);
+        if (needsPortraitCrop || needsPortraitUpscale)
+        {
+            prepArgs << QStringLiteral("-vf")
+                     << QStringLiteral("scale=720:1280:force_original_aspect_ratio=increase:flags=lanczos,crop=720:1280,setsar=1");
+        }
+        const double fadeOutStart = qMax(0.0, keepDur - 0.06);
+        prepArgs << QStringLiteral("-af")
+                 << QStringLiteral("aresample=48000,aformat=channel_layouts=stereo,afade=t=in:st=0:d=0.04,afade=t=out:st=%1:d=0.06")
+                        .arg(QString::number(fadeOutStart, 'f', 3))
+                 << QStringLiteral("-c:v") << QStringLiteral("libx264")
+                 << QStringLiteral("-preset") << QStringLiteral("fast")
+                 << QStringLiteral("-crf") << QStringLiteral("18")
+                 << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p")
+                 << QStringLiteral("-c:a") << QStringLiteral("aac")
+                 << QStringLiteral("-b:a") << QStringLiteral("192k")
+                 << preparedPath;
+        const QString prepErr = co_await runFfmpeg(prepArgs);
+        const QString cleanNativeVideo = prepErr.isEmpty() ? preparedPath : inputVideoPath;
+
+        UpgradeOverlayComposer::ComposeRequest req;
+        req.inputVideoPath = cleanNativeVideo;
+        req.outputVideoPath = outputVideoPath;
+        // Preserve Google Flow's native audio untouched (no synthetic music/TTS overwrite)
+        req.voiceOverAudioPath.clear();
+        req.musicAudioPath.clear();
+
+        if (m_state.config.addSubtitles && hasDialogue)
+        {
+            const double clipDur = co_await VideoClipProcessing::durationSeconds(cleanNativeVideo);
+            const double subEnd = clipDur > 0.3
+                ? qMin(clipDur - 0.05, qMax(speechStartRel + 0.5, speechEndRel))
+                : qMax(speechStartRel + 0.5, speechEndRel);
+            req.textCues = buildTimedSubtitleCues(scene.dialogueText, speechStartRel, subEnd);
+        }
+
+        if (scene.isFashionUpgrade)
+        {
+            UpgradeOverlayComposer::UpgradeOverlaySpec card;
+            card.enabled = true;
+            card.visualStyle = QStringLiteral("luxury_gaming");
+            card.eyebrow = QStringLiteral("STYLE UPGRADE • %1").arg(m_state.config.pradizeDomain.toUpper());
+            card.brandName = QStringLiteral("PRADIZE");
+            card.websiteDomain = m_state.config.pradizeDomain;
+            card.productName = scene.productName.isEmpty() ? QStringLiteral("Signature Look") : scene.productName;
+            card.productType = scene.productType.isEmpty() ? QStringLiteral("Heels") : scene.productType;
+            card.showPrice = m_state.config.showPradizePrice && !scene.productPriceText.isEmpty();
+            card.priceText = scene.productPriceText;
+            card.classification = QStringLiteral("Epic");
+            card.stats.append(qMakePair(QStringLiteral("Elegance"), 35));
+            card.stats.append(qMakePair(QStringLiteral("Confidence"), 45));
+            card.statusLabel = QStringLiteral("EQUIPPED");
+            card.thumbnailPath = scene.productImagePath;
+            card.triggerTimeSec = 0.2;
+            card.durationSec = qMax(1.8, keepDur - 0.3);
+            card.soundEffectId = QStringLiteral("pradize_unlock_01");
+            card.sfxVolume = 0.85;
+            req.upgradeOverlays.append(card);
+        }
+
+        const UpgradeOverlayComposer::Result compRes = co_await UpgradeOverlayComposer::compose(req);
+        if (!compRes.error.isEmpty() || compRes.outputPath.isEmpty())
+        {
+            co_return StepResult{false, tr("Native-audio composition failed for %1: %2")
+                                            .arg(scene.sceneId, compRes.error), {}};
+        }
+        if (hasDialogue)
+        {
+            const auto output = co_await VideoClipProcessing::probeMetadata(compRes.outputPath);
+            if (!output.error.isEmpty() || !output.hasAudio)
+                co_return StepResult{false, tr("The composed clip lost its Flow audio track."), {}};
+        }
+        co_return StepResult{true, {}, compRes.outputPath};
     }
 
     // Slice matching segment from the full drama music bed so background music flows seamlessly across cuts.
@@ -3203,7 +3374,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
         }
     }
 
-    // Before stripping the video's native audio, align the locked Kokoro voice onset & tempo
+    // Before stripping the video's native audio, align the locked Edge Neural / Kokoro voice onset & tempo
     // to the video actor's speech envelope (when composing an AI-generated video clip with dialogue)
     // so lips and locked character voice start & finish together!
     QString effectiveVoicePath = (!scene.voiceAudioPath.isEmpty() && QFileInfo::exists(scene.voiceAudioPath))
@@ -3213,8 +3384,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
     if (!effectiveVoicePath.isEmpty() && inputVideoPath != scene.rendered3dClipPath)
     {
         const QString py = QStandardPaths::findExecutable(QStringLiteral("python3"));
-        const QString script = QDir(QString::fromUtf8(VIDEO_GEN_SCRIPT_DIR))
-            .filePath(QStringLiteral("story_dialogue.py"));
+        const QString script = storyDialogueScriptPath();
         if (!py.isEmpty() && QFileInfo::exists(script))
         {
             const QString alignedWav = QDir(_audioDir()).absoluteFilePath(
@@ -3257,23 +3427,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
         }
     }
 
-    // Strip any provider-generated audio first so character voices ALWAYS come 100% from our locked Kokoro audio!
+    // Strip any provider-generated audio first so character voices ALWAYS come 100% from our locked TTS audio!
     // Auto-normalize accidental landscape clips (e.g. Gemini 1280x720) to full-bleed 9:16 vertical 720x1280
     // so merging with 9:16 Flow/Grok clips never creates ugly black letterbox bars, AND upscale low-res
     // styled portrait clips (e.g. 360x640) to 720x1280 before burning subtitles so text stays crisp HD.
     const QString silentVideoPath = QDir(_videosDir()).absoluteFilePath(
         QStringLiteral("%1_video_only.mp4").arg(scene.sceneId));
-    const auto inputMeta = co_await VideoClipProcessing::probeMetadata(inputVideoPath);
-    const bool needsPortraitCrop = (inputMeta.error.isEmpty()
-                                    && inputMeta.width > 0
-                                    && inputMeta.height > 0
-                                    && inputMeta.width > inputMeta.height);
-    const bool needsPortraitUpscale = (!needsPortraitCrop
-                                       && inputVideoPath != scene.rendered3dClipPath
-                                       && inputMeta.error.isEmpty()
-                                       && inputMeta.width >= 240
-                                       && inputMeta.height >= 480
-                                       && inputMeta.width < 720);
     QStringList stripArgs;
     stripArgs << QStringLiteral("-y") << QStringLiteral("-v") << QStringLiteral("error")
               << QStringLiteral("-i") << inputVideoPath
@@ -5012,8 +5171,33 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
     const int policyFallbackThreshold = qMax(1, m_state.config.policyFallbackAfterAttempts);
     const bool isFaceExpressionClip = (normalizeClipType(scene.clipType) == QLatin1String("silent_emotion"));
     const QString prefFaceGenId = m_state.config.preferredFaceVideoGeneratorId.trimmed();
-    const bool hasPolicyFallbackBackend = (ctx.policyFallbackCli != nullptr
-                                           || ctx.policyFallbackVideoGeneratorOverride != nullptr);
+    const QString flowId = QStringLiteral("google-flow-browser");
+    const bool hasSpokenDialogue = !scene.dialogueText.trimmed().isEmpty();
+    const bool requireFlow = m_state.config.useNativeFlowAudio && hasSpokenDialogue;
+    const bool hasPolicyFallbackBackend = !requireFlow
+        && (ctx.policyFallbackCli != nullptr || ctx.policyFallbackVideoGeneratorOverride != nullptr);
+    auto pauseFlow = [&](const QString &reason) -> StepResult {
+        scene.state = QStringLiteral("PAUSED_FLOW");
+        scene.lastError = tr("Paused at %1. %2 Use Run / Resume to retry this scene with Google Flow.")
+            .arg(scene.sceneId, reason);
+        m_state.stage = scene.state;
+        emit stageProgress(7, 9, tr("Paused at %1 — Google Flow dialogue required").arg(scene.sceneId));
+        emit logMessage(scene.lastError);
+        return {false, scene.lastError, {}};
+    };
+    if (requireFlow && !router.activeGeneratorIds().contains(flowId))
+        co_return pauseFlow(tr("Select Google Flow in Setup to generate the dialogue."));
+    if (requireFlow && router.isExhausted(flowId))
+    {
+        router.refreshAvailable(QDateTime::currentDateTimeUtc());
+        if (router.isExhausted(flowId)) co_return pauseFlow(tr("Google Flow is out of quota."));
+    }
+    if (scene.state == QLatin1String("PAUSED_FLOW"))
+    {
+        scene.state = QStringLiteral("3D_READY");
+        scene.lastError.clear();
+        m_state.stage = QStringLiteral("RENDER_3D");
+    }
 
     bool scenePassed = false;
     bool triedPreferredFaceThisScene = false;
@@ -5115,7 +5299,11 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
 
             bool usingPreferredFaceGen = false;
             QString genId;
-            if (isFaceExpressionClip
+            if (requireFlow)
+            {
+                genId = flowId;
+            }
+            else if (isFaceExpressionClip
                 && !triedPreferredFaceThisScene
                 && !prefFaceGenId.isEmpty()
                 && !m_preferredFaceGenExhausted
@@ -5134,7 +5322,15 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
             }
             if (genId.isEmpty())
             {
-                genId = router.pickNext();
+                if (m_state.config.useNativeFlowAudio && router.remainingGeneratorIds().contains(flowId))
+                {
+                    // Keep all clips on Google Flow while available so native acted voices stay uniform across cuts.
+                    genId = flowId;
+                }
+                else
+                {
+                    genId = router.pickNext();
+                }
                 if (genId.isEmpty())
                 {
                     quotaExhaustedAll = true;
@@ -5144,6 +5340,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
             AbstractVideoGenerator *gen = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(genId);
             if (!gen)
             {
+                if (requireFlow) co_return pauseFlow(tr("Google Flow is unavailable."));
                 if (usingPreferredFaceGen)
                 {
                     m_preferredFaceGenExhausted = true;
@@ -5177,11 +5374,19 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 }
                 saveManifest();
             }
+            const bool isFlowNativeAudio = m_state.config.useNativeFlowAudio && genId == flowId;
+            if (isFlowNativeAudio && !m_state.flowProjectUrl.trimmed().isEmpty())
+            {
+                settings.insert(QStringLiteral("chatMode"), QStringLiteral("conversation"));
+                settings.insert(QStringLiteral("conversationUrl"), m_state.flowProjectUrl.trimmed());
+            }
             if (caps.minDurationSec > 0 && caps.maxDurationSec > caps.minDurationSec)
             {
+                const int maxCap = isFlowNativeAudio ? qMin(caps.maxDurationSec, 10) : qMin(caps.maxDurationSec, 8);
+                const int padSec = (isFlowNativeAudio && hasSpokenDialogue) ? 1 : 0;
                 const int wantedSec = qBound(caps.minDurationSec,
-                                             int(std::ceil(qMax(scene.targetDurationSec, scene.voiceDurationSec + 0.4))),
-                                             qMin(caps.maxDurationSec, 8));
+                                             int(std::ceil(qMax(scene.targetDurationSec, scene.voiceDurationSec + 0.4))) + padSec,
+                                             maxCap);
                 settings.insert(QStringLiteral("durationSec"), wantedSec);
             }
 
@@ -5206,25 +5411,44 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 videoPrompt += QStringLiteral("Transition smoothly from the starting frame to the scene's final beat (%1). ")
                     .arg(scene.emotionalBeat.isEmpty() ? scene.actionSummary : scene.emotionalBeat);
             }
-            const bool hasSpokenDialogue = !scene.dialogueText.trimmed().isEmpty();
             if (hasSpokenDialogue)
             {
                 QString speakerLabel = QStringLiteral("the speaker");
-                if (const World3dCharacter *spk = m_state.findCharacter(scene.speakerId))
+                const World3dCharacter *spk = m_state.findCharacter(scene.speakerId);
+                if (spk)
                 {
                     speakerLabel = spk->name;
                 }
                 QString cleanDialogue = scene.dialogueText.simplified();
                 cleanDialogue.replace(QLatin1Char('"'), QLatin1Char('\''));
-                videoPrompt += QStringLiteral(
-                    "Vertical 9:16 full-frame portrait composition (fill the entire vertical frame, zero black bars or letterboxing). "
-                    "Simple grounded movement only (no fighting or sudden cuts). "
-                    "Spoken dialogue with exact lip-sync: ONLY %1 speaks clearly aloud in natural English "
-                    "(starting right away around 0.15s, duration ~%2s), saying the exact words: \"%3\". "
-                    "Match lip movements accurately to every syllable of those exact words while any listener keeps their mouth completely closed.")
-                    .arg(speakerLabel)
-                    .arg(qMax(1.0, scene.voiceDurationSec), 0, 'f', 1)
-                    .arg(cleanDialogue);
+                if (isFlowNativeAudio && spk)
+                {
+                    const QString emoCue = scene.emotionalBeat.trimmed().isEmpty()
+                        ? scene.mood.trimmed()
+                        : scene.emotionalBeat.trimmed();
+                    videoPrompt += QStringLiteral("%1 ").arg(buildLockedVoiceProfile(*spk));
+                    videoPrompt += QStringLiteral(
+                        "Vertical 9:16 full-frame portrait composition (fill the entire vertical frame, zero black bars or letterboxing). "
+                        "Simple grounded movement only (no fighting or sudden cuts). "
+                        "Spoken dialogue with exact natural lip-sync (%1): ONLY %2 speaks clearly aloud in natural English, "
+                        "saying the exact words: \"%3\". "
+                        "Keep any listener silent with mouth completely closed. Subtle realistic room ambiance only, NO background music, NO on-screen text.")
+                        .arg(emoCue.isEmpty() ? QStringLiteral("dramatic realistic tension") : emoCue,
+                             speakerLabel,
+                             cleanDialogue);
+                }
+                else
+                {
+                    videoPrompt += QStringLiteral(
+                        "Vertical 9:16 full-frame portrait composition (fill the entire vertical frame, zero black bars or letterboxing). "
+                        "Simple grounded movement only (no fighting or sudden cuts). "
+                        "Spoken dialogue with exact lip-sync: ONLY %1 speaks clearly aloud in natural English "
+                        "(starting right away around 0.15s, duration ~%2s), saying the exact words: \"%3\". "
+                        "Match lip movements accurately to every syllable of those exact words while any listener keeps their mouth completely closed.")
+                        .arg(speakerLabel)
+                        .arg(qMax(1.0, scene.voiceDurationSec), 0, 'f', 1)
+                        .arg(cleanDialogue);
+                }
             }
             else if (scene.hasPeople)
             {
@@ -5232,13 +5456,15 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                     "Vertical 9:16 full-frame portrait composition (fill the entire vertical frame, zero black bars or letterboxing). "
                     "Simple grounded movement only (no fighting or sudden cuts). "
                     "SILENT SHOT — NO SPEAKING: Every character MUST keep their mouth completely closed "
-                    "(ZERO talking, ZERO lip movement, ZERO speech). Express emotion ONLY through eyes, eyebrows, posture, and subtle breathing.");
+                    "(ZERO talking, ZERO voices, ZERO lip movement, ZERO speech). Express emotion ONLY through eyes, eyebrows, posture, and subtle breathing.%1")
+                    .arg(isFlowNativeAudio ? QStringLiteral(" Subtle quiet room ambiance only, NO background music, NO on-screen text.") : QString{});
             }
             else
             {
                 videoPrompt += QStringLiteral(
                     "Vertical 9:16 full-frame portrait. One continuous shot with no speech or people. "
-                    "Preserve the visible props and any story-relevant text. Use the specified movement or a subtle camera move.");
+                    "Preserve the visible props and any story-relevant text. Use the specified movement or a subtle camera move.%1")
+                    .arg(isFlowNativeAudio ? QStringLiteral(" Subtle realistic ambient room sound and natural prop sound effects only, NO speech, NO background music, NO on-screen text.") : QString{});
             }
             lastBuiltVideoPrompt = videoPrompt;
             lastUsedSettings = settings;
@@ -5259,6 +5485,16 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
 
             const AbstractVideoGenerator::Result vres = co_await gen->generate(
                 videoPrompt, inputImages, attemptOutDir, settings);
+            if (isFlowNativeAudio && m_state.flowProjectUrl.trimmed().isEmpty()
+                && !vres.conversationUrl.trimmed().isEmpty())
+            {
+                const QString projRoot = extractFlowProjectRootUrl(vres.conversationUrl);
+                if (!projRoot.isEmpty())
+                {
+                    m_state.flowProjectUrl = projRoot;
+                    saveManifest();
+                }
+            }
 
             if (vres.quotaExceeded || (usingPreferredFaceGen && !vres.retryable && vres.videoPath.isEmpty()))
             {
@@ -5267,6 +5503,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 const QString resetHint = resetUtc.isValid()
                     ? tr(" (resets at %1)").arg(formatResetLocalLabel(resetUtc))
                     : QString{};
+                if (requireFlow)
+                    co_return pauseFlow(tr("Google Flow reached its quota%1.").arg(resetHint));
                 if (usingPreferredFaceGen)
                 {
                     emit logMessage(tr("[Step 7] Preferred face-expression generator (%1) reached its limit or is unavailable%2 — skipping until reset and falling back to regular generators.")
@@ -5298,6 +5536,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 lastFailureReason = vres.errorMessage.isEmpty()
                     ? tr("Video generator returned no output file.")
                     : vres.errorMessage;
+                if (requireFlow)
+                    co_return pauseFlow(lastFailureReason.simplified().left(280));
                 lastFailureCategory = vres.rejected
                     ? QStringLiteral("policy_rejection")
                     : World3dLearningJournal::classifyFailure(lastFailureReason);
@@ -5369,27 +5609,32 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
 
             if (verdict == QLatin1String("PASS"))
             {
-                // Keep snappy clip pacing if backend produced a fixed longer take (e.g. 8s Gemini clip for a 3.5s scene)
-                const double rawDur = co_await VideoClipProcessing::durationSeconds(acceptedVideoPath);
-                const double desiredDur = qMax(scene.targetDurationSec, scene.voiceDurationSec + 0.40);
-                if (rawDur > desiredDur + 0.65 && desiredDur >= 1.2)
+                // When replacing audio with TTS, keep snappy clip pacing if backend produced a fixed longer take;
+                // when keeping Flow's native acted audio, let _composeSceneAudioAndOverlay trim around Flow's real speech bounds!
+                if (!isFlowNativeAudio)
                 {
-                    const QString pacedPath = QDir(_videosDir()).absoluteFilePath(
-                        QStringLiteral("%1_paced.mp4").arg(scene.sceneId));
-                    const auto paceRes = co_await VideoClipProcessing::sliceClip(
-                        acceptedVideoPath, 0.0, desiredDur, pacedPath);
-                    if (paceRes.error.isEmpty() && QFileInfo::exists(pacedPath))
+                    const double rawDur = co_await VideoClipProcessing::durationSeconds(acceptedVideoPath);
+                    const double desiredDur = qMax(scene.targetDurationSec, scene.voiceDurationSec + 0.40);
+                    if (rawDur > desiredDur + 0.65 && desiredDur >= 1.2)
                     {
-                        acceptedVideoPath = pacedPath;
+                        const QString pacedPath = QDir(_videosDir()).absoluteFilePath(
+                            QStringLiteral("%1_paced.mp4").arg(scene.sceneId));
+                        const auto paceRes = co_await VideoClipProcessing::sliceClip(
+                            acceptedVideoPath, 0.0, desiredDur, pacedPath);
+                        if (paceRes.error.isEmpty() && QFileInfo::exists(pacedPath))
+                        {
+                            acceptedVideoPath = pacedPath;
+                        }
                     }
                 }
 
                 const QString finalScenePath = QDir(_videosDir()).absoluteFilePath(
                     QStringLiteral("%1_final.mp4").arg(scene.sceneId));
                 const StepResult muxRes = co_await _composeSceneAudioAndOverlay(
-                    scene, startOffsetSec, acceptedVideoPath, finalScenePath);
+                    scene, startOffsetSec, acceptedVideoPath, finalScenePath, /*keepNativeAudio=*/isFlowNativeAudio);
                 if (!muxRes.ok)
                 {
+                    if (requireFlow) co_return pauseFlow(muxRes.message);
                     lastFailureReason = muxRes.message;
                     lastFailureCategory = QStringLiteral("general_generation_failure");
                     continue;
@@ -5409,11 +5654,20 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                     journal.recordAttempt(lastFailureCategory, lastFailureReason, lastFixTier,
                                           lastAppliedFix, /*resolved=*/true, m_state.config.styleId, genId);
                 }
-                emit logMessage(tr("[Step 9 QA] %1 PASSED (%2, locked voice remuxed).")
-                                    .arg(scene.sceneId, gen->getName()));
+                emit logMessage(tr("[Step 9 QA] %1 PASSED (%2, %3).")
+                                    .arg(scene.sceneId, gen->getName(),
+                                         isFlowNativeAudio ? tr("native Flow audio preserved")
+                                                           : tr("locked voice remuxed")));
                 break;
             }
 
+            // A visual rejection must not start another paid attempt on a mute take.
+            if (requireFlow)
+            {
+                const auto bounds = co_await flowSpeechBounds(vres.videoPath);
+                if (!bounds.value("speechDetected").toBool())
+                    co_return pauseFlow(tr("No verifiable speech in the Flow clip."));
+            }
             lastFailureReason = qaReason.isEmpty() ? tr("QA rejected clip.") : qaReason;
             lastFailureCategory = qaCat.isEmpty()
                 ? World3dLearningJournal::classifyFailure(lastFailureReason)
@@ -5653,8 +5907,13 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                                              .arg(variant.variantIndex).arg(s + 1)
                                              .arg(variant.scenes.size()).arg(bsc.sceneId));
                 bool quotaAll = false;
-                co_await _runStyledVideoAndQaForScene(ctx, bsc, bOff, router, journal, &quotaAll);
-                saveManifest();
+                const auto result = co_await _runStyledVideoAndQaForScene(ctx, bsc, bOff, router, journal, &quotaAll);
+                if (!saveManifest()) co_return StepResult{false, tr("Could not save opening progress."), {}};
+                if (!result.ok && bsc.state == QLatin1String("PAUSED_FLOW"))
+                {
+                    emit stateChanged();
+                    co_return result;
+                }
                 if (m_state.config.humanValidate3dFirst && !m_state.approved3dRevisions.contains(1))
                     co_return check3dApproval(1);
                 if (quotaAll)
@@ -5787,17 +6046,18 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                                          .arg(scene.sceneId).arg(scene.partNumber));
 
             bool quotaExhaustedAll = false;
-            co_await _runStyledVideoAndQaForScene(ctx, scene, offsetSec, router, journal, &quotaExhaustedAll);
+            const auto result = co_await _runStyledVideoAndQaForScene(ctx, scene, offsetSec, router, journal, &quotaExhaustedAll);
             if (!m_state.beginVariants.isEmpty() && i < m_state.beginVariants[0].scenes.size())
             {
                 m_state.beginVariants[0].scenes[i] = scene;
             }
-            saveManifest();
+            if (!saveManifest()) co_return StepResult{false, tr("Could not save scene progress."), {}};
             if (m_state.config.humanValidate3dFirst && !m_state.approved3dRevisions.contains(scene.partNumber))
                 co_return check3dApproval(scene.partNumber);
             emit sceneUpdated(i);
             emit stateChanged();
 
+            if (!result.ok && scene.state == QLatin1String("PAUSED_FLOW")) co_return result;
             if (quotaExhaustedAll)
             {
                 co_return StepResult{false, tr("All selected video generators reached quota limits. Resume later to continue from %1.")
@@ -6040,6 +6300,16 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::tr
 
 bool World3dProductionWorkflow::isPartComplete(int part) const
 {
+    // A previous export can still be playable while an extra opening needs a retry.
+    if (part == 1 && !m_state.config.effectiveThreeDOnly())
+    {
+        for (const auto &opening : m_state.beginVariants)
+        {
+            if (opening.decision == OpeningDecision::Rejected) continue;
+            for (const auto &scene : opening.scenes)
+                if (scene.state == QLatin1String("PAUSED_FLOW")) return false;
+        }
+    }
     return !finishedPartPath(part).isEmpty();
 }
 

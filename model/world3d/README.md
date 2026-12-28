@@ -34,12 +34,26 @@ server on a random port with a per-render path. It tries hardware acceleration f
    watch the full part. For Part 1, you can also compare, approve, reject, or
    generate openings. Refresh the full part preview after changing the opening.
 4. Select the full part preview and click **Approve 3D and generate Part N**.
-   The realistic pass sends its shots through the video generator pool selected
-   in Setup. Shots that still need realistic video remain pending for resume.
+   The realistic pass uses Google Flow for dialogue by default. Silent shots
+   can use the other video generators selected in Setup.
 5. Save Part 1 or export a copy for each approved opening. The main button now
    offers Part 2. Click it when you're ready to generate that part, and repeat
    for the rest of the story. The delivery selector can still open existing
    combined previews and videos.
+
+## Paused dialogue
+
+**Require Google Flow voices for final dialogue** applies to World3D and
+Story DNA projects, including alternate openings. Select Google Flow in
+Setup. The preview still uses synthetic voices. If Flow is unavailable,
+reaches its quota, or returns a dialogue clip without detectable speech,
+the run pauses there and keeps completed clips and 3D approval. Read the
+reason in the log, resolve the issue, then click **Run / Resume** to retry
+that scene. Retrying can spend another generation credit.
+
+The audio check detects activity in the speech frequency range. Listen to
+the finished clips to check the words and character voices. Clearing the
+checkbox allows other generators and synthetic dialogue again.
 
 ## Persistence
 

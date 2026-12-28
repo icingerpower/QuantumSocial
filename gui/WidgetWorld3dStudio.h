@@ -207,6 +207,7 @@ private:
     QLabel *m_labelReviewPart = nullptr;
     QPushButton *m_btnOpen3dReview = nullptr;
     QCheckBox *m_chkThreeDOnly = nullptr;
+    QCheckBox *m_chkUseNativeFlowAudio = nullptr;
     QCheckBox *m_chkAddSubtitles = nullptr;
     QCheckBox *m_chkFashionUpgrade = nullptr;
     QCheckBox *m_chkShowPradizePrice = nullptr;

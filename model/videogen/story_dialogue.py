@@ -1,4 +1,5 @@
-"""Local speech preflight and lossless video remux for off-camera story lines."""
+"""Local speech preflight, Edge Neural / Kokoro World3D synthesis, and speech-envelope helpers."""
+import asyncio
 import hashlib
 import json
 import math
@@ -10,6 +11,68 @@ import subprocess
 import sys
 import tempfile
 import wave
+
+
+EDGE_VOICE_MAP = {
+    "af_heart": "en-US-AvaMultilingualNeural",
+    "af_bella": "en-US-EmmaMultilingualNeural",
+    "af_sarah": "en-US-JennyNeural",
+    "af_nova": "en-US-AriaNeural",
+    "af_jessica": "en-US-MichelleNeural",
+    "af_nicole": "en-CA-ClaraNeural",
+    "af_sky": "en-US-AnaNeural",
+    "bf_emma": "en-GB-SoniaNeural",
+    "bf_alice": "en-GB-LibbyNeural",
+    "bf_isabella": "en-AU-NatashaNeural",
+    "bf_lily": "en-GB-HollieNeural",
+    "am_michael": "en-US-AndrewMultilingualNeural",
+    "am_adam": "en-US-ChristopherNeural",
+    "am_eric": "en-US-EricNeural",
+    "am_liam": "en-US-BrianMultilingualNeural",
+    "am_onyx": "en-US-RogerNeural",
+    "am_fenrir": "en-US-SteffanNeural",
+    "am_puck": "en-US-GuyNeural",
+    "bm_george": "en-GB-RyanNeural",
+    "bm_daniel": "en-GB-ThomasNeural",
+    "bm_lewis": "en-GB-OliverNeural",
+    "bm_fable": "en-AU-WilliamMultilingualNeural",
+}
+
+
+def resolve_edge_voice(voice_id, lang="en-us"):
+    raw = (voice_id or "").strip()
+    if "Neural" in raw:
+        return raw
+    low = raw.lower()
+    if low in EDGE_VOICE_MAP:
+        return EDGE_VOICE_MAP[low]
+    is_gb = (lang or "").lower().startswith("en-gb") or low.startswith("b")
+    is_male = low.startswith(("am_", "bm_"))
+    if is_gb:
+        return "en-GB-RyanNeural" if is_male else "en-GB-SoniaNeural"
+    return "en-US-AndrewMultilingualNeural" if is_male else "en-US-AvaMultilingualNeural"
+
+
+def synthesize_edge(text, edge_voice, pitch, speed, out_mp3_path):
+    """Synthesize clean uniform speech via Microsoft Edge Neural TTS into out_mp3_path."""
+    import edge_tts
+
+    spoken_text = normalize_tts_text(text)
+    if not spoken_text:
+        raise ValueError("Empty dialogue text for Edge Neural synthesis.")
+    # Edge Neural rate/pitch offsets: slight crisp pacing (+3%) matches short drama naturally
+    rate_pct = int(round((max(0.75, min(1.35, float(speed))) - 1.0) * 100.0)) + 3
+    rate_str = f"{rate_pct:+d}%"
+    pitch_hz = int(round((max(0.85, min(1.15, float(pitch))) - 1.0) * 24.0))
+    pitch_str = f"{pitch_hz:+d}Hz"
+
+    async def _run():
+        comm = edge_tts.Communicate(spoken_text, voice=edge_voice, rate=rate_str, pitch=pitch_str)
+        await asyncio.wait_for(comm.save(str(out_mp3_path)), timeout=25.0)
+
+    asyncio.run(_run())
+    if not Path(out_mp3_path).is_file() or Path(out_mp3_path).stat().st_size < 256:
+        raise RuntimeError("Edge Neural TTS returned empty audio.")
 
 
 def run(*args):
@@ -149,7 +212,7 @@ def advance_audio(request):
 
 
 def world3d_speak(request, home):
-    """Synthesize one character line using an explicit locked Kokoro voiceId."""
+    """Synthesize one character line using uniform Edge Neural TTS (with automatic local Kokoro fallback)."""
     text = (request.get("text") or "").strip()
     if not text:
         raise ValueError("Missing dialogue text for world3d_speak.")
@@ -157,27 +220,132 @@ def world3d_speak(request, home):
     lang = (request.get("lang") or ("en-gb" if voice.startswith("b") else "en-us")).strip()
     pitch = float(request.get("pitch") or 1.0)
     speed = float(request.get("speed") or 1.0)
+    engine_pref = (request.get("engine") or os.getenv("QS_WORLD3D_VOICE_ENGINE") or "edge").strip().lower()
+    edge_voice = resolve_edge_voice(voice, lang)
     out_path = Path(request["outputPath"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
     spoken_text = normalize_tts_text(text)
+
+    want_edge = engine_pref not in ("kokoro", "local")
+    key_engine = f"v3_edge:{edge_voice}" if want_edge else f"v2_kokoro:{voice}"
     key = hashlib.sha256(
-        json.dumps(["v2", spoken_text, voice, lang, round(pitch, 3), round(speed, 3)], sort_keys=True).encode()
+        json.dumps([key_engine, spoken_text, lang, round(pitch, 3), round(speed, 3)], sort_keys=True).encode()
     ).hexdigest()[:20]
     cache_marker = out_path.with_suffix(".key")
     if out_path.is_file() and cache_marker.is_file() and cache_marker.read_text(encoding="utf-8").strip() == key:
-        return dict(path=str(out_path.resolve()), voice=voice, durationSec=round(duration(out_path), 3))
+        return dict(
+            path=str(out_path.resolve()),
+            voice=voice,
+            edgeVoice=edge_voice if want_edge else "",
+            engine="edge_neural" if want_edge else "kokoro",
+            durationSec=round(duration(out_path), 3),
+        )
 
+    used_engine = "kokoro"
     with tempfile.TemporaryDirectory(dir=str(out_path.parent)) as tmp:
-        raw = Path(tmp) / "raw.wav"
         fitted = Path(tmp) / "fitted.wav"
-        synthesize(home, text, voice, lang, pitch, raw)
-        atempo = max(0.75, min(1.35, speed))
-        run("ffmpeg", "-y", "-v", "error", "-filter_threads", "1", "-i", str(raw),
-            "-af", f"atempo={atempo},aresample=48000,apad=pad_dur=0.18",
-            "-ac", "2", "-threads", "1", str(fitted))
+        edge_ok = False
+        if want_edge:
+            raw_mp3 = Path(tmp) / "raw.mp3"
+            try:
+                synthesize_edge(text, edge_voice, pitch, speed, raw_mp3)
+                run(
+                    "ffmpeg", "-y", "-v", "error", "-filter_threads", "1", "-i", str(raw_mp3),
+                    "-af", "highpass=f=80,acompressor=threshold=-18dB:ratio=2.5:makeup=2dB,aresample=48000,apad=pad_dur=0.18",
+                    "-ac", "2", "-c:a", "pcm_s16le", "-threads", "1", str(fitted),
+                )
+                edge_ok = fitted.is_file() and fitted.stat().st_size > 512
+                if edge_ok:
+                    used_engine = "edge_neural"
+            except Exception as exc:
+                sys.stderr.write(f"[story_dialogue] Edge Neural TTS unavailable ({exc}); falling back to local Kokoro.\n")
+
+        if not edge_ok:
+            raw = Path(tmp) / "raw.wav"
+            synthesize(home, text, voice, lang, pitch, raw)
+            atempo = max(0.75, min(1.35, speed))
+            run("ffmpeg", "-y", "-v", "error", "-filter_threads", "1", "-i", str(raw),
+                "-af", f"atempo={atempo},aresample=48000,apad=pad_dur=0.18",
+                "-ac", "2", "-c:a", "pcm_s16le", "-threads", "1", str(fitted))
+            used_engine = "kokoro"
+
         fitted.replace(out_path)
-    cache_marker.write_text(key, encoding="utf-8")
-    return dict(path=str(out_path.resolve()), voice=voice, durationSec=round(duration(out_path), 3))
+
+    if used_engine == "edge_neural" or not want_edge:
+        cache_marker.write_text(key, encoding="utf-8")
+    elif cache_marker.exists():
+        cache_marker.unlink()
+    return dict(
+        path=str(out_path.resolve()),
+        voice=voice,
+        edgeVoice=edge_voice if used_engine == "edge_neural" else "",
+        engine=used_engine,
+        durationSec=round(duration(out_path), 3),
+    )
+
+
+def detect_video_speech_bounds(request):
+    """Inspect a generated video's native audio track and return safe speech & trim bounds."""
+    video_path = Path(request["videoPath"])
+    if not video_path.is_file():
+        raise ValueError(f"Video not found: {video_path}")
+    lead_pad = max(0.0, float(request.get("leadPadSec", 0.35)))
+    tail_pad = max(0.0, float(request.get("tailPadSec", 0.65)))
+    min_dur = max(0.8, float(request.get("minDurationSec", 2.0)))
+
+    total_sec = float(run(
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "csv=p=0", str(video_path),
+    ).decode().strip() or "0")
+
+    with tempfile.TemporaryDirectory(dir=str(video_path.parent)) as tmp:
+        vid_wav = Path(tmp) / "speech_bp.wav"
+        try:
+            run(
+                "ffmpeg", "-y", "-v", "error", "-filter_threads", "1",
+                "-i", str(video_path), "-vn",
+                "-af", "highpass=f=220,lowpass=f=3400",
+                "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                "-threads", "1", str(vid_wav),
+            )
+        except Exception:
+            return dict(
+                hasAudio=False, totalSec=round(total_sec, 3),
+                speechStartSec=0.0, speechEndSec=round(total_sec, 3),
+                trimStartSec=0.0, trimEndSec=round(total_sec, 3),
+            )
+
+        if not vid_wav.is_file() or vid_wav.stat().st_size <= 256:
+            return dict(
+                hasAudio=False, totalSec=round(total_sec, 3),
+                speechStartSec=0.0, speechEndSec=round(total_sec, 3),
+                trimStartSec=0.0, trimEndSec=round(total_sec, 3),
+            )
+
+        sp_start, sp_end, wav_total, _ = _detect_speech_window(
+            vid_wav, abs_thresh=0.012, rel_thresh=0.08, lead_pad=0.0, tail_pad=0.0
+        )
+        eff_total = max(total_sec, wav_total)
+        if sp_start is None or sp_end is None or (sp_end - sp_start) < 0.25:
+            return dict(
+                hasAudio=True, speechDetected=False, totalSec=round(eff_total, 3),
+                speechStartSec=0.0, speechEndSec=round(eff_total, 3),
+                trimStartSec=0.0, trimEndSec=round(eff_total, 3),
+            )
+
+        trim_start = max(0.0, sp_start - lead_pad)
+        trim_end = min(eff_total, sp_end + tail_pad)
+        if trim_end - trim_start < min_dur:
+            trim_end = min(eff_total, trim_start + min_dur)
+        return dict(
+            hasAudio=True,
+            speechDetected=True,
+            totalSec=round(eff_total, 3),
+            speechStartSec=round(sp_start, 3),
+            speechEndSec=round(sp_end, 3),
+            trimStartSec=round(trim_start, 3),
+            trimEndSec=round(trim_end, 3),
+        )
 
 
 def _detect_speech_window(wav_path, abs_thresh=0.015, rel_thresh=0.14, lead_pad=0.03, tail_pad=0.08):
@@ -341,6 +509,8 @@ def main():
         return advance_audio(request)
     if sys.argv[1] == "align_voice_to_video":
         return align_voice_to_video(request)
+    if sys.argv[1] == "detect_video_speech_bounds":
+        return detect_video_speech_bounds(request)
     return mux(request["source"], request["speech"])
 
 

@@ -663,6 +663,17 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
         }
     });
 
+    m_chkUseNativeFlowAudio = new QCheckBox(
+        tr("Require Google Flow voices for final dialogue (pause if unavailable)"),
+        styleBox);
+    m_chkUseNativeFlowAudio->setObjectName(QStringLiteral("checkWorld3dNativeFlowAudio"));
+    m_chkUseNativeFlowAudio->setChecked(m_workflow->state().config.useNativeFlowAudio);
+    m_chkUseNativeFlowAudio->setToolTip(tr(
+        "3D previews use synthetic voices. Final dialogue uses Google Flow audio. "
+        "If Flow is unavailable or speech cannot be detected, generation pauses at that scene. "
+        "Use Run / Resume to retry. Silent shots can still use other generators."));
+    styleForm->addRow(m_chkUseNativeFlowAudio);
+
     m_chkAddSubtitles = new QCheckBox(tr("Add subtitles (burn timed spoken dialogue captions onto clips)"), styleBox);
     m_chkAddSubtitles->setObjectName(QStringLiteral("checkWorld3dAddSubtitles"));
     m_chkAddSubtitles->setChecked(true);
@@ -782,6 +793,8 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     });
     connect(m_chkThreeDOnly, &QCheckBox::toggled,
             this, &WidgetWorld3dStudio::_updateThreeDOnlyState);
+    connect(m_chkUseNativeFlowAudio, &QCheckBox::toggled,
+            this, &WidgetWorld3dStudio::_syncConfigFromUi);
     connect(m_chkAddSubtitles, &QCheckBox::toggled,
             this, &WidgetWorld3dStudio::_syncConfigFromUi);
     connect(m_chkFashionUpgrade, &QCheckBox::toggled, this, [this](bool on) {
@@ -1704,6 +1717,10 @@ void WidgetWorld3dStudio::_syncUiFromState()
     m_chkThreeDOnly->setChecked(cfg.effectiveThreeDOnly());
     m_chkReviewStage->setChecked(cfg.reviewStage);
     m_chkHumanValidate->setChecked(cfg.humanValidate3dFirst);
+    if (m_chkUseNativeFlowAudio)
+    {
+        m_chkUseNativeFlowAudio->setChecked(cfg.useNativeFlowAudio);
+    }
     if (m_chkAddSubtitles)
     {
         m_chkAddSubtitles->setChecked(cfg.addSubtitles);
@@ -1794,6 +1811,7 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
         : m_chkThreeDOnly->isChecked();
     cfg.reviewStage = m_chkReviewStage->isChecked();
     cfg.humanValidate3dFirst = m_chkHumanValidate->isChecked();
+    cfg.useNativeFlowAudio = m_chkUseNativeFlowAudio ? m_chkUseNativeFlowAudio->isChecked() : true;
     cfg.addSubtitles = m_chkAddSubtitles ? m_chkAddSubtitles->isChecked() : true;
     cfg.fashionUpgradeEnabled = m_chkFashionUpgrade->isChecked();
     cfg.showPradizePrice = m_chkShowPradizePrice->isChecked();
@@ -1928,6 +1946,7 @@ void WidgetWorld3dStudio::_updateThreeDOnlyState()
 
     const bool only3d = m_chkThreeDOnly->isChecked();
     m_chkHumanValidate->setEnabled(!only3d && !m_busy);
+    if (m_chkUseNativeFlowAudio) m_chkUseNativeFlowAudio->setEnabled(!only3d && !m_busy);
     m_videoGeneratorsContainer->setEnabled(!only3d);
     m_comboImageCli->setEnabled(!only3d);
     if (m_comboPolicyFallbackCli) m_comboPolicyFallbackCli->setEnabled(!only3d);
@@ -2087,6 +2106,12 @@ void WidgetWorld3dStudio::_update3dReviewMode()
             m_progressBar->setValue(6);
             m_progressBar->setFormat(status);
         }
+    }
+    else if (!m_busy && m_workflow->state().stage == QLatin1String("PAUSED_FLOW"))
+    {
+        m_labelStage->setText(tr("Paused — Google Flow dialogue required"));
+        m_progressBar->setValue(7);
+        m_progressBar->setFormat(tr("Check Google Flow, then click Run / Resume to retry the paused scene"));
     }
     emit reviewControlsChanged();
 }
@@ -2620,6 +2645,7 @@ void WidgetWorld3dStudio::_setBusy(bool busy)
     m_busy = busy;
     m_btnStoryLab->setEnabled(!busy && _pending3dReviewPart() == 0);
     m_editOpeningIdea->setReadOnly(busy);
+    m_chkUseNativeFlowAudio->setEnabled(!busy && !m_chkThreeDOnly->isChecked());
     if (m_btnWriteStoryOnly) m_btnWriteStoryOnly->setEnabled(!busy && _pending3dReviewPart() == 0);
     m_btnRunAll->setEnabled(!busy && _nextUnfinishedPart() > 0);
     m_btnGenerateExtraBegins->setEnabled(!busy && !m_workflow->state().scenes.isEmpty());

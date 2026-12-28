@@ -191,6 +191,7 @@ public:
     private:
         QString m_id;
         AbstractVideoGenerator *m_generator = nullptr;
+        AbstractVideoGenerator *m_previous = nullptr;
     };
 
 protected:

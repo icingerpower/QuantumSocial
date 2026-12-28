@@ -77,6 +77,7 @@ AbstractVideoGenerator::Recorder::Recorder(AbstractVideoGenerator *generator)
 {
     if (m_generator)
     {
+        m_previous = getGenerators().value(m_id, nullptr);
         getGenerators().insert(m_id, m_generator);
     }
 }
@@ -85,7 +86,14 @@ AbstractVideoGenerator::Recorder::~Recorder()
 {
     if (!m_id.isEmpty() && getGenerators().value(m_id) == m_generator)
     {
-        getGenerators().remove(m_id);
+        if (m_previous)
+        {
+            getGenerators().insert(m_id, m_previous);
+        }
+        else
+        {
+            getGenerators().remove(m_id);
+        }
     }
 }
 

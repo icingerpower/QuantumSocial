@@ -168,7 +168,8 @@ private:
     QCoro::Task<StepResult> _composeSceneAudioAndOverlay(const World3dScene &scene,
                                                          double sceneStartOffsetSec,
                                                          const QString &inputVideoPath,
-                                                         const QString &outputVideoPath);
+                                                         const QString &outputVideoPath,
+                                                         bool keepNativeAudio = false);
     QCoro::Task<StepResult> _render3dSceneObject(const RunContext &ctx,
                                                  World3dScene &scene,
                                                  double startOffsetSec);

@@ -6,6 +6,7 @@ mkdir -p "$dest"
 cd "$dest"
 python3 -m venv --without-pip env
 python3 -m pip --python env/bin/python install --only-binary=:all: kokoro-onnx==0.6.1
+python3 -m pip --python env/bin/python install edge-tts
 download_model() {
     curl -fsSL "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$1" -o "$1.part"
     printf '%s  %s\n' "$2" "$1.part" | sha256sum --check

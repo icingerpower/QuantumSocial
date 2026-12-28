@@ -236,12 +236,136 @@ private:
     bool m_canImg;
 };
 
+void checkFlowPause(const QDir &dir)
+{
+    using namespace World3d;
+    class Flow final : public AbstractVideoGenerator
+    {
+    public:
+        Result reply;
+        mutable int calls = 0;
+        QString getId() const override { return QStringLiteral("google-flow-browser"); }
+        QString getName() const override { return QStringLiteral("Offline Flow"); }
+        QCoro::Task<Result> generate(const QString &, const QStringList &, const QString &, const QVariantMap &) const override
+        {
+            ++calls;
+            co_return reply;
+        }
+    } flow;
+    MockWorld3dVideoGen other("test-other", "Other", 1, false);
+    AbstractVideoGenerator::Recorder flowReg(&flow), otherReg(&other);
+    World3dProductionWorkflow::RunContext ctx;
+    ctx.policyFallbackVideoGeneratorOverride = &other;
+    ctx.workingDirPath = dir.absolutePath();
+
+    const QString frame = dir.filePath("frame.png");
+    const QString noTrack = dir.filePath("no_track.mp4");
+    QImage still(144, 256, QImage::Format_RGB32);
+    still.fill(Qt::black);
+    requireW3d(still.save(frame) && makeSolidTestMp4(noTrack, 2.0, "red"), "Flow test inputs");
+    auto withAudio = [&](const QString &file, const QString &source) {
+        const QString path = dir.filePath(file);
+        QProcess ff;
+        ff.start("ffmpeg", {"-y", "-v", "error", "-i", noTrack, "-f", "lavfi", "-i", source,
+                            "-t", "2", "-c:v", "copy", "-c:a", "aac", "-threads", "1", path});
+        requireW3d(ff.waitForFinished(15000) && ff.exitCode() == 0, "Flow test audio");
+        return path;
+    };
+    const auto silence = withAudio("silence.mp4", "anullsrc=r=48000:cl=mono");
+    const auto audible = withAudio("audible.mp4", "sine=frequency=440:sample_rate=48000");
+    World3dProductionWorkflow wf;
+    wf.setProjectDir(dir.filePath("pause"));
+    auto &st = wf.mutableState();
+    st.config.idea = "Flow audio pause";
+    st.config.videoGeneratorIds = {other.getId()};
+    st.config.addSubtitles = false;
+    st.config.policyFallbackAfterAttempts = 1;
+    st.config.styleId = "realistic";
+    st.config.threeDOnly = false;
+    World3dScene sc;
+    sc.sceneId = "first";
+    sc.clipType = "dialogue";
+    sc.dialogueText = "Stop.";
+    sc.partNumber = 1;
+    sc.state = "3D_READY";
+    sc.targetDurationSec = 2;
+    sc.startFrame3dPath = sc.endFrame3dPath = sc.styledStartImagePath = sc.styledEndImagePath = frame;
+    sc.voiced3dClipPath = noTrack;
+    st.scenes << sc;
+    sc.sceneId = "next";
+    st.scenes << sc;
+    for (auto &item : st.scenes) item.renderRevision = renderRevision(st, item);
+    st.partPreview3dPaths.insert(1, noTrack);
+    st.previewRevisions.insert(1, wf.previewRevision(1));
+    requireW3d(wf.approve3dPart(1).ok, "Approve the test preview");
+    auto checkPaused = [&](int expectedCalls) {
+        const auto res = awaitW3d(wf.runStep7To9StyledVideoAndQa(ctx, -1, 1));
+        requireW3d(!res.ok && res.message.contains("Run / Resume") && res.message.contains("first")
+                   && flow.calls == expectedCalls && other.callCount == 0,
+                   "Pause without fallback or calls for later scenes: " + res.message.toStdString());
+        requireW3d(wf.loadManifest() && st.stage == "PAUSED_FLOW" && st.scenes[0].state == "PAUSED_FLOW"
+                   && st.scenes[0].finalClipPath.isEmpty() && st.scenes[1].state == "3D_READY"
+                   && st.totalTweaksUsed == 0 && wf.check3dApproval(1).ok,
+                   "Pause survives reload with 3D approval and retry budget intact");
+    };
+    checkPaused(0);
+    st.config.videoGeneratorIds << flow.getId();
+    flow.reply.quotaExceeded = true;
+    flow.reply.retryAfterSec = 300;
+    checkPaused(1);
+    flow.reply = {};
+    flow.reply.rejected = true;
+    flow.reply.errorMessage = "Blocked";
+    checkPaused(2);
+    flow.reply = {};
+    flow.reply.videoPath = noTrack;
+    checkPaused(3);
+    flow.reply.videoPath = silence;
+    checkPaused(4);
+    flow.reply.videoPath = audible;
+    const auto resumed = awaitW3d(wf.runStep7To9StyledVideoAndQa(ctx, -1, 0));
+    requireW3d(resumed.ok && flow.calls == 6 && other.callCount == 0 && st.stage == "ASSEMBLED",
+               "Resume with native audio: " + resumed.message.toStdString());
+
+    st.config.sourceStoryTemplateId = "subtitle-dna";
+    st.config.enableFlashForwardBegins = true;
+    st.openingPrefixSceneCount = 1;
+    World3dBeginVariant original, alternate;
+    original.scenes << st.scenes.first();
+    alternate.variantIndex = 2;
+    alternate.beginKind = "flash_forward_preview";
+    alternate.preview3dPath = noTrack;
+    sc.sceneId = "alternate";
+    sc.renderRevision = renderRevision(st, sc);
+    alternate.scenes << sc;
+    st.beginVariants << original << alternate;
+    st.previewRevisions.insert(1, wf.previewRevision(1));
+    requireW3d(wf.approve3dPart(1).ok, "Approve Story DNA openings");
+    flow.reply = {};
+    flow.reply.retryable = false;
+    flow.reply.errorMessage = "Flow is offline";
+    const auto alt = awaitW3d(wf.runStep7To9StyledVideoAndQa(ctx, -1, 1));
+    requireW3d(!alt.ok && alt.message.contains("alternate") && wf.loadManifest()
+               && st.beginVariants[1].scenes[0].state == "PAUSED_FLOW" && wf.check3dApproval(1).ok
+               && !wf.isPartComplete(1) && flow.calls == 7 && other.callCount == 0,
+               "Story DNA opening failure keeps Run / Resume available despite a previous export");
+    flow.reply.videoPath = audible;
+    const auto retry = awaitW3d(wf.runStep7To9BeginVariantsOnly(ctx));
+    requireW3d(retry.ok && flow.calls == 8 && other.callCount == 0
+               && st.beginVariants[1].scenes[0].state == "APPROVED",
+               "Retry only the unfinished Story DNA opening: " + retry.message.toStdString());
+    std::cout << "Google Flow dialogue pause and resume checks passed." << std::endl;
+}
+
 } // namespace
 
 void checkWorld3dWorkflow(const QDir &root)
 {
     const QDir workDir(root.absoluteFilePath(QStringLiteral("world3d_checks")));
     workDir.mkpath(QStringLiteral("."));
+
+    checkFlowPause(workDir);
+    if (qEnvironmentVariableIsSet("QS_FLOW_AUDIO_ONLY")) return;
 
     // 1. Verify exact 6 Social Needs & 8 Narrative Mechanisms from Storytelling_Theory_Study_Sheet.pdf
     const auto &needs = World3d::socialNeeds();
@@ -809,6 +933,7 @@ void checkWorld3dWorkflow(const QDir &root)
     st.config.styleId = QStringLiteral("realistic");
     st.config.threeDOnly = false;
     st.config.fashionUpgradeEnabled = true;
+    st.config.useNativeFlowAudio = false;
     st.config.videoGeneratorIds = {genGemini.getId(), genFlow.getId()};
     // Disable live Grok preferred/fallback in Test 6 so Test 6 stays 100% offline & tests Gemini/Flow alternation cleanly
     st.config.preferredFaceVideoGeneratorId.clear();
@@ -1072,6 +1197,7 @@ void checkWorld3dWorkflow(const QDir &root)
 
         smp.config.threeDOnly = false;
         smp.config.humanValidate3dFirst = true;
+        smp.config.useNativeFlowAudio = false;
         smp.config.videoGeneratorIds = st.config.videoGeneratorIds;
         smp.config.preferredFaceVideoGeneratorId.clear();
         const auto blocked = awaitW3d(wfMp.runStep7To9StyledVideoAndQa(ctx, -1, 1));
@@ -1337,6 +1463,7 @@ void checkWorld3dWorkflow(const QDir &root)
         fs.config.styleId = QStringLiteral("realistic");
         fs.config.threeDOnly = false;
         fs.config.humanValidate3dFirst = false;
+        fs.config.useNativeFlowAudio = false;
         fs.config.videoGeneratorIds = {genGemini.getId()};
         fs.config.preferredFaceVideoGeneratorId = prefFaceGen.getId();
         fs.config.policyFallbackCliName.clear();
@@ -1449,6 +1576,7 @@ void checkWorld3dWorkflow(const QDir &root)
         ps.config.styleId = QStringLiteral("realistic");
         ps.config.threeDOnly = false;
         ps.config.humanValidate3dFirst = false;
+        ps.config.useNativeFlowAudio = false;
         ps.config.videoGeneratorIds = {blockerGen.getId()};
         ps.config.preferredFaceVideoGeneratorId.clear();
         ps.config.policyFallbackCliName = QStringLiteral("Grok");
@@ -1519,6 +1647,7 @@ void checkWorld3dWorkflow(const QDir &root)
         ls.config.styleId = QStringLiteral("realistic");
         ls.config.threeDOnly = false;
         ls.config.humanValidate3dFirst = false;
+        ls.config.useNativeFlowAudio = false;
         ls.config.videoGeneratorIds = {landGen.getId()};
         ls.config.preferredFaceVideoGeneratorId.clear();
         ls.config.policyFallbackCliName.clear();
@@ -1842,6 +1971,7 @@ void checkWorld3dWorkflow(const QDir &root)
             ars.config.threeDOnly = false;
             ars.config.humanValidate3dFirst = false;
             ars.config.imageRetryLimit = 2;
+            ars.config.useNativeFlowAudio = false;
             ars.config.videoGeneratorIds = {mockResetVid.getId()};
             ars.config.preferredFaceVideoGeneratorId.clear();
             ars.config.policyFallbackCliName.clear();
@@ -2420,6 +2550,131 @@ void checkWorld3dWorkflow(const QDir &root)
                        && rtFfState.beginVariants[1].isFlashForwardPreview()
                        && !rtFfState.beginVariants[1].sourceSceneIds.isEmpty(),
                        "World3dProductionState JSON round-trip preserves flash-forward begin variants");
+        }
+
+        // 16. Verify Google Flow native acted audio + locked voice profiles + shared Flow project workspace + smart silence trim
+        {
+            World3d::World3dConfig flowCfg;
+            requireW3d(flowCfg.useNativeFlowAudio == true, "World3dConfig::useNativeFlowAudio defaults to true");
+            flowCfg.useNativeFlowAudio = false;
+            requireW3d(!World3d::World3dConfig::fromJson(flowCfg.toJson()).useNativeFlowAudio,
+                       "World3dConfig::useNativeFlowAudio persists false in JSON");
+            requireW3d(World3d::World3dConfig::fromJson(QJsonObject{}).useNativeFlowAudio,
+                       "Legacy manifest without useNativeFlowAudio defaults to true");
+
+            WidgetWorld3dStudio flowStudio({}, nullptr, nullptr, workDir.absolutePath(), nullptr);
+            auto *chkFlowAudio = flowStudio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dNativeFlowAudio"));
+            auto *chk3d = flowStudio.findChild<QCheckBox *>(QStringLiteral("checkWorld3dOnly"));
+            requireW3d(chkFlowAudio && chkFlowAudio->isChecked() && chkFlowAudio->isEnabled(),
+                       "WidgetWorld3dStudio exposes checkWorld3dNativeFlowAudio checked and enabled by default");
+            chk3d->setChecked(true);
+            requireW3d(!chkFlowAudio->isEnabled(),
+                       "checkWorld3dNativeFlowAudio disables when 3D generation only is enabled");
+
+            World3d::World3dCharacter chOfficer;
+            chOfficer.id = QStringLiteral("officer");
+            chOfficer.name = QStringLiteral("Officer Vance");
+            chOfficer.gender = QStringLiteral("male");
+            chOfficer.role = QStringLiteral("antagonist");
+            chOfficer.voiceId = QStringLiteral("bm_george");
+            chOfficer.voiceLang = QStringLiteral("en-gb");
+            const QString prof1 = World3d::buildLockedVoiceProfile(chOfficer);
+            const QString prof2 = World3d::buildLockedVoiceProfile(chOfficer);
+            requireW3d(prof1 == prof2
+                       && prof1.contains(QStringLiteral("LOCKED VOICE PROFILE for Officer Vance"))
+                       && prof1.contains(QStringLiteral("British male baritone"))
+                       && prof1.contains(QStringLiteral("NO background music")),
+                       "buildLockedVoiceProfile returns deterministic vocal lock prompt per character");
+
+            class MockFlowNativeGen final : public AbstractVideoGenerator
+            {
+            public:
+                mutable int callCount = 0;
+                mutable QStringList seenPrompts;
+                mutable QStringList seenConvUrls;
+                mutable QStringList seenChatModes;
+                QString getId() const override { return QStringLiteral("google-flow-browser"); }
+                QString getName() const override { return QStringLiteral("Mock Google Flow Native"); }
+                Capabilities capabilities() const override
+                {
+                    Capabilities c;
+                    c.supportsSubjectReferenceImages = true;
+                    c.supportsStartEndFrames = true;
+                    c.supportsStrictFirstFrameLock = true;
+                    c.minDurationSec = 3;
+                    c.maxDurationSec = 15;
+                    return c;
+                }
+                QCoro::Task<Result> generate(const QString &prompt, const QStringList &,
+                                             const QString &outputDir, const QVariantMap &settings) const override
+                {
+                    co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+                    ++callCount;
+                    seenPrompts << prompt;
+                    seenConvUrls << settings.value(QStringLiteral("conversationUrl")).toString();
+                    seenChatModes << settings.value(QStringLiteral("chatMode")).toString();
+                    QDir{}.mkpath(outputDir);
+                    const QString p = QDir(outputDir).absoluteFilePath(QStringLiteral("flow_native_%1.mp4").arg(callCount));
+                    const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+                    // 7.0s clip with active speech tone from 0.8s..3.2s followed by 3.8s dead silence
+                    QProcess proc;
+                    proc.start(ffmpeg, {
+                        QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                        QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), QStringLiteral("color=c=navy:s=180x320:d=7.0:r=15"),
+                        QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), QStringLiteral("sine=frequency=440:duration=2.4:sample_rate=48000"),
+                        QStringLiteral("-filter_complex"), QStringLiteral("[1:a]adelay=800:all=1,apad=whole_dur=7.0[a]"),
+                        QStringLiteral("-map"), QStringLiteral("0:v:0"), QStringLiteral("-map"), QStringLiteral("[a]"),
+                        QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                        QStringLiteral("-c:a"), QStringLiteral("aac"), p
+                    });
+                    requireW3d(proc.waitForFinished(15000) && proc.exitCode() == 0 && QFileInfo::exists(p),
+                               "encode audible mock Google Flow clip");
+                    Result r;
+                    r.videoPath = p;
+                    r.conversationUrl = QStringLiteral("https://flow.google.com/tools/flow/project/proj123/edit/clip_%1").arg(callCount);
+                    r.promptSubmitted = true;
+                    co_return r;
+                }
+            };
+
+            MockFlowNativeGen mockFlowNative;
+            AbstractVideoGenerator::Recorder recFlowNative(&mockFlowNative);
+
+            const QDir fnDir(workDir.absoluteFilePath(QStringLiteral("project_flow_native_audio")));
+            fnDir.mkpath(QStringLiteral("."));
+            World3d::World3dProductionWorkflow wfFn;
+            wfFn.setProjectDir(fnDir.absolutePath());
+            auto &fns = wfFn.mutableState();
+            fns.config.idea = QStringLiteral("Google Flow native audio uniformity check");
+            fns.config.styleId = QStringLiteral("realistic");
+            fns.config.threeDOnly = false;
+            fns.config.humanValidate3dFirst = false;
+            fns.config.useNativeFlowAudio = true;
+            fns.config.videoGeneratorIds = {genGemini.getId(), mockFlowNative.getId()};
+            fns.config.preferredFaceVideoGeneratorId.clear();
+            fns.config.policyFallbackCliName.clear();
+            fns.characters << chOfficer;
+            fns.locations << fl;
+            World3d::World3dScene fn1 = makeScene(QStringLiteral("fn_s1"), QStringLiteral("dialogue"), QStringLiteral("Clear this table now."));
+            fn1.characterIds = {chOfficer.id}; fn1.speakerId = chOfficer.id;
+            World3d::World3dScene fn2 = makeScene(QStringLiteral("fn_s2"), QStringLiteral("dialogue"), QStringLiteral("Our dress code bans overalls."));
+            fn2.characterIds = {chOfficer.id}; fn2.speakerId = chOfficer.id;
+            fns.scenes << fn1 << fn2;
+
+            requireW3d(awaitW3d(wfFn.runStep6Render3dWorld(ctx)).ok, "Step 6 ok for Flow native audio test");
+            requireW3d(awaitW3d(wfFn.runStep7To9StyledVideoAndQa(ctx)).ok, "Step 7-9 ok for Flow native audio test");
+            requireW3d(mockFlowNative.callCount == 2,
+                       "Step 7 preferred google-flow-browser for BOTH dialogue cuts when useNativeFlowAudio is enabled");
+            requireW3d(mockFlowNative.seenPrompts[0].contains(QStringLiteral("LOCKED VOICE PROFILE for Officer Vance"))
+                       && mockFlowNative.seenPrompts[1].contains(QStringLiteral("LOCKED VOICE PROFILE for Officer Vance")),
+                       "Both Flow cuts received identical LOCKED VOICE PROFILE prompt block");
+            requireW3d(wfFn.state().flowProjectUrl == QStringLiteral("https://flow.google.com/tools/flow/project/proj123")
+                       && mockFlowNative.seenConvUrls[1] == QStringLiteral("https://flow.google.com/tools/flow/project/proj123")
+                       && mockFlowNative.seenChatModes[1] == QStringLiteral("conversation"),
+                       "Second Flow cut reused shared Flow project workspace URL cleanly (stripped /edit/...)");
+            const auto fnMeta1 = awaitW3d(VideoClipProcessing::probeMetadata(wfFn.state().scenes[0].finalClipPath));
+            requireW3d(fnMeta1.hasAudio && fnMeta1.durationSec >= 2.8 && fnMeta1.durationSec <= 4.5,
+                       "Native Flow clip kept audio intact and auto-trimmed 3.8s of dead trailing silence cleanly");
         }
     }
 

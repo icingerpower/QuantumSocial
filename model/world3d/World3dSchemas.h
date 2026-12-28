@@ -109,6 +109,7 @@ struct World3dConfig
     bool threeDOnly = false;
     bool reviewStage = true;
     bool humanValidate3dFirst = true;
+    bool useNativeFlowAudio = true;                         // Keep Google Flow native acted voices & SFX in Step 7 (Edge Neural used in Step 6 3D preview)
     bool addSubtitles = true;                               // Burn timed TikTok-style dialogue subtitles (checked by default)
     QString styleId = QStringLiteral("realistic");          // "realistic" | "manga" | "cartoon"
     bool fashionUpgradeEnabled = false;
@@ -331,6 +332,7 @@ struct World3dProductionState
 
     // Step 6, 7, 8 & 9 tracking (per-part outputs when config.totalParts > 1)
     int totalTweaksUsed = 0;      // Counts +1 each time a full videoRetryLimit cycle fails and escalates
+    QString flowProjectUrl;       // Shared Google Flow project workspace URL for uniform native voices across Step 7 cuts
     QString musicBedPath;
     QString preview3dVideoPath;
     QString assembledVideoPath;
@@ -367,8 +369,10 @@ const StyleSpec &styleById(const QString &id);
 const QList<VoiceOption> &voiceOptions();
 const VoiceOption &voiceOptionById(const QString &voiceId);
 
-// Assigns unique locked Kokoro voices to every character that doesn't already have one.
+// Assigns unique locked character voices (Edge Neural / Kokoro fallback) to every character without one.
 void assignLockedCharacterVoices(QList<World3dCharacter> &characters);
+// Builds an identical per-character vocal anchor prompt block for Google Flow native audio uniformity.
+QString buildLockedVoiceProfile(const World3dCharacter &character);
 
 // Clip-type helpers
 QString normalizeClipType(const QString &raw);

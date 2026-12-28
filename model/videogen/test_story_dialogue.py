@@ -168,6 +168,72 @@ class DialogueTest(unittest.TestCase):
         tail_rms = math.sqrt(sum(s * s for s in tail_slice) / len(tail_slice)) / 32768.0
         self.assertGreater(tail_rms, 0.015)
 
+    def test_edge_voice_mapping_and_fallback(self):
+        import subprocess
+
+        self.assertEqual(dialogue.resolve_edge_voice("af_heart"), "en-US-AvaMultilingualNeural")
+        self.assertEqual(dialogue.resolve_edge_voice("bm_george"), "en-GB-RyanNeural")
+        self.assertEqual(dialogue.resolve_edge_voice("en-GB-RyanNeural"), "en-GB-RyanNeural")
+
+        def fake_edge(text, edge_voice, pitch, speed, out_mp3_path):
+            subprocess.check_call([
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "sine=frequency=340:duration=1.2:sample_rate=24000",
+                str(out_mp3_path),
+            ])
+
+        out_edge = Path("edge_line.wav")
+        with patch.object(dialogue, "synthesize_edge", side_effect=fake_edge) as mock_edge:
+            res = dialogue.world3d_speak(
+                {"text": "Hello Aurelia.", "voiceId": "af_heart", "outputPath": str(out_edge)}, None
+            )
+            self.assertEqual(res["engine"], "edge_neural")
+            self.assertEqual(res["edgeVoice"], "en-US-AvaMultilingualNeural")
+            self.assertTrue(out_edge.is_file())
+            self.assertEqual(mock_edge.call_count, 1)
+            # Second identical call hits cache without re-synthesizing
+            res2 = dialogue.world3d_speak(
+                {"text": "Hello Aurelia.", "voiceId": "af_heart", "outputPath": str(out_edge)}, None
+            )
+            self.assertEqual(res2["engine"], "edge_neural")
+            self.assertEqual(mock_edge.call_count, 1)
+
+        # Network error on Edge falls back cleanly to local Kokoro synthesis
+        out_fb = Path("kokoro_fb.wav")
+        with patch.object(dialogue, "synthesize_edge", side_effect=RuntimeError("offline")), \
+             patch.object(dialogue, "synthesize", side_effect=self.synthesize) as mock_kokoro:
+            res_fb = dialogue.world3d_speak(
+                {"text": "Fallback line.", "voiceId": "am_michael", "outputPath": str(out_fb)}, None
+            )
+            self.assertEqual(res_fb["engine"], "kokoro")
+            self.assertTrue(out_fb.is_file())
+            self.assertEqual(mock_kokoro.call_count, 1)
+
+    def test_detect_video_speech_bounds_trims_trailing_silence(self):
+        import subprocess
+
+        vid_path = Path("flow_native.mp4")
+        subprocess.check_call([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=160x160:d=7.0:r=15",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3.2:sample_rate=48000",
+            "-filter_complex", "[1:a]adelay=800:all=1,apad=whole_dur=7.0[a]",
+            "-map", "0:v:0", "-map", "[a]",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(vid_path),
+        ])
+        res = dialogue.detect_video_speech_bounds({
+            "videoPath": str(vid_path),
+            "leadPadSec": 0.35,
+            "tailPadSec": 0.65,
+        })
+        self.assertTrue(res["hasAudio"])
+        self.assertTrue(res["speechDetected"])
+        self.assertAlmostEqual(res["speechStartSec"], 0.80, delta=0.12)
+        self.assertAlmostEqual(res["speechEndSec"], 4.00, delta=0.15)
+        self.assertAlmostEqual(res["trimStartSec"], 0.45, delta=0.15)
+        self.assertAlmostEqual(res["trimEndSec"], 4.65, delta=0.18)
+
 
 if __name__ == "__main__":
     unittest.main()
