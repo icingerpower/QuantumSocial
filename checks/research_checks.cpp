@@ -6393,6 +6393,267 @@ void checkResearch(const QDir &callerWorkingDir)
                                         "resumeFailedOrStoppedQueue keeps queue strictly deduplicated");
                         healPane.stopJob();
                     }
+
+                    // Regression: rolling 24h daily quota enforcement across failed/resumed posts,
+                    // multi-day appends, restorePersistedQueue anomaly healing, and applySpacingSchedule.
+                    {
+                        const QString quotaDir = root.filePath(QStringLiteral("rolling_quota_backfill_test"));
+                        QDir().mkpath(quotaDir);
+                        WorkingDirectoryManager::instance()->setWorkingDir(quotaDir);
+                        TableAccounts qAccounts(quotaDir);
+                        TableProjects qProjects(quotaDir);
+                        TableVideos qVideos(quotaDir);
+
+                        const int pRow = qProjects.addProject(spyImgPath, {}, QStringLiteral("heels"), {});
+                        const QUuid projId = qProjects.projectId(pRow);
+                        const auto makeQVid = [&](bool published, const QDateTime &pubUtc) -> QString {
+                            const QUuid vid = qVideos.addVideo({}, {}, QStringLiteral("auto_batch"), projId);
+                            const auto *rec = qVideos.recordFromId(vid);
+                            const QString code = rec->shortCode;
+                            const QDir gDir = qProjects.generationDir(pRow, code, true);
+                            writeResearch(gDir.filePath(QStringLiteral("video.mp4")), QByteArray("fake-mp4"));
+                            if (published)
+                            {
+                                qVideos.setPublished(vid, true);
+                                qVideos.addPublication(
+                                    vid, accA.platformId,
+                                    QStringLiteral("https://www.tiktok.com/@pradize.high.heel/video/%1").arg(code),
+                                    pubUtc, 1080);
+                            }
+                            return code;
+                        };
+                        const auto makeQJsonItem = [&](const QString &code,
+                                                       const QString &status,
+                                                       const QDateTime &schedUtc,
+                                                       const QString &reason) {
+                            return QJsonObject{
+                                {QStringLiteral("shortCode"), code},
+                                {QStringLiteral("platformId"), accA.platformId},
+                                {QStringLiteral("platformName"), accA.platformName},
+                                {QStringLiteral("accountUrl"), accA.accountUrl},
+                                {QStringLiteral("followers"), 1080},
+                                {QStringLiteral("delayMinutesFromPrevious"), 120},
+                                {QStringLiteral("scheduledAt"), schedUtc.toString(Qt::ISODate)},
+                                {QStringLiteral("addVideoText"), false},
+                                {QStringLiteral("aiSuggestedVideoText"), false},
+                                {QStringLiteral("videoOverlayText"), QString{}},
+                                {QStringLiteral("videoTextStyle"), QString{}},
+                                {QStringLiteral("aiReason"), reason},
+                                {QStringLiteral("status"), status}
+                            };
+                        };
+                        const auto verifyRolling24hCap = [](const QList<PanePublishing::ScheduledItem> &q,
+                                                            int cap,
+                                                            int minSpacingSecs) -> bool {
+                            QList<QDateTime> ts;
+                            for (const auto &it : q)
+                            {
+                                if (it.status == QLatin1String("Published")
+                                    || it.status == QLatin1String("Dry-run OK")
+                                    || it.status == QLatin1String("Queued"))
+                                {
+                                    ts.append(it.scheduledAt);
+                                }
+                            }
+                            std::sort(ts.begin(), ts.end());
+                            for (int i = 0; i < ts.size(); ++i)
+                            {
+                                if (i > 0 && ts[i - 1].secsTo(ts[i]) < minSpacingSecs)
+                                {
+                                    return false;
+                                }
+                                if (i >= cap && ts[i - cap].secsTo(ts[i]) < 86400)
+                                {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        };
+
+                        const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+                        const QDateTime day1StartUtc = nowUtc.addSecs(-17 * 3600);
+                        // 4 Published in Cycle 1 (missing 2 slots), 2 Failed in Cycle 1, 12 Queued in Cycles 2-3
+                        const QString p1 = makeQVid(true, day1StartUtc);
+                        const QString p2 = makeQVid(true, day1StartUtc.addSecs(2 * 3600));
+                        const QString p3 = makeQVid(true, day1StartUtc.addSecs(4 * 3600));
+                        const QString p4 = makeQVid(true, day1StartUtc.addSecs(8 * 3600));
+                        const QString f1 = makeQVid(false, {});
+                        const QString f2 = makeQVid(false, {});
+                        QStringList qCodes;
+                        for (int k = 0; k < 14; ++k)
+                        {
+                            qCodes.append(makeQVid(false, {}));
+                        }
+
+                        const QJsonObject cfgJson{
+                            {QStringLiteral("targets"), QJsonArray{QJsonObject{
+                                {QStringLiteral("platformId"), accA.platformId},
+                                {QStringLiteral("platformName"), accA.platformName},
+                                {QStringLiteral("accountUrl"), accA.accountUrl},
+                                {QStringLiteral("followers"), 1080}
+                            }}},
+                            {QStringLiteral("maxDaysOld"), 10},
+                            {QStringLiteral("postsPerDay"), 6},
+                            {QStringLiteral("totalPosts"), 4},
+                            {QStringLiteral("spacingMode"), QStringLiteral("fixed")},
+                            {QStringLiteral("fixedIntervalMinutes"), 120},
+                            {QStringLiteral("dryRun"), true},
+                            {QStringLiteral("uploadUrlOverride"), QStringLiteral("file:///tmp/offline_quota.html")}
+                        };
+
+                        // Case 1: Queue has 4 Published + 2 Failed + 12 Queued (Cycle 2 at +7h, Cycle 3 at +31h).
+                        // Calling resumeFailedOrStoppedQueue() must backfill the 2 Failed posts into Cycle 1
+                        // (now and now+2h) and keep <= 6 posts in every rolling 24h window.
+                        QJsonArray itemsResume;
+                        itemsResume.append(makeQJsonItem(p1, QStringLiteral("Published"), day1StartUtc, QStringLiteral("Published")));
+                        itemsResume.append(makeQJsonItem(p2, QStringLiteral("Published"), day1StartUtc.addSecs(2 * 3600), QStringLiteral("Published")));
+                        itemsResume.append(makeQJsonItem(p3, QStringLiteral("Published"), day1StartUtc.addSecs(4 * 3600), QStringLiteral("Published")));
+                        itemsResume.append(makeQJsonItem(f1, QStringLiteral("Failed"), day1StartUtc.addSecs(6 * 3600), QStringLiteral("Transient error")));
+                        itemsResume.append(makeQJsonItem(p4, QStringLiteral("Published"), day1StartUtc.addSecs(8 * 3600), QStringLiteral("Published")));
+                        itemsResume.append(makeQJsonItem(f2, QStringLiteral("Failed"), day1StartUtc.addSecs(10 * 3600), QStringLiteral("Transient error")));
+                        for (int k = 0; k < 6; ++k)
+                        {
+                            itemsResume.append(makeQJsonItem(qCodes[k], QStringLiteral("Queued"),
+                                                             day1StartUtc.addSecs((24 + k * 2) * 3600), QStringLiteral("Queued")));
+                        }
+                        for (int k = 0; k < 6; ++k)
+                        {
+                            itemsResume.append(makeQJsonItem(qCodes[6 + k], QStringLiteral("Queued"),
+                                                             day1StartUtc.addSecs((48 + k * 2) * 3600), QStringLiteral("Queued")));
+                        }
+                        writeResearch(QDir(quotaDir).filePath(QStringLiteral("publish_queue.json")),
+                                      QJsonDocument(QJsonObject{
+                                          {QStringLiteral("schemaVersion"), 1},
+                                          {QStringLiteral("updatedAt"), nowUtc.toString(Qt::ISODate)},
+                                          {QStringLiteral("jobActive"), false},
+                                          {QStringLiteral("armed"), false},
+                                          {QStringLiteral("config"), cfgJson},
+                                          {QStringLiteral("items"), itemsResume}
+                                      }).toJson(QJsonDocument::Indented));
+
+                        PanePublishing quotaPane(&qAccounts, &qProjects, &qVideos, {});
+                        const int resumedQuota = quotaPane.resumeFailedOrStoppedQueue();
+                        const auto &resumedQ = quotaPane.activeQueue();
+                        const QDateTime afterResumeNow = QDateTime::currentDateTime();
+                        requireResearch(resumedQuota == 2
+                                            && resumedQ.size() == 18
+                                            && resumedQ[4].creative.shortCode == f1
+                                            && resumedQ[5].creative.shortCode == f2
+                                            && qAbs(afterResumeNow.secsTo(resumedQ[4].scheduledAt)) <= 120
+                                            && qAbs(resumedQ[4].scheduledAt.secsTo(resumedQ[5].scheduledAt) - 120 * 60) <= 60
+                                            && qAbs(day1StartUtc.addSecs(24 * 3600).toLocalTime().secsTo(resumedQ[6].scheduledAt)) <= 60
+                                            && verifyRolling24hCap(resumedQ, 6, 120 * 60 - 60),
+                                        "resumeFailedOrStoppedQueue backfills unused daily quota in original order and preserves strict <=6/24h cap");
+
+                        // Case 2: Appending 2 more items to a multi-day queue must start Cycle 4 cleanly
+                        // (never stacking 7-8 items into Cycle 3).
+                        QList<PanePublishing::ScheduledItem> extraTwo;
+                        for (int k = 12; k < 14; ++k)
+                        {
+                            PanePublishing::ScheduledItem exItem;
+                            exItem.creative.shortCode = qCodes[k];
+                            exItem.creative.format = QStringLiteral("video");
+                            exItem.creative.mediaPaths = {qProjects.generationDir(pRow, qCodes[k], false).filePath(QStringLiteral("video.mp4"))};
+                            exItem.target = accA;
+                            exItem.status = QStringLiteral("Queued");
+                            extraTwo.append(exItem);
+                        }
+                        const int addedExtra = quotaPane.appendToPublishQueue(liveCfg, extraTwo, true);
+                        requireResearch(addedExtra == 2
+                                            && quotaPane.activeQueue().size() == 20
+                                            && verifyRolling24hCap(quotaPane.activeQueue(), 6, 120 * 60 - 60),
+                                        "appendToPublishQueue enforces rolling 24h cap across multi-day queues");
+                        quotaPane.stopJob();
+
+                        // Case 3: Persisted queue with unfilled Cycle-1 gap (+7h) and 8-post Cycle-3 overflow
+                        // (exact production state from publish_queue.json) self-heals automatically on restore.
+                        QJsonArray itemsBroken;
+                        itemsBroken.append(makeQJsonItem(p1, QStringLiteral("Published"), day1StartUtc, QStringLiteral("Published")));
+                        itemsBroken.append(makeQJsonItem(p2, QStringLiteral("Published"), day1StartUtc.addSecs(2 * 3600), QStringLiteral("Published")));
+                        itemsBroken.append(makeQJsonItem(p3, QStringLiteral("Published"), day1StartUtc.addSecs(4 * 3600), QStringLiteral("Published")));
+                        itemsBroken.append(makeQJsonItem(p4, QStringLiteral("Published"), day1StartUtc.addSecs(8 * 3600), QStringLiteral("Published")));
+                        for (int k = 0; k < 6; ++k)
+                        {
+                            itemsBroken.append(makeQJsonItem(qCodes[k], QStringLiteral("Queued"),
+                                                             day1StartUtc.addSecs((24 + k * 2) * 3600), QStringLiteral("Queued")));
+                        }
+                        for (int k = 0; k < 6; ++k)
+                        {
+                            itemsBroken.append(makeQJsonItem(qCodes[6 + k], QStringLiteral("Queued"),
+                                                             day1StartUtc.addSecs((48 + k * 2) * 3600), QStringLiteral("Queued")));
+                        }
+                        // Overflow 7th and 8th posts into Cycle 3 (same 24h window!)
+                        itemsBroken.append(makeQJsonItem(f1, QStringLiteral("Queued"),
+                                                         day1StartUtc.addSecs(60 * 3600), QStringLiteral("Resumed after previous failure/stop")));
+                        itemsBroken.append(makeQJsonItem(f2, QStringLiteral("Queued"),
+                                                         day1StartUtc.addSecs(62 * 3600), QStringLiteral("Resumed after previous failure/stop")));
+                        writeResearch(QDir(quotaDir).filePath(QStringLiteral("publish_queue.json")),
+                                      QJsonDocument(QJsonObject{
+                                          {QStringLiteral("schemaVersion"), 1},
+                                          {QStringLiteral("updatedAt"), nowUtc.toString(Qt::ISODate)},
+                                          {QStringLiteral("jobActive"), true},
+                                          {QStringLiteral("armed"), true},
+                                          {QStringLiteral("config"), cfgJson},
+                                          {QStringLiteral("items"), itemsBroken}
+                                      }).toJson(QJsonDocument::Indented));
+
+                        PanePublishing autoHealPane(&qAccounts, &qProjects, &qVideos, {});
+                        const auto &autoHealedQ = autoHealPane.activeQueue();
+                        const QDateTime afterAutoHealNow = QDateTime::currentDateTime();
+                        requireResearch(autoHealedQ.size() == 18
+                                            && qAbs(afterAutoHealNow.secsTo(autoHealedQ[4].scheduledAt)) <= 120
+                                            && qAbs(autoHealedQ[4].scheduledAt.secsTo(autoHealedQ[5].scheduledAt) - 120 * 60) <= 60
+                                            && verifyRolling24hCap(autoHealedQ, 6, 120 * 60 - 60),
+                                        "restorePersistedQueue detects unfilled daily quota gap / 24h overflow and heals schedule automatically");
+                        autoHealPane.stopJob();
+
+                        // Case 4: Healthy queue where 6/6 Cycle-1 posts are Published must NOT be altered on restore.
+                        const QString p5 = makeQVid(true, day1StartUtc.addSecs(6 * 3600));
+                        const QString p6 = makeQVid(true, day1StartUtc.addSecs(10 * 3600));
+                        QJsonArray itemsHealthy;
+                        itemsHealthy.append(makeQJsonItem(p1, QStringLiteral("Published"), day1StartUtc, QStringLiteral("Published")));
+                        itemsHealthy.append(makeQJsonItem(p2, QStringLiteral("Published"), day1StartUtc.addSecs(2 * 3600), QStringLiteral("Published")));
+                        itemsHealthy.append(makeQJsonItem(p3, QStringLiteral("Published"), day1StartUtc.addSecs(4 * 3600), QStringLiteral("Published")));
+                        itemsHealthy.append(makeQJsonItem(p5, QStringLiteral("Published"), day1StartUtc.addSecs(6 * 3600), QStringLiteral("Published")));
+                        itemsHealthy.append(makeQJsonItem(p4, QStringLiteral("Published"), day1StartUtc.addSecs(8 * 3600), QStringLiteral("Published")));
+                        itemsHealthy.append(makeQJsonItem(p6, QStringLiteral("Published"), day1StartUtc.addSecs(10 * 3600), QStringLiteral("Published")));
+                        const QDateTime expectedCycle2Start = day1StartUtc.addSecs(24 * 3600);
+                        for (int k = 0; k < 6; ++k)
+                        {
+                            itemsHealthy.append(makeQJsonItem(qCodes[k], QStringLiteral("Queued"),
+                                                              expectedCycle2Start.addSecs(k * 2 * 3600), QStringLiteral("Queued")));
+                        }
+                        writeResearch(QDir(quotaDir).filePath(QStringLiteral("publish_queue.json")),
+                                      QJsonDocument(QJsonObject{
+                                          {QStringLiteral("schemaVersion"), 1},
+                                          {QStringLiteral("updatedAt"), nowUtc.toString(Qt::ISODate)},
+                                          {QStringLiteral("jobActive"), true},
+                                          {QStringLiteral("armed"), true},
+                                          {QStringLiteral("config"), cfgJson},
+                                          {QStringLiteral("items"), itemsHealthy}
+                                      }).toJson(QJsonDocument::Indented));
+
+                        PanePublishing healthyPane(&qAccounts, &qProjects, &qVideos, {});
+                        const auto &healthyQ = healthyPane.activeQueue();
+                        requireResearch(healthyQ.size() == 12
+                                            && qAbs(expectedCycle2Start.toLocalTime().secsTo(healthyQ[6].scheduledAt)) <= 2,
+                                        "restorePersistedQueue preserves healthy 6/6 daily schedule untouched");
+                        healthyPane.stopJob();
+
+                        // Case 5: applySpacingSchedule enforces strict rolling 24h cap across multi-day queues even with jitter.
+                        QList<PanePublishing::ScheduledItem> freshBatch;
+                        for (int k = 0; k < 18; ++k)
+                        {
+                            PanePublishing::ScheduledItem s;
+                            s.creative.shortCode = QStringLiteral("QS-S%1").arg(k, 3, 10, QLatin1Char('0'));
+                            s.target = accA;
+                            s.status = QStringLiteral("Queued");
+                            freshBatch.append(s);
+                        }
+                        PanePublishing::applySpacingSchedule(freshBatch, liveCfg);
+                        requireResearch(verifyRolling24hCap(freshBatch, 6, 90 * 60),
+                                        "applySpacingSchedule never exceeds postsPerDay in any rolling 24h window");
+                    }
                     WorkingDirectoryManager::instance()->setWorkingDir(r2Work);
                 }
             }

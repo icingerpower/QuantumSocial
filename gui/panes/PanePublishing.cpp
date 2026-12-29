@@ -80,6 +80,13 @@ QString codeTagFromShortCodePub(const QString &shortCode)
     return QStringLiteral("qs") + digits.toLower();
 }
 
+QString normalizedAccountKey(const QString &platformId, const QString &accountUrl)
+{
+    return QStringLiteral("%1|%2")
+        .arg(platformId.trimmed().toLower(),
+             accountUrl.trimmed().toLower());
+}
+
 QString queueItemKey(const PanePublishing::ScheduledItem &it)
 {
     return QStringLiteral("%1|%2|%3")
@@ -1819,18 +1826,16 @@ void PanePublishing::applySpacingSchedule(QList<ScheduledItem> &queue, const Pub
     const int baseIntervalMins = baseIntervalMinutesForConfig(config);
     const QDateTime batchStart = QDateTime::currentDateTime();
 
-    QHash<QString, int> accPostCount;
-    QHash<QString, QDateTime> accLastTime;
-    QHash<QString, QDateTime> accDayWindowStart;
+    QHash<QString, QList<QDateTime>> accTimes;
     QDateTime latestFirstPost = batchStart;
     bool anyFirstAssigned = false;
 
     for (int i = 0; i < queue.size(); ++i)
     {
         ScheduledItem &it = queue[i];
-        const QString accKey = QStringLiteral("%1|%2")
-            .arg(it.target.platformId, it.target.accountUrl.trimmed().toLower());
-        const int priorOnAcc = accPostCount.value(accKey, 0);
+        const QString accKey = normalizedAccountKey(it.target.platformId, it.target.accountUrl);
+        QList<QDateTime> &times = accTimes[accKey];
+        const int priorOnAcc = times.size();
 
         QDateTime slotTime;
         if (priorOnAcc == 0)
@@ -1846,21 +1851,16 @@ void PanePublishing::applySpacingSchedule(QList<ScheduledItem> &queue, const Pub
                 slotTime = latestFirstPost.addSecs(120);
                 latestFirstPost = slotTime;
             }
-            accDayWindowStart.insert(accKey, slotTime);
         }
         else
         {
-            const QDateTime prevAccTime = accLastTime.value(accKey, batchStart);
+            const QDateTime prevAccTime = times.last();
             const bool newDayForAcc = (priorOnAcc % perDayCap) == 0;
             int waitMins = baseIntervalMins;
 
             if (config.spacingMode == SpacingMode::EvenSpread24h)
             {
                 waitMins = baseIntervalMins;
-                if (newDayForAcc)
-                {
-                    accDayWindowStart.insert(accKey, prevAccTime.addSecs(qint64(waitMins) * 60));
-                }
             }
             else if (config.spacingMode == SpacingMode::FixedInterval)
             {
@@ -1871,10 +1871,9 @@ void PanePublishing::applySpacingSchedule(QList<ScheduledItem> &queue, const Pub
                 const int rawJitter = int(hashSeed % uint(2 * maxJitter + 1)) - maxJitter;
                 if (newDayForAcc)
                 {
-                    const QDateTime dayStart = accDayWindowStart.value(accKey, batchStart);
+                    const QDateTime dayStart = times[priorOnAcc - perDayCap];
                     const qint64 elapsedMins = qMax<qint64>(0, dayStart.secsTo(prevAccTime) / 60);
-                    waitMins = qMax(baseIntervalMins, int(1440 - elapsedMins) + rawJitter);
-                    accDayWindowStart.insert(accKey, prevAccTime.addSecs(qint64(waitMins) * 60));
+                    waitMins = qMax(baseIntervalMins, int(1440 - elapsedMins) + qMax(0, rawJitter));
                 }
                 else
                 {
@@ -1889,17 +1888,22 @@ void PanePublishing::applySpacingSchedule(QList<ScheduledItem> &queue, const Pub
                 waitMins = newDayForAcc
                     ? (720 + qMax(0, rawJitter))
                     : qMax(15, baseIntervalMins + rawJitter);
-                if (newDayForAcc)
-                {
-                    accDayWindowStart.insert(accKey, prevAccTime.addSecs(qint64(waitMins) * 60));
-                }
             }
             slotTime = prevAccTime.addSecs(qint64(waitMins) * 60);
+
+            // Strictly enforce rolling 24-hour cap so jitter never schedules perDayCap + 1 posts within 24h
+            if (times.size() >= perDayCap)
+            {
+                const QDateTime quotaUnlock = times[times.size() - perDayCap].addSecs(86400);
+                if (slotTime < quotaUnlock)
+                {
+                    slotTime = quotaUnlock;
+                }
+            }
         }
 
         it.scheduledAt = slotTime;
-        accPostCount.insert(accKey, priorOnAcc + 1);
-        accLastTime.insert(accKey, slotTime);
+        times.append(slotTime);
     }
 
     std::stable_sort(queue.begin(), queue.end(),
@@ -3401,10 +3405,10 @@ int PanePublishing::resumeFailedOrStoppedQueue()
         }
     }
 
-    QList<ScheduledItem> keptItems;
-    QList<ScheduledItem> retryItems;
-    QSet<QString> seenKeptKeys;
-    QSet<QString> seenRetryKeys;
+    QList<ScheduledItem> orderedItems;
+    QSet<QString> seenKeys;
+    QSet<QString> affectedAccounts;
+    int resumedCount = 0;
     for (ScheduledItem it : m_queue)
     {
         const QString key = queueItemKey(it);
@@ -3420,14 +3424,14 @@ int PanePublishing::resumeFailedOrStoppedQueue()
                 {
                     if (rec->published)
                     {
-                        if (!seenKeptKeys.contains(key))
+                        if (!seenKeys.contains(key))
                         {
                             it.status = QStringLiteral("Published");
                             it.aiReason = tr("Verified already published");
                             it.scheduledAt = resolvedPublishedLocalTime(
                                 rec, it.target.platformId, it.scheduledAt, nowLocal);
-                            keptItems.append(it);
-                            seenKeptKeys.insert(key);
+                            orderedItems.append(it);
+                            seenKeys.insert(key);
                             keptCompletedOrActiveKeys.insert(key);
                         }
                         continue;
@@ -3436,25 +3440,27 @@ int PanePublishing::resumeFailedOrStoppedQueue()
             }
             if (it.creative.mediaPaths.isEmpty())
             {
-                if (!seenKeptKeys.contains(key))
+                if (!seenKeys.contains(key))
                 {
-                    keptItems.append(it);
-                    seenKeptKeys.insert(key);
+                    orderedItems.append(it);
+                    seenKeys.insert(key);
                 }
                 continue;
             }
-            if (seenRetryKeys.contains(key))
+            if (seenKeys.contains(key))
             {
                 continue;
             }
-            seenRetryKeys.insert(key);
+            seenKeys.insert(key);
             it.status = QStringLiteral("Queued");
             it.aiReason = tr("Resumed after previous failure/stop");
-            retryItems.append(it);
+            affectedAccounts.insert(normalizedAccountKey(it.target.platformId, it.target.accountUrl));
+            orderedItems.append(it);
+            ++resumedCount;
         }
         else
         {
-            if (seenKeptKeys.contains(key))
+            if (seenKeys.contains(key))
             {
                 continue;
             }
@@ -3465,22 +3471,41 @@ int PanePublishing::resumeFailedOrStoppedQueue()
                 it.scheduledAt = resolvedPublishedLocalTime(
                     rec, it.target.platformId, QDateTime{}, nowLocal);
             }
-            seenKeptKeys.insert(key);
-            keptItems.append(it);
+            seenKeys.insert(key);
+            orderedItems.append(it);
         }
     }
 
-    if (retryItems.isEmpty())
+    if (resumedCount == 0)
     {
+        m_queue = orderedItems;
         _savePersistedQueue();
         _refreshQueueTable();
         _updateActionButtons();
         return 0;
     }
 
+    // Repack all Queued items (both resumed and existing) for affected accounts in their original
+    // queue order so resumed items backfill any unused daily quota instead of being pushed to the
+    // end of the queue and overflowing a future day.
+    QList<ScheduledItem> fixedItems;
+    QList<ScheduledItem> repackItems;
+    for (const auto &it : orderedItems)
+    {
+        const QString accKey = normalizedAccountKey(it.target.platformId, it.target.accountUrl);
+        if (it.status == QLatin1String("Queued") && affectedAccounts.contains(accKey))
+        {
+            repackItems.append(it);
+        }
+        else
+        {
+            fixedItems.append(it);
+        }
+    }
+
     if (m_activeConfig.targets.isEmpty())
     {
-        for (const auto &it : retryItems)
+        for (const auto &it : repackItems)
         {
             if (!it.target.accountUrl.isEmpty())
             {
@@ -3490,8 +3515,8 @@ int PanePublishing::resumeFailedOrStoppedQueue()
         }
     }
 
-    m_queue = keptItems;
-    _scheduleAppendedItems(m_queue, retryItems, m_activeConfig);
+    m_queue = fixedItems;
+    _scheduleAppendedItems(m_queue, repackItems, m_activeConfig);
 
     m_jobActive = true;
     m_continuousArmed = true;
@@ -3501,7 +3526,7 @@ int PanePublishing::resumeFailedOrStoppedQueue()
     m_cancelFlag = std::make_shared<bool>(false);
 
     _appendLog(tr("[RESUME] Re-queued %1 failed/stopped creative(s) and resumed Auto-Publish queue.")
-        .arg(retryItems.size()));
+        .arg(resumedCount));
     for (int i = 0; i < m_queue.size(); ++i)
     {
         if (m_queue[i].status == QLatin1String("Queued"))
@@ -3519,7 +3544,7 @@ int PanePublishing::resumeFailedOrStoppedQueue()
     _refreshQueueTable();
     _updateActionButtons();
     _scheduleNextTimer();
-    return retryItems.size();
+    return resumedCount;
 }
 
 void PanePublishing::stopJob()
@@ -3963,6 +3988,11 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
         co_return;
     }
 
+    // Non-fatal failure: backfill the unused daily quota for this account (with a 15-min cooldown
+    // to prevent rapid-fire failure storms) so a single failed upload does not forfeit a daily slot.
+    const QString failedAccKey = normalizedAccountKey(item.target.platformId, item.target.accountUrl);
+    _repackPendingQueueForAccount(failedAccKey, QDateTime::currentDateTime().addSecs(15 * 60));
+
     _savePersistedQueue();
     _refreshQueueTable();
     _scheduleNextTimer();
@@ -4101,9 +4131,160 @@ void PanePublishing::_savePersistedQueue() const
     }
 }
 
+void PanePublishing::_repackPendingQueueForAccount(const QString &accountKey,
+                                                   const QDateTime &earliestStart)
+{
+    if (accountKey.isEmpty() || m_queue.isEmpty())
+    {
+        return;
+    }
+    QList<ScheduledItem> fixedItems;
+    QList<ScheduledItem> repackItems;
+    for (const auto &it : m_queue)
+    {
+        const QString itemAccKey = normalizedAccountKey(it.target.platformId, it.target.accountUrl);
+        if (it.status == QLatin1String("Queued") && itemAccKey == accountKey)
+        {
+            repackItems.append(it);
+        }
+        else
+        {
+            fixedItems.append(it);
+        }
+    }
+    if (repackItems.isEmpty())
+    {
+        return;
+    }
+
+    QHash<QString, QDateTime> minStartMap;
+    if (earliestStart.isValid())
+    {
+        minStartMap.insert(accountKey, earliestStart);
+    }
+    _scheduleAppendedItems(fixedItems, repackItems, m_activeConfig, minStartMap);
+    m_queue = fixedItems;
+
+    for (const auto &it : m_queue)
+    {
+        if (it.status == QLatin1String("Queued")
+            && normalizedAccountKey(it.target.platformId, it.target.accountUrl) == accountKey)
+        {
+            _appendLog(tr("[SCHEDULE-REPACK] Rescheduled remaining queued post(s) after failure to preserve daily quota (next: %1 at %2).")
+                .arg(it.creative.shortCode,
+                     it.scheduledAt.toString(QStringLiteral("yyyy-MM-dd HH:mm"))));
+            break;
+        }
+    }
+}
+
+bool PanePublishing::_hasScheduleAnomaly(const QList<ScheduledItem> &historyItems,
+                                         const QList<ScheduledItem> &pendingItems,
+                                         const PublishJobConfig &config,
+                                         const QDateTime &now)
+{
+    if (pendingItems.isEmpty())
+    {
+        return false;
+    }
+    const int perDayCap = qMax(1, config.postsPerDay);
+    const int baseIntervalMins = baseIntervalMinutesForConfig(config);
+
+    QHash<QString, QList<QDateTime>> completedByAcc;
+    QHash<QString, QList<QDateTime>> pendingByAcc;
+
+    for (const auto &h : historyItems)
+    {
+        const bool isCompleted = isCompletedPublishStatus(h.status);
+        if (h.status != QLatin1String("Uploading") && !isCompleted)
+        {
+            continue;
+        }
+        if (!h.scheduledAt.isValid() || (isCompleted && h.scheduledAt > now))
+        {
+            continue;
+        }
+        const QString accKey = normalizedAccountKey(h.target.platformId, h.target.accountUrl);
+        completedByAcc[accKey].append(h.scheduledAt);
+    }
+
+    for (const auto &p : pendingItems)
+    {
+        if (p.status != QLatin1String("Queued") || !p.scheduledAt.isValid())
+        {
+            continue;
+        }
+        const QString accKey = normalizedAccountKey(p.target.platformId, p.target.accountUrl);
+        pendingByAcc[accKey].append(p.scheduledAt);
+    }
+
+    for (auto it = pendingByAcc.cbegin(); it != pendingByAcc.cend(); ++it)
+    {
+        const QString accKey = it.key();
+        QList<QDateTime> completed = completedByAcc.value(accKey);
+        QList<QDateTime> pending = it.value();
+        std::sort(completed.begin(), completed.end());
+        std::sort(pending.begin(), pending.end());
+
+        // 1) Check if any queued post violates the rolling 24-hour cap (> perDayCap posts within 24h)
+        QList<QDateTime> allTimes = completed;
+        allTimes.append(pending);
+        std::sort(allTimes.begin(), allTimes.end());
+        for (const QDateTime &pTime : pending)
+        {
+            int countInWindow = 0;
+            for (const QDateTime &t : allTimes)
+            {
+                if (t <= pTime && t.secsTo(pTime) < 86400)
+                {
+                    ++countInWindow;
+                }
+            }
+            if (countInWindow > perDayCap)
+            {
+                return true;
+            }
+        }
+
+        // 2) Check if the earliest pending post is pushed far into the future despite open daily quota
+        //    (e.g., after earlier failed posts were removed/resumed without backfilling today's cycle).
+        //    Allow a 45-min slack above baseIntervalMins to cover legitimate jitter and external-publish shifts.
+        const QDateTime firstPending = pending.first();
+        if (now.secsTo(firstPending) > qint64(baseIntervalMins + 45) * 60)
+        {
+            QDateTime earliestNatural = now;
+            if (!completed.isEmpty())
+            {
+                const QDateTime afterLast = completed.last().addSecs(qint64(baseIntervalMins) * 60);
+                if (afterLast > earliestNatural)
+                {
+                    earliestNatural = afterLast;
+                }
+            }
+            if (earliestNatural.secsTo(firstPending) > 45 * 60)
+            {
+                int recentCompleted = 0;
+                for (const QDateTime &t : completed)
+                {
+                    if (t <= earliestNatural && t.secsTo(earliestNatural) < 86400)
+                    {
+                        ++recentCompleted;
+                    }
+                }
+                if (recentCompleted < perDayCap)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 void PanePublishing::_scheduleAppendedItems(QList<ScheduledItem> &existingQueue,
                                             QList<ScheduledItem> &newItems,
-                                            const PublishJobConfig &config)
+                                            const PublishJobConfig &config,
+                                            const QHash<QString, QDateTime> &perAccountMinStart)
 {
     if (newItems.isEmpty())
     {
@@ -4113,13 +4294,11 @@ void PanePublishing::_scheduleAppendedItems(QList<ScheduledItem> &existingQueue,
     const int baseIntervalMins = baseIntervalMinutesForConfig(config);
     const QDateTime now = QDateTime::currentDateTime();
 
-    QHash<QString, int> accPostCount;
-    QHash<QString, QDateTime> accLastTime;
-    QHash<QString, QDateTime> accDayWindowStart;
+    QHash<QString, QList<QDateTime>> accTimes;
     QDateTime latestImmediateSlot = now;
     bool anyImmediateAssigned = false;
 
-    // Seed per-account counters & last scheduled timestamps from active/recent items in existingQueue
+    // Seed per-account sorted timestamps from active/recent items in existingQueue
     QSet<QString> seenAccountPostKeys;
     for (const auto &ex : existingQueue)
     {
@@ -4153,31 +4332,31 @@ void PanePublishing::_scheduleAppendedItems(QList<ScheduledItem> &existingQueue,
             }
             seenAccountPostKeys.insert(dedupKey);
         }
-        const QString accKey = QStringLiteral("%1|%2")
-            .arg(ex.target.platformId, ex.target.accountUrl.trimmed().toLower());
-        const int prior = accPostCount.value(accKey, 0);
-        if (prior == 0)
-        {
-            accDayWindowStart.insert(accKey, ex.scheduledAt);
-        }
-        accPostCount.insert(accKey, prior + 1);
-        if (!accLastTime.contains(accKey) || ex.scheduledAt > accLastTime.value(accKey))
-        {
-            accLastTime.insert(accKey, ex.scheduledAt);
-        }
+        const QString accKey = normalizedAccountKey(ex.target.platformId, ex.target.accountUrl);
+        accTimes[accKey].append(ex.scheduledAt);
+    }
+    for (auto it = accTimes.begin(); it != accTimes.end(); ++it)
+    {
+        std::sort(it.value().begin(), it.value().end());
     }
 
     for (int i = 0; i < newItems.size(); ++i)
     {
         ScheduledItem &it = newItems[i];
-        const QString accKey = QStringLiteral("%1|%2")
-            .arg(it.target.platformId, it.target.accountUrl.trimmed().toLower());
-        const int priorOnAcc = accPostCount.value(accKey, 0);
+        const QString accKey = normalizedAccountKey(it.target.platformId, it.target.accountUrl);
+        QList<QDateTime> &times = accTimes[accKey];
+        const QDateTime accountMinStart = perAccountMinStart.contains(accKey)
+            ? qMax(now, perAccountMinStart.value(accKey))
+            : now;
 
         QDateTime slotTime;
-        if (priorOnAcc == 0)
+        if (times.isEmpty())
         {
-            if (!anyImmediateAssigned)
+            if (accountMinStart > now)
+            {
+                slotTime = accountMinStart;
+            }
+            else if (!anyImmediateAssigned)
             {
                 slotTime = now;
                 latestImmediateSlot = slotTime;
@@ -4188,65 +4367,89 @@ void PanePublishing::_scheduleAppendedItems(QList<ScheduledItem> &existingQueue,
                 slotTime = latestImmediateSlot.addSecs(120);
                 latestImmediateSlot = slotTime;
             }
-            accDayWindowStart.insert(accKey, slotTime);
         }
         else
         {
-            const QDateTime prevAccTime = accLastTime.value(accKey, now);
-            const bool newDayForAcc = (priorOnAcc % perDayCap) == 0;
+            const QDateTime prevAccTime = times.last();
             int waitMins = baseIntervalMins;
+            int rawJitter = 0;
 
-            if (config.spacingMode == SpacingMode::EvenSpread24h)
+            if (config.spacingMode == SpacingMode::DaytimeSpread12h)
             {
-                waitMins = baseIntervalMins;
-                if (newDayForAcc)
+                const int maxJitter = qMin(15, qMax(2, baseIntervalMins / 5));
+                rawJitter = ((((existingQueue.size() + i) * 37) % (2 * maxJitter + 1)) - maxJitter);
+                waitMins = qMax(15, baseIntervalMins + rawJitter);
+            }
+
+            QDateTime candidateTime = prevAccTime.addSecs(qint64(waitMins) * 60);
+            if (candidateTime < accountMinStart)
+            {
+                candidateTime = accountMinStart;
+            }
+
+            // Strictly enforce the rolling 24-hour cap (max perDayCap posts in any 86400s window)
+            if (times.size() >= perDayCap)
+            {
+                const QDateTime oldestInWindow = times[times.size() - perDayCap];
+                const QDateTime quotaUnlock = oldestInWindow.addSecs(86400);
+                if (candidateTime < quotaUnlock)
                 {
-                    accDayWindowStart.insert(accKey, prevAccTime.addSecs(qint64(waitMins) * 60));
+                    candidateTime = quotaUnlock;
+                    if (config.spacingMode == SpacingMode::DaytimeSpread12h)
+                    {
+                        const QDateTime overnightPause = prevAccTime.addSecs(qint64(720 + qMax(0, rawJitter)) * 60);
+                        if (overnightPause > candidateTime)
+                        {
+                            candidateTime = overnightPause;
+                        }
+                    }
                 }
             }
-            else if (config.spacingMode == SpacingMode::FixedInterval)
+
+            slotTime = candidateTime;
+            if (slotTime == now)
             {
-                if (newDayForAcc)
+                if (!anyImmediateAssigned)
                 {
-                    const QDateTime dayStart = accDayWindowStart.value(accKey, now);
-                    const qint64 elapsedMins = qMax<qint64>(0, dayStart.secsTo(prevAccTime) / 60);
-                    waitMins = qMax(baseIntervalMins, int(1440 - elapsedMins));
-                    accDayWindowStart.insert(accKey, prevAccTime.addSecs(qint64(waitMins) * 60));
+                    anyImmediateAssigned = true;
+                    latestImmediateSlot = now;
                 }
                 else
                 {
-                    waitMins = baseIntervalMins;
+                    slotTime = latestImmediateSlot.addSecs(120);
+                    latestImmediateSlot = slotTime;
                 }
-            }
-            else
-            {
-                const int maxJitter = qMin(15, qMax(2, baseIntervalMins / 5));
-                const int rawJitter = ((((existingQueue.size() + i) * 37) % (2 * maxJitter + 1)) - maxJitter);
-                waitMins = newDayForAcc
-                    ? (720 + qMax(0, rawJitter))
-                    : qMax(15, baseIntervalMins + rawJitter);
-                if (newDayForAcc)
-                {
-                    accDayWindowStart.insert(accKey, prevAccTime.addSecs(qint64(waitMins) * 60));
-                }
-            }
-            const QDateTime candidateTime = prevAccTime.addSecs(qint64(waitMins) * 60);
-            slotTime = (candidateTime > now) ? candidateTime : now;
-            if (!anyImmediateAssigned && slotTime == now)
-            {
-                anyImmediateAssigned = true;
-                latestImmediateSlot = now;
             }
         }
 
         it.scheduledAt = slotTime;
         it.status = QStringLiteral("Queued");
-        accPostCount.insert(accKey, priorOnAcc + 1);
-        accLastTime.insert(accKey, slotTime);
+        times.append(slotTime);
     }
 
-    QList<ScheduledItem> combined = existingQueue;
-    combined.append(newItems);
+    // Keep non-Queued items in their existing order at the top and stably sort all Queued items
+    // chronologically so _scheduleNextTimer() always dispatches the earliest due post next.
+    QList<ScheduledItem> nonQueued;
+    QList<ScheduledItem> allQueued;
+    for (const auto &ex : existingQueue)
+    {
+        if (ex.status == QLatin1String("Queued"))
+        {
+            allQueued.append(ex);
+        }
+        else
+        {
+            nonQueued.append(ex);
+        }
+    }
+    allQueued.append(newItems);
+    std::stable_sort(allQueued.begin(), allQueued.end(),
+                     [](const ScheduledItem &a, const ScheduledItem &b) {
+                         return a.scheduledAt < b.scheduledAt;
+                     });
+
+    QList<ScheduledItem> combined = nonQueued;
+    combined.append(allQueued);
     for (int i = 0; i < combined.size(); ++i)
     {
         if (i == 0)
@@ -4605,11 +4808,13 @@ bool PanePublishing::restorePersistedQueue()
             break;
         }
     }
+    const bool hasAnomaly = _hasScheduleAnomaly(historyItems, pendingItems, m_activeConfig, now);
 
-    if (!pendingItems.isEmpty() && (hasOverduePending || repairedCount > 0))
+    if (!pendingItems.isEmpty() && (hasOverduePending || repairedCount > 0 || hasAnomaly))
     {
-        // Burst protection on crash/reboot recovery (and automatic healing when stale duplicate
-        // or future-dated Published entries were cleaned): re-space pending items cleanly from now.
+        // Burst protection on crash/reboot recovery (and automatic healing when stale duplicate,
+        // future-dated Published entries, unfilled daily quota gaps, or >postsPerDay rolling-24h
+        // stacks are detected): re-space pending items cleanly against completed history.
         m_queue = historyItems;
         _scheduleAppendedItems(m_queue, pendingItems, m_activeConfig);
     }
@@ -4633,6 +4838,11 @@ bool PanePublishing::restorePersistedQueue()
     {
         _appendLog(tr("[CRASH-RECOVERY] Cleaned %1 duplicate or future-dated queue row(s) and rescheduled pending posts cleanly.")
             .arg(repairedCount));
+    }
+    if (hasAnomaly)
+    {
+        _appendLog(tr("[CRASH-RECOVERY] Detected unfilled daily quota gap or rolling-24h cap overflow — repacked pending schedule to maintain max %1/day.")
+            .arg(m_activeConfig.postsPerDay));
     }
     if (!m_jobActive && restoredRetryCount > 0 && m_statusLabel)
     {

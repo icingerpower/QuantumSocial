@@ -248,9 +248,16 @@ private:
     void _savePersistedQueue() const;
     QJsonObject _configToJson(const PublishJobConfig &config) const;
     PublishJobConfig _configFromJson(const QJsonObject &obj) const;
+    void _repackPendingQueueForAccount(const QString &accountKey,
+                                       const QDateTime &earliestStart);
+    static bool _hasScheduleAnomaly(const QList<ScheduledItem> &historyItems,
+                                    const QList<ScheduledItem> &pendingItems,
+                                    const PublishJobConfig &config,
+                                    const QDateTime &now);
     static void _scheduleAppendedItems(QList<ScheduledItem> &existingQueue,
                                        QList<ScheduledItem> &newItems,
-                                       const PublishJobConfig &config);
+                                       const PublishJobConfig &config,
+                                       const QHash<QString, QDateTime> &perAccountMinStart = {});
 
     TableAccounts *m_accounts = nullptr;
     TableProjects *m_projects = nullptr;
