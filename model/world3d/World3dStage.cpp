@@ -464,7 +464,11 @@ bool applyDesign(World3dProductionState &state, const QJsonObject &brief, const 
     }
     auto designs = state.world3dSceneSpec["designs"].toObject();
     QJsonObject model{{"subject", brief["subject"]}, {"shapes", normalized}};
-    if (!brief["feedback"].toString().isEmpty()) model["redesigned"] = true;
+    if (!brief["feedback"].toString().isEmpty())
+    {
+        model["redesigned"] = true;
+        model["feedback"] = brief["feedback"].toString();
+    }
     if (designs.value(id) == model) return false;
     designs[id] = model;
     state.world3dSceneSpec["designs"] = designs;

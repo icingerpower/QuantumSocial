@@ -105,6 +105,7 @@ private:
     void _updateBeginAndPartControls();
     int _pending3dReviewPart() const;
     void _update3dReviewMode();
+    void _setSetupTabReadOnly(bool readOnly, int pendingPart = 0);
     void _open3dReview();
     void _openStoryLab();
     void _openFinishedPreview();
@@ -165,6 +166,7 @@ private:
     bool m_updatingUi = false;
     bool m_busy = false;
     bool m_realisticThreeDOnlyPref = false;
+    bool m_in3dReviewMode = false;
 
     // Header & status
     QLabel *m_labelStage = nullptr;
@@ -179,6 +181,7 @@ private:
     QPlainTextEdit *m_logConsole = nullptr;
 
     // Tab 1: Setup & Inputs
+    QLabel *m_labelSetupReadOnlyBanner = nullptr;
     QComboBox *m_comboStoryTemplate = nullptr;
     QLabel *m_labelStoryTemplateSummary = nullptr;
     QPlainTextEdit *m_editIdea = nullptr;

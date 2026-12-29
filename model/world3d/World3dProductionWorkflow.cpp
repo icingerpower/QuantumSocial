@@ -3644,7 +3644,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
 }
 
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_reviewStage(
-    const RunContext &ctx, int part, int pass)
+    const RunContext &ctx, int part, int pass, const QString &statusNote)
 {
     // One look at each room, outfit and type of insert before paying for animation.
     // These are separate files. Declining a board must never replace a playable clip.
@@ -3812,7 +3812,14 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
 
     QMap<QString, QJsonObject> fixes;
     QStringList feedback;
-    if (ctx.qaCli)
+    if (pass >= 3)
+    {
+        if (!statusNote.trimmed().isEmpty())
+            feedback << statusNote.trimmed();
+        else
+            feedback << tr("Updated reference sample. Verify the images or redesign again before continuing.");
+    }
+    else if (ctx.qaCli)
     {
         emit stageProgress(6, 9, tr("Checking reference images with %1…").arg(ctx.qaCli->getName()));
         for (int start = 0; start < cards.size(); start += 6)
@@ -3868,8 +3875,64 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         co_return co_await _reviewStage(ctx, part, 2);
     }
     if (pass == 2) warnings << tr("One automatic correction was applied. Verify the updated images.");
+    if (pass < 3 && !statusNote.trimmed().isEmpty()) warnings.prepend(statusNote.trimmed());
     feedback = warnings + feedback;
-    if (m_cancelled || !ctx.reviewStage(cards, feedback.join('\n')) || m_cancelled)
+
+    RunContext::StageReviewAction action;
+    if (!m_cancelled)
+    {
+        if (ctx.reviewStageInteractive)
+        {
+            action = ctx.reviewStageInteractive(cards, feedback.join('\n'));
+        }
+        else if (ctx.reviewStage)
+        {
+            action.approve = ctx.reviewStage(cards, feedback.join('\n'));
+        }
+    }
+    if (!m_cancelled && action.redesignIndex >= 0 && action.redesignIndex < examples.size())
+    {
+        const int cardNum = action.redesignIndex + 1;
+        const auto &targetExample = examples.at(action.redesignIndex);
+        if (!ctx.threeDGenCli)
+        {
+            co_return co_await _reviewStage(
+                ctx, part, 3,
+                tr("Cannot redesign sample %1: no 3D Generation CLI is selected.").arg(cardNum));
+        }
+        auto brief = designBrief(m_state, targetExample.scene);
+        if (brief.isEmpty())
+        {
+            co_return co_await _reviewStage(
+                ctx, part, 3,
+                tr("Cannot redesign sample %1: missing scene/location brief.").arg(cardNum));
+        }
+        const QString userNote = action.feedback.trimmed().isEmpty()
+            ? tr("Redesign with clearer silhouette and faithful details matching the description.")
+            : action.feedback.trimmed().left(400);
+        brief["feedback"] = userNote;
+        emit logMessage(tr("[Step 6 Review] Redesigning sample %1 (%2) with feedback: %3")
+                            .arg(cardNum).arg(brief["id"].toString(), userNote));
+        QMap<QString, QJsonObject> reqs;
+        reqs.insert(brief["id"].toString(), brief);
+        const bool redesigned = co_await design(reqs);
+        if (m_cancelled)
+        {
+            co_return StepResult{false, tr("Reference redesign cancelled."), {}};
+        }
+        if (redesigned)
+        {
+            if (!saveManifest()) co_return StepResult{false, tr("Cannot save the redesigned 3D model."), {}};
+            co_return co_await _reviewStage(
+                ctx, part, 3,
+                tr("Updated sample %1 with your feedback: \"%2\"").arg(cardNum).arg(userNote));
+        }
+        co_return co_await _reviewStage(
+            ctx, part, 3,
+            tr("3D CLI did not return a valid updated model for sample %1. Try more specific shape/color details or stop to edit the scene.")
+                .arg(cardNum));
+    }
+    if (m_cancelled || !action.approve)
         co_return StepResult{false, tr("Stopped before animation. Resume to review the references again."), {}};
     const auto previous = approved;
     approved.insert(key, revision);
@@ -3974,7 +4037,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
         }
     }
 
-    if (onlySceneIdx < 0 && ctx.reviewStage && m_state.config.reviewStage)
+    if (onlySceneIdx < 0 && (ctx.reviewStage || ctx.reviewStageInteractive) && m_state.config.reviewStage)
     {
         const auto review = co_await _reviewStage(ctx, targetPartNumber);
         if (!review.ok || m_cancelled) co_return review;

@@ -395,6 +395,15 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     auto *lay = new QVBoxLayout(body);
     lay->setSpacing(10);
 
+    m_labelSetupReadOnlyBanner = new QLabel(body);
+    m_labelSetupReadOnlyBanner->setObjectName(QStringLiteral("labelWorld3dSetupReadOnlyBanner"));
+    m_labelSetupReadOnlyBanner->setWordWrap(true);
+    m_labelSetupReadOnlyBanner->setStyleSheet(QStringLiteral(
+        "background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; border-radius: 5px; "
+        "padding: 6px 10px; font-weight: 600;"));
+    m_labelSetupReadOnlyBanner->setVisible(false);
+    lay->addWidget(m_labelSetupReadOnlyBanner);
+
     // 1. Story Core & Psychology (PDF)
     auto *storyBox = new QGroupBox(tr("Story Core & Storytelling Psychology"), body);
     auto *storyForm = new QFormLayout(storyBox);
@@ -411,6 +420,7 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
 
     m_labelStoryTemplateSummary = new QLabel(storyBox);
     m_labelStoryTemplateSummary->setWordWrap(true);
+    m_labelStoryTemplateSummary->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_labelStoryTemplateSummary->setStyleSheet(QStringLiteral("color: #0f766e; font-size: 11px;"));
     m_labelStoryTemplateSummary->setVisible(false);
     storyForm->addRow(QString{}, m_labelStoryTemplateSummary);
@@ -1254,6 +1264,7 @@ void WidgetWorld3dStudio::setProjectDir(const QString &projectDir)
 {
     if (m_projectDir != projectDir)
     {
+        m_in3dReviewMode = false;
         m_comboActivePart->setCurrentIndex(-1);
         m_comboSelectedBegin->blockSignals(true);
         m_comboSelectedBegin->clear();
@@ -1776,7 +1787,7 @@ void WidgetWorld3dStudio::_syncUiFromState()
 
 void WidgetWorld3dStudio::_syncConfigFromUi()
 {
-    if (m_updatingUi)
+    if (m_updatingUi || m_in3dReviewMode)
     {
         return;
     }
@@ -2079,12 +2090,117 @@ int WidgetWorld3dStudio::_pending3dReviewPart() const
     return revision.isEmpty() || state.approved3dRevisions.value(part) != revision ? part : 0;
 }
 
+void WidgetWorld3dStudio::_setSetupTabReadOnly(bool readOnly, int pendingPart)
+{
+    if (m_labelSetupReadOnlyBanner)
+    {
+        m_labelSetupReadOnlyBanner->setVisible(readOnly);
+        if (readOnly)
+        {
+            m_labelSetupReadOnlyBanner->setText(tr(
+                "Setup is read-only while Part %1/%2 awaits 3D approval — you can view and copy-paste your idea, "
+                "direction, and settings here. Open Tab 4 (Filmstrip, QA & Save) to approve or review the 3D preview.")
+                .arg(pendingPart).arg(m_workflow->state().config.totalParts));
+        }
+    }
+
+    // Keep text fields enabled and read-only so the user can highlight and copy-paste freely.
+    if (m_editIdea)
+    {
+        m_editIdea->setEnabled(true);
+        m_editIdea->setReadOnly(readOnly || m_busy);
+    }
+    if (m_editOpeningIdea)
+    {
+        m_editOpeningIdea->setEnabled(true);
+        m_editOpeningIdea->setReadOnly(readOnly || m_busy);
+    }
+
+    const bool editable = !readOnly;
+    auto setEn = [&](QWidget *w, bool on) {
+        if (w) w->setEnabled(on);
+    };
+    setEn(m_comboStoryTemplate, editable);
+    setEn(m_comboSocialNeed, editable);
+    setEn(m_comboMechanism, editable);
+    setEn(m_spinTargetMinutes, editable);
+    setEn(m_spinTotalParts, editable);
+    setEn(m_spinNumberOfBegins, editable);
+    setEn(m_spinDialoguePct, editable);
+    setEn(m_spinSilentEmotionPct, editable);
+    setEn(m_spinEnvProductPct, editable);
+    setEn(m_spinOtherActionPct, editable);
+    setEn(m_comboStyle, editable);
+    setEn(m_chkAddSubtitles, editable);
+    setEn(m_chkFashionUpgrade, editable);
+    setEn(m_comboScriptCli, editable);
+    setEn(m_comboSceneCli, editable);
+    setEn(m_comboReviewCli, editable);
+    setEn(m_comboThreeDCli, editable);
+    setEn(m_comboQaCli, editable);
+
+    if (readOnly)
+    {
+        setEn(m_spinMinSecBegin, false);
+        setEn(m_chkFlashForwardBegins, false);
+        setEn(m_spinIntenseVersions, false);
+        setEn(m_chkThreeDOnly, false);
+        setEn(m_chkReviewStage, false);
+        setEn(m_chkHumanValidate, false);
+        setEn(m_chkUseNativeFlowAudio, false);
+        setEn(m_chkShowPradizePrice, false);
+        setEn(m_listPradizeProducts, false);
+        setEn(m_videoGeneratorsContainer, false);
+        setEn(m_comboImageCli, false);
+        setEn(m_comboPolicyFallbackCli, false);
+        setEn(m_comboFaceExprGenerator, false);
+        setEn(m_spinImageRetries, false);
+        setEn(m_spinVideoRetries, false);
+        setEn(m_spinPolicyFallbackAfter, false);
+        setEn(m_spinTotalTweaks, false);
+    }
+    else
+    {
+        const QString styleId = m_comboStyle
+            ? m_comboStyle->currentData().toString().trimmed().toLower()
+            : QStringLiteral("realistic");
+        const bool isRealistic = (styleId == QLatin1String("realistic"));
+        const bool only3d = !isRealistic || (m_chkThreeDOnly && m_chkThreeDOnly->isChecked());
+        const bool fashionOn = m_chkFashionUpgrade && m_chkFashionUpgrade->isChecked();
+
+        setEn(m_spinMinSecBegin, m_spinNumberOfBegins && m_spinNumberOfBegins->value() > 1);
+        setEn(m_chkFlashForwardBegins, true);
+        setEn(m_spinIntenseVersions, m_chkFlashForwardBegins && m_chkFlashForwardBegins->isChecked());
+        setEn(m_chkThreeDOnly, isRealistic);
+        setEn(m_chkReviewStage, !m_busy);
+        setEn(m_chkHumanValidate, !only3d && !m_busy);
+        setEn(m_chkUseNativeFlowAudio, !only3d && !m_busy);
+        setEn(m_chkShowPradizePrice, fashionOn);
+        setEn(m_listPradizeProducts, fashionOn);
+        setEn(m_videoGeneratorsContainer, !only3d);
+        setEn(m_comboImageCli, !only3d);
+        setEn(m_comboPolicyFallbackCli, !only3d);
+        setEn(m_comboFaceExprGenerator, !only3d);
+        setEn(m_spinImageRetries, !only3d);
+        setEn(m_spinVideoRetries, !only3d);
+        setEn(m_spinPolicyFallbackAfter, !only3d);
+        setEn(m_spinTotalTweaks, !only3d);
+    }
+}
+
 void WidgetWorld3dStudio::_update3dReviewMode()
 {
     const int part = _pending3dReviewPart();
+    const bool enteringReview = (part > 0 && !m_in3dReviewMode);
+    m_in3dReviewMode = (part > 0);
+
     m_filmstripPages->setCurrentIndex(part > 0 ? 1 : 0);
-    for (int tab = 0; tab < 3; ++tab)
+    // Keep Tab 0 (Setup & Inputs) accessible in read-only mode so the user can view and copy-paste
+    // their idea, story direction, and settings even while a 3D preview awaits approval.
+    m_tabs->setTabEnabled(0, true);
+    for (int tab = 1; tab < 3; ++tab)
         m_tabs->setTabEnabled(tab, part == 0);
+    _setSetupTabReadOnly(part > 0, part);
 
     if (m_btnWriteStoryOnly) m_btnWriteStoryOnly->setEnabled(!m_busy && part == 0);
     m_btnStoryLab->setEnabled(!m_busy && part == 0);
@@ -2098,7 +2214,11 @@ void WidgetWorld3dStudio::_update3dReviewMode()
     {
         m_labelReviewPart->setText(tr("Part %1/%2 is ready for 3D review")
             .arg(part).arg(m_workflow->state().config.totalParts));
-        m_tabs->setCurrentIndex(3);
+        const int curTab = m_tabs->currentIndex();
+        if (enteringReview || curTab == 1 || curTab == 2)
+        {
+            m_tabs->setCurrentIndex(3);
+        }
         if (!m_busy)
         {
             const QString status = tr("Part %1 • Awaiting 3D approval").arg(part);
@@ -2713,17 +2833,20 @@ World3d::World3dProductionWorkflow::RunContext WidgetWorld3dStudio::_buildRunCon
     ctx.generationSettings = m_generationSettings;
     ctx.researchStore = m_researchStore;
     ctx.workingDirPath = m_workingDirPath;
-    ctx.reviewStage = [this, project = m_projectDir](const QList<QPair<QString, QString>> &cards,
-                                                     const QString &feedback) {
-        if (project != m_projectDir || cards.isEmpty()) return false;
+    ctx.reviewStageInteractive = [this, project = m_projectDir, hasThreeDCli = (ctx.threeDGenCli != nullptr)](
+        const QList<QPair<QString, QString>> &cards,
+        const QString &feedback) -> World3d::World3dProductionWorkflow::RunContext::StageReviewAction {
+        World3d::World3dProductionWorkflow::RunContext::StageReviewAction action;
+        if (project != m_projectDir || cards.isEmpty()) return action;
         QDialog dialog(QApplication::activeModalWidget() ? QApplication::activeModalWidget()
                                                         : this);
         dialog.setObjectName(QStringLiteral("dialogWorld3dReferences"));
         dialog.setWindowTitle(tr("Review sets, wardrobe and props"));
-        dialog.resize(1040, 850);
+        dialog.resize(1040, 880);
         auto *layout = new QVBoxLayout(&dialog);
         auto *heading = new QLabel(tr("Check clothing, locations and key objects before animation. "
-                                       "You can stop here and resume with the same samples."), &dialog);
+                                       "Use 'Redesign with feedback…' under any card to regenerate its 3D prop/fixture, "
+                                       "or stop here and resume with the same samples."), &dialog);
         heading->setWordWrap(true);
         layout->addWidget(heading);
         auto *report = new QPlainTextEdit(feedback, &dialog);
@@ -2737,15 +2860,39 @@ World3d::World3dProductionWorkflow::RunContext WidgetWorld3dStudio::_buildRunCon
         for (int i = 0; i < cards.size(); ++i)
         {
             auto *image = new QLabel(panel);
-            image->setPixmap(QPixmap(cards[i].first).scaledToHeight(464, Qt::SmoothTransformation));
+            image->setPixmap(QPixmap(cards[i].first).scaledToHeight(440, Qt::SmoothTransformation));
             image->setAlignment(Qt::AlignCenter);
             auto *description = new QLabel(panel);
             description->setTextFormat(Qt::PlainText);
             description->setText(QString::number(i + 1) + ". " + cards[i].second);
             description->setWordWrap(true);
             description->setMaximumWidth(305);
-            grid->addWidget(image, (i / 3) * 2, i % 3, Qt::AlignCenter);
-            grid->addWidget(description, (i / 3) * 2 + 1, i % 3, Qt::AlignTop | Qt::AlignHCenter);
+            auto *redesign = new QPushButton(tr("Redesign with feedback…"), panel);
+            redesign->setObjectName(QStringLiteral("buttonRedesignReference_%1").arg(i + 1));
+            redesign->setAutoDefault(false);
+            redesign->setEnabled(hasThreeDCli);
+            redesign->setToolTip(hasThreeDCli
+                ? tr("Enter a short correction for sample %1 and regenerate its 3D model right here.").arg(i + 1)
+                : tr("Select a 3D Generation CLI in Setup to redesign samples."));
+            connect(redesign, &QPushButton::clicked, &dialog, [&, i]() {
+                bool ok = false;
+                const QString note = QInputDialog::getMultiLineText(
+                    &dialog,
+                    tr("Redesign sample %1").arg(i + 1),
+                    tr("Describe what to change in sample %1 (e.g. 'add diamond swallow clips on the vamps, remove pearl ankle straps'):").arg(i + 1),
+                    QString{},
+                    &ok);
+                if (ok && !note.trimmed().isEmpty())
+                {
+                    action.approve = false;
+                    action.redesignIndex = i;
+                    action.feedback = note.trimmed();
+                    dialog.accept();
+                }
+            });
+            grid->addWidget(image, (i / 3) * 3, i % 3, Qt::AlignCenter);
+            grid->addWidget(description, (i / 3) * 3 + 1, i % 3, Qt::AlignTop | Qt::AlignHCenter);
+            grid->addWidget(redesign, (i / 3) * 3 + 2, i % 3, Qt::AlignTop | Qt::AlignHCenter);
         }
         scroll->setWidget(panel);
         layout->addWidget(scroll, 1);
@@ -2758,9 +2905,17 @@ World3d::World3dProductionWorkflow::RunContext WidgetWorld3dStudio::_buildRunCon
         actions->addStretch();
         actions->addWidget(approve);
         layout->addLayout(actions);
-        connect(approve, &QPushButton::clicked, &dialog, &QDialog::accept);
+        connect(approve, &QPushButton::clicked, &dialog, [&]() {
+            action.approve = true;
+            action.redesignIndex = -1;
+            dialog.accept();
+        });
         connect(stop, &QPushButton::clicked, &dialog, &QDialog::reject);
-        return dialog.exec() == QDialog::Accepted && project == m_projectDir;
+        if (dialog.exec() != QDialog::Accepted || project != m_projectDir)
+        {
+            return {};
+        }
+        return action;
     };
 
     return ctx;

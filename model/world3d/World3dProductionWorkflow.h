@@ -69,7 +69,14 @@ public:
         TableGenerationSettings *generationSettings = nullptr;
         ResearchStore *researchStore = nullptr;
         QString workingDirPath;
+        struct StageReviewAction
+        {
+            bool approve = false;
+            int redesignIndex = -1; // >= 0: redesign sample card at redesignIndex with feedback
+            QString feedback;
+        };
         std::function<bool(const QList<QPair<QString, QString>> &, const QString &)> reviewStage;
+        std::function<StageReviewAction(const QList<QPair<QString, QString>> &, const QString &)> reviewStageInteractive;
     };
 
     struct StepResult
@@ -152,7 +159,10 @@ signals:
 private:
     QString deliveryClips(QStringList &clips, bool force3dOnly, int part, int openingIndex) const;
     void invalidateOpeningPreviews(bool selectionChanged);
-    QCoro::Task<StepResult> _reviewStage(const RunContext &ctx, int part, int pass = 0);
+    QCoro::Task<StepResult> _reviewStage(const RunContext &ctx,
+                                         int part,
+                                         int pass = 0,
+                                         const QString &statusNote = {});
     QString _journalDir(const RunContext &ctx) const;
     QString _scenesDir() const;
     QString _audioDir() const;

@@ -2676,6 +2676,133 @@ void checkWorld3dWorkflow(const QDir &root)
             requireW3d(fnMeta1.hasAudio && fnMeta1.durationSec >= 2.8 && fnMeta1.durationSec <= 4.5,
                        "Native Flow clip kept audio intact and auto-trimmed 3.8s of dead trailing silence cleanly");
         }
+
+        // 17. Verify Setup tab remains accessible in read-only mode while awaiting 3D approval (copy-pasteable!)
+        {
+            const QDir roDir(workDir.absoluteFilePath(QStringLiteral("project_3d_review_readonly_setup")));
+            roDir.mkpath(QStringLiteral("."));
+            const QString previewMp4 = roDir.absoluteFilePath(QStringLiteral("part1_preview.mp4"));
+            requireW3d(makeSolidTestMp4(previewMp4, 1.5, QStringLiteral("navy")), "create dummy 3D preview mp4");
+
+            World3d::World3dProductionState roState;
+            roState.config.idea = QStringLiteral("Copyable futuristic starliner idea");
+            roState.config.openingIdea = QStringLiteral("Copyable opening direction");
+            roState.config.styleId = QStringLiteral("realistic");
+            roState.config.threeDOnly = false;
+            roState.config.humanValidate3dFirst = true;
+            roState.config.totalParts = 1;
+            roState.stage = QStringLiteral("AWAITING_3D_APPROVAL");
+            roState.partPreview3dPaths.insert(1, previewMp4);
+            roState.previewRevisions.insert(1, QStringLiteral("rev_pending_1"));
+            World3d::World3dScene sc;
+            sc.sceneId = QStringLiteral("s1");
+            sc.partNumber = 1;
+            sc.state = QStringLiteral("3D_READY");
+            roState.scenes << sc;
+            requireW3d(roState.saveToFile(roDir.absoluteFilePath(QStringLiteral("world_3d_production.json"))),
+                       "save awaiting-3d-approval manifest");
+
+            WidgetWorld3dStudio roStudio({}, nullptr, nullptr, workDir.absolutePath(), nullptr);
+            roStudio.setProjectDir(roDir.absolutePath());
+            auto *tabs = roStudio.findChild<QTabWidget *>(QStringLiteral("tabWidgetWorld3dStudio"));
+            auto *ideaEdit = roStudio.findChild<QPlainTextEdit *>(QStringLiteral("plainTextWorld3dIdea"));
+            auto *dirEdit = roStudio.findChild<QPlainTextEdit *>(QStringLiteral("plainTextWorld3dOpeningIdea"));
+            auto *banner = roStudio.findChild<QLabel *>(QStringLiteral("labelWorld3dSetupReadOnlyBanner"));
+            auto *comboStyle = roStudio.findChild<QComboBox *>(QStringLiteral("comboWorld3dStyle"));
+            requireW3d(tabs && ideaEdit && dirEdit && banner && comboStyle,
+                       "Setup tab widgets exist");
+            requireW3d(tabs->currentIndex() == 3,
+                       "Opening a project awaiting 3D approval lands on Tab 4 (Filmstrip review)");
+            requireW3d(tabs->isTabEnabled(0) && !tabs->isTabEnabled(1) && !tabs->isTabEnabled(2),
+                       "Tab 0 (Setup) remains enabled while awaiting 3D approval (Tabs 1-2 stay disabled)");
+            requireW3d(ideaEdit->isEnabled() && ideaEdit->isReadOnly()
+                       && ideaEdit->toPlainText() == roState.config.idea
+                       && dirEdit->isEnabled() && dirEdit->isReadOnly()
+                       && dirEdit->toPlainText() == roState.config.openingIdea,
+                       "Idea and Story direction remain enabled & read-only for copy-paste");
+            requireW3d(!banner->isHidden() && !comboStyle->isEnabled(),
+                       "Read-only banner is shown and mutating setup controls are disabled during 3D review");
+            tabs->setCurrentIndex(0);
+            requireW3d(tabs->currentIndex() == 0,
+                       "User can switch to Tab 0 to view and copy setup while awaiting 3D approval");
+        }
+
+        // 18. Verify interactive per-card "Redesign with feedback…" during reference review
+        {
+            const QString redesignCliScript = workDir.absoluteFilePath(QStringLiteral("mock_redesign_cli.py"));
+            {
+                QFile f(redesignCliScript);
+                requireW3d(f.open(QIODevice::WriteOnly), "write mock_redesign_cli.py");
+                const QByteArray py =
+                    "import json, sys\n"
+                    "prompt = sys.stdin.read()\n"
+                    "if 'Design small solid 3D models' in prompt:\n"
+                    "    idx = prompt.rfind('[{')\n"
+                    "    briefs = json.loads(prompt[idx:])\n"
+                    "    models = []\n"
+                    "    for b in briefs:\n"
+                    "        fb = b.get('feedback', '')\n"
+                    "        col = '#d4af37' if 'diamond' in fb.lower() else '#791634'\n"
+                    "        models.append({'id': b['id'], 'shapes': [['box', 0, 25, 0, 50, 30, 20, col]]})\n"
+                    "    print(json.dumps({'models': models}))\n"
+                    "else:\n"
+                    "    print(json.dumps({'ok': True}))\n";
+                requireW3d(f.write(py) == py.size(), "write mock_redesign_cli bytes");
+            }
+            NamedStubCli redesignCli(QStringLiteral("Mock Redesign 3D CLI"), redesignCliScript, false);
+
+            World3d::World3dProductionWorkflow rdWf;
+            rdWf.setProjectDir(workDir.absoluteFilePath(QStringLiteral("reference-redesign-check")));
+            auto &rs = rdWf.mutableState();
+            rs.config.totalParts = 1;
+            rs.config.threeDOnly = true;
+            rs.config.reviewStage = true;
+            World3d::World3dLocation shop;
+            shop.id = QStringLiteral("boutique_rd");
+            shop.name = QStringLiteral("Luxury heels boutique");
+            rs.locations << shop;
+            World3d::World3dCharacter ch;
+            ch.id = QStringLiteral("lily"); ch.name = QStringLiteral("Lily"); ch.gender = QStringLiteral("female");
+            rs.characters << ch;
+            World3d::World3dScene s1;
+            s1.sceneId = QStringLiteral("rd_room"); s1.locationId = shop.id; s1.hasPeople = true;
+            s1.characterIds = {ch.id}; s1.clipType = QStringLiteral("silent_emotion");
+            s1.actionSummary = QStringLiteral("Lily stands inside the boutique.");
+            World3d::World3dScene s2;
+            s2.sceneId = QStringLiteral("rd_heels"); s2.locationId = shop.id; s2.hasPeople = false;
+            s2.clipType = QStringLiteral("env_product");
+            s2.actionSummary = QStringLiteral("Burgundy heels on the velvet display plinth.");
+            rs.scenes << s1 << s2;
+
+            World3d::World3dProductionWorkflow::RunContext rdCtx;
+            rdCtx.threeDGenCli = &redesignCli;
+            int interactiveVisits = 0;
+            bool sawUpdatedBanner = false;
+            rdCtx.reviewStageInteractive = [&](const QList<QPair<QString, QString>> &cards, const QString &report) {
+                ++interactiveVisits;
+                requireW3d(cards.size() == 2, "Interactive review receives both sample cards");
+                World3d::World3dProductionWorkflow::RunContext::StageReviewAction act;
+                if (interactiveVisits == 1)
+                {
+                    act.redesignIndex = 1; // Redesign card #2 (the burgundy heels insert)
+                    act.feedback = QStringLiteral("Add diamond swallow clips on the vamps");
+                }
+                else
+                {
+                    sawUpdatedBanner = report.contains(QStringLiteral("Updated sample 2"));
+                    act.approve = true;
+                }
+                return act;
+            };
+
+            const auto rdRes = awaitW3d(rdWf.runStep6Render3dWorld(rdCtx));
+            requireW3d(rdRes.ok && interactiveVisits == 2 && sawUpdatedBanner,
+                       "Redesign with feedback regenerates the chosen sample card and reopens review cleanly");
+            const auto stagedHeels = World3d::stageShot(rdWf.state(), rdWf.state().scenes[1]);
+            requireW3d(stagedHeels["shot"].toObject()["detail"].toString() == QLatin1String("custom")
+                       && stagedHeels["shot"].toObject()["redesigned"].toBool(false),
+                       "Human feedback redesign overrides built-in prop insert with custom redesigned 3D model");
+        }
     }
 
     qunsetenv("QS_WORLD3D_ALLOW_SYNTH_VOICE_FALLBACK");
