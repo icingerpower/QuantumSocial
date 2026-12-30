@@ -48,6 +48,7 @@
 #include <QJsonObject>
 #include <QPlainTextEdit>
 #include <QProcess>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
@@ -237,6 +238,103 @@ private:
     QString m_scriptPath;
     bool m_canImg;
 };
+
+void checkFilmstripTimes(const QDir &dir)
+{
+    using namespace World3d;
+    WidgetWorld3dStudio studio({}, nullptr, nullptr, dir.absolutePath());
+    auto *workflow = studio.findChild<World3dProductionWorkflow *>();
+    auto *list = studio.findChild<QListWidget *>("listWorld3dFilmstrip");
+    auto *parts = studio.findChild<QComboBox *>("comboWorld3dActivePart");
+    requireW3d(workflow && list && parts, "Filmstrip controls available");
+    auto &state = workflow->mutableState();
+    state.config.totalParts = 2;
+    World3dScene first, pending, last, next;
+    first.actualDurationSec = 59.96;
+    pending.targetDurationSec = 2.3;
+    last.actualDurationSec = 4.1;
+    next.partNumber = 2;
+    state.scenes = {first, pending, last, next};
+    workflow->stateChanged();
+    parts->setCurrentIndex(parts->findData(1));
+    requireW3d(list->count() == 4 && list->item(0)->text().startsWith("[00:00.0] P1")
+               && list->item(1)->text().startsWith("[01:00.0] P1")
+               && list->item(2)->text().startsWith("[~01:02.3] P1")
+               && list->item(3)->text().startsWith("[00:00.0] P2"),
+               "Start times round across minutes, mark estimates and reset for each part");
+    list->setCurrentRow(2);
+    parts->setCurrentIndex(parts->findData(0));
+    requireW3d(list->currentRow() == 2 && list->item(3)->text().startsWith("[~01:06.4]"),
+               "Combined timeline keeps the selected scene");
+
+    state.openingPrefixSceneCount = 1;
+    World3dBeginVariant original, alternative;
+    original.scenes = {first};
+    alternative.variantIndex = 2;
+    alternative.scenes = {last};
+    state.beginVariants = {original, alternative};
+    state.selectedBeginIndex = 1;
+    workflow->stateChanged();
+    requireW3d(list->item(0)->text().startsWith("[Replaced]") && list->item(1)->text().startsWith("[00:04.1]"),
+               "An alternate opening replaces the original prefix");
+    state.beginVariants[1].beginKind = "flash_forward_preview";
+    workflow->stateChanged();
+    requireW3d(list->item(0)->text().startsWith("[00:04.1]") && list->item(1)->text().startsWith("[01:04.1]"),
+               "A flash-forward precedes the original opening");
+}
+
+void checkFinishedPreviewCue(const QDir &dir)
+{
+    using namespace World3d;
+    QTemporaryDir files;
+    WidgetWorld3dStudio studio({}, nullptr, nullptr, dir.absolutePath());
+    auto *workflow = studio.findChild<World3dProductionWorkflow *>();
+    auto *button = studio.findChild<QPushButton *>("buttonWorld3dPreviewFinished");
+    auto *progress = studio.findChild<QProgressBar *>();
+    requireW3d(workflow && button && progress && files.isValid(), "Finished preview controls available");
+    auto &state = workflow->mutableState();
+    state.config.totalParts = 2;
+    state.stage = "ASSEMBLED";
+    const auto finish = [&](int part) {
+        QFile clip(files.filePath(QStringLiteral("part%1.mp4").arg(part)));
+        requireW3d(clip.open(QIODevice::WriteOnly), "Create finished clip placeholder");
+        clip.close();
+        World3dScene scene;
+        scene.partNumber = part;
+        scene.state = "APPROVED";
+        scene.finalClipPath = clip.fileName();
+        state.scenes.append(scene);
+        state.partAssembledVideoPaths.insert(part, clip.fileName());
+        workflow->stateChanged();
+    };
+    finish(1);
+    auto *pulse = button->findChild<QTimer *>();
+    requireW3d(button->isEnabled() && button->text().contains("Watch Part 1") && pulse && pulse->isActive()
+               && progress->value() == progress->maximum() && progress->format().contains("Watch Part 1"),
+               "A finished part replaces the stale progress message and highlights Watch");
+    const auto openPreview = [&](int part) {
+        bool selected = false;
+        QTimer::singleShot(0, &studio, [&]() {
+            auto *dialog = studio.findChild<QDialog *>("dialogWorld3dFinishedPreview");
+            auto *choices = studio.findChild<QComboBox *>("comboWorld3dFinishedCut");
+            selected = choices && choices->currentText() == QStringLiteral("Part %1").arg(part);
+            if (dialog) dialog->reject();
+        });
+        button->click();
+        workflow->stateChanged();
+        requireW3d(selected && !pulse->isActive() && button->styleSheet().isEmpty(),
+                   "Opening the highlighted part clears the cue across refreshes");
+    };
+    openPreview(1);
+    finish(2);
+    requireW3d(pulse->isActive() && button->text().contains("Watch Part 2"), "A new part gets its own cue");
+    state.stage = "PAUSED_FLOW";
+    workflow->stateChanged();
+    requireW3d(!pulse->isActive() && progress->format().contains("Run / Resume"), "Flow pause takes priority");
+    state.stage = "ASSEMBLED";
+    workflow->stateChanged();
+    openPreview(2);
+}
 
 void checkFlowPause(const QDir &dir)
 {
@@ -672,6 +770,8 @@ void checkWorld3dWorkflow(const QDir &root)
     const QDir workDir(root.absoluteFilePath(QStringLiteral("world3d_checks")));
     workDir.mkpath(QStringLiteral("."));
 
+    checkFilmstripTimes(workDir);
+    checkFinishedPreviewCue(workDir);
     checkFlowPause(workDir);
     if (qEnvironmentVariableIsSet("QS_FLOW_AUDIO_ONLY")) return;
 

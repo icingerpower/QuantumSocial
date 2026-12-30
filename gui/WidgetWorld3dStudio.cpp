@@ -19,6 +19,7 @@
 #include <QAudioOutput>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDialog>
 #include <QDoubleSpinBox>
@@ -44,6 +45,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QScreen>
 #include <QSignalBlocker>
@@ -66,6 +68,20 @@ namespace
 {
 
 const QString SETTINGS_GROUP = QStringLiteral("World3dStudio");
+
+QString previewOpenedKey(const QString &path)
+{
+    const auto id = QCryptographicHash::hash(path.toUtf8(), QCryptographicHash::Sha256).toHex();
+    return SETTINGS_GROUP + QStringLiteral("/openedPreviews/") + QString::fromLatin1(id);
+}
+
+QString watchButtonStyle(bool bright)
+{
+    return QStringLiteral("QPushButton { background: %1; color: #271803; font-weight: 700; "
+                          "border: 1px solid #fde68a; border-radius: 5px; padding: 4px 12px; }"
+                          "QPushButton:hover { background: #fef3c7; }")
+        .arg(bright ? QStringLiteral("#fde68a") : QStringLiteral("#f59e0b"));
+}
 
 // Prevents accidental mouse-wheel value changes on QComboBox / QSpinBox /
 // QDoubleSpinBox widgets when scrolling Tab 1's QScrollArea.
@@ -113,6 +129,77 @@ void setPixmapFit(QLabel *label, const QString &imagePath, const QString &emptyP
     label->setToolTip({});
 }
 
+// A seek rebuilds Qt's FFmpeg audio and video renderers. Only commit the final
+// slider position, and keep the user's pause separate from a temporary drag.
+class PreviewSlider final : public QSlider
+{
+public:
+    PreviewSlider(QMediaPlayer *player, QWidget *parent)
+        : QSlider(Qt::Horizontal, parent), m_player(player)
+    {
+        setRange(0, 0);
+        setEnabled(false);
+        setSingleStep(1000);
+        setPageStep(5000);
+        connect(player, &QMediaPlayer::seekableChanged, this, &QWidget::setEnabled);
+        connect(player, &QMediaPlayer::sourceChanged, this, [this]() {
+            m_resumeAfterDrag = false;
+            m_resyncOnPlay = false;
+        });
+        connect(player, &QMediaPlayer::durationChanged, this, [this](qint64 duration) {
+            const QSignalBlocker blocker(this);
+            setRange(0, int(duration));
+        });
+        connect(player, &QMediaPlayer::positionChanged, this, [this](qint64 position) {
+            if (isSliderDown()) return;
+            const QSignalBlocker blocker(this);
+            setValue(int(position));
+        });
+        connect(this, &QSlider::sliderPressed, this, [this]() {
+            m_resumeAfterDrag = m_player->isPlaying();
+            if (m_resumeAfterDrag) m_player->pause();
+        });
+        connect(this, &QSlider::sliderReleased, this, [this]() {
+            seekTo(sliderPosition());
+            if (m_resumeAfterDrag) m_player->play();
+            m_resumeAfterDrag = false;
+        });
+        connect(this, &QSlider::valueChanged, this, [this](int position) {
+            // Keyboard, wheel and clicks on the track don't emit sliderReleased.
+            if (!isSliderDown()) seekTo(position);
+        });
+    }
+
+    void pausePlayback()
+    {
+        m_resumeAfterDrag = false;
+        if (!m_player->isPlaying()) return;
+        m_player->pause();
+        m_resyncOnPlay = true;
+    }
+
+    void playPlayback()
+    {
+        // Restart both streams at the paused frame instead of reusing stale
+        // audio buffers. Moving the slider while paused already did this.
+        if (m_resyncOnPlay && m_player->playbackState() == QMediaPlayer::PausedState)
+            seekTo(m_player->position());
+        m_player->play();
+    }
+
+private:
+    void seekTo(qint64 position)
+    {
+        if (!m_player->isSeekable()) return;
+        m_player->setPosition(position);
+        m_resyncOnPlay = false;
+    }
+
+    QMediaPlayer *m_player;
+    bool m_resumeAfterDrag = false;
+    bool m_resyncOnPlay = false;
+};
+
 QMediaPlayer *addPreviewPlayer(QDialog *dialog, QVBoxLayout *layout)
 {
     auto *video = new QVideoWidget(dialog);
@@ -125,20 +212,13 @@ QMediaPlayer *addPreviewPlayer(QDialog *dialog, QVBoxLayout *layout)
     auto *playback = new QHBoxLayout();
     auto *play = new QPushButton(QCoreApplication::translate("WidgetWorld3dStudio", "Play"), dialog);
     auto *pause = new QPushButton(QCoreApplication::translate("WidgetWorld3dStudio", "Pause"), dialog);
-    auto *seek = new QSlider(Qt::Horizontal, dialog);
+    auto *seek = new PreviewSlider(player, dialog);
     playback->addWidget(play);
     playback->addWidget(pause);
     playback->addWidget(seek, 1);
     layout->addLayout(playback);
-    QObject::connect(play, &QPushButton::clicked, player, &QMediaPlayer::play);
-    QObject::connect(pause, &QPushButton::clicked, player, &QMediaPlayer::pause);
-    QObject::connect(seek, &QSlider::sliderMoved, player, &QMediaPlayer::setPosition);
-    QObject::connect(player, &QMediaPlayer::durationChanged, seek, [seek](qint64 duration) {
-        seek->setRange(0, int(duration));
-    });
-    QObject::connect(player, &QMediaPlayer::positionChanged, seek, [seek](qint64 position) {
-        if (!seek->isSliderDown()) seek->setValue(int(position));
-    });
+    QObject::connect(play, &QPushButton::clicked, seek, &PreviewSlider::playPlayback);
+    QObject::connect(pause, &QPushButton::clicked, seek, &PreviewSlider::pausePlayback);
     return player;
 }
 
@@ -218,6 +298,13 @@ WidgetWorld3dStudio::WidgetWorld3dStudio(const QList<AbstractCli *> &availableCl
     m_btnPreviewFinished = new QPushButton(tr("Preview finished…"), this);
     m_btnPreviewFinished->setObjectName(QStringLiteral("buttonWorld3dPreviewFinished"));
     m_btnPreviewFinished->setEnabled(false);
+    m_btnPreviewFinished->setToolTip(tr("Watch finished parts and compare alternate openings."));
+    m_finishedPulse = new QTimer(m_btnPreviewFinished);
+    m_finishedPulse->setInterval(850);
+    connect(m_finishedPulse, &QTimer::timeout, this, [this]() {
+        if (m_btnPreviewFinished->isVisible())
+            m_btnPreviewFinished->setStyleSheet(watchButtonStyle(m_btnPreviewFinished->styleSheet() != watchButtonStyle(true)));
+    });
     hdr->addWidget(m_btnPreviewFinished);
     connect(m_btnPreviewFinished, &QPushButton::clicked, this, &WidgetWorld3dStudio::_openFinishedPreview);
 
@@ -999,6 +1086,8 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     partRow->addWidget(new QLabel(tr("Delivery part:"), leftBox));
     m_comboActivePart = new QComboBox(leftBox);
     m_comboActivePart->setObjectName(QStringLiteral("comboWorld3dActivePart"));
+    m_comboActivePart->setToolTip(tr("Clip start times reset for each part. Choose Full Combined for one continuous timeline. "
+                                     "A ~ marks an estimate based on planned clip lengths."));
     m_comboActivePart->addItem(tr("Full Video"), 0);
     partRow->addWidget(m_comboActivePart, 1);
     lLay->addLayout(partRow);
@@ -1068,6 +1157,14 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     m_listFilmstrip = new QListWidget(leftBox);
     m_listFilmstrip->setObjectName(QStringLiteral("listWorld3dFilmstrip"));
     lLay->addWidget(m_listFilmstrip, 1);
+    connect(m_comboActivePart, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (index < 0 || m_updatingUi) return;
+        // Changing the time reference should not reload the selected clip.
+        const QSignalBlocker blocker(m_listFilmstrip);
+        const int scroll = m_listFilmstrip->verticalScrollBar()->value();
+        _refreshFilmstrip();
+        m_listFilmstrip->verticalScrollBar()->setValue(scroll);
+    });
 
     auto *insRow = new QHBoxLayout();
     auto *btnInsBefore = new QPushButton(tr("+ Insert Before"), leftBox);
@@ -2220,10 +2317,7 @@ void WidgetWorld3dStudio::_update3dReviewMode()
     m_btnStoryLab->setEnabled(!m_busy && part == 0);
     m_btnRunAll->setEnabled(!m_busy && part == 0 && _nextUnfinishedPart() > 0);
     m_btnOpen3dReview->setEnabled(!m_busy);
-    bool hasFinishedPart = false;
-    for (int p = 1; p <= m_workflow->state().config.totalParts && !hasFinishedPart; ++p)
-        hasFinishedPart = m_workflow->isPartComplete(p);
-    m_btnPreviewFinished->setEnabled(hasFinishedPart);
+    _updateFinishedPreview();
     if (part > 0)
     {
         m_labelReviewPart->setText(tr("Part %1/%2 is ready for 3D review")
@@ -2248,6 +2342,60 @@ void WidgetWorld3dStudio::_update3dReviewMode()
         m_progressBar->setFormat(tr("Check the log, then click Run / Resume to retry this scene with Google Flow"));
     }
     emit reviewControlsChanged();
+}
+
+void WidgetWorld3dStudio::_updateFinishedPreview()
+{
+    const auto &state = m_workflow->state();
+    const int previous = m_finishedPart;
+    m_finishedPart = 0;
+    QDateTime newest;
+    QString path;
+    for (int part = 1; part <= state.config.totalParts; ++part)
+    {
+        const QString file = m_workflow->finishedPartPath(part);
+        if (file.isEmpty()) continue;
+        const auto modified = QFileInfo(file).lastModified();
+        if (m_finishedPart == 0 || modified >= newest)
+        {
+            newest = modified;
+            path = file;
+            m_finishedPart = part;
+        }
+    }
+    m_btnPreviewFinished->setEnabled(m_finishedPart > 0);
+    const bool ready = !m_busy && !m_in3dReviewMode && m_finishedPart > 0
+        && state.stage == QLatin1String("ASSEMBLED");
+    const bool highlight = ready && QSettings().value(previewOpenedKey(path)).toDateTime() != newest;
+    if (highlight)
+    {
+        m_btnPreviewFinished->setText(tr("▶ Watch Part %1").arg(m_finishedPart));
+        if (!m_finishedPulse->isActive())
+        {
+            m_btnPreviewFinished->setStyleSheet(watchButtonStyle(true));
+            m_finishedPulse->start();
+        }
+    }
+    else if (m_finishedPulse->isActive())
+    {
+        m_finishedPulse->stop();
+        m_btnPreviewFinished->setStyleSheet({});
+        m_btnPreviewFinished->setText(tr("Preview finished…"));
+    }
+    if (ready)
+    {
+        m_labelStage->setText(tr("Part %1/%2 finished").arg(m_finishedPart).arg(state.config.totalParts));
+        m_progressBar->setValue(m_progressBar->maximum());
+        m_progressBar->setFormat(highlight
+            ? tr("Click “Watch Part %1” to review the finished video").arg(m_finishedPart)
+            : tr("Part %1 finished • Use Preview finished to watch again").arg(m_finishedPart));
+    }
+    else if (previous && !m_busy && !m_in3dReviewMode)
+    {
+        m_labelStage->setText(tr("3D World Studio — Ready"));
+        m_progressBar->setValue(0);
+        m_progressBar->setFormat(tr("Idle"));
+    }
 }
 
 void WidgetWorld3dStudio::_openStoryLab()
@@ -2320,11 +2468,13 @@ void WidgetWorld3dStudio::_openFinishedPreview()
         QStringList clips;
     };
     QList<Cut> cuts;
+    int initialCut = 0;
     const auto &state = m_workflow->state();
     for (int part = 1; part <= state.config.totalParts; ++part)
     {
         const auto path = m_workflow->finishedPartPath(part);
         if (path.isEmpty()) continue;
+        if (part == m_finishedPart) initialCut = int(cuts.size());
         const QString label = tr("Part %1").arg(part);
         const int active = state.activeBeginIndex();
         if (part != 1 || active < 0 || state.beginVariants.size() <= 1)
@@ -2362,6 +2512,7 @@ void WidgetWorld3dStudio::_openFinishedPreview()
     auto *choices = new QComboBox(&dialog);
     choices->setObjectName(QStringLiteral("comboWorld3dFinishedCut"));
     for (const auto &cut : cuts) choices->addItem(cut.label);
+    choices->setCurrentIndex(initialCut);
     layout->addWidget(choices);
 
     auto *player = addPreviewPlayer(&dialog, layout);
@@ -2398,7 +2549,10 @@ void WidgetWorld3dStudio::_openFinishedPreview()
         previewTask = assembleOpeningPreview(cut.clips, filename, directory, player, choices, status);
     };
     connect(choices, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, playCut);
-    playCut(0);
+    const QString path = cuts[initialCut].path;
+    QSettings().setValue(previewOpenedKey(path), QFileInfo(path).lastModified());
+    _updateFinishedPreview();
+    playCut(initialCut);
     dialog.exec();
     player->setSource({});
 }
@@ -2698,9 +2852,31 @@ void WidgetWorld3dStudio::_refreshFilmstrip()
     const auto &st = m_workflow->state();
     int approvedCount = 0;
     double approvedSec = 0.0;
+    const bool perPart = _selectedTargetPartNumber() > 0;
+    double elapsedSec = 0.0;
+    bool estimated = false;
+    int replacedRows = 0;
+    // Match deliveryClips without changing the row indices used by the scene editor.
+    const int begin = st.activeBeginIndex();
+    if (begin >= 0 && st.openingPrefixSceneCount > 0)
+    {
+        const auto &opening = st.beginVariants[begin];
+        if (begin > 0 || opening.isFlashForwardPreview())
+        {
+            elapsedSec = opening.totalDurationSec();
+            estimated = std::any_of(opening.scenes.cbegin(), opening.scenes.cend(),
+                                    [](const auto &scene) { return scene.actualDurationSec <= 0.2; });
+            if (!opening.isFlashForwardPreview()) replacedRows = st.openingPrefixSceneCount;
+        }
+    }
     for (int i = 0; i < st.scenes.size(); ++i)
     {
         const auto &sc = st.scenes[i];
+        if (perPart && i > 0 && sc.partNumber != st.scenes[i - 1].partNumber)
+        {
+            elapsedSec = 0.0;
+            estimated = false;
+        }
         const double dur = sc.actualDurationSec > 0.2 ? sc.actualDurationSec : sc.targetDurationSec;
         const QString genTag = sc.usedVideoGeneratorId.isEmpty() ? QStringLiteral("3D") : sc.usedVideoGeneratorId;
         QString label = QStringLiteral("%1. %2 [%3] (%4s | %5 | %6)")
@@ -2712,6 +2888,16 @@ void WidgetWorld3dStudio::_refreshFilmstrip()
         }
         const bool warning = sc.state == QLatin1String("APPROVED") && sc.qaVerdict == QLatin1String("WARN");
         if (warning) label += tr(" • QA warning");
+        QString time = tr("Replaced");
+        if (i >= replacedRows)
+        {
+            time = StoryTemplates::SrtParser::formatCompactTimestamp(elapsedSec);
+            if (estimated) time.prepend(QLatin1Char('~'));
+            elapsedSec += dur;
+            if (sc.actualDurationSec <= 0.2) estimated = true;
+        }
+        label.prepend(perPart ? tr("[%1] P%2  ").arg(time).arg(sc.partNumber)
+                              : QStringLiteral("[%1]  ").arg(time));
         auto *item = new QListWidgetItem(label);
         if (warning) item->setToolTip(sc.qaNotes.toHtmlEscaped());
         if (sc.queuedForFix)

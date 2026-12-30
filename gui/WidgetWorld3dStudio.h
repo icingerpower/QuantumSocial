@@ -29,6 +29,7 @@ class QSpinBox;
 class QStackedWidget;
 class QTabWidget;
 class QTableWidget;
+class QTimer;
 class QVideoWidget;
 class ResearchStore;
 class TableGenerationSettings;
@@ -109,6 +110,7 @@ private:
     void _open3dReview();
     void _openStoryLab();
     void _openFinishedPreview();
+    void _updateFinishedPreview();
     int _nextUnfinishedPart() const;
     int _selectedTargetPartNumber() const;
     int _selectedGenerationPart();
@@ -175,6 +177,8 @@ private:
     QPushButton *m_btnWriteStoryOnly = nullptr;
     QPushButton *m_btnStoryLab = nullptr;
     QPushButton *m_btnPreviewFinished = nullptr;
+    QTimer *m_finishedPulse = nullptr;
+    int m_finishedPart = 0;
     QPushButton *m_btnRunAll = nullptr;
     QPushButton *m_btnStop = nullptr;
     QTabWidget *m_tabs = nullptr;
