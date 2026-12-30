@@ -21,6 +21,7 @@
 
 #include <QCoro/QCoroTimer>
 #include <QAudioOutput>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QColor>
 #include <QDataWidgetMapper>
@@ -633,6 +634,7 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     , m_videos(videos)
     , m_planProxy(nullptr)
     , m_projects(nullptr)
+    , m_projectsProxy(nullptr)
     , m_projectMapper(nullptr)
     , m_generationSettings(generationSettings)
     , m_hashtags(hashtags)
@@ -780,6 +782,57 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     ui->verticalLayout->insertLayout(1, projRow2);
     connect(buttonAutoPublish, &QPushButton::clicked, this, &PaneGeneration::autoPublishRequested);
 
+    auto *projRow3 = new QHBoxLayout;
+    projRow3->setSpacing(6);
+    m_buttonProjectArchive = new QPushButton{tr("Archive"), this};
+    m_buttonProjectArchive->setObjectName(QStringLiteral("buttonProjectArchive"));
+    m_buttonProjectArchive->setToolTip(
+        tr("Archive the selected project(s) to hide them from the list (keeps files and statistics intact)."));
+    m_checkShowArchived = new QCheckBox{tr("Show archived"), this};
+    m_checkShowArchived->setObjectName(QStringLiteral("checkBoxShowArchived"));
+    m_checkShowArchived->setChecked(false);
+    m_checkShowArchived->setToolTip(
+        tr("Show archived projects in the project list."));
+    projRow3->addWidget(m_buttonProjectArchive);
+    projRow3->addWidget(m_checkShowArchived);
+    projRow3->addStretch(1);
+    ui->verticalLayout->insertLayout(2, projRow3);
+    connect(m_buttonProjectArchive, &QPushButton::clicked,
+            this, &PaneGeneration::_archiveProject);
+    connect(m_checkShowArchived, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_projectsProxy || !m_projects)
+        {
+            return;
+        }
+        const int prevSourceRow = currentProjectRow();
+        m_projectsProxy->setShowArchived(checked);
+        if (prevSourceRow >= 0)
+        {
+            const QModelIndex proxyIdx = m_projectsProxy->mapFromSource(
+                m_projects->index(prevSourceRow, TableProjects::IND_NAME));
+            if (proxyIdx.isValid())
+            {
+                ui->tableViewProjects->setCurrentIndex(proxyIdx);
+            }
+            else if (m_projectsProxy->rowCount() > 0)
+            {
+                ui->tableViewProjects->setCurrentIndex(
+                    m_projectsProxy->index(0, TableProjects::IND_NAME));
+            }
+            else
+            {
+                ui->tableViewProjects->setCurrentIndex(QModelIndex{});
+                _currentProjectChanged(QModelIndex{});
+            }
+        }
+        else if (m_projectsProxy->rowCount() > 0)
+        {
+            ui->tableViewProjects->setCurrentIndex(
+                m_projectsProxy->index(0, TableProjects::IND_NAME));
+        }
+        _updateArchiveButtonState();
+    });
+
     // Dynamic method-specific project toolbar slot right next to ui->buttonGenerate
     m_methodToolbarStack = new QStackedWidget(ui->page_2);
     m_methodToolbarStack->setObjectName(QStringLiteral("stackedGenerationMethodToolbar"));
@@ -819,13 +872,16 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     m_projects = new TableProjects(
         WorkingDirectoryManager::instance()->workingDir().absolutePath(), this);
     m_projects->setVideosModel(m_videos);
-    ui->tableViewProjects->setModel(m_projects);
+    m_projectsProxy = new ProjectsFilterProxyModel(this);
+    m_projectsProxy->setSourceModel(m_projects);
+    m_projectsProxy->sort(TableProjects::IND_CREATED, Qt::DescendingOrder);
+    ui->tableViewProjects->setModel(m_projectsProxy);
     ui->tableViewProjects->setSelectionBehavior(QAbstractItemView::SelectRows);
     for (int column : {TableProjects::IND_CREATED, TableProjects::IND_KEYWORD,
                        TableProjects::IND_HOOK, TableProjects::IND_IMAGE,
                        TableProjects::IND_GEN_PROMPT, TableProjects::IND_GEN_HOOK,
                        TableProjects::IND_GEN_DESC, TableProjects::IND_IMAGE2,
-                       TableProjects::IND_ID})
+                       TableProjects::IND_ARCHIVED, TableProjects::IND_ID})
     {
         ui->tableViewProjects->setColumnHidden(column, true);
     }
@@ -997,6 +1053,8 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
             this, &PaneGeneration::_removeProject);
     connect(ui->tableViewProjects->selectionModel(), &QItemSelectionModel::currentRowChanged,
             this, &PaneGeneration::_currentProjectChanged);
+    connect(ui->tableViewProjects->selectionModel(), &QItemSelectionModel::selectionChanged,
+            this, [this]() { _updateArchiveButtonState(); });
     connect(ui->buttonGenerate, &QPushButton::clicked,
             this, &PaneGeneration::_generate);
     connect(ui->buttonViewSource, &QPushButton::clicked,
@@ -1010,7 +1068,7 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
     // Quick access to the generated files (videos, images, prompts) in the
     // system file manager.
     connect(ui->buttonOpenFolder, &QPushButton::clicked, this, [this]() {
-        const int row = ui->tableViewProjects->currentIndex().row();
+        const int row = currentProjectRow();
         if (row < 0)
         {
             QMessageBox::information(this, tr("No project selected"),
@@ -1060,10 +1118,11 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
 
     rebuildGenerationMethodUi();
 
-    if (m_projects->rowCount() > 0)
+    if (m_projectsProxy->rowCount() > 0)
     {
-        ui->tableViewProjects->setCurrentIndex(m_projects->index(0, TableProjects::IND_NAME));
+        ui->tableViewProjects->setCurrentIndex(m_projectsProxy->index(0, TableProjects::IND_NAME));
     }
+    _updateArchiveButtonState();
 }
 
 PaneGeneration::~PaneGeneration()
@@ -1307,14 +1366,41 @@ void PaneGeneration::setSelectedPromptCli(const QString &cliName)
 
 int PaneGeneration::currentProjectRow() const
 {
-    return ui->tableViewProjects ? ui->tableViewProjects->currentIndex().row() : -1;
+    if (!ui->tableViewProjects)
+    {
+        return -1;
+    }
+    const QModelIndex idx = ui->tableViewProjects->currentIndex();
+    if (!idx.isValid())
+    {
+        return -1;
+    }
+    return m_projectsProxy ? m_projectsProxy->mapToSource(idx).row() : idx.row();
 }
 
 void PaneGeneration::selectProjectRow(int row)
 {
-    if (m_projects && row >= 0 && row < m_projects->rowCount())
+    if (!m_projects || row < 0 || row >= m_projects->rowCount())
     {
-        ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
+        return;
+    }
+    const QModelIndex srcIdx = m_projects->index(row, TableProjects::IND_NAME);
+    if (m_projectsProxy)
+    {
+        QModelIndex proxyIdx = m_projectsProxy->mapFromSource(srcIdx);
+        if (!proxyIdx.isValid() && m_projects->isArchived(row) && m_checkShowArchived)
+        {
+            m_checkShowArchived->setChecked(true);
+            proxyIdx = m_projectsProxy->mapFromSource(srcIdx);
+        }
+        if (proxyIdx.isValid())
+        {
+            ui->tableViewProjects->setCurrentIndex(proxyIdx);
+        }
+    }
+    else
+    {
+        ui->tableViewProjects->setCurrentIndex(srcIdx);
     }
 }
 
@@ -1497,7 +1583,7 @@ bool PaneGeneration::createResearchProject(const QJsonObject &context, const QSt
         QMessageBox::warning(this, tr("Could not create project"), error);
         return false;
     }
-    ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
+    selectProjectRow(row);
     // Open the Generation page directly so the "Generate" button is immediately visible.
     ui->toolBox->setCurrentIndex(1);
     return true;
@@ -1616,7 +1702,7 @@ void PaneGeneration::_applySelectedSourceCatalogProduct()
     {
         return;
     }
-    const int row = ui->tableViewProjects->currentIndex().row();
+    const int row = currentProjectRow();
     const QString pid = m_comboSourceProduct->currentData().toString();
     if (row < 0 || pid.isEmpty())
     {
@@ -1742,9 +1828,17 @@ void PaneGeneration::_removeProject()
     QList<int> rows;
     for (const auto &index : selRows)
     {
-        rows << index.row();
-        names << m_projects->data(
-            m_projects->index(index.row(), TableProjects::IND_NAME)).toString();
+        const QModelIndex srcIdx = m_projectsProxy ? m_projectsProxy->mapToSource(index) : index;
+        if (srcIdx.isValid() && !rows.contains(srcIdx.row()))
+        {
+            rows << srcIdx.row();
+            names << m_projects->data(
+                m_projects->index(srcIdx.row(), TableProjects::IND_NAME)).toString();
+        }
+    }
+    if (rows.isEmpty())
+    {
+        return;
     }
     if (QMessageBox::question(this, tr("Remove project(s)?"),
             tr("Remove %1?\nThe project folder(s) and all their files "
@@ -1759,11 +1853,121 @@ void PaneGeneration::_removeProject()
     {
         m_projects->removeProject(row);
     }
+    _updateArchiveButtonState();
+}
+
+void PaneGeneration::_updateArchiveButtonState()
+{
+    if (!m_buttonProjectArchive || !ui->tableViewProjects || !m_projects)
+    {
+        return;
+    }
+    QList<int> rows;
+    if (ui->tableViewProjects->selectionModel())
+    {
+        const auto selRows = ui->tableViewProjects->selectionModel()->selectedRows();
+        for (const QModelIndex &proxyIdx : selRows)
+        {
+            const QModelIndex srcIdx = m_projectsProxy ? m_projectsProxy->mapToSource(proxyIdx) : proxyIdx;
+            if (srcIdx.isValid() && !rows.contains(srcIdx.row()))
+            {
+                rows << srcIdx.row();
+            }
+        }
+    }
+    if (rows.isEmpty())
+    {
+        const int cur = currentProjectRow();
+        if (cur >= 0)
+        {
+            rows << cur;
+        }
+    }
+    const bool allArchived = !rows.isEmpty()
+        && std::all_of(rows.cbegin(), rows.cend(),
+                       [this](int r) { return m_projects->isArchived(r); });
+    m_buttonProjectArchive->setText(allArchived ? tr("Unarchive") : tr("Archive"));
+    m_buttonProjectArchive->setToolTip(allArchived
+        ? tr("Restore the selected archived project(s) to the active list.")
+        : tr("Archive the selected project(s) to hide them from the list (keeps files and statistics intact)."));
+}
+
+void PaneGeneration::_archiveProject()
+{
+    if (!ui->tableViewProjects || !m_projects)
+    {
+        return;
+    }
+    QList<int> rows;
+    int firstProxyRow = -1;
+    if (ui->tableViewProjects->selectionModel())
+    {
+        const auto selRows = ui->tableViewProjects->selectionModel()->selectedRows();
+        for (const QModelIndex &proxyIdx : selRows)
+        {
+            if (firstProxyRow < 0 || proxyIdx.row() < firstProxyRow)
+            {
+                firstProxyRow = proxyIdx.row();
+            }
+            const QModelIndex srcIdx = m_projectsProxy ? m_projectsProxy->mapToSource(proxyIdx) : proxyIdx;
+            if (srcIdx.isValid() && !rows.contains(srcIdx.row()))
+            {
+                rows << srcIdx.row();
+            }
+        }
+    }
+    if (rows.isEmpty())
+    {
+        const QModelIndex curProxy = ui->tableViewProjects->currentIndex();
+        if (curProxy.isValid())
+        {
+            firstProxyRow = curProxy.row();
+            const int cur = currentProjectRow();
+            if (cur >= 0)
+            {
+                rows << cur;
+            }
+        }
+    }
+    if (rows.isEmpty())
+    {
+        QMessageBox::information(this, tr("No selection"),
+            tr("Select the project(s) to archive in the table first."));
+        return;
+    }
+
+    const bool allArchived = std::all_of(rows.cbegin(), rows.cend(),
+        [this](int r) { return m_projects->isArchived(r); });
+    const bool targetArchived = !allArchived;
+
+    for (int row : rows)
+    {
+        m_projects->setArchived(row, targetArchived);
+    }
+
+    if (m_projectsProxy)
+    {
+        if (m_projectsProxy->rowCount() == 0)
+        {
+            ui->tableViewProjects->setCurrentIndex(QModelIndex{});
+            _currentProjectChanged(QModelIndex{});
+        }
+        else if (!ui->tableViewProjects->currentIndex().isValid())
+        {
+            const int nextRow = qBound(0, firstProxyRow, m_projectsProxy->rowCount() - 1);
+            ui->tableViewProjects->setCurrentIndex(
+                m_projectsProxy->index(nextRow, TableProjects::IND_NAME));
+        }
+    }
+    _updateArchiveButtonState();
 }
 
 void PaneGeneration::_currentProjectChanged(const QModelIndex &current)
 {
-    if (!current.isValid())
+    const QModelIndex sourceIndex = (current.isValid() && m_projectsProxy)
+        ? m_projectsProxy->mapToSource(current)
+        : current;
+    if (!sourceIndex.isValid())
     {
         for (AbstractGenerationMethodUi *m : AbstractGenerationMethodUi::orderedMethods())
         {
@@ -1771,6 +1975,7 @@ void PaneGeneration::_currentProjectChanged(const QModelIndex &current)
         }
         if (m_workspaceModeBar) m_workspaceModeBar->hide();
         if (m_rightModeStack) m_rightModeStack->setCurrentWidget(ui->toolBox);
+        m_projectMapper->setCurrentIndex(-1);
         ui->lineEditKeyword->clear();
         ui->lineEditHookIdea->clear();
         ui->labelImage->clear();
@@ -1798,10 +2003,11 @@ void PaneGeneration::_currentProjectChanged(const QModelIndex &current)
         ui->buttonPublish->setText(tr("Mark published"));
         ui->buttonPublish->setToolTip(tr("Mark this video as published"));
         _syncMethodUiForRow(-1, /*notifyProjectSelected=*/false);
+        _updateArchiveButtonState();
         return;
     }
-    m_projectMapper->setCurrentModelIndex(current);
-    const int row = current.row();
+    m_projectMapper->setCurrentModelIndex(sourceIndex);
+    const int row = sourceIndex.row();
 
     // The Generation page follows the selection: project folder, past
     // generations and the suggestions of the latest one.
@@ -1849,6 +2055,7 @@ void PaneGeneration::_currentProjectChanged(const QModelIndex &current)
     }
     _refreshSourceCatalogProducts();
     _syncMethodUiForRow(row, /*notifyProjectSelected=*/true);
+    _updateArchiveButtonState();
 }
 
 AbstractCli *PaneGeneration::_promptCli() const
@@ -1858,14 +2065,13 @@ AbstractCli *PaneGeneration::_promptCli() const
 
 void PaneGeneration::_generate()
 {
-    const QModelIndex current = ui->tableViewProjects->currentIndex();
-    if (!current.isValid())
+    const int row = currentProjectRow();
+    if (row < 0)
     {
         QMessageBox::information(this, tr("No project selected"),
             tr("Select the project to generate in the table first."));
         return;
     }
-    const int row = current.row();
     if (AbstractGenerationMethodUi *uiMethod = _uiMethodForRow(row))
     {
         uiMethod->onGenerateClicked(*this, row);
@@ -3471,7 +3677,7 @@ void PaneGeneration::_refreshGenerationsView(int row)
 
 void PaneGeneration::_onGenerationSelected(QTreeWidgetItem *current, QTreeWidgetItem *)
 {
-    const int row = ui->tableViewProjects->currentIndex().row();
+    const int row = currentProjectRow();
     const TableVideos::VideoRecord *record = nullptr;
     if (current && row >= 0)
     {
@@ -3732,7 +3938,7 @@ void PaneGeneration::_favoriteCurrentVideoPrompt()
 
 void PaneGeneration::_generateAgain()
 {
-    const int row = ui->tableViewProjects->currentIndex().row();
+    const int row = currentProjectRow();
     QTreeWidgetItem *item = ui->treeViewGenerations->currentItem();
     if (row < 0 || !item || !m_jobGroups.isEmpty() || m_currentPreviewVideoPrompt.isEmpty())
     {
@@ -3924,7 +4130,7 @@ void PaneGeneration::_togglePreviewPlayback()
 
 void PaneGeneration::_viewSourceImage()
 {
-    const int row = ui->tableViewProjects->currentIndex().row();
+    const int row = currentProjectRow();
     if (row < 0)
     {
         QMessageBox::information(this, tr("No project selected"),
@@ -4028,7 +4234,7 @@ void PaneGeneration::_viewSourceImage()
 
 void PaneGeneration::_deleteGenerated()
 {
-    const int row = ui->tableViewProjects->currentIndex().row();
+    const int row = currentProjectRow();
     if (row < 0)
     {
         QMessageBox::information(this, tr("No project selected"),
@@ -4420,7 +4626,7 @@ void PaneGeneration::_runPropertyBootstrap(const QStringList &fileNames,
 
 void PaneGeneration::_openHooksDialog()
 {
-    const int row = ui->tableViewProjects->currentIndex().row();
+    const int row = currentProjectRow();
     if (row < 0)
     {
         QMessageBox::information(this, tr("No project selected"),
@@ -5826,7 +6032,7 @@ bool PaneGeneration::deleteUnpublishedCreative(const QString &shortCode, QString
         return false;
     }
     ProductVideoIndex::syncWorkingDirectory(m_projects->workingDir().absolutePath());
-    if (projRow >= 0 && ui->tableViewProjects->currentIndex().row() == projRow)
+    if (projRow >= 0 && currentProjectRow() == projRow)
     {
         _refreshGenerationsView(projRow);
     }
@@ -6312,7 +6518,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         {
             productCategory = existingKw;
         }
-        ui->tableViewProjects->setCurrentIndex(m_projects->index(row, TableProjects::IND_NAME));
+        selectProjectRow(row);
         const QUuid projectId = m_projects->projectId(row);
         const QString projectProductImg = m_projects->absoluteImagePath(row);
 

@@ -5,6 +5,7 @@
 #include <QColor>
 #include <QDateTime>
 #include <QDir>
+#include <QSortFilterProxyModel>
 #include <QUuid>
 
 class AbstractGenerationMethod;
@@ -45,6 +46,7 @@ public:
     static const int IND_IMAGE2;
     static const int IND_TYPE;
     static const int IND_LAST_UPDATE;
+    static const int IND_ARCHIVED;
     static const int IND_ID;
 
     static const QColor COLOR_RECENT_BG;
@@ -125,6 +127,9 @@ public:
     TableVideos *videosModel() const { return m_videos; }
     void refreshLastUpdate(int row = -1);
     QDateTime lastVideoDate(int row) const;
+    QDateTime createdDate(int row) const;
+    bool isArchived(int row) const;
+    void setArchived(int row, bool archived);
     static bool isRecentDate(const QDateTime &dt);
 
 private:
@@ -137,6 +142,27 @@ private:
 
     void _loadFromFile();
     void _saveInFile();
+};
+
+// Filters archived projects (hidden by default) and orders projects from
+// most recently created on top to oldest at the bottom without changing
+// TableProjects' underlying row indices (which back on-disk folder names).
+class ProjectsFilterProxyModel : public QSortFilterProxyModel
+{
+    Q_OBJECT
+
+public:
+    explicit ProjectsFilterProxyModel(QObject *parent = nullptr);
+
+    void setShowArchived(bool show);
+    bool showArchived() const { return m_showArchived; }
+
+protected:
+    bool filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const override;
+    bool lessThan(const QModelIndex &sourceLeft, const QModelIndex &sourceRight) const override;
+
+private:
+    bool m_showArchived = false;
 };
 
 #endif // TABLEPROJECTS_H

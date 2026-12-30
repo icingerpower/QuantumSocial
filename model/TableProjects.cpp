@@ -1,6 +1,7 @@
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QSaveFile>
 #include <QTextStream>
 
@@ -109,7 +110,7 @@ QStringList splitCsvLine(const QString &line)
 
 const QStringList TableProjects::HEADER{
     "Name", "Created", "Keyword", "Hook idea", "Image", "Gen prompt",
-    "Gen hook", "Gen description", "Image 2", "Type", "Last update", "Id"};
+    "Gen hook", "Gen description", "Image 2", "Type", "Last update", "Archived", "Id"};
 const int TableProjects::IND_NAME{0};
 const int TableProjects::IND_CREATED{1};
 const int TableProjects::IND_KEYWORD{2};
@@ -121,7 +122,8 @@ const int TableProjects::IND_GEN_DESC{7};
 const int TableProjects::IND_IMAGE2{8};
 const int TableProjects::IND_TYPE{9};
 const int TableProjects::IND_LAST_UPDATE{10};
-const int TableProjects::IND_ID{11};
+const int TableProjects::IND_ARCHIVED{11};
+const int TableProjects::IND_ID{12};
 
 const QColor TableProjects::COLOR_RECENT_BG{34, 100, 48};
 const QColor TableProjects::COLOR_RECENT_FG{230, 255, 230};
@@ -158,6 +160,10 @@ QVariant TableProjects::headerData(int section, Qt::Orientation orientation, int
             {
                 return tr("Last update");
             }
+            if (section == IND_ARCHIVED)
+            {
+                return tr("Archived");
+            }
             return HEADER[section];
         }
     }
@@ -181,6 +187,18 @@ QVariant TableProjects::data(const QModelIndex &index, int role) const
     if (!index.isValid() || index.row() < 0 || index.row() >= m_listOfVariantList.size())
     {
         return QVariant{};
+    }
+
+    const bool archived = isArchived(index.row());
+    if (archived && role == Qt::FontRole)
+    {
+        QFont font;
+        font.setItalic(true);
+        return font;
+    }
+    if (archived && role == Qt::ForegroundRole)
+    {
+        return QColor{135, 135, 135};
     }
 
     if (index.column() == IND_LAST_UPDATE)
@@ -208,7 +226,7 @@ QVariant TableProjects::data(const QModelIndex &index, int role) const
         }
         if (role == Qt::BackgroundRole)
         {
-            if (isRecentDate(dt))
+            if (!archived && isRecentDate(dt))
             {
                 return COLOR_RECENT_BG;
             }
@@ -221,6 +239,19 @@ QVariant TableProjects::data(const QModelIndex &index, int role) const
                 return COLOR_RECENT_FG;
             }
             return QVariant{};
+        }
+        return QVariant{};
+    }
+
+    if (index.column() == IND_ARCHIVED)
+    {
+        if (role == Qt::DisplayRole)
+        {
+            return archived ? tr("Yes") : QString{};
+        }
+        if (role == Qt::EditRole)
+        {
+            return archived;
         }
         return QVariant{};
     }
@@ -260,6 +291,15 @@ bool TableProjects::setData(const QModelIndex &index, const QVariant &value, int
             m_listOfVariantList[index.row()][index.column()] = value;
             _saveInFile();
             emit dataChanged(index, index, {role, Qt::DisplayRole, Qt::BackgroundRole, Qt::ForegroundRole});
+            return true;
+        }
+        if (index.column() == IND_ARCHIVED)
+        {
+            const bool archived = (value.typeId() == QMetaType::Bool)
+                ? value.toBool()
+                : (value.toString().trimmed() == QLatin1String("1")
+                   || value.toString().trimmed().compare(QLatin1String("true"), Qt::CaseInsensitive) == 0);
+            setArchived(row, archived);
             return true;
         }
 
@@ -377,6 +417,7 @@ int TableProjects::addProjectForMethod(const QString &methodId,
         , storedImagePath2
         , storedType
         , QString{} // last update
+        , QString{} // archived
         , idString
     };
     endInsertRows();
@@ -695,6 +736,7 @@ void TableProjects::_loadFromFile()
             , elements[IND_IMAGE2]
             , type
             , elements[IND_LAST_UPDATE]
+            , elements[IND_ARCHIVED]
             , id
         };
     }
@@ -895,4 +937,102 @@ QDateTime TableProjects::lastVideoDate(int row) const
     }
 
     return QDateTime{};
+}
+
+QDateTime TableProjects::createdDate(int row) const
+{
+    if (row < 0 || row >= m_listOfVariantList.size() || IND_CREATED >= m_listOfVariantList[row].size())
+    {
+        return QDateTime{};
+    }
+    const QString raw = m_listOfVariantList[row][IND_CREATED].toString().trimmed();
+    if (raw.isEmpty())
+    {
+        return QDateTime{};
+    }
+    QDateTime dt = QDateTime::fromString(raw, Qt::ISODateWithMs);
+    if (!dt.isValid())
+    {
+        dt = QDateTime::fromString(raw, Qt::ISODate);
+    }
+    return dt;
+}
+
+bool TableProjects::isArchived(int row) const
+{
+    if (row < 0 || row >= m_listOfVariantList.size() || IND_ARCHIVED >= m_listOfVariantList[row].size())
+    {
+        return false;
+    }
+    const QString val = m_listOfVariantList[row][IND_ARCHIVED].toString().trimmed();
+    return val == QLatin1String("1")
+        || val.compare(QLatin1String("true"), Qt::CaseInsensitive) == 0;
+}
+
+void TableProjects::setArchived(int row, bool archived)
+{
+    if (row < 0 || row >= m_listOfVariantList.size() || IND_ARCHIVED >= m_listOfVariantList[row].size())
+    {
+        return;
+    }
+    if (isArchived(row) == archived)
+    {
+        return;
+    }
+    m_listOfVariantList[row][IND_ARCHIVED] = archived ? QStringLiteral("1") : QString{};
+    _saveInFile();
+    emit dataChanged(index(row, 0), index(row, columnCount() - 1),
+                     {Qt::DisplayRole, Qt::EditRole, Qt::ForegroundRole, Qt::FontRole});
+}
+
+ProjectsFilterProxyModel::ProjectsFilterProxyModel(QObject *parent)
+    : QSortFilterProxyModel(parent)
+{
+    setDynamicSortFilter(true);
+    sort(TableProjects::IND_CREATED, Qt::DescendingOrder);
+}
+
+void ProjectsFilterProxyModel::setShowArchived(bool show)
+{
+    if (m_showArchived == show)
+    {
+        return;
+    }
+    m_showArchived = show;
+    invalidateFilter();
+}
+
+bool ProjectsFilterProxyModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const
+{
+    Q_UNUSED(sourceParent);
+    if (m_showArchived)
+    {
+        return true;
+    }
+    const auto *projects = qobject_cast<const TableProjects *>(sourceModel());
+    if (!projects)
+    {
+        return true;
+    }
+    return !projects->isArchived(sourceRow);
+}
+
+bool ProjectsFilterProxyModel::lessThan(const QModelIndex &sourceLeft, const QModelIndex &sourceRight) const
+{
+    const auto *projects = qobject_cast<const TableProjects *>(sourceModel());
+    if (!projects)
+    {
+        return QSortFilterProxyModel::lessThan(sourceLeft, sourceRight);
+    }
+    const QDateTime leftDate = projects->createdDate(sourceLeft.row());
+    const QDateTime rightDate = projects->createdDate(sourceRight.row());
+    if (leftDate.isValid() && rightDate.isValid() && leftDate != rightDate)
+    {
+        return leftDate < rightDate;
+    }
+    if (leftDate.isValid() != rightDate.isValid())
+    {
+        return !leftDate.isValid();
+    }
+    return sourceLeft.row() < sourceRight.row();
 }

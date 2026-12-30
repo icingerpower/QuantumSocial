@@ -31,6 +31,7 @@ QT_END_NAMESPACE
 
 class AbstractGenerationMethod;
 class AbstractGenerationMethodUi;
+class QCheckBox;
 class QComboBox;
 class QDialog;
 class QHBoxLayout;
@@ -52,6 +53,7 @@ class QStandardItemModel;
 class TreeProperties;
 class TableGenerationSettings;
 class TableProjects;
+class ProjectsFilterProxyModel;
 class PreferredHashtags;
 class PromptLessons;
 class FavoriteHooks;
@@ -212,6 +214,7 @@ signals:
 
 private slots:
     void _removeProject();
+    void _archiveProject();
     void _currentProjectChanged(const QModelIndex &current);
     void _generate();
     // Reopens the hook/description picker for the generation selected in
@@ -262,6 +265,7 @@ protected:
 
 private:
     void _releaseMediaPlayer();
+    void _updateArchiveButtonState();
     void _applyGenerationPublishedStyle(class QTreeWidgetItem *topItem, bool published);
     AbstractGenerationMethod *_methodForRow(int row) const;
     AbstractGenerationMethodUi *_uiMethodForRow(int row) const;
@@ -274,6 +278,8 @@ private:
                                        bool autoGenerateIfEmpty);
     QPointer<Storytelling::StoryProductionWorkflow> m_activeStoryWorkflow;
     QHBoxLayout *m_addButtonsLayout = nullptr;
+    QPushButton *m_buttonProjectArchive = nullptr;
+    QCheckBox *m_checkShowArchived = nullptr;
     QWidget *m_rightPanelContainer = nullptr;
     QWidget *m_workspaceModeBar = nullptr;
     QPushButton *m_btnModeWorkspace = nullptr;
@@ -300,6 +306,7 @@ private:
     TableVideos *m_videos;
     VideoPlanProxy *m_planProxy;
     TableProjects *m_projects;
+    ProjectsFilterProxyModel *m_projectsProxy;
     QDataWidgetMapper *m_projectMapper;
     TableGenerationSettings *m_generationSettings;
     PreferredHashtags *m_hashtags;

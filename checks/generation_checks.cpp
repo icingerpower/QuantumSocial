@@ -1069,13 +1069,14 @@ static void checkVideoClips(const QDir &root)
 static void checkMultiVideoIdentity(PaneGeneration &pane, TableVideos &videos, const QDir &root)
 {
     auto *table = pane.findChild<QTableView *>("tableViewProjects");
-    auto *projects = qobject_cast<TableProjects *>(table->model());
+    auto *projects = pane.projectsModel();
     require(projects != nullptr, "project model available");
     require(!table->isColumnHidden(TableProjects::IND_NAME), "project name column is visible");
     require(!table->isColumnHidden(TableProjects::IND_TYPE), "project type column is visible");
     require(!table->isColumnHidden(TableProjects::IND_LAST_UPDATE), "project last update column is visible");
     require(table->model()->headerData(TableProjects::IND_LAST_UPDATE, Qt::Horizontal).toString() == QStringLiteral("Last update"), "header is Last update");
     require(table->isColumnHidden(TableProjects::IND_CREATED), "project created column is hidden");
+    require(table->isColumnHidden(TableProjects::IND_ARCHIVED), "project archived column is hidden");
     const int row = projects->addMultiVideoProject("Completed multi-video", {});
     const QUuid projectId = projects->projectId(row);
     QStringList codes;
@@ -1119,7 +1120,7 @@ static void checkMultiVideoIdentity(PaneGeneration &pane, TableVideos &videos, c
     }
     require(QFile::copy(root.filePath("red.mp4"), projects->generationDir(row, codes[1]).filePath("old_take.mp4")),
         "legacy folder retains a candidate");
-    table->setCurrentIndex(table->model()->index(row, 0));
+    pane.selectProjectRow(row);
     auto *tree = pane.findChild<QTreeWidget *>("treeViewGenerations");
     require(tree->topLevelItemCount() == 1, "legacy retries display as one workflow");
     require(tree->currentItem() && tree->currentItem()->text(0) == code, "select latest workflow result automatically");
@@ -1187,8 +1188,8 @@ static void checkMultiVideoIdentity(PaneGeneration &pane, TableVideos &videos, c
 
     // Published history is not hidden with superseded, unpublished retries.
     videos.setPublished(videos.recordFromShortCode(codes[1])->id, true);
-    table->setCurrentIndex(table->model()->index(0, 0));
-    table->setCurrentIndex(table->model()->index(row, 0));
+    pane.selectProjectRow(0);
+    pane.selectProjectRow(row);
     require(tree->topLevelItemCount() == 2, "published older result stays visible");
 }
 
@@ -7632,6 +7633,136 @@ static void checkMultiProductAndInventedProps(const QDir &root)
     std::cout << "Multi-product Story Video, Attempt-1 Anchor, Auto-Close Browser, DramaBox Voiced Engine & Simplified UI checks passed.\n";
 }
 
+static void checkProjectArchiveAndOrder(const QDir &root)
+{
+    const QDir workDir(root.filePath(QStringLiteral("archive_order_work")));
+    workDir.mkpath(QStringLiteral("."));
+    const QString prevWd = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+    WorkingDirectoryManager::instance()->setWorkingDir(workDir);
+
+    {
+        TreeProperties properties(workDir.filePath(QStringLiteral("properties.json")));
+        TreeProperties archive(workDir.filePath(QStringLiteral("properties_archive.json")));
+        TableVideos videos(workDir.absolutePath());
+        TableGenerationSettings settings(workDir.absolutePath());
+        PreferredHashtags hashtags(workDir.absolutePath());
+        PromptLessons lessons(workDir.absolutePath());
+        FavoriteHooks hooks(workDir.absolutePath());
+        FavoriteVideoPrompts prompts(workDir.absolutePath());
+        SavedPrompts saved(workDir.absolutePath());
+
+        // Pre-populate 3 projects with explicit Created timestamps (oldest -> newest)
+        {
+            TableProjects seed(workDir.absolutePath());
+            const int rOld = seed.addProject({}, {}, QStringLiteral("Old Project"), QStringLiteral("hook-old"));
+            const int rMid = seed.addProject({}, {}, QStringLiteral("Mid Project"), QStringLiteral("hook-mid"));
+            const int rNew = seed.addProject({}, {}, QStringLiteral("New Project"), QStringLiteral("hook-new"));
+            seed.setData(seed.index(rOld, TableProjects::IND_CREATED), QStringLiteral("2026-01-01T10:00:00Z"));
+            seed.setData(seed.index(rMid, TableProjects::IND_CREATED), QStringLiteral("2026-06-01T10:00:00Z"));
+            seed.setData(seed.index(rNew, TableProjects::IND_CREATED), QStringLiteral("2026-12-01T10:00:00Z"));
+        }
+
+        QWidget window;
+        PaneGeneration pane(&properties, &archive, &videos, &settings, &hashtags,
+                            &lessons, &hooks, &prompts, &saved, &window);
+
+        auto *table = pane.findChild<QTableView *>(QStringLiteral("tableViewProjects"));
+        auto *btnArchive = pane.findChild<QPushButton *>(QStringLiteral("buttonProjectArchive"));
+        auto *chkShowArchived = pane.findChild<QCheckBox *>(QStringLiteral("checkBoxShowArchived"));
+        auto *editKeyword = pane.findChild<QLineEdit *>(QStringLiteral("lineEditKeyword"));
+        require(table && btnArchive && chkShowArchived && editKeyword,
+                "PaneGeneration exposes project table, Archive button, Show archived checkbox, and keyword edit");
+        require(!chkShowArchived->isChecked(), "Show archived checkbox is unchecked by default");
+        require(btnArchive->text() == QStringLiteral("Archive"), "Archive button label defaults to Archive");
+        require(table->isColumnHidden(TableProjects::IND_ARCHIVED), "Archived column is hidden");
+
+        // 1. Order: most recently created on top -> oldest at bottom
+        require(table->model()->rowCount() == 3, "all 3 active projects visible initially");
+        require(table->model()->data(table->model()->index(0, TableProjects::IND_NAME)).toString() == QStringLiteral("New Project"),
+                "most recently created project is on top (row 0)");
+        require(table->model()->data(table->model()->index(1, TableProjects::IND_NAME)).toString() == QStringLiteral("Mid Project"),
+                "middle created project is in row 1");
+        require(table->model()->data(table->model()->index(2, TableProjects::IND_NAME)).toString() == QStringLiteral("Old Project"),
+                "oldest created project is at bottom (row 2)");
+
+        // Verify QDataWidgetMapper maps through proxy to the correct source row
+        require(editKeyword->text() == QStringLiteral("New Project"),
+                "topmost newest project is selected on startup and mapped to Source form");
+        table->setCurrentIndex(table->model()->index(2, TableProjects::IND_NAME));
+        require(editKeyword->text() == QStringLiteral("Old Project"),
+                "selecting bottom row maps to Old Project in Source form");
+
+        // 2. Creating a brand-new project places it on top (proxy row 0), even on same-second tie-break
+        const int rBrandNew1 = pane.projectsModel()->addProject({}, {}, QStringLiteral("Brand New 1"), {});
+        const int rBrandNew2 = pane.projectsModel()->addProject({}, {}, QStringLiteral("Brand New 2"), {});
+        require(table->model()->rowCount() == 5, "two newly added projects appear immediately");
+        require(table->model()->data(table->model()->index(0, TableProjects::IND_NAME)).toString() == QStringLiteral("Brand New 2"),
+                "latest created project is placed at top (same-second tie-break puts newer source row first)");
+        require(table->model()->data(table->model()->index(1, TableProjects::IND_NAME)).toString() == QStringLiteral("Brand New 1"),
+                "second latest created project is at row 1");
+        require(table->model()->data(table->model()->index(4, TableProjects::IND_NAME)).toString() == QStringLiteral("Old Project"),
+                "oldest project remains at the very bottom");
+        Q_UNUSED(rBrandNew1);
+        Q_UNUSED(rBrandNew2);
+
+        // 3. Archive selected project -> hides it when Show archived is unchecked
+        table->setCurrentIndex(table->model()->index(0, TableProjects::IND_NAME)); // Brand New 2
+        btnArchive->click();
+        require(table->model()->rowCount() == 4, "archiving hides project while Show archived is unchecked");
+        require(table->model()->data(table->model()->index(0, TableProjects::IND_NAME)).toString() == QStringLiteral("Brand New 1"),
+                "next most recent active project moves to top");
+
+        // 4. Toggle "Show archived" ON -> archived project reappears in its chronological spot, button toggles to Unarchive
+        chkShowArchived->setChecked(true);
+        require(table->model()->rowCount() == 5, "checking Show archived reveals archived project");
+        require(table->model()->data(table->model()->index(0, TableProjects::IND_NAME)).toString() == QStringLiteral("Brand New 2"),
+                "archived project appears in its newest-first position when Show archived is checked");
+        table->setCurrentIndex(table->model()->index(0, TableProjects::IND_NAME));
+        require(btnArchive->text() == QStringLiteral("Unarchive"),
+                "selecting an archived project switches button label to Unarchive");
+
+        // 5. Uncheck "Show archived" while archived project is selected -> hides it and cleanly moves selection
+        chkShowArchived->setChecked(false);
+        require(table->model()->rowCount() == 4, "unchecking Show archived hides archived project again");
+        require(pane.currentProjectRow() >= 0 && !pane.projectsModel()->isArchived(pane.currentProjectRow()),
+                "selection moves cleanly to an active project when Show archived is unchecked");
+        require(btnArchive->text() == QStringLiteral("Archive"),
+                "button label returns to Archive when an active project is selected");
+
+        // 6. Persistence across reload: archived flag survives CSV reload
+        {
+            TableProjects reloaded(workDir.absolutePath());
+            require(reloaded.rowCount() == 5, "all 5 projects persist on disk");
+            int archivedCount = 0;
+            for (int r = 0; r < reloaded.rowCount(); ++r)
+            {
+                if (reloaded.isArchived(r))
+                {
+                    ++archivedCount;
+                    require(reloaded.data(reloaded.index(r, TableProjects::IND_NAME)).toString() == QStringLiteral("Brand New 2"),
+                            "archived state persisted for Brand New 2");
+                }
+            }
+            require(archivedCount == 1, "exactly 1 project persisted as archived");
+        }
+
+        // 7. Unarchive restores project so it remains visible when Show archived is unchecked
+        chkShowArchived->setChecked(true);
+        table->setCurrentIndex(table->model()->index(0, TableProjects::IND_NAME));
+        require(btnArchive->text() == QStringLiteral("Unarchive"), "button says Unarchive");
+        btnArchive->click();
+        require(btnArchive->text() == QStringLiteral("Archive"), "button reverts to Archive after unarchiving");
+        chkShowArchived->setChecked(false);
+        require(table->model()->rowCount() == 5, "unarchived project stays visible when Show archived is unchecked");
+    }
+
+    if (!prevWd.isEmpty())
+    {
+        WorkingDirectoryManager::instance()->setWorkingDir(QDir(prevWd));
+    }
+    std::cout << "Project archive & newest-first order checks passed.\n";
+}
+
 int main(int argc, char **argv)
 {
     if (!qEnvironmentVariableIsSet("QT_FFMPEG_DECODING_HW_DEVICE_TYPES"))
@@ -7654,6 +7785,11 @@ int main(int argc, char **argv)
         if (app.arguments().contains("--wardrobe-review-handoff"))
         {
             checkWardrobeReviewHandoff(root);
+            return 0;
+        }
+        if (app.arguments().contains("--project-archive"))
+        {
+            checkProjectArchiveAndOrder(root);
             return 0;
         }
         if (app.arguments().contains("--overnight-story"))
@@ -7721,8 +7857,7 @@ int main(int argc, char **argv)
         QWidget window;
         PaneGeneration pane(&properties, &archive, &videos, &settings, &hashtags,
                             &lessons, &hooks, &prompts, &saved, &window);
-        auto *table = pane.findChild<QTableView *>("tableViewProjects");
-        table->setCurrentIndex(table->model()->index(row, 0));
+        pane.selectProjectRow(row);
         auto *tree = pane.findChild<QTreeWidget *>("treeViewGenerations");
         require(tree->topLevelItemCount() == 1, "seed generation listed");
         tree->setCurrentItem(tree->topLevelItem(0));
@@ -8263,6 +8398,7 @@ int main(int argc, char **argv)
             }
         }
 
+        checkProjectArchiveAndOrder(root);
         std::cout << "Generation checks passed: counts, persistence, replay, isolation, failure, cancellation, products & storytelling.\n";
     }
     catch (const std::exception &error)
