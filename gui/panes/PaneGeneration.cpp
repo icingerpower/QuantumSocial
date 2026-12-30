@@ -1168,6 +1168,11 @@ void PaneGeneration::rebuildGenerationMethodUi()
             {
                 m_rightModeStack->addWidget(ws);
                 m_workspaceWidgets.insert(id, ws);
+                if (auto *studio = qobject_cast<WidgetWorld3dStudio *>(ws))
+                {
+                    connect(studio, &WidgetWorld3dStudio::publishingTabOpened, this,
+                            [this]() { _showWorld3dParts(); });
+                }
                 uiMethod->onAvailableClisChanged(m_availableClis, ws);
             }
         }
@@ -4466,7 +4471,7 @@ bool PaneGeneration::_openHooksDialogForGeneration(int row,
     {
         hooks = loadHooksFile(genDir, nullptr, &savedVideoIdea);
     }
-    if (hooks.isEmpty() && !shortCode.isEmpty())
+    if (hooks.isEmpty() && !shortCode.isEmpty() && m_projects->projectType(row) != QLatin1String("world_3d"))
     {
         hooks = loadHooksFile(m_projects->stagingDir(row), nullptr, &savedVideoIdea);
     }

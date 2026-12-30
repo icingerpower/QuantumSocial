@@ -11,11 +11,10 @@ public:
     int sortOrder() const override;
     QString defaultProjectNamePrefix() const override;
 
-    // Long multi-stage 3D world + realistic/styled video workflow is human-triggered
-    // only (too long for automatic batch generation); once finalized into
-    // projects/generations/<slug>/<shortCode>/, its creatives automatically join
-    // auto-publication (PanePublishing).
+    // Both rendering and enabling automatic publication are manual decisions.
     bool supportsAutoGeneration() const override;
+    static bool autoPublishEnabled(const QDir &generationDir, const QString &shortCode);
+    static bool setAutoPublishEnabled(const QDir &generationDir, const QString &shortCode, bool enabled);
 
     QStringList manifestFileNames() const override;
 

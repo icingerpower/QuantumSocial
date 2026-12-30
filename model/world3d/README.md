@@ -17,6 +17,22 @@ as needed. Asset versions are pinned in `render_stage.py`. The cache includes
 license notices. Chromium loads a fixed map of cached assets from a temporary loopback HTTP
 server on a random port with a per-render path. It tries hardware acceleration first and falls back to software WebGL.
 
+## Prepare a part for manual publishing
+
+In **Generation**, select the 3D project and open **5. Publishing** in 3D World Studio.
+Saving a finished video in **4. Filmstrip, QA & Save** opens this tab with the saved version selected.
+Expand Part 1 and select a Begin. Each saved version has its own QS code,
+video, hook, description and hashtags. The **Save Part 1 · Begin 2** button assembles an
+alternate opening from finished clips without requesting new video.
+Use **Generate / edit hook, description & hashtags** to choose the text,
+then copy it and use **Open folder** to find the MP4.
+
+Existing and new 3D versions are manual by default. To include a specific
+version in Workflow, check **Allow auto-publishing for this version only**.
+Clearing it removes eligibility and prevents queued uploads from starting.
+It cannot undo uploads already underway. Saving a later part or another
+opening never inherits this setting.
+
 ## Review before realistic generation
 
 1. In Setup select Realistic, clear **3D generation only** and leave

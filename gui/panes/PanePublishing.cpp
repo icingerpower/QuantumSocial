@@ -17,6 +17,7 @@
 #include "model/research/ProductVideoIndex.h"
 #include "model/videos/SocialStatistics.h"
 #include "model/videos/TableVideos.h"
+#include "model/world3d/World3dGenerationMethod.h"
 
 #include <QAudioOutput>
 #include <QCheckBox>
@@ -1243,6 +1244,16 @@ QString PanePublishing::logText() const
     return m_logConsole ? m_logConsole->toPlainText() : QString{};
 }
 
+bool PanePublishing::_allowsAutoPublish(const EligibleCreative &creative) const
+{
+    const auto *record = m_videos ? m_videos->recordFromShortCode(creative.shortCode) : nullptr;
+    const int row = m_projects ? m_projects->rowOfId(record ? record->projectId : creative.projectId) : -1;
+    if (row < 0) return !creative.world3dStory;
+    if (m_projects->projectType(row) != QLatin1String("world_3d") && !creative.world3dStory) return true;
+    return World3dGenerationMethod::autoPublishEnabled(
+        m_projects->generationDir(row, creative.shortCode, false), creative.shortCode);
+}
+
 int PanePublishing::countEligibleCreatives(int maxDaysOld, bool skipSingleImages) const
 {
     if (!m_videos || !m_projects)
@@ -1273,7 +1284,8 @@ int PanePublishing::countEligibleCreatives(int maxDaysOld, bool skipSingleImages
             continue;
         }
         const QDir genDir = m_projects->generationDir(projRow, rec->shortCode, false);
-        if (!genDir.exists())
+        if (!genDir.exists() || (m_projects->projectType(projRow) == QLatin1String("world_3d")
+            && !World3dGenerationMethod::autoPublishEnabled(genDir, rec->shortCode)))
         {
             continue;
         }
@@ -1336,7 +1348,8 @@ QList<PanePublishing::EligibleCreative> PanePublishing::_collectEligibleCreative
             continue;
         }
         const QDir genDir = m_projects->generationDir(projRow, rec->shortCode, false);
-        if (!genDir.exists())
+        if (!genDir.exists() || (m_projects->projectType(projRow) == QLatin1String("world_3d")
+            && !World3dGenerationMethod::autoPublishEnabled(genDir, rec->shortCode)))
         {
             continue;
         }
@@ -2797,7 +2810,9 @@ bool PanePublishing::startPlannedPublishJob(const PublishJobConfig &config,
                                             const QList<ScheduledItem> &confirmedQueue,
                                             bool armContinuous)
 {
-    if (m_jobActive || config.targets.isEmpty() || confirmedQueue.isEmpty())
+    if (m_jobActive || config.targets.isEmpty() || confirmedQueue.isEmpty()
+        || std::any_of(confirmedQueue.cbegin(), confirmedQueue.cend(),
+                       [this](const ScheduledItem &item) { return !_allowsAutoPublish(item.creative); }))
     {
         return false;
     }
@@ -3438,7 +3453,7 @@ int PanePublishing::resumeFailedOrStoppedQueue()
                     }
                 }
             }
-            if (it.creative.mediaPaths.isEmpty())
+            if (it.creative.mediaPaths.isEmpty() || !_allowsAutoPublish(it.creative))
             {
                 if (!seenKeys.contains(key))
                 {
@@ -3623,6 +3638,20 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
     m_manualPublishOverride = false;
     if (m_externalPublishCheckTimer) m_externalPublishCheckTimer->stop();
     const auto cancelToken = m_cancelFlag;
+
+    const auto skipManualVersion = [this, itemIndex]() {
+        auto &item = m_queue[itemIndex];
+        if (_allowsAutoPublish(item.creative)) return false;
+        m_uploadingNow = false;
+        item.status = QStringLiteral("Stopped");
+        item.aiReason = tr("Manual publishing only");
+        _appendLog(tr("Skipped %1. Automatic publishing is off.").arg(item.creative.shortCode));
+        _savePersistedQueue();
+        _refreshQueueTable();
+        _scheduleNextTimer();
+        return true;
+    };
+    if (skipManualVersion()) co_return;
 
     // Real-time pre-upload guard: check once more whether another app or the user manually
     // published a video on this account right before our countdown hit zero. If so, defer
@@ -3833,6 +3862,9 @@ QCoro::Task<void> PanePublishing::_executeItemCoroutine(int itemIndex)
             }
         }
     }
+
+    // Permission may have changed during live sync or caption generation.
+    if (skipManualVersion()) co_return;
 
     AbstractSocialAccount::PublishRequest req;
     req.accountUrl = item.target.accountUrl;
@@ -4481,7 +4513,8 @@ int PanePublishing::appendToPublishQueue(const PublishJobConfig &config,
     {
         ScheduledItem item = newItems[i];
         const QString codeUpper = item.creative.shortCode.trimmed().toUpper();
-        if (codeUpper.isEmpty() || alreadyActive.contains(codeUpper) || batchSeen.contains(codeUpper))
+        if (codeUpper.isEmpty() || alreadyActive.contains(codeUpper) || batchSeen.contains(codeUpper)
+            || !_allowsAutoPublish(item.creative))
         {
             continue;
         }

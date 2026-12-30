@@ -75,6 +75,7 @@ SET(GUI_FILES
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneVideoStoryTemplate.cpp
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneVideoStoryTemplate.h
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneGeneration.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/panes/PaneGenerationWorld3d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneGeneration.h
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneGeneration.ui
     ${CMAKE_CURRENT_LIST_DIR}/panes/PanePublishing.cpp

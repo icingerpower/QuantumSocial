@@ -43,10 +43,8 @@ public:
 
     // Whether this method is eligible for unattended Automatic Batch Generation
     // (PaneWorkflow / PaneGeneration::startAutoBatch). Long multi-stage video
-    // workflows ("story", and future "world_3d") return false: a human triggers
-    // and reviews them interactively in PaneGeneration, and once finalized into
-    // projects/generations/<slug>/<shortCode>/ they automatically join the
-    // eligible creative pool for auto-publication (PanePublishing).
+    // workflows ("story" and "world_3d") require interactive generation.
+    // Publishing eligibility is separate. World3D requires per-version opt-in.
     virtual bool supportsAutoGeneration() const = 0;
 
     // Manifest file names that identify this method in legacy/imported project

@@ -51,7 +51,8 @@ public:
                                            const QUuid &projectId,
                                            const QString &assembledVideoPath,
                                            const World3d::World3dProductionState &state,
-                                           const QString &deliveryPart = QStringLiteral("full"));
+                                           const QString &deliveryPart = QStringLiteral("full"),
+                                           int openingOverride = -1);
 };
 
 #endif // WORLD3DGENERATIONMETHODUI_H

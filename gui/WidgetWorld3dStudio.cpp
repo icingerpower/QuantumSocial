@@ -335,6 +335,13 @@ WidgetWorld3dStudio::WidgetWorld3dStudio(const QList<AbstractCli *> &availableCl
     m_tabs->addTab(_buildScriptScenesTab(), tr("2. Script & Scenes"));
     m_tabs->addTab(_buildSnapshotsTab(), tr("3. 3D World & Snapshots"));
     m_tabs->addTab(_buildFilmstripTab(), tr("4. Filmstrip, QA & Save"));
+    m_publishingTab = new QStackedWidget(m_tabs);
+    m_publishingTab->setObjectName(QStringLiteral("world3dPublishingTab"));
+    m_tabs->addTab(m_publishingTab, tr("5. Publishing"));
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this]() {
+        if (m_tabs->currentWidget() == m_publishingTab)
+            emit publishingTabOpened();
+    });
     mainSplit->addWidget(m_tabs);
 
     m_logConsole = new QPlainTextEdit(mainSplit);
@@ -1159,6 +1166,7 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     lLay->addWidget(m_listFilmstrip, 1);
     connect(m_comboActivePart, &QComboBox::currentIndexChanged, this, [this](int index) {
         if (index < 0 || m_updatingUi) return;
+        _updateSaveFinalLabel();
         // Changing the time reference should not reload the selected clip.
         const QSignalBlocker blocker(m_listFilmstrip);
         const int scroll = m_listFilmstrip->verticalScrollBar()->value();
@@ -1252,8 +1260,9 @@ QWidget *WidgetWorld3dStudio::_buildFilmstripTab()
     // Bottom assembly & save bar
     auto *saveBar = new QHBoxLayout();
     auto *btnAssemble = new QPushButton(tr("🎞 Assemble Preview"), w);
-    m_btnSaveFinal = new QPushButton(tr("✅ Save Final Creative (Ready for Auto-Publish)"), w);
+    m_btnSaveFinal = new QPushButton(w);
     m_btnSaveFinal->setObjectName(QStringLiteral("buttonWorld3dSaveFinal"));
+    m_btnSaveFinal->setToolTip(tr("Save for manual publishing. Opens 5. Publishing to prepare captions or opt in to auto-publishing."));
     m_btnSaveFinal->setStyleSheet(QStringLiteral(
         "QPushButton { background: #16a34a; color: white; font-weight: 700; padding: 6px 14px; border-radius: 5px; }"));
     saveBar->addWidget(btnAssemble);
@@ -1383,6 +1392,9 @@ void WidgetWorld3dStudio::setProjectDir(const QString &projectDir)
     m_workflow->setProjectDir(projectDir);
     _syncUiFromState();
     _refreshLearningJournalView();
+    // Changing projects can leave the same tab selected without a currentChanged signal.
+    if (m_tabs->currentWidget() == m_publishingTab)
+        emit publishingTabOpened();
 }
 
 void WidgetWorld3dStudio::setAvailableClis(const QList<AbstractCli *> &clis)
@@ -1415,6 +1427,20 @@ void WidgetWorld3dStudio::openFilmstripTab()
     {
         m_tabs->setCurrentIndex(3);
     }
+}
+
+void WidgetWorld3dStudio::showPublishingContent(QWidget *page)
+{
+    if (auto *old = m_publishingTab->currentWidget())
+    {
+        m_publishingTab->removeWidget(old);
+        old->deleteLater();
+    }
+    m_publishingTab->addWidget(page);
+    // Saving opens the tab with a specific version already selected. Avoid a
+    // second refresh that would immediately select the first opening again.
+    const QSignalBlocker blocker(m_tabs);
+    m_tabs->setCurrentWidget(m_publishingTab);
 }
 
 World3d::World3dProductionState WidgetWorld3dStudio::currentState() const
@@ -2087,6 +2113,17 @@ void WidgetWorld3dStudio::_updateThreeDOnlyState()
     }
 }
 
+void WidgetWorld3dStudio::_updateSaveFinalLabel()
+{
+    const int part = _selectedTargetPartNumber();
+    if (part > 0)
+        m_btnSaveFinal->setText(tr("✅ Save Final Creative — Part %1").arg(part));
+    else if (m_spinTotalParts->value() > 1)
+        m_btnSaveFinal->setText(tr("✅ Save Final Creative — All Parts Combined"));
+    else
+        m_btnSaveFinal->setText(tr("✅ Save Final Creative — Full Video"));
+}
+
 void WidgetWorld3dStudio::_updateBeginAndPartControls()
 {
     if (m_spinMinSecBegin && m_spinNumberOfBegins)
@@ -2134,6 +2171,7 @@ void WidgetWorld3dStudio::_updateBeginAndPartControls()
         if (idx < 0) idx = 0; // Default to Part 1 when parts > 1
         m_comboActivePart->setCurrentIndex(idx);
         m_comboActivePart->blockSignals(false);
+        _updateSaveFinalLabel();
     }
 
     const int nextPart = _nextUnfinishedPart();

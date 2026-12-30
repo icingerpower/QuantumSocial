@@ -218,6 +218,7 @@ public slots:
     void openDebugLogsFolder();
 
 private:
+    bool _allowsAutoPublish(const EligibleCreative &creative) const;
     QList<EligibleCreative> _collectEligibleCreatives(int maxDaysOld,
                                                       bool skipSingleImages = true,
                                                       int *outOlderExcluded = nullptr,

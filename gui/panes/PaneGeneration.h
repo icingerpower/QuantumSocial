@@ -160,7 +160,7 @@ public:
     }
     void refreshGenerationsView(int row) override { _refreshGenerationsView(row); }
     void showGenerationPreview(const QDir &generationDir) override { _showPreview(generationDir); }
-    void notifyCreativeGenerated(const QString &shortCode) override { emit creativeGenerated(shortCode); }
+    void notifyCreativeGenerated(const QString &shortCode) override;
     void refreshMethodToolbar() override;
     void runStandardSingleGeneration(int row) override;
     bool startAutoBatch(const QJsonObject &batchSpec);
@@ -278,6 +278,9 @@ private:
     QWidget *m_workspaceModeBar = nullptr;
     QPushButton *m_btnModeWorkspace = nullptr;
     QPushButton *m_btnModeSavedGens = nullptr;
+    void _showWorld3dParts(const QString &preferredCode = {});
+    QCoro::Task<void> _saveWorld3dCut(QUuid projectId, int part, int opening);
+    std::unique_ptr<QCoro::Task<void>> m_saveWorld3dTask;
     QPushButton *m_btnPopOutWorkspace = nullptr;
     QStackedWidget *m_rightModeStack = nullptr;
     QStackedWidget *m_methodToolbarStack = nullptr;

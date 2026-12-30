@@ -89,14 +89,10 @@ QWidget *World3dGenerationMethodUi::createWorkspaceWidget(
         {
             const QString sc = finalizeWorld3dCreative(
                 host, r, host.projectsModel()->projectId(r), videoPath, state, deliveryPart);
-            if (!sc.isEmpty())
+            if (sc.isEmpty())
             {
-                QMessageBox::information(
-                    host.paneWidget(),
-                    QObject::tr("3D World Video Saved"),
-                    QObject::tr("Saved 3D World creative (%1) as %2.\n"
-                                "It is now in 'Saved Generations' and eligible for auto-publication.")
-                        .arg(deliveryPart, sc));
+                QMessageBox::warning(host.paneWidget(), QObject::tr("Save failed"),
+                                     QObject::tr("Could not save this video for publishing."));
             }
         }
     });
@@ -281,7 +277,8 @@ QString World3dGenerationMethodUi::finalizeWorld3dCreative(
     const QUuid &projectId,
     const QString &assembledVideoPath,
     const World3d::World3dProductionState &state,
-    const QString &deliveryPart)
+    const QString &deliveryPart,
+    int openingOverride)
 {
     TableProjects *projects = host.projectsModel();
     if (!projects || row < 0 || assembledVideoPath.isEmpty() || !QFileInfo::exists(assembledVideoPath))
@@ -308,9 +305,21 @@ QString World3dGenerationMethodUi::finalizeWorld3dCreative(
 
     QString shortCode;
     const QDir genDir = host.finalizeCreative(row, projectId, {stagedVideo}, staging, {}, &shortCode);
+    if (shortCode.isEmpty() || !genDir.exists(destName)) return {};
     const QDir tempDir = projects->generationTempDir(row, shortCode);
 
     World3d::World3dProductionState savedState = state;
+    if (state.activeBeginIndex() >= 0)
+        savedState.selectedBeginIndex = state.activeBeginIndex();
+    if (openingOverride >= 0)
+    {
+        // An alternate cut has its own caption context. Never change the working
+        // project's selected opening, approvals or assembled Part 1.
+        savedState.selectedBeginIndex = openingOverride;
+        savedState.assembledVideoPath = genDir.filePath(destName);
+        savedState.partAssembledVideoPaths.insert(cleanPart == QLatin1String("full") ? 0 : 1,
+                                                  savedState.assembledVideoPath);
+    }
     savedState.finalizedShortCode = shortCode;
     if (cleanPart.startsWith(QLatin1String("part")))
     {
@@ -323,22 +332,17 @@ QString World3dGenerationMethodUi::finalizeWorld3dCreative(
     }
     savedState.stage = QStringLiteral("FINALIZED");
     savedState.saveToFile(genDir.absoluteFilePath(WORLD3D_MANIFEST));
-    savedState.saveToFile(projects->projectDir(row).absoluteFilePath(WORLD3D_MANIFEST));
+    if (openingOverride < 0)
+        savedState.saveToFile(projects->projectDir(row).absoluteFilePath(WORLD3D_MANIFEST));
 
-    // Only pre-populate hook-description.txt if the script already provided publishable caption + #hashtags;
-    // otherwise leave caption generation lazy until publish time (manual DialogHooks or auto-publish).
-    QString hook = !savedState.hookText.trimmed().isEmpty()
-        ? savedState.hookText.trimmed()
-        : savedState.title.trimmed();
-    if (cleanPart.startsWith(QLatin1String("part")))
-    {
-        CreativeCaptionService::StoryContext captionStory;
-        captionStory.partLabel = CreativeCaptionService::storyPartLabel(cleanPart);
-        hook = CreativeCaptionService::storyHookForPart(hook, captionStory);
-    }
+    // A project-wide caption may spoil later parts or refer to another opening.
+    // For individual cuts, generate suggestions from their own saved scenes on demand.
     const QString desc = savedState.postDescription.trimmed();
-    if (CreativeCaptionService::hasPublishableDescriptionAndHashtags(desc))
+    if (cleanPart == QLatin1String("full") && savedState.beginVariants.size() <= 1
+        && CreativeCaptionService::hasPublishableDescriptionAndHashtags(desc))
     {
+        const QString hook = savedState.hookText.trimmed().isEmpty()
+            ? savedState.title.trimmed() : savedState.hookText.trimmed();
         const QList<QPair<QString, QString>> hooksList{{hook, desc}};
         CreativeCaptionService::saveHooksFile(tempDir, hooksList, shortCode, savedState.config.idea);
         CreativeCaptionService::saveHooksFile(genDir, hooksList, shortCode, savedState.config.idea);

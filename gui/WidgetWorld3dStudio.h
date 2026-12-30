@@ -35,7 +35,7 @@ class ResearchStore;
 class TableGenerationSettings;
 namespace StoryTemplates { class VideoStoryTemplateStore; }
 
-// Embeddable 4-tab studio workspace for Generation Method 4 ("world_3d"):
+// Embeddable 5-tab studio workspace for Generation Method 4 ("world_3d"):
 //   Tab 1: Setup & Inputs (Idea, 6 Social Needs + tooltips, 8 Narrative Mechanisms + tooltips,
 //          Target Duration >=5m, clip proportions, Style, 3D-only, Fashion Upgrade + Pradize
 //          product picker, all CLIs with Astra High / Gemini Neon XHigh defaults, Video Generator
@@ -44,7 +44,8 @@ namespace StoryTemplates { class VideoStoryTemplateStore; }
 //          meter, editable scene table + AI Scene Insertion)
 //   Tab 3: 3D World & Snapshots (3D Start/End vs Styled Start/End frame comparison)
 //   Tab 4: Filmstrip, QA, Learning Journal & Final Save (orange queued-fix highlights, video player,
-//          human clip fix / trim / insert / re-assemble / finalize into PanePublishing pool)
+//          human clip fix / trim / insert / re-assemble / save a version for manual publishing)
+//   Tab 5: Publishing (per-opening videos, captions and publishing preferences)
 class WidgetWorld3dStudio : public QWidget
 {
     Q_OBJECT
@@ -67,6 +68,7 @@ public:
     void refreshCatalogProducts();
     void stopPlayback();
     void openFilmstripTab();
+    void showPublishingContent(QWidget *page);
 
     World3d::World3dProductionState currentState() const;
     void saveManifestNow();
@@ -78,6 +80,7 @@ public:
 
 signals:
     void reviewControlsChanged();
+    void publishingTabOpened();
     void assembledVideoReady(const QString &videoPath,
                              const World3d::World3dProductionState &state,
                              const QString &deliveryPart); // "part1" | "part2" | ... | "full"
@@ -104,6 +107,7 @@ private:
     void _updateProportionBadge();
     void _updateThreeDOnlyState();
     void _updateBeginAndPartControls();
+    void _updateSaveFinalLabel();
     int _pending3dReviewPart() const;
     void _update3dReviewMode();
     void _setSetupTabReadOnly(bool readOnly, int pendingPart = 0);
@@ -182,6 +186,7 @@ private:
     QPushButton *m_btnRunAll = nullptr;
     QPushButton *m_btnStop = nullptr;
     QTabWidget *m_tabs = nullptr;
+    QStackedWidget *m_publishingTab = nullptr;
     QPlainTextEdit *m_logConsole = nullptr;
 
     // Tab 1: Setup & Inputs

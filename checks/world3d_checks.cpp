@@ -21,6 +21,7 @@
 #include "model/videos/TableVideos.h"
 #include "model/storytemplates/VideoStoryTemplateStore.h"
 #include "model/world3d/Abstract3dRenderer.h"
+#include "model/world3d/World3dGenerationMethod.h"
 #include "model/world3d/World3dStage.h"
 #include "model/world3d/World3dLearningJournal.h"
 #include "model/world3d/World3dProductionWorkflow.h"
@@ -53,6 +54,7 @@
 #include <QSettings>
 #include <QSpinBox>
 #include <QStandardPaths>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QWheelEvent>
@@ -246,7 +248,27 @@ void checkFilmstripTimes(const QDir &dir)
     auto *workflow = studio.findChild<World3dProductionWorkflow *>();
     auto *list = studio.findChild<QListWidget *>("listWorld3dFilmstrip");
     auto *parts = studio.findChild<QComboBox *>("comboWorld3dActivePart");
-    requireW3d(workflow && list && parts, "Filmstrip controls available");
+    auto *save = studio.findChild<QPushButton *>("buttonWorld3dSaveFinal");
+    requireW3d(workflow && list && parts && save, "Filmstrip controls available");
+    auto *tabs = studio.findChild<QTabWidget *>("tabWidgetWorld3dStudio");
+    requireW3d(tabs && tabs->count() == 5 && tabs->tabText(4) == "5. Publishing",
+               "Publishing is the fifth studio tab beside Filmstrip");
+    int requests = 0;
+    const auto connection = QObject::connect(&studio, &WidgetWorld3dStudio::publishingTabOpened,
+                                             &studio, [&requests]() { ++requests; });
+    tabs->setCurrentIndex(4);
+    requireW3d(requests == 1, "Selecting Publishing requests the current project's versions");
+    tabs->setCurrentIndex(3);
+    auto *savedPage = new QWidget;
+    studio.showPublishingContent(savedPage);
+    requireW3d(tabs->currentIndex() == 4 && tabs->widget(4)->isAncestorOf(savedPage) && requests == 1,
+               "Opening a saved cut keeps the selection and avoids a second refresh");
+    QTemporaryDir otherProject;
+    requireW3d(otherProject.isValid(), "Temporary second project available");
+    studio.setProjectDir(otherProject.path());
+    requireW3d(requests == 2, "Switching projects refreshes the open Publishing tab");
+    QObject::disconnect(connection);
+    tabs->setCurrentIndex(3);
     auto &state = workflow->mutableState();
     state.config.totalParts = 2;
     World3dScene first, pending, last, next;
@@ -257,13 +279,17 @@ void checkFilmstripTimes(const QDir &dir)
     state.scenes = {first, pending, last, next};
     workflow->stateChanged();
     parts->setCurrentIndex(parts->findData(1));
+    requireW3d(save->text().endsWith("Part 1"), "Save identifies the selected first part");
     requireW3d(list->count() == 4 && list->item(0)->text().startsWith("[00:00.0] P1")
                && list->item(1)->text().startsWith("[01:00.0] P1")
                && list->item(2)->text().startsWith("[~01:02.3] P1")
                && list->item(3)->text().startsWith("[00:00.0] P2"),
                "Start times round across minutes, mark estimates and reset for each part");
     list->setCurrentRow(2);
+    parts->setCurrentIndex(parts->findData(2));
+    requireW3d(save->text().endsWith("Part 2"), "Save follows the delivery part");
     parts->setCurrentIndex(parts->findData(0));
+    requireW3d(save->text().endsWith("All Parts Combined"), "Save identifies the combined video");
     requireW3d(list->currentRow() == 2 && list->item(3)->text().startsWith("[~01:06.4]"),
                "Combined timeline keeps the selected scene");
 
@@ -281,6 +307,9 @@ void checkFilmstripTimes(const QDir &dir)
     workflow->stateChanged();
     requireW3d(list->item(0)->text().startsWith("[00:04.1]") && list->item(1)->text().startsWith("[01:04.1]"),
                "A flash-forward precedes the original opening");
+    state.config.totalParts = 1;
+    workflow->stateChanged();
+    requireW3d(save->text().endsWith("Full Video"), "Save resets when the part selector is rebuilt");
 }
 
 void checkFinishedPreviewCue(const QDir &dir)
@@ -1714,7 +1743,7 @@ void checkWorld3dWorkflow(const QDir &root)
                    "Built-in 3D renderer produced real MP4 + start/end PNG keyframes");
     }
 
-    // 9. Verify Method 4 is excluded from auto-generation, while saved creatives join PanePublishing auto-publish pool
+    // 9. Automatic publishing requires permission for each saved cut.
     {
         requireW3d(!AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("world_3d")),
                    "world_3d method excluded from automatic batch generation");
@@ -1734,17 +1763,31 @@ void checkWorld3dWorkflow(const QDir &root)
         QFile::copy(fullRes.outputPath, gDir.absoluteFilePath(QStringLiteral("world3d_video.mp4")));
 
         PanePublishing pub(&accounts, &projects, &videos, {&cliAstra}, nullptr, &tags, &favHooks);
+        const QUuid second = videos.addVideo({}, {}, QStringLiteral("original"), pid);
+        const QString secondCode = videos.recordFromId(second)->shortCode;
+        const QDir secondDir = projects.generationDir(row, secondCode);
+        requireW3d(QFile::copy(fullRes.outputPath, secondDir.filePath("world3d_part1.mp4")),
+                   "Second version saved");
+        requireW3d(pub.countEligibleCreatives(10, true) == 0 && pub.collectEligibleCreatives(10, true).isEmpty(),
+                   "Existing and new world_3d videos start in manual mode");
+        requireW3d(World3dGenerationMethod::setAutoPublishEnabled(gDir, code, true)
+                   && !World3dGenerationMethod::autoPublishEnabled(gDir, secondCode)
+                   && !World3dGenerationMethod::autoPublishEnabled(secondDir, secondCode),
+                   "Permission is specific to one version and short code");
         const auto eligible = pub.collectEligibleCreatives(10, true);
-        bool foundWorld3d = false;
-        for (const auto &ec : eligible)
-        {
-            if (ec.shortCode == code)
-            {
-                foundWorld3d = true;
-                break;
-            }
-        }
-        requireW3d(foundWorld3d, "human-generated world_3d creative automatically joins PanePublishing eligible pool");
+        requireW3d(pub.countEligibleCreatives(10, true) == 1 && eligible.size() == 1
+                   && eligible.first().shortCode == code, "Only the selected opening enters Workflow");
+        requireW3d(World3dGenerationMethod::setAutoPublishEnabled(gDir, code, false)
+                   && pub.collectEligibleCreatives(10, true).isEmpty()
+                   && pub.countEligibleCreatives(10, true) == 0, "Manual mode removes eligibility");
+        PanePublishing::PublishJobConfig config;
+        config.dryRun = true;
+        config.targets.append({QStringLiteral("tiktok"), QStringLiteral("TikTok"), QStringLiteral("test")});
+        PanePublishing::ScheduledItem stale;
+        stale.creative = eligible.first();
+        stale.target = config.targets.first();
+        requireW3d(pub.appendToPublishQueue(config, {stale}, false) == 0,
+                   "Revoked versions cannot be added from a stale review");
     }
 
     // 10. Verify CliGrok + VideoGeneratorGrok + Preferred Face Expression (skip on limit) + Policy-Block Fallback (image & video)

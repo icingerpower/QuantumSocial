@@ -3,10 +3,13 @@
 #include "World3dSchemas.h"
 
 #include <QObject>
+#include <QFile>
+#include <QSaveFile>
 
 namespace
 {
 const QString WORLD3D_MANIFEST = QStringLiteral("world_3d_production.json");
+const QString AUTO_PUBLISH_FILE = QStringLiteral("world3d_auto_publish.txt");
 }
 
 DECLARE_GENERATION_METHOD(World3dGenerationMethod)
@@ -34,6 +37,24 @@ QString World3dGenerationMethod::defaultProjectNamePrefix() const
 bool World3dGenerationMethod::supportsAutoGeneration() const
 {
     return false;
+}
+
+bool World3dGenerationMethod::autoPublishEnabled(const QDir &generationDir, const QString &shortCode)
+{
+    QFile file(generationDir.filePath(AUTO_PUBLISH_FILE));
+    return !shortCode.isEmpty() && file.open(QIODevice::ReadOnly)
+        && file.readAll().trimmed() == shortCode.toUtf8();
+}
+
+bool World3dGenerationMethod::setAutoPublishEnabled(const QDir &generationDir, const QString &shortCode,
+                                                    bool enabled)
+{
+    const QString path = generationDir.filePath(AUTO_PUBLISH_FILE);
+    if (!enabled) return !QFile::exists(path) || QFile::remove(path);
+    if (shortCode.isEmpty() || !generationDir.exists()) return false;
+    QSaveFile file(path);
+    const QByteArray code = shortCode.toUtf8();
+    return file.open(QIODevice::WriteOnly) && file.write(code) == code.size() && file.commit();
 }
 
 QStringList World3dGenerationMethod::manifestFileNames() const
