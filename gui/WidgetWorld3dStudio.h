@@ -231,6 +231,7 @@ private:
     QSpinBox *m_spinImageRetries = nullptr;
     QSpinBox *m_spinVideoRetries = nullptr;
     QSpinBox *m_spinPolicyFallbackAfter = nullptr;
+    QSpinBox *m_spinExtraWarningTakes = nullptr;
     QSpinBox *m_spinTotalTweaks = nullptr;
 
     // Tab 2: Script & Scenes

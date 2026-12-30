@@ -217,7 +217,18 @@ private:
                                                QString *outVerdict,
                                                double *outTrimSec,
                                                QString *outReason,
-                                               QString *outCategory);
+                                               QString *outCategory,
+                                               int *outScore);
+    QCoro::Task<void> _compareWarningTakes(const RunContext &ctx,
+                                           World3dScene &scene,
+                                           int firstScore,
+                                           double startOffsetSec,
+                                           AbstractVideoGenerator *generator,
+                                           const QString &prompt,
+                                           const QStringList &images,
+                                           const QString &attemptDir,
+                                           QVariantMap settings,
+                                           bool keepNativeAudio);
     QCoro::Task<bool> _applyEscalationTierOnScene(const RunContext &ctx,
                                                   World3dScene &scene,
                                                   int tier,

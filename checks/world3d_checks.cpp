@@ -34,6 +34,7 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QCoro/QCoroTimer>
+#include <QDateTime>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QElapsedTimer>
@@ -43,6 +44,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
+#include <QListWidget>
 #include <QJsonObject>
 #include <QPlainTextEdit>
 #include <QProcess>
@@ -71,7 +73,7 @@ void requireW3d(bool cond, const std::string &msg)
 }
 
 template <typename T>
-T awaitW3d(QCoro::Task<T> task)
+T awaitW3d(QCoro::Task<T> task, int timeoutMs = 90000)
 {
     bool done = false;
     std::exception_ptr ep;
@@ -90,7 +92,7 @@ T awaitW3d(QCoro::Task<T> task)
     auto handle = run();
     QElapsedTimer timer;
     timer.start();
-    while (!done && timer.elapsed() < 90000)
+    while (!done && timer.elapsed() < timeoutMs)
     {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         if (!done) QThread::msleep(5);
@@ -239,23 +241,92 @@ private:
 void checkFlowPause(const QDir &dir)
 {
     using namespace World3d;
-    class Flow final : public AbstractVideoGenerator
+    // Like Gemini Web, this worker retains the shared profile after returning an image.
+    class ImageWorker final : public AbstractImageGenerator
     {
     public:
-        Result reply;
         mutable int calls = 0;
-        QString getId() const override { return QStringLiteral("google-flow-browser"); }
-        QString getName() const override { return QStringLiteral("Offline Flow"); }
-        QCoro::Task<Result> generate(const QString &, const QStringList &, const QString &, const QVariantMap &) const override
+        mutable bool running = false;
+        QString getId() const override { return "test-shared-profile"; }
+        QString getName() const override { return getId(); }
+        bool isWorkerRunning() const override { return running; }
+        void stopWorker() override { running = false; }
+        QCoro::Task<Result> generate(const QString &, const QStringList &refs, int, const QString &,
+                                     const QVariantMap &, AbstractCli *,
+                                     const std::function<void(const QString &)> &,
+                                     const std::function<void(const QString &)> &) const override
         {
             ++calls;
+            running = true;
+            Result result;
+            result.imagePaths << refs.first();
+            co_return result;
+        }
+    };
+    static ImageWorker imageWorker;
+    static AbstractImageGenerator::Recorder imageReg(&imageWorker);
+    imageWorker.calls = 0;
+    class NativeProvider final : public AbstractVideoGenerator
+    {
+    public:
+        explicit NativeProvider(const QString &id) : m_id(id) {}
+        Result reply;
+        mutable int calls = 0;
+        mutable int refusalsLeft = 0;
+        mutable int audioFailuresLeft = 0;
+        bool failOptional = false;
+        mutable QStringList prompts;
+        mutable QVariantMap lastSettings;
+        QString getId() const override { return m_id; }
+        QString getName() const override { return m_id; }
+        Capabilities capabilities() const override
+        {
+            Capabilities caps;
+            caps.supportsStartEndFrames = m_id == "google-flow-browser";
+            return caps;
+        }
+        QCoro::Task<Result> generate(const QString &prompt, const QStringList &, const QString &dir, const QVariantMap &settings) const override
+        {
+            requireW3d(!imageWorker.isWorkerRunning(), "Release the image profile before video generation");
+            ++calls;
+            prompts << prompt;
+            lastSettings = settings;
+            if (audioFailuresLeft > 0)
+            {
+                --audioFailuresLeft;
+                Result failure;
+                failure.failureKind = "audio";
+                failure.errorMessage = "Google Flow audio generation failed.";
+                failure.promptSubmitted = true;
+                failure.retryable = false;
+                co_return failure;
+            }
+            if (failOptional && dir.contains("/extra_"))
+            {
+                Result unavailable;
+                unavailable.quotaExceeded = true;
+                co_return unavailable;
+            }
+            if (refusalsLeft > 0)
+            {
+                --refusalsLeft;
+                Result refused;
+                refused.rejected = true;
+                refused.errorMessage = "Google Flow refused the prompt (enfreindre nos règles).";
+                co_return refused;
+            }
             co_return reply;
         }
-    } flow;
+    private:
+        QString m_id;
+    };
+    NativeProvider flow("google-flow-browser"), grok(VideoGeneratorGrok::GENERATOR_ID);
     MockWorld3dVideoGen other("test-other", "Other", 1, false);
     AbstractVideoGenerator::Recorder flowReg(&flow), otherReg(&other);
     World3dProductionWorkflow::RunContext ctx;
-    ctx.policyFallbackVideoGeneratorOverride = &other;
+    ctx.enableGeminiWebImageFallback = true;
+    ctx.geminiWebImageGeneratorOverride = &imageWorker;
+    ctx.policyFallbackVideoGeneratorOverride = &grok;
     ctx.workingDirPath = dir.absolutePath();
 
     const QString frame = dir.filePath("frame.png");
@@ -282,7 +353,14 @@ void checkFlowPause(const QDir &dir)
     st.config.policyFallbackAfterAttempts = 1;
     st.config.styleId = "realistic";
     st.config.threeDOnly = false;
+    World3dCharacter speaker;
+    speaker.id = "vera";
+    speaker.name = "Vera";
+    speaker.voiceId = "af_heart";
+    speaker.gender = "female";
+    st.characters << speaker;
     World3dScene sc;
+    sc.speakerId = speaker.id;
     sc.sceneId = "first";
     sc.clipType = "dialogue";
     sc.dialogueText = "Stop.";
@@ -310,22 +388,95 @@ void checkFlowPause(const QDir &dir)
     };
     checkPaused(0);
     st.config.videoGeneratorIds << flow.getId();
+    st.scenes[0].styledEndImagePath.clear();
     flow.reply.quotaExceeded = true;
     flow.reply.retryAfterSec = 300;
     checkPaused(1);
+    requireW3d(imageWorker.calls == 1 && QFileInfo::exists(st.scenes[0].styledEndImagePath),
+               "Generate and save the optional end frame before launching Flow");
     flow.reply = {};
-    flow.reply.rejected = true;
-    flow.reply.errorMessage = "Blocked";
+    // A project saved by the previous version can resume after one refusal.
+    ctx.policyFallbackVideoGeneratorOverride = nullptr;
+    flow.refusalsLeft = 1;
     checkPaused(2);
-    flow.reply = {};
-    flow.reply.videoPath = noTrack;
+    requireW3d(imageWorker.calls == 1, "Reuse the end frame on resume");
+    st.config.policyFallbackAfterAttempts = 2;
+    ctx.policyFallbackVideoGeneratorOverride = &grok;
+    grok.reply.videoPath = silence;
+    flow.refusalsLeft = 1;
     checkPaused(3);
-    flow.reply.videoPath = silence;
+    requireW3d(grok.calls == 1 && st.scenes[0].lastError.contains("Grok fallback")
+               && st.scenes[0].lastError.contains("No speech detected"),
+               "Credit one saved refusal, then pause if Grok is silent");
+    flow.reply.videoPath = noTrack;
     checkPaused(4);
+    flow.reply.videoPath = silence;
+    checkPaused(5);
+    requireW3d(grok.calls == 1, "Missing or silent Flow audio must not trigger Grok");
+
+    // Rate each generated take independently, including less successful later takes.
+    const QString qaScript = dir.filePath("visual_review.py");
+    QFile qaFile(qaScript);
+    requireW3d(qaFile.open(QIODevice::WriteOnly), "Create visual QA test reviewer");
+    qaFile.write(R"PY(import json, pathlib, sys
+prompt = sys.stdin.read()
+if "TIER 3 (SCENE REPAIR)" in prompt:
+    if "Scene: presentation " in prompt:
+        assert "Give up this chair." in prompt and "humiliation" in prompt
+        print(json.dumps({"summary":"Reframe the order","cameraShot":"steady wider two-shot",
+                          "presentationOnly":True,"visualDescription":"A wider angle on the original exchange.",
+                          "stylePromptNotes":"Keep the chair visible","videoPrompt":"Emphasize Vera's expression"}))
+    else:
+        print(json.dumps({"summary":"Different interaction","presentationOnly":True,
+                          "actionSummary":"Lily hands the signed form to Vera."}))
+    sys.exit(0)
+assert "PASS|WARN|TRIM_END|RETRY" in prompt
+assert "story-critical prop" in prompt
+assert "visualScore" in prompt
+counter = pathlib.Path("count")
+i = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(i + 1))
+if "scene 'presentation'" in prompt or "scene 'material'" in prompt:
+    assert "incidentalGestureOnly" in prompt
+    print(json.dumps({"verdict":"RETRY","category":"missing_action","incidentalGestureOnly":i == 1,
+                      "reason":"The form already rests on the table" if i else "The confrontation is missing"}))
+elif pathlib.Path("major").exists():
+    print(json.dumps({"verdict":"RETRY","reason":"Missing lead and wrong amount on the form"}))
+elif "scene 'next'" in prompt and i == 1:
+    print(json.dumps({"verdict":"PASS","visualScore":10,"reason":"Clean second take"}))
+else:
+    print(json.dumps({"verdict":"WARN","visualScore":[6,9,7][min(i,2)],"reason":f"Extra pen in take {i+1}"}))
+)PY");
+    qaFile.close();
+    NamedStubCli reviewer("Offline visual QA", qaScript);
+    ctx.qaCli = &reviewer;
+
+    // Grok should keep take 2 of 3. Flow should stop at the first clean pass.
+    requireW3d(World3dConfig::fromJson({}).extraWarningTakes == 1, "One optional take by default");
+    st.config.extraWarningTakes = 2;
+    st.flowProjectUrl = "https://flow.google.com/project/test";
+    flow.refusalsLeft = 2;
     flow.reply.videoPath = audible;
-    const auto resumed = awaitW3d(wf.runStep7To9StyledVideoAndQa(ctx, -1, 0));
-    requireW3d(resumed.ok && flow.calls == 6 && other.callCount == 0 && st.stage == "ASSEMBLED",
-               "Resume with native audio: " + resumed.message.toStdString());
+    grok.reply.videoPath = audible;
+    const auto resumed = awaitW3d(wf.runStep7To9StyledVideoAndQa(ctx, -1, 0), 360000);
+    requireW3d(resumed.ok && flow.calls == 9 && grok.calls == 4 && other.callCount == 0 && st.stage == "ASSEMBLED"
+               && st.scenes[0].usedVideoGeneratorId == grok.getId() && st.scenes[1].usedVideoGeneratorId == flow.getId()
+               && st.totalTweaksUsed == 0 && wf.check3dApproval(1).ok,
+               "Resume with native Grok audio and return to Flow: " + resumed.message.toStdString());
+    requireW3d(grok.prompts.last() == flow.prompts.at(6)
+               && grok.prompts.last().contains(buildLockedVoiceProfile(speaker))
+               && grok.prompts.last().contains("Stop.") && !grok.lastSettings.contains("conversationUrl")
+               && flow.lastSettings.value("conversationUrl").toString() == st.flowProjectUrl
+               && flow.lastSettings.value("inPageRejectionRetries", -1).toInt() == 0,
+               "Share the same speaker profile and line without sharing Flow session settings");
+    requireW3d(awaitW3d(VideoClipProcessing::probeMetadata(st.scenes[0].finalClipPath)).hasAudio,
+               "Preserve native fallback audio without a synthetic voice file");
+    requireW3d(wf.loadManifest() && st.config.extraWarningTakes == 2
+               && st.scenes[0].qaVerdict == "WARN" && st.scenes[1].qaVerdict == "PASS"
+               && st.scenes[0].qaNotes == "Extra pen in take 2" && st.scenes[1].qaNotes == "Clean second take"
+               && st.scenes[0].finalClipPath.contains("/extra_") && QFileInfo::exists(st.scenes[0].finalClipPath)
+               && st.scenes[0].state == "APPROVED" && st.scenes[1].state == "APPROVED",
+               "Keep the highest-scoring warning and stop early on a clean take");
 
     st.config.sourceStoryTemplateId = "subtitle-dna";
     st.config.enableFlashForwardBegins = true;
@@ -347,14 +498,171 @@ void checkFlowPause(const QDir &dir)
     const auto alt = awaitW3d(wf.runStep7To9StyledVideoAndQa(ctx, -1, 1));
     requireW3d(!alt.ok && alt.message.contains("alternate") && wf.loadManifest()
                && st.beginVariants[1].scenes[0].state == "PAUSED_FLOW" && wf.check3dApproval(1).ok
-               && !wf.isPartComplete(1) && flow.calls == 7 && other.callCount == 0,
+               && !wf.isPartComplete(1) && flow.calls == 10 && grok.calls == 4 && other.callCount == 0,
                "Story DNA opening failure keeps Run / Resume available despite a previous export");
-    flow.reply.videoPath = audible;
+    const QDir altQa(dir.filePath("pause/world3d/frames/qa_alternate"));
+    QFile major(altQa.filePath("major"));
+    requireW3d(altQa.mkpath(".") && major.open(QIODevice::WriteOnly), "Set major visual issue");
+    major.close();
+    flow.refusalsLeft = 2;
+    const auto rejected = awaitW3d(wf.runStep7To9BeginVariantsOnly(ctx));
+    requireW3d(!rejected.ok && rejected.message.contains("visual QA requested a retry")
+               && st.beginVariants[1].scenes[0].qaVerdict == "RETRY"
+               && st.beginVariants[1].scenes[0].state == "PAUSED_FLOW"
+               && st.beginVariants[1].scenes[0].finalClipPath.isEmpty(),
+               "A story-changing defect blocks the fallback clip");
+    requireW3d(major.remove(), "Clear major visual issue");
+    st.config.extraWarningTakes = 0;
+    flow.refusalsLeft = 2;
     const auto retry = awaitW3d(wf.runStep7To9BeginVariantsOnly(ctx));
-    requireW3d(retry.ok && flow.calls == 8 && other.callCount == 0
+    requireW3d(retry.ok && flow.calls == 14 && grok.calls == 6 && other.callCount == 0
+               && st.beginVariants[1].scenes[0].usedVideoGeneratorId == grok.getId()
+               && st.beginVariants[1].scenes[0].qaVerdict == "WARN"
                && st.beginVariants[1].scenes[0].state == "APPROVED",
                "Retry only the unfinished Story DNA opening: " + retry.message.toStdString());
-    std::cout << "Google Flow dialogue pause and resume checks passed." << std::endl;
+
+    st.config.extraWarningTakes = 1;
+    st.beginVariants[1].assembledPath.clear();
+    st.beginVariants[1].scenes[0] = sc;
+    flow.reply = {};
+    flow.reply.videoPath = audible;
+    flow.failOptional = true;
+    const auto unavailable = awaitW3d(wf.runStep7To9BeginVariantsOnly(ctx), 180000);
+    requireW3d(unavailable.ok && flow.calls == 16 && grok.calls == 6 && wf.loadManifest()
+               && st.beginVariants[1].scenes[0].qaVerdict == "WARN"
+               && st.beginVariants[1].scenes[0].state == "APPROVED"
+               && QFileInfo::exists(st.beginVariants[1].scenes[0].finalClipPath),
+               "An optional quota failure preserves the usable first take and never escalates");
+
+    TableGenerationSettings uiSettings(dir.absolutePath());
+    ResearchStore uiStore(dir.absolutePath());
+    WidgetWorld3dStudio studio({}, &uiSettings, &uiStore, dir.absolutePath());
+    studio.setProjectDir(wf.projectDir());
+    auto *studioWorkflow = studio.findChild<World3dProductionWorkflow *>();
+    auto *log = studio.findChild<QPlainTextEdit *>("plainTextWorld3dLog");
+    requireW3d(studioWorkflow && log, "Studio workflow and log are available");
+    const QString stampFormat = "[yyyy-MM-dd HH:mm:ss] ";
+    const QString before = QDateTime::currentDateTime().toString(stampFormat);
+    const QString message = "Paused at hook_03.";
+    studioWorkflow->logMessage(message);
+    const QString after = QDateTime::currentDateTime().toString(stampFormat);
+    const QString lastLine = log->toPlainText().section('\n', -1);
+    requireW3d(lastLine == before + message || lastLine == after + message,
+               "Studio logs include the local date and time down to seconds");
+    auto *extras = studio.findChild<QSpinBox *>("spinWorld3dExtraWarningTakes");
+    auto *filmstrip = studio.findChild<QListWidget *>("listWorld3dFilmstrip");
+    requireW3d(extras && extras->value() == 1 && filmstrip && filmstrip->count() == 2
+               && filmstrip->item(0)->text().contains("QA warning")
+               && filmstrip->item(0)->toolTip().contains("Extra pen in take 2"),
+               "Studio displays the selected warning after a reload");
+    extras->setValue(0);
+    studio.saveManifestNow();
+    requireW3d(wf.loadManifest() && st.config.extraWarningTakes == 0, "Persist zero extra takes from Setup");
+
+    // A confirmed audio failure is distinct from a policy refusal or an unknown purchase.
+    {
+        World3dProductionWorkflow audio;
+        audio.setProjectDir(dir.filePath("audio_retry"));
+        auto &state = audio.mutableState();
+        state.config.videoGeneratorIds = {flow.getId()};
+        state.config.videoRetryLimit = 3;
+        state.config.extraWarningTakes = 0;
+        state.config.addSubtitles = false;
+        state.characters << speaker;
+        state.scenes << sc;
+        auto &shot = state.scenes.first();
+        shot.sceneId = "scene_006";
+        shot.dialogueText = "She paid in full. My jeans don't change that.";
+        shot.cameraShot = "Close-up";
+        shot.renderRevision = renderRevision(state, shot);
+        state.partPreview3dPaths.insert(1, noTrack);
+        state.previewRevisions.insert(1, audio.previewRevision(1));
+        requireW3d(audio.approve3dPart(1).ok, "Approve the audio test shot");
+        const int beforeFlow = flow.calls;
+        const int beforeGrok = grok.calls;
+        flow.audioFailuresLeft = 3;
+        const auto exhausted = awaitW3d(audio.runStep7To9StyledVideoAndQa(ctx, -1, 1));
+        requireW3d(!exhausted.ok && exhausted.message.contains("3/3") && flow.calls == beforeFlow + 3
+                   && flow.lastSettings.value("returnAudioFailures").toBool()
+                   && flow.prompts.at(beforeFlow + 1).contains("No music, sound effects")
+                   && flow.prompts.last().contains(shot.dialogueText)
+                   && flow.prompts.last().contains(buildLockedVoiceProfile(speaker))
+                   && flow.prompts.last() != flow.prompts.at(beforeFlow + 1)
+                   && audio.loadManifest() && audio.check3dApproval(1).ok && state.totalTweaksUsed == 0,
+                   "Retry confirmed audio failures within the budget without changing the line or voice");
+        flow.reply = {};
+        flow.reply.failureKind = "submission_uncertain";
+        flow.reply.promptSubmitted = true;
+        flow.reply.errorMessage = "Unconfirmed submission";
+        const auto uncertain = awaitW3d(audio.runStep7To9StyledVideoAndQa(ctx, -1, 1));
+        requireW3d(!uncertain.ok && flow.calls == beforeFlow + 4 && uncertain.message.contains("Unconfirmed"),
+                   "An unconfirmed submission never triggers an automatic audio retry");
+        state.scenes.first().currentPromptAttempts = 1;
+        state.scenes.first().lastError = "Paused at scene_006. Google Flow audio generation failed. Use Run / Resume";
+        flow.reply = {};
+        flow.reply.videoPath = audible;
+        flow.audioFailuresLeft = 1;
+        const auto recovered = awaitW3d(audio.runStep7To9StyledVideoAndQa(ctx, -1, 1), 180000);
+        requireW3d(recovered.ok && flow.calls == beforeFlow + 6 && grok.calls == beforeGrok
+                   && flow.prompts.at(beforeFlow + 4).contains("No music, sound effects")
+                   && audio.loadManifest() && state.scenes.first().currentPromptAttempts == 3
+                   && state.scenes.first().state == "APPROVED" && audio.check3dApproval(1).ok,
+                   "Resume a saved first-attempt audio failure and recover on the final Flow attempt");
+    }
+
+    // Reach Tier 3 with a single rejection. Never launch the live renderer or a voice service.
+    Mock3dRenderer renderer;
+    Abstract3dRenderer::ScopedOverride rendererGuard(&renderer);
+    ctx.policyFallbackVideoGeneratorOverride = nullptr;
+    flow.failOptional = false;
+    for (bool material : {false, true})
+    {
+        World3dProductionWorkflow repair;
+        sc.sceneId = material ? "material" : "presentation";
+        sc.cameraShot = "medium shot";
+        sc.actionSummary = "Vera puts the form on the table.";
+        sc.emotionalBeat = "humiliation";
+        sc.escalationTier = 2;
+        sc.dialogueText = material ? "" : "Give up this chair.";
+        sc.speakerId = material ? "" : speaker.id;
+        sc.clipType = material ? "other_action" : "dialogue";
+        repair.setProjectDir(dir.filePath(sc.sceneId));
+        auto &state = repair.mutableState();
+        state.config.videoGeneratorIds = {flow.getId()};
+        state.config.videoRetryLimit = 1;
+        state.config.totalRetryAfterTweakLimit = 1;
+        state.config.extraWarningTakes = 0;
+        state.config.addSubtitles = false;
+        state.characters << speaker;
+        state.scenes << sc;
+        state.scenes.first().renderRevision = renderRevision(state, state.scenes.first());
+        state.partPreview3dPaths.insert(1, noTrack);
+        const QString approved = repair.previewRevision(1);
+        state.previewRevisions.insert(1, approved);
+        requireW3d(repair.approve3dPart(1).ok, "Approve the original shot");
+        const int beforeCalls = flow.calls;
+        const auto result = awaitW3d(repair.runStep7To9StyledVideoAndQa(ctx, -1, 1), 180000);
+        requireW3d(repair.loadManifest() && state.totalTweaksUsed == 1, "Tier 3 repair persisted");
+        const auto &shot = state.scenes.first();
+        if (material)
+        {
+            requireW3d(!result.ok && !repair.check3dApproval(1).ok && flow.calls == beforeCalls + 1
+                       && renderer.renderedScenes == QStringList{"material"} && shot.state == "3D_READY"
+                       && shot.actionSummary.contains("signed form"),
+                       "A changed interaction must stop for review before another generation");
+        }
+        else
+        {
+            requireW3d(result.ok && repair.check3dApproval(1).ok && state.approved3dRevisions.value(1) == approved
+                       && renderer.renderedScenes.isEmpty() && flow.calls == beforeCalls + 2
+                       && shot.cameraShot == sc.cameraShot && shot.actionSummary == sc.actionSummary
+                       && shot.visualDescription == sc.visualDescription
+                       && shot.dialogueText == sc.dialogueText && shot.stylePromptNotes.contains("steady wider two-shot")
+                       && shot.state == "APPROVED" && shot.qaVerdict == "WARN",
+                       "Camera repair preserves approval and a minor gesture becomes a warning: " + result.message.toStdString());
+        }
+    }
+    std::cout << "Flow and Grok pause, resume, warning selection, opening and Tier 3 checks passed." << std::endl;
 }
 
 } // namespace
@@ -618,6 +926,9 @@ void checkWorld3dWorkflow(const QDir &root)
         auto *spinImg = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dImageRetries"));
         auto *spinVid = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dVideoRetries"));
         auto *spinPolicyAfter = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dPolicyFallbackAfter"));
+        auto *spinExtras = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dExtraWarningTakes"));
+        requireW3d(spinExtras && spinExtras->value() == 1 && spinExtras->minimum() == 0 && spinExtras->maximum() == 2,
+                   "Extra visual warning take budget available in Setup");
         auto *spinTwk = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dTotalTweaks"));
         auto *spinParts = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dTotalParts"));
         auto *spinBegins = studio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dNumberOfBegins"));

@@ -120,6 +120,7 @@ struct World3dConfig
     // Retry & escalation budgets
     int imageRetryLimit = 2;
     int videoRetryLimit = 3;
+    int extraWarningTakes = 1;                             // Optional extra takes after a usable visual warning (0..2)
     int policyFallbackAfterAttempts = 2;                    // Trigger permissive fallback CLI after X failed primary attempts
     int totalRetryAfterTweakLimit = 15;
 
@@ -236,7 +237,7 @@ struct World3dScene
     int videoAttemptsUsed = 0;
     int currentPromptAttempts = 0;
     int escalationTier = 0; // 0 = base, 1 = text tweak, 2 = image regen, 3 = scene redesign
-    QString qaVerdict;      // "PASS" | "TRIM_END" | "RETRY"
+    QString qaVerdict;      // "PASS" | "WARN" | "TRIM_END" | "RETRY"
     QString qaNotes;
     QString lastError;
     QString humanFeedback;

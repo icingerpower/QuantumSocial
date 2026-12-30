@@ -3168,7 +3168,7 @@ QString extractFlowProjectRootUrl(const QString &rawUrl)
 }
 
 // A failed probe is inconclusive, never permission to substitute a preview voice.
-static QCoro::Task<QJsonObject> flowSpeechBounds(const QString &path)
+static QCoro::Task<QJsonObject> nativeSpeechBounds(const QString &path)
 {
     const QString py = QStandardPaths::findExecutable(QStringLiteral("python3"));
     const QString script = storyDialogueScriptPath();
@@ -3208,7 +3208,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
     }
 
     const auto inputMeta = co_await VideoClipProcessing::probeMetadata(inputVideoPath);
-    const bool preserveFlowAudio = keepNativeAudio
+    const bool preserveNativeAudio = keepNativeAudio
                                    && inputVideoPath != scene.rendered3dClipPath
                                    && inputMeta.error.isEmpty()
                                    && inputMeta.hasAudio;
@@ -3225,24 +3225,24 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
                                        && inputMeta.width < 720);
 
     const bool hasDialogue = !scene.dialogueText.trimmed().isEmpty();
-    if (keepNativeAudio && hasDialogue && !preserveFlowAudio)
-        co_return StepResult{false, tr("Flow returned no readable audio track."), {}};
+    if (keepNativeAudio && hasDialogue && !preserveNativeAudio)
+        co_return StepResult{false, tr("The generated clip has no readable audio track."), {}};
 
-    if (preserveFlowAudio)
+    if (preserveNativeAudio)
     {
-        // Keep Google Flow's native acted voices, lip-sync, and room/prop SFX intact!
+        // Keep the generator's acted voices, lip-sync and room effects together.
         // Auto-trim dead leading/trailing silence around actual spoken audio so cuts stay snappy
-        // without clipping final syllables, and time burned-in subtitles to Flow's real speech bounds.
+        // without clipping final syllables, and time burned-in subtitles to the detected speech.
         double keepStart = 0.0;
         double keepEnd = inputMeta.durationSec > 0.2 ? inputMeta.durationSec : qMax(2.0, scene.targetDurationSec);
         double speechStartRel = 0.05;
         double speechEndRel = qMax(0.8, keepEnd - 0.10);
         if (hasDialogue)
         {
-            const auto bounds = co_await flowSpeechBounds(inputVideoPath);
+            const auto bounds = co_await nativeSpeechBounds(inputVideoPath);
             if (!bounds.value("speechDetected").toBool())
                 co_return StepResult{false, bounds.isEmpty()
-                    ? tr("Could not verify Flow audio.") : tr("No speech detected in the Flow clip."), {}};
+                    ? tr("Could not verify native audio.") : tr("No speech detected in the generated clip."), {}};
             const double ts = bounds.value("trimStartSec").toDouble();
             const double te = bounds.value("trimEndSec").toDouble(keepEnd);
             if (te - ts >= 1.2)
@@ -3288,7 +3288,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
         UpgradeOverlayComposer::ComposeRequest req;
         req.inputVideoPath = cleanNativeVideo;
         req.outputVideoPath = outputVideoPath;
-        // Preserve Google Flow's native audio untouched (no synthetic music/TTS overwrite)
+        // Preserve native audio without a synthetic voice or music overlay.
         req.voiceOverAudioPath.clear();
         req.musicAudioPath.clear();
 
@@ -3335,7 +3335,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
         {
             const auto output = co_await VideoClipProcessing::probeMetadata(compRes.outputPath);
             if (!output.error.isEmpty() || !output.hasAudio)
-                co_return StepResult{false, tr("The composed clip lost its Flow audio track."), {}};
+                co_return StepResult{false, tr("The composed clip lost its native audio track."), {}};
         }
         co_return StepResult{true, {}, compRes.outputPath};
     }
@@ -4444,6 +4444,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                  scene.visualDescription, ft.tag, scene.actionSummary);
         visualBrief += QStringLiteral("Camera: %1. Keep the screen direction and gaze of the reference. "
                                       "Maintain the same visible landmarks, prop positions and depth.\n").arg(scene.cameraShot);
+        if (!scene.dialogueText.trimmed().isEmpty())
+        {
+            visualBrief += QStringLiteral("Prioritize the interaction for the line \"%1\" (%2). Do not print the dialogue. "
+                                          "Keep incidental props stable unless moving them changes the story.\n")
+                               .arg(scene.dialogueText, scene.emotionalBeat);
+        }
         if (const auto *location = m_state.findLocation(scene.locationId))
         {
             visualBrief += QStringLiteral("Location & lighting lock: %1 | Lighting mood: %2 (match this exact room architecture and lighting temperature across wide and close shots—never shift to a different room style or lighting mood!).\n")
@@ -4769,8 +4775,10 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_i
     QString *outVerdict,
     double *outTrimSec,
     QString *outReason,
-    QString *outCategory)
+    QString *outCategory,
+    int *outScore)
 {
+    *outScore = -1; // Unreviewed extras cannot displace a reviewed take.
     if (outVerdict) *outVerdict = QStringLiteral("PASS");
     if (outTrimSec) *outTrimSec = 0.0;
     if (outReason) outReason->clear();
@@ -4819,7 +4827,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_i
               .arg(scene.voiceDurationSec, 0, 'f', 2)
               .arg(scene.dialogueText.simplified())
         : (scene.hasPeople
-            ? QStringLiteral("SILENT SCENE (NO voiceover — zero dialogue). RETRY if any character visibly opens their mouth or moves their lips as if talking/speaking!")
+            ? QStringLiteral("SILENT SCENE (NO voiceover — zero dialogue). RETRY for clear talking. A parted mouth or a gasp alone is insufficient.")
             : QStringLiteral("SILENT INSERT. Keep the shot free of people. Check the prop shape and any story-relevant markings."));
     const QJsonObject shotSpec = stageShot(m_state, scene);
     const QJsonObject shotMeta = shotSpec.value(QStringLiteral("shot")).toObject();
@@ -4847,7 +4855,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_i
     }
     if (isOtsShot)
     {
-        continuityChecklist += QStringLiteral("OTS CHECK: RETRY if the foreground shoulder/head has the wrong gender, hair, or looks like a clone of the facing subject.\n");
+        continuityChecklist += QStringLiteral("OTS CHECK: RETRY for a clear identity swap or clone. Allow minor hair variation.\n");
     }
     if (isWideShot && !scene.speakerId.isEmpty() && !scene.listenerId.isEmpty())
     {
@@ -4855,33 +4863,49 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_i
     }
     if (const auto *loc = m_state.findLocation(scene.locationId))
     {
-        continuityChecklist += QStringLiteral("ROOM & LIGHTING CHECK: Expected '%1' (%2). RETRY on glaring room-style swaps or opposite lighting temperature drift.\n")
+        continuityChecklist += QStringLiteral("ROOM & LIGHTING CHECK: Expected '%1' (%2). RETRY if the location clearly changes. Allow small lighting shifts.\n")
             .arg(loc->name, loc->lightingMood);
     }
     continuityChecklist += QStringLiteral(
-        "ACTION & PROP CHECK: Verify that any concrete physical action described in '%1' (such as pulling out a chair, opening a newspaper, or handing over a folder) "
-        "actually happens visibly across the frames, and that key referenced props (e.g. a chair when dialogue says 'sit in that chair', or a conference desk telephone keypad vs a smartphone) "
-        "actually match. RETRY if a required prop/action is missing, if a phone displays stale/wrong caller text (e.g. 'CALLING:' when no call is happening), "
-        "or if readable document text is garbled, spoils a later twist, or contradicts the scene.\n")
-        .arg(scene.actionSummary);
+        "STORY CHECK: Speaker: %1. Listener: %2. Emotional beat: %3. "
+        "Judge what the audience must understand from the line and performance. "
+        "Treat equivalent gestures as PASS. A missed incidental gesture alone merits at most WARN. "
+        "For example, when someone orders a customer out of a chair, a form already on the table "
+        "instead of being put down does not change the order. Three stills can miss a brief movement. "
+        "RETRY if a story-critical prop, action or interaction is missing or contradicted, such as a signature "
+        "that decides ownership, a wrong amount the viewer must read, or a missing reveal in a silent shot. "
+        "For missing_action, explain what story fact is lost. Set incidentalGestureOnly true ONLY when "
+        "the sole issue is a minor gesture and the meaning is intact.\n")
+        .arg(scene.speakerId, scene.listenerId, scene.emotionalBeat);
 
     const auto reference = qaDir.absoluteFilePath(QStringLiteral("stage.png"));
     QFile::remove(reference);
     const QString stagingRule = QFile::copy(scene.startFrame3dPath, reference)
-        ? QStringLiteral("Compare blocking to stage.png. Retry reversed eyelines, a changed camera side, "
-                         "missing foreground shoulders or relocated set landmarks. Allow realistic surface changes.\n")
+        ? QStringLiteral("Use stage.png for who is addressing whom and where. Allow camera and surface differences "
+                         "unless they make the interaction confusing.\n")
         : QString{};
     const QString prompt = QStringLiteral(
         "Inspect the extracted video frames (%1) in the current working directory for scene '%2' (duration %3s).\n"
         "Expected style: %4.\n"
         "Expected visual & simple action: %5 — %6.\n"
         "Audio / lip-sync rule: %7\n%9%10"
-        "Decide:\n"
-        "- \"PASS\" if the clip is clean, matches the style/characters/action/props/lighting without severe distortion, watermarks, or unwanted talking on a silent shot.\n"
-        "- \"TRIM_END\" if the start/middle are clean (>= %8s) and ONLY the final tail has a morph/glitch; set \"trimToSec\".\n"
-        "- \"RETRY\" if the clip failed (anatomy distortion, wrong people count, OTS foreground clone/wrong gender, speaker addressing empty space in wide shot, required physical action/prop missing, wrong/stale prop text, character speaking/moving lips during a SILENT scene, static freeze, room/lighting/style drift, text artifacts, policy refusal).\n\n"
+        "Judge at normal playback speed on a phone. You have sparse samples. A hand entering frame with a prop "
+        "does not prove an impossible duplication. Do not infer signing just from pointing a pen at a form.\n"
+        "Choose the most serious supported verdict:\n"
+        "- \"PASS\" for a clear, usable shot.\n"
+        "- \"WARN\" accepts the shot with a note when only small flaws are visible and the story remains clear. "
+        "Examples: an extra ordinary pen, a tiny unreadable badge, incidental background lettering, "
+        "or pointing to the signature line while presenting a form. Several such details alone still warrant WARN.\n"
+        "- \"TRIM_END\" if only the final tail has a serious glitch and the clean portion (>= %8s) preserves the action and speech. Set trimToSec.\n"
+        "- \"RETRY\" for a serious visible defect even if minor flaws also exist. Examples: a prominent deformation, "
+        "wrong or missing lead, a visibly frozen action, clear talking in a silent shot, a watermark, "
+        "a misleading plot detail or an action that reverses the intended meaning. Explain what viewers would misunderstand or notice.\n"
+        "Score visual quality for a phone viewer on a consistent 0-10 scale. 10 = clean and natural, "
+        "9 = barely noticeable detail, 7 = noticeable but harmless, 5 = distracting yet clear, "
+        "0-4 = serious defect. Judge clarity and natural performance above small cosmetic details.\n"
         "Reply ONLY with JSON:\n"
-        "{\"verdict\": \"PASS|TRIM_END|RETRY\", \"trimToSec\": 0.0, \"reason\": \"...\", \"category\": \"...\"}\n")
+        "{\"verdict\": \"PASS|WARN|TRIM_END|RETRY\", \"visualScore\": 0, \"trimToSec\": 0.0, \"reason\": \"...\", "
+        "\"category\": \"...\", \"incidentalGestureOnly\": false}\n")
         .arg(frameNames.join(QStringLiteral(", ")),
              scene.sceneId)
         .arg(dur, 0, 'f', 2)
@@ -4899,10 +4923,26 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_i
     }
 
     const QJsonObject obj = extractJsonObject(res.output);
-    const QString verdict = obj.value(QStringLiteral("verdict")).toString(QStringLiteral("PASS")).trimmed().toUpper();
-    const double trimSec = obj.value(QStringLiteral("trimToSec")).toDouble(0.0);
-    const QString reason = obj.value(QStringLiteral("reason")).toString().trimmed();
+    QString verdict = obj.value(QStringLiteral("verdict")).toString(QStringLiteral("PASS")).trimmed().toUpper();
     QString category = obj.value(QStringLiteral("category")).toString().trimmed();
+    if (hasSpokenDialogue && verdict == QLatin1String("RETRY") && category == QLatin1String("missing_action")
+        && obj.value(QStringLiteral("incidentalGestureOnly")).toBool())
+    {
+        verdict = QStringLiteral("WARN");
+    }
+    if (!obj.value(QStringLiteral("verdict")).toString().trimmed().isEmpty())
+    {
+        const int score = obj.value(QStringLiteral("visualScore")).toInt(7);
+        *outScore = verdict == QLatin1String("PASS") ? 10
+            : verdict == QLatin1String("WARN") ? qBound(5, score, 9) : qBound(0, score, 4);
+    }
+    const double trimSec = obj.value(QStringLiteral("trimToSec")).toDouble(0.0);
+    QString reason = obj.value(QStringLiteral("reason")).toString().trimmed();
+    if (verdict == QLatin1String("WARN"))
+    {
+        if (reason.isEmpty()) reason = tr("Minor visual issue. The scene remains clear.");
+        emit logMessage(tr("[Step 9 QA] %1 minor visual warning: %2").arg(scene.sceneId, reason));
+    }
     if (category.isEmpty() && !reason.isEmpty())
     {
         category = World3dLearningJournal::classifyFailure(reason);
@@ -4913,6 +4953,97 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_i
     if (outReason) *outReason = reason;
     if (outCategory) *outCategory = category;
     co_return StepResult{true, {}, {}};
+}
+
+// The caller has already checked and composed a usable take. Optional takes
+// never enter the normal retry/escalation loop or overwrite the chosen file.
+QCoro::Task<void> World3dProductionWorkflow::_compareWarningTakes(
+    const RunContext &ctx, World3dScene &scene, int firstScore, double startOffsetSec,
+    AbstractVideoGenerator *generator, const QString &prompt, const QStringList &images,
+    const QString &attemptDir, QVariantMap settings, bool keepNativeAudio)
+{
+    const int limit = qBound(0, m_state.config.extraWarningTakes, 2);
+    if (scene.qaVerdict != QLatin1String("WARN") || !limit || m_cancelled) co_return;
+
+    int bestScore = firstScore;
+    int chosen = 1;
+    settings.insert(QStringLiteral("inPageRejectionRetries"), 0);
+    if (scene.usedVideoGeneratorId == QLatin1String("google-flow-browser") && !m_state.flowProjectUrl.isEmpty())
+    {
+        settings.insert(QStringLiteral("chatMode"), QStringLiteral("conversation"));
+        settings.insert(QStringLiteral("conversationUrl"), m_state.flowProjectUrl);
+    }
+
+    for (int extra = 1; extra <= limit && !m_cancelled; ++extra)
+    {
+        // A crash during optional work must not cost us the usable take.
+        if (!saveManifest()) break;
+        const QString dir = QDir(attemptDir).filePath(QStringLiteral("extra_%1").arg(scene.videoAttemptsUsed + 1));
+        if (!QDir().mkpath(dir)) break;
+        ++scene.videoAttemptsUsed;
+        emit logMessage(tr("[Step 9 QA] %1 optional take %2/%3 via %4. Keeping take %5 (%6/10) for now.")
+                            .arg(scene.sceneId).arg(extra).arg(limit).arg(scene.usedVideoGeneratorId)
+                            .arg(chosen).arg(bestScore));
+        AbstractVideoGenerator::Result result;
+        if (generator)
+            result = co_await generator->generate(prompt, images, dir, settings);
+        else
+            result = co_await VideoGeneratorGrok::generateWithCli(ctx.policyFallbackCli, prompt, images, dir, settings);
+        if (m_cancelled) break;
+        if (result.quotaExceeded || result.rejected || !QFileInfo(result.videoPath).isFile())
+        {
+            emit logMessage(tr("[Step 9 QA] %1 extra generation unavailable. Keeping the best usable take. %2")
+                                .arg(scene.sceneId, result.errorMessage.left(180)));
+            break;
+        }
+
+        QString verdict, reason, category;
+        double trim = 0.0;
+        int score = -1;
+        co_await _inspectClipWithQa(ctx, scene, result.videoPath, &verdict, &trim, &reason, &category, &score);
+        if (m_cancelled || score < 0) break;
+        const bool clean = verdict == QLatin1String("PASS");
+        if (!clean && (verdict != QLatin1String("WARN") || score <= bestScore))
+        {
+            emit logMessage(tr("[Step 9 QA] %1 take %2 scored %3/10 (%4). Keeping take %5.")
+                                .arg(scene.sceneId).arg(extra + 1).arg(score).arg(verdict).arg(chosen));
+            continue;
+        }
+
+        QString raw = result.videoPath;
+        if (!keepNativeAudio)
+        {
+            const double desired = qMax(scene.targetDurationSec, scene.voiceDurationSec + 0.4);
+            const double duration = co_await VideoClipProcessing::durationSeconds(raw);
+            if (duration > desired + 0.65 && desired >= 1.2)
+            {
+                const auto paced = co_await VideoClipProcessing::sliceClip(
+                    raw, 0.0, desired, QDir(dir).filePath(QStringLiteral("paced.mp4")));
+                if (paced.error.isEmpty() && QFileInfo::exists(paced.path)) raw = paced.path;
+            }
+        }
+        const QString finalPath = QDir(dir).filePath(QStringLiteral("final.mp4"));
+        const auto composed = co_await _composeSceneAudioAndOverlay(scene, startOffsetSec, raw, finalPath, keepNativeAudio);
+        if (m_cancelled) break;
+        if (!composed.ok)
+        {
+            emit logMessage(tr("[Step 9 QA] %1 skipped unusable extra take. %2").arg(scene.sceneId, composed.message));
+            continue;
+        }
+        const double duration = co_await VideoClipProcessing::durationSeconds(composed.outputPath);
+        if (duration < 0.6) continue;
+        scene.rawVideoClipPath = raw;
+        scene.finalClipPath = composed.outputPath;
+        scene.actualDurationSec = duration;
+        scene.qaVerdict = verdict;
+        scene.qaNotes = reason;
+        chosen = extra + 1;
+        bestScore = score;
+        if (clean) break;
+    }
+    emit logMessage(tr("[Step 9 QA] %1 selected take %2 (%3, %4/10).")
+                        .arg(scene.sceneId).arg(chosen).arg(scene.qaVerdict).arg(bestScore));
+    co_return;
 }
 
 QCoro::Task<bool> World3dProductionWorkflow::_applyEscalationTierOnScene(
@@ -4929,11 +5060,23 @@ QCoro::Task<bool> World3dProductionWorkflow::_applyEscalationTierOnScene(
         : (ctx.qaCli ? ctx.qaCli : (ctx.reviewCli ? ctx.reviewCli : ctx.scriptCli));
 
     const QString journalHint = journal.buildPromptGuidance(failureCategory, m_state.config.styleId, 8);
-    const QString tierDesc = (tier == 1)
+    const bool automaticRedesign = tier >= 3 && failureCategory != QLatin1String("human_feedback");
+    QString tierDesc = (tier == 1)
         ? QStringLiteral("TIER 1 (TEXT PROMPT TWEAK): Rewrite ONLY 'videoPrompt' with clearer, simpler grounded motion and zero risky phrasing.")
         : (tier == 2
                ? QStringLiteral("TIER 2 (IMAGE REGENERATION TWEAK): Provide 'stylePromptNotes' to regenerate the Start/End frames differently (cleaner framing, lighting, clearer subject separation) plus an updated 'videoPrompt'.")
                : QStringLiteral("TIER 3 (SCENE REDESIGN): Simplify the scene itself ('actionSummary', 'cameraShot', 'visualDescription', 'videoPrompt') into an ultra-safe simple grounded shot (no complex motion or fighting)."));
+
+    if (automaticRedesign)
+    {
+        tierDesc = QStringLiteral(
+            "TIER 3 (SCENE REPAIR): Preserve the story, exact line, speaker, listener, interaction and outcome. "
+            "First simplify the final shot using videoPrompt and stylePromptNotes. Use the same positions, "
+            "clear framing, natural performance and fewer incidental gestures. Set presentationOnly to true "
+            "and leave actionSummary and visualDescription EMPTY for a framing, lighting or gesture fix. Only supply new "
+            "actionSummary or visualDescription if a different story action or interaction is essential. "
+            "That change requires a new 3D review. Never hide a story change in camera or style notes.");
+    }
 
     QString summary;
     if (advisor)
@@ -4949,14 +5092,16 @@ QCoro::Task<bool> World3dProductionWorkflow::_applyEscalationTierOnScene(
             "- cameraShot: %9\n"
             "- actionSummary: %10\n"
             "- visualDescription: %11\n"
-            "- videoPrompt: %12\n\n"
+            "- videoPrompt: %12\n"
+            "- exact dialogue: %13\n- speaker: %14\n- listener: %15\n- emotional beat: %16\n\n"
             "Reply ONLY with JSON:\n"
             "{\"summary\": \"...\", \"videoPrompt\": \"...\", \"stylePromptNotes\": \"...\", "
-            "\"cameraShot\": \"...\", \"actionSummary\": \"...\", \"visualDescription\": \"...\"}\n")
+            "\"cameraShot\": \"\", \"actionSummary\": \"\", \"visualDescription\": \"\", \"presentationOnly\": false}\n")
             .arg(m_state.config.videoRetryLimit)
             .arg(scene.sceneId, scene.clipType, m_state.config.styleId,
                  failureCategory, failureReason, journalHint, tierDesc,
-                 scene.cameraShot, scene.actionSummary, scene.visualDescription, scene.videoPrompt);
+                 scene.cameraShot, scene.actionSummary, scene.visualDescription, scene.videoPrompt,
+                 scene.dialogueText, scene.speakerId, scene.listenerId, scene.emotionalBeat);
 
         const CliRunResult res = co_await advisor->runPrompt(prompt, m_projectDir);
         if (res.processStarted && res.exitCode == 0)
@@ -4981,15 +5126,30 @@ QCoro::Task<bool> World3dProductionWorkflow::_applyEscalationTierOnScene(
                 const QString nextCam = obj.value(QStringLiteral("cameraShot")).toString().trimmed();
                 const QString nextAct = obj.value(QStringLiteral("actionSummary")).toString().trimmed();
                 const QString nextVis = obj.value(QStringLiteral("visualDescription")).toString().trimmed();
-                if (!nextCam.isEmpty()) scene.cameraShot = nextCam;
-                if (!nextAct.isEmpty() && validateSimpleAction(nextAct).isEmpty())
+                const bool changeAction = !nextAct.isEmpty() && nextAct.simplified() != scene.actionSummary.simplified()
+                    && validateSimpleAction(nextAct).isEmpty();
+                // A framing rewrite may also paraphrase the visual brief. Discard
+                // that paraphrase, but never let a flag conceal a changed action.
+                const bool keepBrief = automaticRedesign && !changeAction && obj.value("presentationOnly").toBool();
+                const bool changeVisual = !keepBrief && !nextVis.isEmpty() && nextVis.simplified() != scene.visualDescription.simplified()
+                    && validateSimpleAction(nextVis).isEmpty();
+                if (!nextCam.isEmpty() && nextCam != scene.cameraShot)
                 {
-                    scene.actionSummary = nextAct;
+                    if (automaticRedesign && !changeAction && !changeVisual)
+                    {
+                        // Keep the approved camera and its render revision intact. Only
+                        // the styled frames and final performance need new direction.
+                        const QString framing = QStringLiteral(" Final framing within the approved shot: %1.").arg(nextCam);
+                        scene.stylePromptNotes += framing;
+                        scene.videoPrompt += framing;
+                    }
+                    else
+                    {
+                        scene.cameraShot = nextCam;
+                    }
                 }
-                if (!nextVis.isEmpty() && validateSimpleAction(nextVis).isEmpty())
-                {
-                    scene.visualDescription = nextVis;
-                }
+                if (changeAction) scene.actionSummary = nextAct;
+                if (changeVisual) scene.visualDescription = nextVis;
             }
         }
     }
@@ -5005,6 +5165,13 @@ QCoro::Task<bool> World3dProductionWorkflow::_applyEscalationTierOnScene(
         {
             scene.stylePromptNotes = QStringLiteral("Cleaner medium framing, balanced even lighting, uncluttered background.");
             summary = tr("Adjusted framing and lighting notes for fresh styled start/end image regeneration.");
+        }
+        else if (automaticRedesign)
+        {
+            scene.stylePromptNotes = QStringLiteral("Keep the approved positions and essential props clear in one stable shot.");
+            scene.videoPrompt = QStringLiteral("Preserve the approved interaction and outcome. Use natural movement, "
+                                               "simplifying incidental gestures while keeping the main action visible.");
+            summary = tr("Simplified the performance while keeping the original scene.");
         }
         else
         {
@@ -5064,7 +5231,9 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
                ? VideoGeneratorGrok::GENERATOR_ID
                : QStringLiteral("policy-fallback:%1").arg(ctx.policyFallbackCli->getName()));
 
-    QVariantMap fbSettings = baseSettings;
+    const bool nativeDialogue = m_state.config.useNativeFlowAudio && !scene.dialogueText.trimmed().isEmpty();
+    // Never pass Flow's conversation settings to the fallback provider.
+    QVariantMap fbSettings = nativeDialogue ? QVariantMap{} : baseSettings;
     if (ctx.generationSettings && ctx.generationSettings->registeredGeneratorIds().contains(fbId))
     {
         fbSettings = ctx.generationSettings->settingsFor(fbId);
@@ -5104,6 +5273,7 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
 
     if (vres.quotaExceeded)
     {
+        if (outErrorReason) *outErrorReason = tr("%1 reached its quota.").arg(fbLabel);
         m_policyFallbackExhausted = true;
         const QDateTime fbReset = resolveQuotaResetUtc(
             vres.quotaResetAtIso, vres.retryAfterSec, vres.errorMessage);
@@ -5137,7 +5307,8 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
 
     QString verdict, qaReason, qaCat;
     double trimSec = 0.0;
-    co_await _inspectClipWithQa(ctx, scene, vres.videoPath, &verdict, &trimSec, &qaReason, &qaCat);
+    int visualScore = -1;
+    co_await _inspectClipWithQa(ctx, scene, vres.videoPath, &verdict, &trimSec, &qaReason, &qaCat, &visualScore);
     scene.qaVerdict = verdict;
     scene.qaNotes = qaReason;
 
@@ -5160,13 +5331,13 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
         }
     }
 
-    if (verdict != QLatin1String("PASS"))
+    if (verdict != QLatin1String("PASS") && verdict != QLatin1String("WARN"))
     {
         const QString reason = qaReason.isEmpty() ? tr("QA rejected policy-fallback clip.") : qaReason;
         const QString cat = qaCat.isEmpty()
             ? World3dLearningJournal::classifyFailure(reason)
             : qaCat;
-        if (outErrorReason) *outErrorReason = reason;
+        if (outErrorReason) *outErrorReason = tr("Video generated, but visual QA requested a retry. %1").arg(reason);
         if (outErrorCategory) *outErrorCategory = cat;
         emit logMessage(tr("[Step 9 QA] %1 policy-fallback via %2 rejected (%3): %4")
                             .arg(scene.sceneId, fbLabel, cat, reason.left(200)));
@@ -5175,7 +5346,9 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
 
     const double rawDur = co_await VideoClipProcessing::durationSeconds(acceptedVideoPath);
     const double desiredDur = qMax(scene.targetDurationSec, scene.voiceDurationSec + 0.40);
-    if (rawDur > desiredDur + 0.65 && desiredDur >= 1.2)
+    // Native dialogue is trimmed around actual speech by the composer. The
+    // duration of the synthetic preview could cut off the last spoken words.
+    if (!nativeDialogue && rawDur > desiredDur + 0.65 && desiredDur >= 1.2)
     {
         const QString pacedPath = QDir(_videosDir()).absoluteFilePath(
             QStringLiteral("%1_paced.mp4").arg(scene.sceneId));
@@ -5190,7 +5363,7 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
     const QString finalScenePath = QDir(_videosDir()).absoluteFilePath(
         QStringLiteral("%1_final.mp4").arg(scene.sceneId));
     const StepResult muxRes = co_await _composeSceneAudioAndOverlay(
-        scene, startOffsetSec, acceptedVideoPath, finalScenePath);
+        scene, startOffsetSec, acceptedVideoPath, finalScenePath, nativeDialogue);
     if (!muxRes.ok)
     {
         if (outErrorReason) *outErrorReason = muxRes.message;
@@ -5205,6 +5378,8 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
     scene.state = QStringLiteral("APPROVED");
     scene.lastError.clear();
     scene.queuedForFix = false;
+    co_await _compareWarningTakes(ctx, scene, visualScore, startOffsetSec, ctx.policyFallbackVideoGeneratorOverride,
+                                  videoPrompt, singleStart, attemptOutDir, fbSettings, nativeDialogue);
 
     journal.recordAttempt(
         priorFailureCategory.isEmpty() ? QStringLiteral("policy_rejection") : priorFailureCategory,
@@ -5214,8 +5389,9 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
         /*resolved=*/true,
         m_state.config.styleId,
         fbId);
-    emit logMessage(tr("[Step 9 QA] %1 PASSED via permissive policy-fallback (%2, locked voice remuxed).")
-                        .arg(scene.sceneId, fbLabel));
+    emit logMessage(tr("[Step 9 QA] %1 PASSED via policy fallback (%2, %3).")
+                        .arg(scene.sceneId, fbLabel, nativeDialogue ? tr("native dialogue preserved")
+                                                                  : tr("locked voice remuxed")));
     co_return true;
 }
 
@@ -5237,6 +5413,11 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
     const QString flowId = QStringLiteral("google-flow-browser");
     const bool hasSpokenDialogue = !scene.dialogueText.trimmed().isEmpty();
     const bool requireFlow = m_state.config.useNativeFlowAudio && hasSpokenDialogue;
+    // Only an explicit Flow refusal can switch spoken dialogue to Grok.
+    // Generic QA retries and exhausted tweak budgets must never do so.
+    const bool grokFallbackSelected = ctx.policyFallbackVideoGeneratorOverride
+        ? ctx.policyFallbackVideoGeneratorOverride->getId() == VideoGeneratorGrok::GENERATOR_ID
+        : isGrokCliInstance(ctx.policyFallbackCli);
     const bool hasPolicyFallbackBackend = !requireFlow
         && (ctx.policyFallbackCli != nullptr || ctx.policyFallbackVideoGeneratorOverride != nullptr);
     auto pauseFlow = [&](const QString &reason) -> StepResult {
@@ -5244,7 +5425,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         scene.lastError = tr("Paused at %1. %2 Use Run / Resume to retry this scene with Google Flow.")
             .arg(scene.sceneId, reason);
         m_state.stage = scene.state;
-        emit stageProgress(7, 9, tr("Paused at %1 — Google Flow dialogue required").arg(scene.sceneId));
+        emit stageProgress(7, 9, tr("Paused at %1 — check dialogue generation").arg(scene.sceneId));
         emit logMessage(scene.lastError);
         return {false, scene.lastError, {}};
     };
@@ -5255,6 +5436,18 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         router.refreshAvailable(QDateTime::currentDateTimeUtc());
         if (router.isExhausted(flowId)) co_return pauseFlow(tr("Google Flow is out of quota."));
     }
+    // Older builds stopped on the first refusal. Credit that one attempt
+    // when resuming an unchanged shot, never a quota or audio failure.
+    int flowRefusals = requireFlow && scene.state == QLatin1String("PAUSED_FLOW")
+        && scene.currentPromptAttempts == 1
+        && scene.lastError.contains(QLatin1String("Google Flow refused the prompt (")) ? 1 : 0;
+    // Older versions paused on the first confirmed audio failure. On an
+    // explicit resume, use the remaining attempts with simplified sound.
+    const bool resumeAudio = requireFlow && scene.state == QLatin1String("PAUSED_FLOW")
+        && scene.lastError.contains(QLatin1String("Google Flow audio generation failed."));
+    int audioFailures = resumeAudio ? 1 : 0;
+    int firstAttempt = resumeAudio && scene.currentPromptAttempts > 0 && scene.currentPromptAttempts < maxVideoTries
+        ? scene.currentPromptAttempts + 1 : 1;
     if (scene.state == QLatin1String("PAUSED_FLOW"))
     {
         scene.state = QStringLiteral("3D_READY");
@@ -5268,6 +5461,47 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
     QString lastFailureCategory = QStringLiteral("general_generation_failure");
     QString lastAppliedFix;
     int lastFixTier = 0;
+
+    // Both failed image generation and failed video QA can reach Tier 3.
+    // Only a change to the actual storyboard requires another 3D render.
+    auto applyRepair = [&](int tier) -> QCoro::Task<StepResult> {
+        co_await _applyEscalationTierOnScene(ctx, scene, tier, lastFailureReason, lastFailureCategory,
+                                             journal, &lastAppliedFix);
+        lastFixTier = tier;
+        if (tier >= 2)
+        {
+            scene.styledStartImagePath.clear();
+            scene.styledEndImagePath.clear();
+        }
+        if (tier >= 3)
+        {
+            if (scene.renderRevision != renderRevision(m_state, scene))
+            {
+                emit logMessage(tr("[Step 8] %1 changed the 3D scene. Rendering the revised shot.").arg(scene.sceneId));
+                prepareStage(m_state);
+                const auto rendered = co_await _render3dSceneObject(ctx, scene, startOffsetSec);
+                if (!rendered.ok) co_return rendered;
+                if (m_state.config.humanValidate3dFirst)
+                {
+                    emit logMessage(tr("[Step 8] %1 needs review. Open Preview 3D and refresh the part preview.").arg(scene.sceneId));
+                    co_return check3dApproval(scene.partNumber);
+                }
+            }
+            else
+            {
+                const auto approval = check3dApproval(scene.partNumber);
+                if (!approval.ok)
+                {
+                    m_state.approved3dRevisions.remove(scene.partNumber);
+                    co_return approval;
+                }
+                emit logMessage(tr("[Step 8] %1 presentation fix only. Reusing the 3D shot and retrying the final clip.")
+                                    .arg(scene.sceneId));
+            }
+        }
+        if (!saveManifest()) co_return StepResult{false, tr("Could not save the scene repair."), {}};
+        co_return StepResult{true, {}, {}};
+    };
 
     while (!scenePassed && !m_cancelled)
     {
@@ -5308,17 +5542,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 }
                 ++m_state.totalTweaksUsed;
                 const int nextTier = qMin(3, qMax(2, scene.escalationTier + 1));
-                co_await _applyEscalationTierOnScene(ctx, scene, nextTier, lastFailureReason, lastFailureCategory, journal, &lastAppliedFix);
-                lastFixTier = nextTier;
-                if (nextTier >= 3)
-                {
-                    prepareStage(m_state);
-                    const auto rendered = co_await _render3dSceneObject(ctx, scene, startOffsetSec);
-                    if (!rendered.ok || m_state.config.humanValidate3dFirst) co_return rendered;
-                }
-                scene.styledStartImagePath.clear();
-                scene.styledEndImagePath.clear();
-                saveManifest();
+                const auto repair = co_await applyRepair(nextTier);
+                if (!repair.ok) co_return repair;
                 continue;
             }
             saveManifest();
@@ -5333,7 +5558,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         QString lastBuiltVideoPrompt;
         QVariantMap lastUsedSettings;
 
-        for (int attempt = 1; attempt <= maxVideoTries && !scenePassed && !m_cancelled; ++attempt)
+        const int cycleStart = firstAttempt;
+        firstAttempt = 1;
+        for (int attempt = cycleStart; attempt <= maxVideoTries && !scenePassed && !m_cancelled; ++attempt)
         {
             scene.currentPromptAttempts = attempt;
             // Automatically re-enable any video generator whose quota reset time has passed mid-run!
@@ -5416,10 +5643,6 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 continue;
             }
 
-            if (genId != VideoGeneratorGrok::GENERATOR_ID)
-            {
-                VideoGeneratorRouter::releaseOtherWorkersIfNeeded(genId, ctx.generationSettings);
-            }
             QVariantMap settings = ctx.generationSettings ? ctx.generationSettings->settingsFor(genId) : QVariantMap{};
             const auto caps = gen->capabilities();
 
@@ -5438,6 +5661,13 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 saveManifest();
             }
             const bool isFlowNativeAudio = m_state.config.useNativeFlowAudio && genId == flowId;
+            // Count submissions here. Browser retries would multiply the
+            // configured refusal threshold before Grok gets a turn.
+            if (requireFlow)
+            {
+                settings.insert(QStringLiteral("returnAudioFailures"), true);
+                settings.insert(QStringLiteral("inPageRejectionRetries"), 0);
+            }
             if (isFlowNativeAudio && !m_state.flowProjectUrl.trimmed().isEmpty())
             {
                 settings.insert(QStringLiteral("chatMode"), QStringLiteral("conversation"));
@@ -5476,6 +5706,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
             }
             if (hasSpokenDialogue)
             {
+                videoPrompt += QStringLiteral("Prioritize the spoken interaction and its emotional beat (%1). "
+                                              "Simplify incidental gestures while preserving every story-critical action. ")
+                                   .arg(scene.emotionalBeat);
                 QString speakerLabel = QStringLiteral("the speaker");
                 const World3dCharacter *spk = m_state.findCharacter(scene.speakerId);
                 if (spk)
@@ -5484,7 +5717,21 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 }
                 QString cleanDialogue = scene.dialogueText.simplified();
                 cleanDialogue.replace(QLatin1Char('"'), QLatin1Char('\''));
-                if (isFlowNativeAudio && spk)
+                if (isFlowNativeAudio && audioFailures > 0)
+                {
+                    // Strip competing audio directions from the generated prompt.
+                    // Preserve the approved frames, action, voice and exact line.
+                    const QString voice = spk ? buildLockedVoiceProfile(*spk) : QString{};
+                    videoPrompt = QStringLiteral(
+                        "Only %1 speaks. Say exactly once in natural English: \"%2\" "
+                        "%3 Clear synchronized speech from the start. All other characters remain silent. "
+                        "No music, sound effects or additional voices. Match the supplied frames in a single "
+                        "photorealistic 9:16 shot. %4 No on-screen text.")
+                        .arg(speakerLabel, cleanDialogue, voice, scene.actionSummary);
+                    if (audioFailures == 1)
+                        videoPrompt += QStringLiteral(" Camera: %1. Performance: %2.").arg(scene.cameraShot, scene.emotionalBeat);
+                }
+                else if (isFlowNativeAudio && spk)
                 {
                     const QString emoCue = scene.emotionalBeat.trimmed().isEmpty()
                         ? scene.mood.trimmed()
@@ -5532,6 +5779,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
             lastBuiltVideoPrompt = videoPrompt;
             lastUsedSettings = settings;
 
+            // Generating the optional end frame can reopen Gemini on Flow's Chrome
+            // profile. Release it after all image work, including on retries.
+            if (genId != VideoGeneratorGrok::GENERATOR_ID)
+            {
+                VideoGeneratorRouter::releaseOtherWorkersIfNeeded(genId, ctx.generationSettings);
+            }
             ++scene.videoAttemptsUsed;
             emit logMessage(tr("[Step 7] %1 video attempt %2/%3 via %4%5 (tier %6, tweaks %7/%8)…")
                                 .arg(scene.sceneId).arg(attempt).arg(maxVideoTries)
@@ -5600,7 +5853,28 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                     ? tr("Video generator returned no output file.")
                     : vres.errorMessage;
                 if (requireFlow)
-                    co_return pauseFlow(lastFailureReason.simplified().left(280));
+                {
+                    if (vres.failureKind == QLatin1String("audio") && vres.promptSubmitted
+                        && vres.videoPath.isEmpty() && !vres.rejected && !vres.browserLost)
+                    {
+                        flowRefusals = 0;
+                        ++audioFailures;
+                        if (attempt >= maxVideoTries)
+                            co_return pauseFlow(tr("Google Flow audio generation failed. Video attempt limit reached (%1/%2).")
+                                                    .arg(attempt).arg(maxVideoTries));
+                        emit logMessage(tr("[Step 7] %1 Flow confirmed audio generation failed. Retrying with speech only "
+                                           "and the same dialogue (attempt %2/%3).")
+                                            .arg(scene.sceneId).arg(attempt + 1).arg(maxVideoTries));
+                        continue;
+                    }
+                    if (!vres.rejected || !grokFallbackSelected || m_policyFallbackExhausted)
+                        co_return pauseFlow(lastFailureReason.simplified().left(280));
+                    ++flowRefusals;
+                    emit logMessage(tr("[Step 7] %1 Google Flow prompt refusal %2/%3 before Grok fallback.")
+                                        .arg(scene.sceneId).arg(flowRefusals).arg(policyFallbackThreshold));
+                    if (flowRefusals < policyFallbackThreshold && attempt == maxVideoTries)
+                        co_return pauseFlow(tr("Flow refused the prompt. The video retry limit was reached before Grok fallback."));
+                }
                 lastFailureCategory = vres.rejected
                     ? QStringLiteral("policy_rejection")
                     : World3dLearningJournal::classifyFailure(lastFailureReason);
@@ -5617,11 +5891,10 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 {
                     sawPolicyRejection = true;
                 }
-                if (sawPolicyRejection
-                    && primaryFailedAttempts >= policyFallbackThreshold
-                    && !triedPolicyFallbackThisCycle
-                    && !m_policyFallbackExhausted
-                    && hasPolicyFallbackBackend)
+                const bool fallbackDue = requireFlow
+                    ? flowRefusals >= policyFallbackThreshold
+                    : hasPolicyFallbackBackend && sawPolicyRejection && primaryFailedAttempts >= policyFallbackThreshold;
+                if (fallbackDue && !triedPolicyFallbackThisCycle && !m_policyFallbackExhausted && !m_cancelled)
                 {
                     triedPolicyFallbackThisCycle = true;
                     QString fbErr, fbCat;
@@ -5633,6 +5906,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                         scenePassed = true;
                         break;
                     }
+                    if (requireFlow && !m_cancelled)
+                        co_return pauseFlow(tr("Grok fallback. %1").arg(fbErr.simplified().left(280)));
                     if (!fbErr.isEmpty())
                     {
                         lastFailureReason = fbErr;
@@ -5643,9 +5918,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 continue;
             }
 
+            flowRefusals = 0;
+            audioFailures = 0;
             QString verdict, qaReason, qaCat;
             double trimSec = 0.0;
-            co_await _inspectClipWithQa(ctx, scene, vres.videoPath, &verdict, &trimSec, &qaReason, &qaCat);
+            int visualScore = -1;
+            co_await _inspectClipWithQa(ctx, scene, vres.videoPath, &verdict, &trimSec, &qaReason, &qaCat, &visualScore);
             scene.qaVerdict = verdict;
             scene.qaNotes = qaReason;
 
@@ -5670,7 +5948,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 }
             }
 
-            if (verdict == QLatin1String("PASS"))
+            if (verdict == QLatin1String("PASS") || verdict == QLatin1String("WARN"))
             {
                 // When replacing audio with TTS, keep snappy clip pacing if backend produced a fixed longer take;
                 // when keeping Flow's native acted audio, let _composeSceneAudioAndOverlay trim around Flow's real speech bounds!
@@ -5710,6 +5988,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 scene.state = QStringLiteral("APPROVED");
                 scene.lastError.clear();
                 scene.queuedForFix = false;
+                co_await _compareWarningTakes(ctx, scene, visualScore, startOffsetSec, gen, videoPrompt,
+                                              inputImages, attemptOutDir, settings, isFlowNativeAudio);
                 scenePassed = true;
 
                 if (lastFixTier > 0 && !lastAppliedFix.isEmpty())
@@ -5727,7 +6007,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
             // A visual rejection must not start another paid attempt on a mute take.
             if (requireFlow)
             {
-                const auto bounds = co_await flowSpeechBounds(vres.videoPath);
+                const auto bounds = co_await nativeSpeechBounds(vres.videoPath);
                 if (!bounds.value("speechDetected").toBool())
                     co_return pauseFlow(tr("No verifiable speech in the Flow clip."));
             }
@@ -5851,23 +6131,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                             .arg(scene.sceneId).arg(maxVideoTries)
                             .arg(m_state.totalTweaksUsed).arg(maxTweaks).arg(nextTier));
 
-        co_await _applyEscalationTierOnScene(ctx, scene, nextTier, lastFailureReason, lastFailureCategory,
-                                             journal, &lastAppliedFix);
-        lastFixTier = nextTier;
-        if (nextTier >= 3)
-        {
-            prepareStage(m_state);
-            const auto rendered = co_await _render3dSceneObject(ctx, scene, startOffsetSec);
-            if (!rendered.ok || m_state.config.humanValidate3dFirst) co_return rendered;
-            scene.styledStartImagePath.clear();
-            scene.styledEndImagePath.clear();
-        }
-        else if (nextTier == 2)
-        {
-            scene.styledStartImagePath.clear();
-            scene.styledEndImagePath.clear();
-        }
-        saveManifest();
+        const auto repair = co_await applyRepair(nextTier);
+        if (!repair.ok) co_return repair;
     }
 
     co_return StepResult{scenePassed, scene.lastError, scene.finalClipPath};

@@ -41,19 +41,97 @@ server on a random port with a per-render path. It tries hardware acceleration f
    for the rest of the story. The delivery selector can still open existing
    combined previews and videos.
 
+## Visual review
+
+World3D and Story DNA use the same visual review for primary takes, Grok
+fallbacks and alternate openings. A minor visual issue that leaves the
+story clear receives `WARN`. The app keeps the clip after the usual audio
+and composition checks, logs the warning, and shows **QA warning** beside
+the approved scene in Filmstrip. Hover over the row to read the note.
+Under **Setup → Retry & Escalation Limits**, **Extra takes after a QA
+warning** controls the additional generation budget per shot. The default
+is one extra take, including for existing projects. Zero keeps the first
+usable take and two allows three takes in total. Each extra generation
+can spend provider credits. These attempts do not consume the failure
+retry or prompt tweak budget.
+
+The app saves a usable take before asking the same generator for another.
+It stops at the first clean pass with usable audio. If all usable takes
+have warnings, it keeps the highest visual score and favors the earlier
+take on ties. A failed extra attempt cannot replace the saved clip. The
+log shows the selected take and score. Already approved scenes are skipped.
+
+An extra pen or tiny unreadable badge is usually incidental. A missing
+lead, a visibly broken face, or the wrong amount on a contract that the
+viewer must read can change the scene. The reviewer should request a
+retry for serious problems, or trim a damaged tail if the action and
+spoken line are intact.
+
+For dialogue, review the interaction and its outcome. If someone orders a
+customer out of a chair, a form already resting on a table can convey the
+same story as putting it down. If the character must sign that form to
+give up a claim, the signature matters. Only a missing gesture explicitly
+identified as incidental and the sole issue can turn a dialogue
+`missing_action` rejection into a warning.
+
+Automatic Tier 3 repairs can adjust the styling, framing and performance
+of the final clip while keeping the approved 3D shot. The workflow checks
+the render revision and the saved approval before continuing. A changed
+story action or revised 3D scene still needs a fresh preview and human
+approval when **Human validate 3D first** is enabled. Manual Tier 3
+redesigns still rerender the shot. If an earlier version already replaced
+a shot, use **Preview 3D → Refresh part preview** and review the new cut.
+
 ## Paused dialogue
 
-**Require Google Flow voices for final dialogue** applies to World3D and
-Story DNA projects, including alternate openings. Select Google Flow in
-Setup. The preview still uses synthetic voices. If Flow is unavailable,
-reaches its quota, or returns a dialogue clip without detectable speech,
-the run pauses there and keeps completed clips and 3D approval. Read the
-reason in the log, resolve the issue, then click **Run / Resume** to retry
-that scene. Retrying can spend another generation credit.
+If a new Flow chat video appears but the download fails, the worker tries
+the player directly, then refreshes the same chat once. It does not click
+Regenerate. For a saved chat it records the reply position and a fingerprint
+of the inputs in `.flow-download.json` in the attempt directory. Retrying
+the same attempt can retrieve the existing result after a restart. If the
+inputs or number of video replies differ, check the original chat before
+making another submission. A successful download clears the record.
+
+**Use native dialogue** applies to World3D and Story DNA projects, including
+alternate openings. Select Google Flow in Setup. The preview still uses
+synthetic voices. Each final dialogue scene starts with Google Flow.
+
+With Grok selected for policy fallback, two explicit Flow prompt refusals
+by default trigger a Grok Imagine attempt for that shot. Set **Policy
+fallback after fails** within the video retry limit. Grok receives the same
+dialogue and character voice description and its own audio stays with the
+video. The next dialogue scene starts with Flow again. Disable the policy
+fallback to pause on the first refusal.
+
+When Flow explicitly reports that audio generation failed, the workflow
+uses the remaining video attempts for that shot. It keeps the same frames,
+line and voice profile, simplifies the sound instructions, then shortens
+the direction further if another attempt remains. Each submission can
+spend credits. These failures never count as policy refusals or trigger
+a 3D redesign. If all attempts fail to generate audio, the run pauses.
+
+If a submission is unconfirmed, Flow is unavailable, reaches its quota,
+or returns a dialogue clip without detectable speech, the run pauses.
+A failed Grok attempt also pauses the run.
+Completed clips and 3D approval are preserved. Read the reason in the log,
+resolve the issue, then click **Run / Resume** to retry that scene with Flow.
+Retrying can spend another generation credit.
 
 The audio check detects activity in the speech frequency range. Listen to
 the finished clips to check the words and character voices. Clearing the
 checkbox allows other generators and synthetic dialogue again.
+
+### Future option for voice continuity
+
+This idea is deferred because it would cost an additional video generation.
+If Grok's voice differs too much, add a checkbox enabled by default to try
+one extra Flow take after a successful Grok fallback. Keep the speaker,
+voice description and exact dialogue. Allow a completely different setting,
+camera, action and visual composition for that take. Keep Grok's picture and
+use only the Flow audio if the words and timing match the visible performance.
+If generation, validation, synchronization or mixing fails, keep the original
+Grok clip with its native audio. The current workflow never generates an
+extra take solely to replace the voice.
 
 ## Persistence
 

@@ -19,6 +19,7 @@
 #include <QAudioOutput>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDialog>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
@@ -674,14 +675,15 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     });
 
     m_chkUseNativeFlowAudio = new QCheckBox(
-        tr("Require Google Flow voices for final dialogue (pause if unavailable)"),
+        tr("Use native dialogue (Google Flow first, Grok on prompt refusal)"),
         styleBox);
     m_chkUseNativeFlowAudio->setObjectName(QStringLiteral("checkWorld3dNativeFlowAudio"));
     m_chkUseNativeFlowAudio->setChecked(m_workflow->state().config.useNativeFlowAudio);
     m_chkUseNativeFlowAudio->setToolTip(tr(
-        "3D previews use synthetic voices. Final dialogue uses Google Flow audio. "
-        "If Flow is unavailable or speech cannot be detected, generation pauses at that scene. "
-        "Use Run / Resume to retry. Silent shots can still use other generators."));
+        "3D previews use synthetic voices. Final dialogue starts with Google Flow. "
+        "If Grok is selected for policy fallback, repeated prompt refusals trigger one Grok take "
+        "with its own voice for this scene. The next scene starts with Flow. "
+        "Quota, service and missing speech errors pause the run. Silent shots can use other generators."));
     styleForm->addRow(m_chkUseNativeFlowAudio);
 
     m_chkAddSubtitles = new QCheckBox(tr("Add subtitles (burn timed spoken dialogue captions onto clips)"), styleBox);
@@ -788,6 +790,16 @@ QWidget *WidgetWorld3dStudio::_buildSetupTab()
     retryGrid->addWidget(m_spinPolicyFallbackAfter, 1, 1);
     retryGrid->addWidget(new QLabel(tr("Total retry after tweak:"), retryBox), 1, 2);
     retryGrid->addWidget(m_spinTotalTweaks, 1, 3);
+    m_spinExtraWarningTakes = new QSpinBox(retryBox);
+    m_spinExtraWarningTakes->setObjectName(QStringLiteral("spinWorld3dExtraWarningTakes"));
+    m_spinExtraWarningTakes->setRange(0, 2);
+    m_spinExtraWarningTakes->setValue(1);
+    m_spinExtraWarningTakes->setSpecialValueText(tr("0 (keep first)"));
+    m_spinExtraWarningTakes->setToolTip(tr(
+        "Each extra take can spend credits. Keep the highest-rated usable take and stop at the first clean pass. "
+        "This applies only to minor visual warnings, including Grok fallback clips."));
+    retryGrid->addWidget(new QLabel(tr("Extra takes after a QA warning:"), retryBox), 2, 0);
+    retryGrid->addWidget(m_spinExtraWarningTakes, 2, 1);
     lay->addWidget(retryBox);
 
     lay->addStretch(1);
@@ -1743,6 +1755,7 @@ void WidgetWorld3dStudio::_syncUiFromState()
 
     m_spinImageRetries->setValue(cfg.imageRetryLimit);
     m_spinVideoRetries->setValue(cfg.videoRetryLimit);
+    m_spinExtraWarningTakes->setValue(cfg.extraWarningTakes);
     if (m_spinPolicyFallbackAfter)
     {
         m_spinPolicyFallbackAfter->setValue(cfg.policyFallbackAfterAttempts);
@@ -1840,6 +1853,7 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
         : QString{};
     cfg.imageRetryLimit = m_spinImageRetries->value();
     cfg.videoRetryLimit = m_spinVideoRetries->value();
+    cfg.extraWarningTakes = m_spinExtraWarningTakes->value();
     cfg.policyFallbackAfterAttempts = m_spinPolicyFallbackAfter
         ? m_spinPolicyFallbackAfter->value()
         : 2;
@@ -2229,9 +2243,9 @@ void WidgetWorld3dStudio::_update3dReviewMode()
     }
     else if (!m_busy && m_workflow->state().stage == QLatin1String("PAUSED_FLOW"))
     {
-        m_labelStage->setText(tr("Paused — Google Flow dialogue required"));
+        m_labelStage->setText(tr("Paused — check dialogue generation"));
         m_progressBar->setValue(7);
-        m_progressBar->setFormat(tr("Check Google Flow, then click Run / Resume to retry the paused scene"));
+        m_progressBar->setFormat(tr("Check the log, then click Run / Resume to retry this scene with Google Flow"));
     }
     emit reviewControlsChanged();
 }
@@ -2696,7 +2710,10 @@ void WidgetWorld3dStudio::_refreshFilmstrip()
         {
             label = QStringLiteral("🟠 FIX QUEUED • ") + label;
         }
+        const bool warning = sc.state == QLatin1String("APPROVED") && sc.qaVerdict == QLatin1String("WARN");
+        if (warning) label += tr(" • QA warning");
         auto *item = new QListWidgetItem(label);
+        if (warning) item->setToolTip(sc.qaNotes.toHtmlEscaped());
         if (sc.queuedForFix)
         {
             item->setBackground(QColor(QStringLiteral("#ffedd5")));
@@ -2785,7 +2802,8 @@ void WidgetWorld3dStudio::_setBusy(bool busy)
 
 void WidgetWorld3dStudio::_appendLog(const QString &line)
 {
-    m_logConsole->appendPlainText(line);
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("[yyyy-MM-dd HH:mm:ss] "));
+    m_logConsole->appendPlainText(stamp + line);
 }
 
 AbstractCli *WidgetWorld3dStudio::_cliFromCombo(QComboBox *combo) const

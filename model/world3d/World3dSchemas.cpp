@@ -573,6 +573,7 @@ QJsonObject World3dConfig::toJson() const
         {QStringLiteral("pradizeDomain"), pradizeDomain},
         {QStringLiteral("imageRetryLimit"), imageRetryLimit},
         {QStringLiteral("videoRetryLimit"), videoRetryLimit},
+        {QStringLiteral("extraWarningTakes"), extraWarningTakes},
         {QStringLiteral("policyFallbackAfterAttempts"), policyFallbackAfterAttempts},
         {QStringLiteral("totalRetryAfterTweakLimit"), totalRetryAfterTweakLimit},
         {QStringLiteral("maxScriptReviewRounds"), maxScriptReviewRounds},
@@ -633,6 +634,7 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
     }
     c.imageRetryLimit = qMax(1, obj.value(QStringLiteral("imageRetryLimit")).toInt(2));
     c.videoRetryLimit = qMax(1, obj.value(QStringLiteral("videoRetryLimit")).toInt(3));
+    c.extraWarningTakes = qBound(0, obj.value(QStringLiteral("extraWarningTakes")).toInt(1), 2);
     c.policyFallbackAfterAttempts = qBound(1, obj.value(QStringLiteral("policyFallbackAfterAttempts")).toInt(2), 10);
     c.totalRetryAfterTweakLimit = qMax(0, obj.value(QStringLiteral("totalRetryAfterTweakLimit")).toInt(15));
     c.maxScriptReviewRounds = qBound(1, obj.value(QStringLiteral("maxScriptReviewRounds")).toInt(5), 10);

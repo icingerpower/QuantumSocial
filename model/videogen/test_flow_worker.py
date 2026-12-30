@@ -142,9 +142,22 @@ class FlowWorkerHelpersTest(unittest.TestCase):
             self.assertEqual(result["failureKind"], "submission_uncertain")
             browser.ready.assert_not_called()
 
-    def test_chat_download_uses_last_reply_without_grid_or_edit_view(self):
+    def test_chat_player_activates_visible_play_control_on_lazy_reply(self):
+        tile, player, play = MagicMock(), MagicMock(), MagicMock()
+        tile.locator.side_effect = lambda selector: player if selector == "video" else play
+        player.first.count.side_effect = [0, 0, 1]
+        play.first.count.return_value = 1
+        self.assertIs(flow._chat_player(tile), player.first)
+        play.first.evaluate.assert_called_once()
+        play.first.click.assert_not_called()
+        tile.click.assert_not_called()
+        player.first.wait_for.assert_called_once()
+
+    @patch.object(flow, "_challenge", return_value="")
+    def test_chat_download_uses_last_reply_without_grid_or_edit_view(self, _challenge):
         context, page = MagicMock(), MagicMock(url="https://flow.google.com/project/example/chat/reply")
-        player = page.locator.return_value.last.locator.return_value
+        page.locator.return_value.count.return_value = 2
+        player = page.locator.return_value.nth.return_value.locator.return_value.first
         player.evaluate.return_value = "https://flow.google.com/media/new"
         response = context.request.get.return_value
         response.ok = True
@@ -156,6 +169,74 @@ class FlowWorkerHelpersTest(unittest.TestCase):
                 self.assertEqual(video.read(), response.body.return_value)
         page.mouse.click.assert_not_called()
         context.request.get.assert_called_once_with(player.evaluate.return_value, timeout=60000)
+
+    @patch.object(flow, "_challenge", return_value="")
+    def test_chat_refresh_recovers_from_expired_source_without_resubmitting(self, _challenge):
+        context, page = MagicMock(), MagicMock(url="https://flow.google.com/project/example/chat/reply")
+        page.locator.return_value.count.return_value = 1
+        player = page.locator.return_value.nth.return_value.locator.return_value.first
+        player.evaluate.side_effect = ["https://flow.google.com/expired", "", "https://flow.google.com/fresh"]
+        response = Mock(ok=True, status=200)
+        response.body.return_value = b"\0\0\0 ftypisom" + bytes(1024)
+        context.request.get.side_effect = [Mock(ok=False, status=403), response]
+        with tempfile.TemporaryDirectory() as output, patch.object(flow, "_submit_prompt_in_flow") as submit:
+            path, error, _, _ = flow._open_newest_video_and_download(context, page, {}, output, 0)
+            self.assertIsNone(error)
+            self.assertTrue(os.path.isfile(path))
+            self.assertEqual(context.request.get.call_args.args[0], "https://flow.google.com/fresh")
+            page.reload.assert_called_once()
+            submit.assert_not_called()
+
+    @patch.object(flow, "_challenge", return_value="")
+    def test_resuming_download_reopens_only_the_saved_chat_and_checks_inputs(self, _challenge):
+        chat = "https://flow.google.com/project/example/chat/result"
+        page = MagicMock(url=chat)
+        page.locator.return_value.count.return_value = 2
+        browser = Mock()
+        browser.ready.return_value = page
+        with tempfile.TemporaryDirectory() as output, patch.object(flow, "_submit_prompt_in_flow") as submit, \
+                patch.object(flow, "_enter_project_workspace") as workspace, patch.object(flow, "_respond"):
+            flow._run = flow._FlowRequest(output)
+            flow._run.pending_path = os.path.join(output, ".flow-submission-pending")
+            flow._run.before_submit()
+            flow._run.download_path = os.path.join(output, ".flow-download.json")
+            flow._run.download_key = flow._download_key("spoken line", [], {})
+            with patch.object(flow, "_inline_video_bytes", return_value=b"not a video"):
+                path, error, _, _ = flow._open_newest_video_and_download(browser.context, page, {}, output, 0)
+            self.assertFalse(path)
+            self.assertTrue(error)
+            self.assertTrue(os.path.isfile(flow._run.download_path))
+            flow._run = flow._FlowRequest(output)
+            mismatch = flow._generate_with_recovery(browser, "other scene", [], output, {}, "fresh", "")
+            self.assertFalse(mismatch["video"])
+            browser.ready.assert_not_called()
+            page.url = "about:blank"
+            page.goto.side_effect = lambda url, **kw: setattr(page, "url", url)
+            page.locator.return_value.count.return_value = 1
+            stale = flow._generate_with_recovery(browser, "spoken line", [], output, {}, "fresh", "")
+            self.assertFalse(stale["video"])
+            page.goto.assert_called_once_with(chat, wait_until="domcontentloaded", timeout=45000)
+            page.locator.return_value.count.return_value = 2
+            data = b"\0\0\0 ftypisom" + bytes(1024)
+            page.locator.return_value.nth.return_value.locator.return_value.first.evaluate.side_effect = [
+                "blob:https://flow.google.com/recovered", flow.base64.b64encode(data).decode()]
+            result = flow._generate_with_recovery(browser, "spoken line", [], output, {}, "fresh", "")
+            with open(result["video"], "rb") as recovered:
+                self.assertEqual(recovered.read(), data)
+            self.assertFalse(result["promptSubmitted"])
+            self.assertEqual(result["creditsUsed"], 0)
+            self.assertFalse(os.path.exists(flow._run.download_path))
+            self.assertFalse(os.path.exists(flow._run.pending_path))
+            workspace.assert_not_called()
+            submit.assert_not_called()
+
+    def test_chat_download_stops_on_cancel(self):
+        page = MagicMock(url="https://flow.google.com/project/example/chat/reply")
+        with tempfile.TemporaryDirectory() as output:
+            flow._run = flow._FlowRequest(os.path.join(output, "cancelled"))
+            with self.assertRaises(flow._FlowStop):
+                flow._open_newest_video_and_download(Mock(), page, {}, output, 0)
+            page.reload.assert_not_called()
 
     def test_chat_uses_direct_commands_before_opening_settings(self):
         for mode, command in (("frames_to_video", "/animate"), ("start_end_frames", "/animate"),
@@ -226,6 +307,16 @@ class FlowWorkerHelpersTest(unittest.TestCase):
         self.assertEqual(result["creditsUsed"], 24)
         submit.assert_called_once()
 
+    def test_edit_view_only_reports_policy_refusal_for_blocked_prompt(self):
+        for banner, refused in [("Échec de la génération de l’audio", False),
+                                ("Cette génération pourrait enfreindre nos règles", True)]:
+            with self.subTest(banner=banner), patch.object(flow, "_wait_for_verification"), \
+                    patch.object(flow, "_body_text", return_value=banner), patch.object(flow, "_dump_state"):
+                ok, error, rejected, quota = flow._wait_edit_view_ready(Mock(), flow._active_time() + 10)
+                self.assertFalse(ok or quota)
+                self.assertEqual(rejected, refused)
+                self.assertEqual(error == flow.AUDIO_FAILURE_ERROR, not refused)
+
     def test_existing_audio_failure_does_not_reject_next_submission(self):
         old = "Échec de la génération de l'audio. Veuillez essayer avec un autre prompt.\nCette génération vous sera remboursée."
         page = Mock(url="https://flow.google.com/project/example")
@@ -258,6 +349,20 @@ class FlowWorkerHelpersTest(unittest.TestCase):
                                                 {"inPageRejectionRetries": retries})
             self.assertFalse(result["rejected"])
             self.assertEqual(submit.call_count, count)
+
+    def test_world3d_audio_failure_hands_off_without_in_page_retries(self):
+        page = Mock(url="https://flow.google.com/project/example")
+        with tempfile.TemporaryDirectory() as output, patch.object(flow, "_enter_project_workspace", return_value=None), \
+                patch.object(flow, "_run_attempt", return_value={
+                    "video": None, "audioFailed": True, "rejected": False, "retryable": True,
+                    "promptSubmitted": True, "error": flow.AUDIO_FAILURE_ERROR,
+                }) as submit:
+            result, _ = flow._generate_once(None, page, "A portrait", [], output,
+                                            {"returnAudioFailures": True, "inPageRejectionRetries": 3})
+        submit.assert_called_once()
+        self.assertEqual(result["failureKind"], "audio")
+        self.assertTrue(result["promptSubmitted"])
+        self.assertFalse(result["retryable"] or result["rejected"])
 
     def test_story_audio_failure_hands_off_once_without_pending_purchase(self):
         page = Mock(url="https://flow.google.com/project/example")

@@ -48,6 +48,7 @@ Prints a single JSON line to stdout per request:
 Diagnostics are written to stderr and /tmp/quantumsocial/flow_*.log.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -129,6 +130,7 @@ REFERENCE_FAILURE_MARKERS = (
     "doesn't support photos of minors",
 )
 
+AUDIO_FAILURE_ERROR = "Google Flow audio generation failed."
 AUDIO_FAILURE_MARKERS = (
     "audio generation failed",
     "failed to generate audio",
@@ -595,6 +597,8 @@ class _FlowRequest:
         self.upload_round = 1
         self.submitted = False
         self.pending_path = None
+        self.download_path = None
+        self.download_key = None
 
     def before_submit(self):
         self.check_stop()
@@ -1205,11 +1209,14 @@ def _attach_images_in_flow(page, image_paths, mode):
     return True, None
 
 
+_CHAT_TILES = "flow-chat-media-gallery flow-video-tile"
+
+
 def _count_video_tiles(page):
     """Count completed video cards (identified by 'play_circle' icon) on the project grid."""
     try:
         if "/chat/" in page.url:
-            return page.locator("flow-chat-media-gallery flow-video-tile").count()
+            return page.locator(_CHAT_TILES).count()
         return int(page.evaluate(
             """() => Array.from(document.querySelectorAll('*'))
                 .filter(el => el.childNodes.length === 1 && el.textContent.trim() === 'play_circle'
@@ -1321,6 +1328,8 @@ def _wait_edit_view_ready(page, deadline, min_duration_sec=None):
             # Flow leaves a frozen "99 %" badge on failed cards — never let a
             # stale percentage suppress an explicit policy refusal banner!
             _dump_state(page, "rejected_detail")
+            if rej in AUDIO_FAILURE_MARKERS:
+                return False, AUDIO_FAILURE_ERROR, False, False
             return False, f"Google Flow refused the prompt ({rej}).", True, False
 
         dur_ok = True
@@ -1494,39 +1503,196 @@ def _extend_in_edit_view(page, prompt, image_paths, duration_sec, deadline):
     return _wait_edit_view_ready(page, deadline, min_duration_sec=prior_dur)
 
 
+_CHAT_URL = re.compile(r"https://flow\.google\.com/project/[\w-]+/chat/(?!new$)[\w-]+$")
+_DOWNLOAD_ERROR = "Flow created a video, but the download failed. Check the existing Flow chat before generating again."
+
+
+def _chat_url(page):
+    return page.url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+
+
+def _download_key(prompt, images, settings):
+    """Bind a pending download to the original input, without storing the prompt or media URLs."""
+    digest = hashlib.sha256(json.dumps([prompt, settings.get("durationSec"), settings.get("imageInputMode"),
+                                       settings.get("aspectRatio")]).encode())
+    for path in images:
+        image = hashlib.sha256()
+        try:
+            with open(path, "rb") as handle:
+                for block in iter(lambda: handle.read(131072), b""):
+                    image.update(block)
+        except OSError:
+            return None
+        digest.update(image.digest())
+    return digest.hexdigest()
+
+
+def _resume_chat_download(browser, settings):
+    # Never enter the generation workspace or submit while a result is outstanding.
+    failure = {"video": None, "retryable": False, "promptSubmitted": False,
+               "failureKind": "download", "error": _DOWNLOAD_ERROR}
+    try:
+        with open(_run.download_path, encoding="utf-8") as handle:
+            receipt = json.load(handle)
+        chat, count = receipt["chat"], receipt["count"]
+        if (not _run.download_key or receipt["key"] != _run.download_key or not _CHAT_URL.fullmatch(chat)
+                or not isinstance(count, int) or count < 1):
+            return dict(failure, error="A pending Flow result does not match these inputs. Check the original chat.")
+        _run.event("progress", "Retrieving the existing Flow result without submitting again.")
+        page = browser.ready(settings)
+        if _chat_url(page) != chat:
+            page.goto(chat, wait_until="domcontentloaded", timeout=45000)
+        path, _, _, _ = _download_chat_video(browser.context, page, os.path.dirname(_run.download_path), chat, count)
+        if path:
+            _run.confirmed()
+            os.remove(_run.download_path)
+            return {"video": path, "conversationUrl": chat, "promptSubmitted": False, "creditsUsed": 0}
+    except _FlowStop:
+        raise
+    except Exception as exc:
+        _log(f"Flow saved download unavailable ({type(exc).__name__})")
+    return failure
+
+
+def _inline_video_bytes(context, player):
+    src = player.evaluate("""async v => {
+        if (!v.currentSrc && !v.src) {
+            // Some chat replies only populate their media URL on playback.
+            v.muted = true;
+            v.play().catch(() => {});
+            await Promise.race([
+                new Promise(resolve => v.addEventListener('loadedmetadata', resolve, {once:true})),
+                new Promise(resolve => setTimeout(resolve, 5000))
+            ]);
+        }
+        return v.currentSrc || v.src;
+    }""")
+    if not src or not src.startswith(("http://", "https://", "blob:")):
+        _log("Flow chat player has no usable source yet")
+        return b""
+    if not src.startswith("blob:"):
+        try:
+            response = context.request.get(src, timeout=60000)
+            try:
+                if response.ok and response.status != 206:
+                    data = response.body()
+                    if _is_valid_video_bytes(data):
+                        return data
+                _log(f"Flow media request returned no complete video (HTTP {response.status})")
+            finally:
+                response.dispose()
+        except Exception as exc:
+            _log(f"Flow media request failed ({type(exc).__name__})")
+
+    # Blob URLs only exist in the page. A normal HTTPS player can also work
+    # here when a separate API request lacks the browser's media context.
+    _run.check_stop()
+    encoded = player.evaluate("""async v => {
+        const response = await fetch(v.currentSrc || v.src, {signal: AbortSignal.timeout(30000)});
+        if (!response.ok || response.status === 206) return '';
+        const blob = await response.blob();
+        if (blob.size > 64 * 1024 * 1024) return '';
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result.split(',')[1]);
+            reader.onerror = reject;
+            reader.readAsDataURL(blob);
+        });
+    }""")
+    return base64.b64decode(encoded, validate=True) if encoded else b""
+
+
+def _chat_player(tile):
+    """Activate a lazy video inside this reply, without touching generation controls."""
+    player = tile.locator("video").first
+    if not player.count():
+        tile.scroll_into_view_if_needed(timeout=5000)
+        # Flow can show a decorative, pointer-transparent play_circle over
+        # the actual playback surface. A Playwright click on that icon times
+        # out even though the play control is visible. Dispatch to its owner.
+        play = tile.locator(
+            'button[aria-label^="play" i]:visible, button[aria-label^="lire" i]:visible, '
+            ':text-is("play_circle"):visible, :text-is("play_arrow"):visible'
+        ).first
+        if play.count() and not player.count():
+            clicked = play.evaluate("""icon => {
+                const owner = icon.closest('button, [role=button]') || icon;
+                const label = (owner.getAttribute('aria-label') || '').trim();
+                if (owner.disabled || (label && !/^(play|lire|lecture)( |$)/i.test(label))) return false;
+                owner.click();
+                return true;
+            }""", timeout=2500)
+            _log(f"Flow inline playback control activated: {clicked}")
+        if not player.count():
+            # Some cards mount the video on pointer entry, even without a button.
+            tile.hover(timeout=3000)
+    player.wait_for(state="attached", timeout=15000)
+    return player
+
+
+def _download_chat_video(context, page, output_dir, chat, tile_count):
+    """Retry the download, never the paid generation. Stay on the same reply."""
+    for attempt in range(2):
+        _run.check_stop()
+        step = "refreshing the chat"
+        try:
+            if attempt:
+                if not _CHAT_URL.fullmatch(chat) or _chat_url(page) != chat:
+                    break
+                _run.event("retry", "Refreshing the existing Flow chat to retry the download only.")
+                page.reload(wait_until="domcontentloaded", timeout=45000)
+            _wait_for_verification(page)
+            if _chat_url(page) != chat or tile_count < 1:
+                break
+            step = "locating the original reply"
+            tiles = page.locator(_CHAT_TILES)
+            # After reload older replies may appear first. Wait for the
+            # original reply and refuse a different number of tiles.
+            tiles.nth(tile_count - 1).wait_for(state="attached", timeout=15000)
+            if tiles.count() != tile_count:
+                break
+            step = "opening the inline player"
+            player = _chat_player(tiles.nth(tile_count - 1))
+            step = "reading the video source"
+            data = _inline_video_bytes(context, player)
+            _run.check_stop()
+            if not _is_valid_video_bytes(data):
+                continue
+            if _chat_url(page) != chat or tiles.count() != tile_count:
+                break
+            # The editor associates subtitle timings with each take's filename.
+            target = os.path.abspath(os.path.join(output_dir, f"flow_{uuid.uuid4().hex}.mp4"))
+            with open(target, "xb") as handle:
+                handle.write(data)
+            _log(f"downloaded Flow chat video ({len(data)} bytes)")
+            return target, None, False, False
+        except _FlowStop:
+            raise
+        except Exception as exc:
+            _log(f"Flow chat download attempt {attempt + 1} failed while {step} ({type(exc).__name__})")
+    return None, _DOWNLOAD_ERROR, False, False
+
+
 def _open_newest_video_and_download(context, page, capture_state, output_dir, deadline,
-                                    timeline_segments=None, default_ext_dur=6):
+                                    timeline_segments=None, default_ext_dur=6, chat_tile_count=None):
     """Click the newest play_circle card on the grid, wait until ready, apply any
     extra timed Prolonger segments, and download the final combined 720p MP4."""
     _wait_for_verification(page)
     if "/chat/" in page.url and not timeline_segments:
-        # Chat appends replies, plays them inline, and never opens the grid's edit view.
-        try:
-            tile = page.locator("flow-chat-media-gallery flow-video-tile").last
-            if not tile.locator("video").count():
-                tile.click(timeout=5000)
-            player = tile.locator("video")
-            player.wait_for(state="attached", timeout=15000)
-            src = player.evaluate("""async v => {
-                if (!v.currentSrc) await Promise.race([
-                    new Promise(resolve => v.addEventListener('loadedmetadata', resolve, {once:true})),
-                    new Promise(resolve => setTimeout(resolve, 5000))
-                ]);
-                return v.currentSrc || v.src;
-            }""")
-            if src and src.startswith(("http://", "https://")):
-                response = context.request.get(src, timeout=60000)
-                data = response.body() if response.ok else b""
-                if _is_valid_video_bytes(data):
-                    # The editor associates subtitle timings with each take's filename.
-                    target = os.path.abspath(os.path.join(output_dir, f"flow_{uuid.uuid4().hex}.mp4"))
-                    with open(target, "wb") as handle:
-                        handle.write(data)
-                    _log(f"downloaded Flow chat video ({len(data)} bytes)")
-                    return target, None, False, False
-        except Exception as exc:
-            _log(f"Flow inline video download failed: {exc}")
-        return None, "Could not download the inline Google Flow video.", False, False
+        chat = _chat_url(page)
+        count = chat_tile_count if chat_tile_count is not None else _count_video_tiles(page)
+        saved = False
+        if _run.download_path and _run.download_key and _CHAT_URL.fullmatch(chat):
+            try:
+                with open(_run.download_path, "x", encoding="utf-8") as handle:
+                    json.dump({"chat": chat, "count": count, "key": _run.download_key}, handle)
+                saved = True
+            except OSError as exc:
+                _log(f"Could not save Flow download location ({type(exc).__name__})")
+        result = _download_chat_video(context, page, output_dir, chat, count)
+        if saved and result[0]:
+            os.remove(_run.download_path)
+        return result
 
     try:
         play_icon = page.locator(':text-is("play_circle")').first
@@ -1676,7 +1842,7 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
             audio_failed = rej in AUDIO_FAILURE_MARKERS
             return {
                 "video": None,
-                "error": ("Google Flow audio generation failed." if audio_failed
+                "error": (AUDIO_FAILURE_ERROR if audio_failed
                           else f"Google Flow refused the prompt ({rej})."),
                 "audioFailed": audio_failed,
                 "rejected": not audio_failed,
@@ -1693,6 +1859,7 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
             time.sleep(1.5)
             video_path, dl_err, dl_rejected, dl_quota = _open_newest_video_and_download(
                 context, page, capture_state, output_dir, deadline,
+                chat_tile_count=cur_tile_count,
                 timeline_segments=settings.get("timelineSegments"),
                 default_ext_dur=int(settings.get("extensionDurationSec", 6)),
             )
@@ -1710,6 +1877,7 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
             return {
                 "video": None,
                 "error": dl_err or "Could not download the generated Google Flow video.",
+                "audioFailed": dl_err == AUDIO_FAILURE_ERROR,
                 "rejected": dl_rejected,
                 "retryable": not dl_quota,
                 "quotaExceeded": dl_quota,
@@ -1867,8 +2035,8 @@ def _generate_once(context, page, prompt, image_paths, output_dir, settings,
             return res, page
         if audio_failed:
             _run.event("progress", "Flow reported an audio generation failure.")
-            if _run.control_dir:
-                # The story workflow owns the spoken line and the recovery stage.
+            if _run.control_dir or settings.get("returnAudioFailures"):
+                # Story and World3D own the spoken line and the retry budget.
                 res.update(failureKind="audio", retryable=False, promptSubmitted=True)
                 return res, page
         elif res.get("rejected"):
@@ -1929,10 +2097,15 @@ def _read_request(request):
 def _generate_with_recovery(browser, prompt, images, output_dir, settings, chat_mode, conversation_url):
     if _run.control_dir:
         _run.pending_path = os.path.join(output_dir, ".flow-submission-pending")
-        if os.path.isfile(_run.pending_path):
-            return {"video": None, "retryable": False, "promptSubmitted": True,
-                    "failureKind": "submission_uncertain",
-                    "error": "A previous submission is unconfirmed. Check the existing Flow project."}
+    if output_dir and not settings.get("timelineSegments"):
+        _run.download_path = os.path.join(output_dir, ".flow-download.json")
+        _run.download_key = _download_key(prompt, images, settings)
+        if os.path.isfile(_run.download_path):
+            return _resume_chat_download(browser, settings)
+    if _run.pending_path and os.path.isfile(_run.pending_path):
+        return {"video": None, "retryable": False, "promptSubmitted": True,
+                "failureKind": "submission_uncertain",
+                "error": "A previous submission is unconfirmed. Check the existing Flow project."}
     resets = 0
     attempt = 1
     while attempt <= 3:
