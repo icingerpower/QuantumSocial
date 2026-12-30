@@ -1154,6 +1154,120 @@ def _wait_for_human_gate_if_needed(
     return page, None
 
 
+def _accepts_images(accept_attr: str) -> bool:
+    acc = (accept_attr or "").lower().strip()
+    if not acc or "*/*" in acc:
+        return True
+    return any(tok in acc for tok in ("image/", "image/*", ".png", ".jpg", ".jpeg", ".webp"))
+
+
+def _accepts_videos(accept_attr: str) -> bool:
+    acc = (accept_attr or "").lower().strip()
+    if not acc or "*/*" in acc:
+        return True
+    return any(
+        tok in acc
+        for tok in ("video/", "video/*", ".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".wmv", ".mpg", ".mpeg")
+    )
+
+
+def _inspect_file_inputs(surface: Any, is_image_post: bool) -> Tuple[int, list[str]]:
+    """Inspects file inputs on surface and returns (best_matching_index_or_-1, summary_strings)."""
+    file_inputs = surface.locator('input[type="file"]')
+    input_count = file_inputs.count()
+    accept_summary: list[str] = []
+    preferred_idx = -1
+    fallback_idx = -1
+    for idx in range(input_count):
+        acc = (file_inputs.nth(idx).get_attribute("accept") or "").lower()
+        mult = file_inputs.nth(idx).get_attribute("multiple")
+        accept_summary.append(f"#{idx}(accept='{acc}', multiple={mult is not None})")
+        if is_image_post:
+            if _accepts_images(acc):
+                if mult is not None and preferred_idx < 0:
+                    preferred_idx = idx
+                elif fallback_idx < 0:
+                    fallback_idx = idx
+        else:
+            if _accepts_videos(acc):
+                if preferred_idx < 0:
+                    preferred_idx = idx
+    chosen_idx = preferred_idx if preferred_idx >= 0 else fallback_idx
+    return chosen_idx, accept_summary
+
+
+def _switch_upload_mode_tab(
+    surface: Any,
+    page: Any,
+    is_image_post: bool,
+    upload_url_override: str,
+    headless: bool,
+    logger: Logger,
+) -> Tuple[Any, int, list[str]]:
+    """Switches TikTok Studio between Video and Photo upload tabs until a compatible input[type=file] is mounted."""
+    mode_name = "Photo" if is_image_post else "Video"
+    exact_re = (
+        re.compile(r"^\s*Photos?\s*$", re.IGNORECASE)
+        if is_image_post
+        else re.compile(r"^\s*Vid[ée]os?\s*$", re.IGNORECASE)
+    )
+    fallback_sel = (
+        '[role="tab"]:has-text("Photo"), button:has-text("Photo"), [role="button"]:has-text("Photo")'
+        if is_image_post
+        else '[role="tab"]:has-text("Vid"), button:has-text("Vid"), [role="button"]:has-text("Vid")'
+    )
+
+    clicked_tab = False
+    try:
+        exact_tabs = surface.locator('[role="tab"], button, [role="button"]').filter(has_text=exact_re)
+        tab_loc = exact_tabs if exact_tabs.count() > 0 else surface.locator(fallback_sel)
+        for idx in range(tab_loc.count()):
+            cand = tab_loc.nth(idx)
+            if cand.is_visible(timeout=1500):
+                tab_label = (cand.inner_text() or mode_name).strip()
+                logger.emit_log("UPLOAD", f"Clicking '{tab_label}' tab to switch uploader to {mode_name} Mode...")
+                cand.click(timeout=4000)
+                clicked_tab = True
+                break
+    except Exception as exc:
+        logger.emit_log("UPLOAD", f"Could not click '{mode_name}' tab: {exc}")
+
+    def _wait_for_matching_input(timeout_secs: float) -> Tuple[Any, int, list[str]]:
+        deadline = time.monotonic() + timeout_secs
+        cur_surface = surface
+        last_summary: list[str] = []
+        while time.monotonic() < deadline:
+            cur_surface = _find_upload_surface(page)
+            try:
+                idx, summary = _inspect_file_inputs(cur_surface, is_image_post)
+                last_summary = summary
+                if idx >= 0:
+                    return cur_surface, idx, summary
+            except Exception:
+                pass
+            page.wait_for_timeout(300 if not headless else 80)
+        return cur_surface, -1, last_summary
+
+    if clicked_tab:
+        surface, chosen_idx, accept_summary = _wait_for_matching_input(6.0 if not headless else 2.0)
+        if chosen_idx >= 0:
+            return surface, chosen_idx, accept_summary
+
+    if is_image_post and not upload_url_override and "tab=photo" not in (page.url or "").lower():
+        photo_url = f"{TIKTOK_UPLOAD_URL}?tab=photo"
+        logger.emit_log("UPLOAD", f"Falling back to direct Photo Mode URL: {photo_url}")
+        try:
+            page.goto(photo_url, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(1500 if not headless else 200)
+            return _wait_for_matching_input(8.0 if not headless else 2.0)
+        except Exception as exc:
+            logger.emit_log("UPLOAD", f"Direct navigation to {photo_url} failed: {exc}")
+
+    surface = _find_upload_surface(page)
+    chosen_idx, accept_summary = _inspect_file_inputs(surface, is_image_post)
+    return surface, chosen_idx, accept_summary
+
+
 def _find_upload_surface(page: Any):
     """Returns the frame (main page or creator-center iframe) containing the upload UI."""
     frames = [page] + [f for f in page.frames if f != page.main_frame]
@@ -1460,45 +1574,39 @@ def main() -> int:
                             logger.emit_log("ACCOUNT-MISMATCH", err)
                             return _finish(log_file=logger.log_file, screenshot=snap, fatal=True, error=err)
 
-                    # Inspect file inputs and pick the best matching one for Video vs Photo
-                    file_inputs = surface.locator('input[type="file"]')
-                    input_count = file_inputs.count()
-                    chosen_idx = 0
-                    accept_summary: list[str] = []
-                    for idx in range(input_count):
-                        acc = (file_inputs.nth(idx).get_attribute("accept") or "").lower()
-                        mult = file_inputs.nth(idx).get_attribute("multiple")
-                        accept_summary.append(f"#{idx}(accept='{acc}', multiple={mult is not None})")
-                        if is_image_post and ("image" in acc or ".png" in acc or ".jpg" in acc or acc == ""):
-                            chosen_idx = idx
-                        elif is_video_post and ("video" in acc or ".mp4" in acc or acc == ""):
-                            chosen_idx = idx
-                    logger.emit_log("UPLOAD", f"Found {input_count} file input(s): {', '.join(accept_summary)} -> using #{chosen_idx}")
+                    # Inspect file inputs and switch between Video / Photo tabs if the active input does not match
+                    chosen_idx, accept_summary = _inspect_file_inputs(surface, is_image_post)
+                    logger.emit_log(
+                        "UPLOAD",
+                        f"Found {len(accept_summary)} file input(s): {', '.join(accept_summary)}"
+                        + (f" -> using #{chosen_idx}" if chosen_idx >= 0 else " -> none matches post mode yet"),
+                    )
 
-                    chosen_accept = (file_inputs.nth(chosen_idx).get_attribute("accept") or "").lower()
-                    if is_image_post and "video" in chosen_accept and "image" not in chosen_accept and ".jpg" not in chosen_accept and ".png" not in chosen_accept:
-                        # Check if there is a Photo / Carousel mode button on the upload card first
-                        photo_tab = surface.locator(
-                            'button:has-text("Photo"), [role="tab"]:has-text("Photo"), button:has-text("Photos")'
+                    if chosen_idx < 0:
+                        surface, chosen_idx, accept_summary = _switch_upload_mode_tab(
+                            surface, page, is_image_post, upload_url_override, headless, logger
                         )
-                        try:
-                            if photo_tab.count() > 0 and photo_tab.first.is_visible(timeout=2000):
-                                logger.emit_log("UPLOAD", "Clicking 'Photo' tab to switch uploader to Photo Mode...")
-                                photo_tab.first.click()
-                                page.wait_for_timeout(1200 if not headless else 150)
-                                file_inputs = surface.locator('input[type="file"]')
-                        except Exception:
-                            pass
+                        logger.emit_log(
+                            "UPLOAD",
+                            f"After mode switch, found {len(accept_summary)} file input(s): {', '.join(accept_summary)}"
+                            + (f" -> using #{chosen_idx}" if chosen_idx >= 0 else " -> still no compatible input"),
+                        )
 
-                    if is_image_post:
-                        # Prefer the file input with 'multiple' enabled so all carousel slides attach together
-                        for idx in range(file_inputs.count()):
-                            acc = (file_inputs.nth(idx).get_attribute("accept") or "").lower()
-                            mult = file_inputs.nth(idx).get_attribute("multiple")
-                            if mult is not None and ("image" in acc or ".png" in acc or ".jpg" in acc or acc == ""):
-                                chosen_idx = idx
-                                break
+                    if chosen_idx < 0:
+                        snap = logger.dump_page(page, f"incompatible_file_input_try{attempt}")
+                        err = (
+                            f"TikTok Studio did not expose a {'photo/image' if is_image_post else 'video'} file input "
+                            f"(inputs found: {', '.join(accept_summary) or 'none'}). See screenshot {snap}."
+                        )
+                        logger.emit_log("ERROR", err)
+                        if attempt < max_attempts:
+                            last_transient_error = err
+                            last_transient_snap = snap
+                            should_retry = True
+                            continue
+                        return _finish(log_file=logger.log_file, screenshot=snap, fatal=False, error=err)
 
+                    file_inputs = surface.locator('input[type="file"]')
                     logger.emit_log("UPLOAD", f"Attaching {len(media_paths)} file(s) to TikTok Studio uploader...")
                     file_inputs.nth(chosen_idx).set_input_files(media_paths if len(media_paths) > 1 else media_paths[0])
 
@@ -1510,7 +1618,15 @@ def main() -> int:
                         'div[contenteditable="true"], '
                         'textarea[name="caption"], textarea[data-e2e*="caption"]'
                     )
+                    reject_toast_re = re.compile(
+                        r"(format(?:\s+de\s+fichier)?\s+non\s+pris\s+en\s+charge|"
+                        r"unsupported\s+(?:file\s+)?format|"
+                        r"file\s+(?:format|type)\s+(?:is\s+)?not\s+supported|"
+                        r"format\s+not\s+supported)",
+                        re.IGNORECASE,
+                    )
                     editor_ready = False
+                    rejection_reason = ""
                     proc_deadline = time.monotonic() + (90.0 if not headless else 10.0)
                     while time.monotonic() < proc_deadline:
                         page, gate_err = _wait_for_human_gate_if_needed(
@@ -1524,6 +1640,12 @@ def main() -> int:
                             if ed.count() > 0 and ed.first.is_visible(timeout=2000):
                                 editor_ready = True
                                 break
+                            body_snippet = (surface.locator("body").inner_text(timeout=1500) or "")[:4000]
+                            rej_match = reject_toast_re.search(body_snippet)
+                            if rej_match:
+                                rejection_reason = rej_match.group(0).strip()
+                                logger.emit_log("UPLOAD-ERROR", f"TikTok Studio rejected the uploaded file: '{rejection_reason}'")
+                                break
                         except Exception as poll_exc:
                             logger.emit_log(
                                 "PROCESSING",
@@ -1536,10 +1658,16 @@ def main() -> int:
 
                     if not editor_ready:
                         snap = logger.dump_page(page, f"no_caption_editor_try{attempt}")
-                        err = (
-                            f"Caption editor did not appear after attaching media (TikTok Studio may have stalled or rejected the file). "
-                            f"See screenshot {snap}."
-                        )
+                        if rejection_reason:
+                            err = (
+                                f"TikTok Studio rejected the uploaded media ('{rejection_reason}'). "
+                                f"See screenshot {snap}."
+                            )
+                        else:
+                            err = (
+                                f"Caption editor did not appear after attaching media (TikTok Studio may have stalled or rejected the file). "
+                                f"See screenshot {snap}."
+                            )
                         logger.emit_log("ERROR", err)
                         if attempt < max_attempts:
                             last_transient_error = err
