@@ -364,7 +364,7 @@ bool VideoStoryExtractor::applyCliAnalysisJson(const QJsonObject &analysisObj,
     const int sugParts = analysisObj.value(QStringLiteral("suggestedPartCount")).toInt(0);
     if (sugParts >= 1)
     {
-        inOutTemplate.suggestedPartCount = qBound(1, sugParts, 10);
+        inOutTemplate.suggestedPartCount = qBound(1, sugParts, 60);
     }
     if (analysisObj.contains(QStringLiteral("hasColdOpenPreview")))
     {
@@ -1152,7 +1152,7 @@ QString VideoStoryExtractor::_buildSubtitleStage1ArchitectPrompt(
         if (suggestedPartCountHint > 1)
         {
             contextBlock += QStringLiteral("Suggested multi-part split: %1 parts matching the source episode boundaries above.\n")
-                                .arg(qBound(1, suggestedPartCountHint, 10));
+                                .arg(qBound(1, suggestedPartCountHint, 60));
         }
         contextBlock += QStringLiteral("\n");
     }
@@ -1606,7 +1606,7 @@ QCoro::Task<bool> VideoStoryExtractor::_runSubtitleOnlyAiPipeline(
         if (!s1Obj.value(QStringLiteral("cliffhangerPattern")).toString().trimmed().isEmpty())
             candidate.cliffhangerPattern = s1Obj.value(QStringLiteral("cliffhangerPattern")).toString().trimmed();
         const int s1Parts = s1Obj.value(QStringLiteral("suggestedPartCount")).toInt(0);
-        if (s1Parts >= 1) candidate.suggestedPartCount = qBound(1, s1Parts, 10);
+        if (s1Parts >= 1) candidate.suggestedPartCount = qBound(1, s1Parts, 60);
         if (s1Obj.value(QStringLiteral("hasColdOpenPreview")).toBool(false))
             candidate.hasColdOpenPreview = true;
         const QString s1ColdPat = s1Obj.value(QStringLiteral("coldOpenPreviewPattern")).toString().trimmed();
@@ -1732,7 +1732,7 @@ QCoro::Task<ExtractionResult> VideoStoryExtractor::_extractFromSubtitlesOnly(
     }
     if (options.suggestedPartCountHint >= 1)
     {
-        tpl.suggestedPartCount = qBound(1, options.suggestedPartCountHint, 10);
+        tpl.suggestedPartCount = qBound(1, options.suggestedPartCountHint, 60);
     }
     tpl.width = 0;
     tpl.height = 0;

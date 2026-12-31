@@ -84,9 +84,9 @@ struct World3dConfig
 
     // Clip-type target proportions (must sum to 100)
     int dialoguePct = 70;           // 2-5s: Advance conflict; alternate speaker and listener
-    int silentEmotionPct = 10;      // 3-6s: Reveal an emotional change without words
+    int silentEmotionPct = 10;      // 1-3s: Reveal an emotional change without words
     int environmentDetailPct = 15;  // 1-3s: Establish place, shoes and context
-    int otherActionPct = 5;         // 2-5s: Show a decision or meaningful movement
+    int otherActionPct = 5;         // 1-3s: Show a decision or meaningful movement
 
     // CLI selections (persisted by display name)
     QString scriptCliName;
@@ -379,6 +379,7 @@ QString buildLockedVoiceProfile(const World3dCharacter &character);
 QString normalizeClipType(const QString &raw);
 QString clipTypeDisplayLabel(const QString &clipType);
 void clipTypeDurationBounds(const QString &clipType, double *outMinSec, double *outMaxSec);
+void clampSilentSceneDuration(World3dScene &scene);
 
 // Deterministic validators & multi-begin / multi-part helpers
 QStringList validateConfig(const World3dConfig &config);

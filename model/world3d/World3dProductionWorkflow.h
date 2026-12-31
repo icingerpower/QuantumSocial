@@ -145,6 +145,8 @@ public:
                                               bool renderImmediately = true);
     QCoro::Task<StepResult> trimSceneClip(int sceneIdx, double targetSec);
     QCoro::Task<StepResult> assembleFinalVideo(bool force3dOnly = false, int targetPartNumber = 0);
+    // Fast cached 3D Full-Part-1 preview for a specific opening variant (without restarting Step 6).
+    QCoro::Task<StepResult> assemblePart1PreviewForOpening(int openingIndex);
     QCoro::Task<StepResult> exportApprovedOpenings(QString directory);
     // Safe read-only preview merge of ONLY the contiguous [APPROVED] clips finished so far
     // (does not mutate state or manifest, so it can be run live while Step 7 is in progress).

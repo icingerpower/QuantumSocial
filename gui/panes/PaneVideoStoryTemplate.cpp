@@ -2662,7 +2662,7 @@ void PaneVideoStoryTemplate::_onImportTiktokUrl()
     m_pendingCustomName = tplName;
     m_pendingSourceUrl = canonicalUrl;
     m_pendingSourceContextHint = ctxLines.join(QLatin1Char('\n'));
-    m_pendingSuggestedPartCountHint = qBound(1, static_cast<int>(fetchedEps.size()), 10);
+    m_pendingSuggestedPartCountHint = qBound(1, static_cast<int>(fetchedEps.size()), 60);
     setInputMode(QStringLiteral("subtitles_only"));
 
     const double totalDur = cues.last().endSec;

@@ -376,15 +376,15 @@ int VideoStoryTemplate::effectiveSuggestedPartCount() const
     }
     if (suggestedPartCount > 1)
     {
-        return qBound(1, qMax(suggestedPartCount, maxScenePart), 10);
+        return qBound(1, qMax(suggestedPartCount, maxScenePart), 60);
     }
     if (maxScenePart > 1)
     {
-        return qBound(1, maxScenePart, 10);
+        return qBound(1, maxScenePart, 60);
     }
     if (durationSec >= 180.0)
     {
-        return qBound(1, int(std::lround(durationSec / 90.0)), 10);
+        return qBound(1, int(std::lround(durationSec / 90.0)), 60);
     }
     return 1;
 }
@@ -392,7 +392,7 @@ int VideoStoryTemplate::effectiveSuggestedPartCount() const
 QString VideoStoryTemplate::buildWorld3dStoryDnaBrief(int overridePartCount) const
 {
     const int totalSec = qMax(15, int(std::lround(durationSec)));
-    const int parts = overridePartCount > 0 ? qBound(1, overridePartCount, 10) : effectiveSuggestedPartCount();
+    const int parts = overridePartCount > 0 ? qBound(1, overridePartCount, 60) : effectiveSuggestedPartCount();
     const TemplateClipProportions props = computeWorld3dProportions();
 
     QStringList lines;
@@ -908,7 +908,7 @@ VideoStoryTemplate VideoStoryTemplate::fromJson(const QJsonObject &obj)
     tpl.hookMechanic = obj.value(QStringLiteral("hookMechanic")).toString().trimmed();
     tpl.escalationPattern = obj.value(QStringLiteral("escalationPattern")).toString().trimmed();
     tpl.cliffhangerPattern = obj.value(QStringLiteral("cliffhangerPattern")).toString().trimmed();
-    tpl.suggestedPartCount = qBound(1, obj.value(QStringLiteral("suggestedPartCount")).toInt(1), 10);
+    tpl.suggestedPartCount = qBound(1, obj.value(QStringLiteral("suggestedPartCount")).toInt(1), 60);
     tpl.hasColdOpenPreview = obj.value(QStringLiteral("hasColdOpenPreview")).toBool(false);
     tpl.trueBeginSec = qMax(0.0, obj.value(QStringLiteral("trueBeginSec")).toDouble(0.0));
     tpl.coldOpenReplayStartSec = qMax(0.0, obj.value(QStringLiteral("coldOpenReplayStartSec")).toDouble(0.0));

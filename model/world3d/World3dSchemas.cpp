@@ -514,8 +514,8 @@ void clipTypeDurationBounds(const QString &clipType, double *outMinSec, double *
     double mx = 5.0;
     if (t == QLatin1String("silent_emotion"))
     {
-        mn = 3.0;
-        mx = 6.0;
+        mn = 1.0;
+        mx = 3.0;
     }
     else if (t == QLatin1String("env_product"))
     {
@@ -524,11 +524,23 @@ void clipTypeDurationBounds(const QString &clipType, double *outMinSec, double *
     }
     else if (t == QLatin1String("other_action"))
     {
-        mn = 2.0;
-        mx = 5.0;
+        mn = 1.0;
+        mx = 3.0;
     }
     if (outMinSec) *outMinSec = mn;
     if (outMaxSec) *outMaxSec = mx;
+}
+
+void clampSilentSceneDuration(World3dScene &scene)
+{
+    const QString t = normalizeClipType(scene.clipType);
+    if (t == QLatin1String("dialogue"))
+    {
+        return;
+    }
+    double mn = 1.0, mx = 3.0;
+    clipTypeDurationBounds(t, &mn, &mx);
+    scene.targetDurationSec = qBound(mn, scene.targetDurationSec, mx);
 }
 
 QJsonObject World3dConfig::toJson() const
@@ -594,7 +606,7 @@ World3dConfig World3dConfig::fromJson(const QJsonObject &obj)
     c.sourceTemplateDurationSec = qMax(0, obj.value(QStringLiteral("sourceTemplateDurationSec")).toInt(0));
     const int minDur = c.minTargetDurationSec();
     c.targetDurationSec = qMax(minDur, obj.value(QStringLiteral("targetDurationSec")).toInt(minDur));
-    c.totalParts = qBound(1, obj.value(QStringLiteral("totalParts")).toInt(1), 10);
+    c.totalParts = qBound(1, obj.value(QStringLiteral("totalParts")).toInt(1), 60);
     c.numberOfBegins = qBound(1, obj.value(QStringLiteral("numberOfBegins")).toInt(1), 12);
     c.minSecBegin = qBound(3, obj.value(QStringLiteral("minSecBegin")).toInt(10), 60);
     c.enableFlashForwardBegins = obj.value(QStringLiteral("enableFlashForwardBegins")).toBool(false);
@@ -1376,7 +1388,10 @@ QStringList validateScenePlan(const World3dProductionState &state, double propor
         }
         double mn = 1.0, mx = 6.0;
         clipTypeDurationBounds(sc.clipType, &mn, &mx);
-        if (sc.targetDurationSec < mn - 0.5 || sc.targetDurationSec > mx + 1.5)
+        const bool isSilentClip = normalizeClipType(sc.clipType) != QLatin1String("dialogue");
+        const double minAllowed = isSilentClip ? mn : (mn - 0.5);
+        const double maxAllowed = isSilentClip ? mx : (mx + 1.5);
+        if (sc.targetDurationSec < minAllowed || sc.targetDurationSec > maxAllowed)
         {
             issues << QObject::tr("%1 (%2): duration %3s outside recommended %4-%5s range.")
                           .arg(tag, sc.clipType)

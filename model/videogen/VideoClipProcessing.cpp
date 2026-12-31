@@ -68,6 +68,13 @@ struct MediaInfo
     int height = 0;
     double fps = 0.0;
     bool audio = false;
+    QString videoCodec;
+    QString pixFmt;
+    QString videoTimeBase;
+    QString audioCodec;
+    int sampleRate = 0;
+    int channels = 0;
+    QString audioTimeBase;
     QString error;
 };
 
@@ -114,13 +121,23 @@ QCoro::Task<MediaInfo> inspect(QString path)
             info.width = stream.value(QStringLiteral("width")).toInt();
             info.height = stream.value(QStringLiteral("height")).toInt();
             info.duration = stream.value(QStringLiteral("duration")).toString().toDouble();
+            info.videoCodec = stream.value(QStringLiteral("codec_name")).toString().trimmed().toLower();
+            info.pixFmt = stream.value(QStringLiteral("pix_fmt")).toString().trimmed().toLower();
+            info.videoTimeBase = stream.value(QStringLiteral("time_base")).toString().trimmed();
             info.fps = parseFrameRate(stream.value(QStringLiteral("avg_frame_rate")).toString());
             if (info.fps <= 0.0 || info.fps > 240.0)
             {
                 info.fps = parseFrameRate(stream.value(QStringLiteral("r_frame_rate")).toString());
             }
         }
-        info.audio |= stream.value(QStringLiteral("codec_type")).toString() == QLatin1String("audio");
+        if (stream.value(QStringLiteral("codec_type")).toString() == QLatin1String("audio") && !info.audio)
+        {
+            info.audio = true;
+            info.audioCodec = stream.value(QStringLiteral("codec_name")).toString().trimmed().toLower();
+            info.sampleRate = stream.value(QStringLiteral("sample_rate")).toString().toInt();
+            info.channels = stream.value(QStringLiteral("channels")).toInt();
+            info.audioTimeBase = stream.value(QStringLiteral("time_base")).toString().trimmed();
+        }
     }
     if (info.duration <= 0)
     {
@@ -439,6 +456,78 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::merge(
         infos.append(info);
         // A chapter can open twelve decoders at once. Avoid a full thread pool per input.
         args << QStringLiteral("-threads:v") << QStringLiteral("1") << QStringLiteral("-i") << source;
+    }
+
+    // Fast lossless stream-copy path when all inputs share identical H.264/AAC stream parameters
+    // (true for all 3D preview clips), turning a 30s re-encode into a ~0.15s concat.
+    bool canStreamCopy = !infos.isEmpty();
+    const auto &refInfo = infos.first();
+    if (refInfo.videoCodec != QLatin1String("h264")
+        || refInfo.pixFmt != QLatin1String("yuv420p")
+        || !refInfo.audio
+        || refInfo.audioCodec != QLatin1String("aac")
+        || refInfo.sampleRate <= 0
+        || refInfo.channels <= 0
+        || refInfo.videoTimeBase.isEmpty()
+        || refInfo.audioTimeBase.isEmpty())
+    {
+        canStreamCopy = false;
+    }
+    for (int i = 1; canStreamCopy && i < infos.size(); ++i)
+    {
+        const auto &cur = infos[i];
+        if (cur.width != refInfo.width || cur.height != refInfo.height
+            || cur.videoCodec != refInfo.videoCodec
+            || cur.pixFmt != refInfo.pixFmt
+            || cur.videoTimeBase != refInfo.videoTimeBase
+            || !cur.audio
+            || cur.audioCodec != refInfo.audioCodec
+            || cur.sampleRate != refInfo.sampleRate
+            || cur.channels != refInfo.channels
+            || cur.audioTimeBase != refInfo.audioTimeBase
+            || (refInfo.fps > 0.0 && cur.fps > 0.0 && std::abs(cur.fps - refInfo.fps) > 0.15))
+        {
+            canStreamCopy = false;
+        }
+    }
+    if (canStreamCopy)
+    {
+        QTemporaryDir fastTemp(QFileInfo(destination).absolutePath() + QStringLiteral("/.fastmerge-XXXXXX"));
+        if (fastTemp.isValid())
+        {
+            const QString listPath = fastTemp.filePath(QStringLiteral("list.txt"));
+            QFile listFile(listPath);
+            if (listFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            {
+                for (const QString &source : sources)
+                {
+                    QString escaped = QFileInfo(source).absoluteFilePath();
+                    escaped.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+                    listFile.write(QStringLiteral("file '%1'\n").arg(escaped).toUtf8());
+                }
+                listFile.close();
+                const QString fastOut = fastTemp.filePath(QStringLiteral("final.mp4"));
+                const QStringList fastArgs{
+                    QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                    QStringLiteral("-f"), QStringLiteral("concat"),
+                    QStringLiteral("-safe"), QStringLiteral("0"),
+                    QStringLiteral("-i"), listPath,
+                    QStringLiteral("-c"), QStringLiteral("copy"),
+                    QStringLiteral("-movflags"), QStringLiteral("+faststart"),
+                    fastOut
+                };
+                const auto fastRes = co_await run(QStringLiteral("ffmpeg"), fastArgs, 120000);
+                if (fastRes.error.isEmpty() && QFileInfo(fastOut).size() > 1024)
+                {
+                    if (stillCurrent && !stillCurrent()) co_return Result{};
+                    const QString pubErr = publish(fastOut, destination);
+                    if (pubErr.isEmpty())
+                    {
+                        co_return Result{destination, {}};
+                    }
+                }
+            }
+        }
     }
     // Choose the highest-resolution canvas matching the dominant orientation so one
     // lower-res preview clip (e.g. a 360x640 opening take) never downscales HD clips.

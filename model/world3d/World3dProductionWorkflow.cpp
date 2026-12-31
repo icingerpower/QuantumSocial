@@ -1186,9 +1186,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 "TARGET TOTAL DURATION: %3-%12 seconds (~%4 minutes). Keep total scene duration tightly within %3..%12 seconds — do NOT overshoot with extra filler scenes.\n"
                 "REQUIRED CLIP TYPE PROPORTIONS (by total duration):\n"
                 "- \"dialogue\": %5%% (2-5 sec clips advancing conflict; ALTERNATE speakerId and listenerId across consecutive shots!)\n"
-                "- \"silent_emotion\": %6%% (3-6 sec clips revealing an emotional shift without words; dialogueText=\"\")\n"
+                "- \"silent_emotion\": %6%% (1-3 sec clips ONLY revealing an emotional shift without words; NEVER > 3.0s; dialogueText=\"\")\n"
                 "- \"env_product\": %7%% (1-3 sec clips establishing place, shoes, outfits and context; hasPeople=false or detail framing, dialogueText=\"\")\n"
-                "- \"other_action\": %8%% (2-5 sec clips showing a clear decision or meaningful simple movement; dialogueText=\"\")\n\n"
+                "- \"other_action\": %8%% (1-3 sec clips ONLY showing a clear decision or meaningful simple movement; NEVER > 3.0s; dialogueText=\"\")\n\n"
                 "HARD VISUAL RULES:\n"
                 "- Every character must have a full detailed appearance, gender, ageGroup, baseOutfit, outfitStates, primaryColorHex, accentColorHex, heightMeters.\n"
                 "- Every location must have full architectural description, lightingMood, floorColorHex, wallColorHex, keyProps.\n"
@@ -1286,6 +1286,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             for (const QJsonValue &v : obj.value(QStringLiteral("scenes")).toArray())
             {
                 World3dScene sc = World3dScene::fromJson(v.toObject());
+                clampSilentSceneDuration(sc);
                 sc.orderIndex = idx;
                 if (sc.sceneId.isEmpty())
                 {
@@ -1423,9 +1424,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 "BLOCK TARGET DURATION: ~%6 seconds (sum of scene targetDurationSec in this block should be >= %6s).\n"
                 "CLIP TYPE PROPORTIONS TO HIT:\n"
                 "- \"dialogue\": %7%% (2-5s clips; preserve EVERY spoken line from this block; ALTERNATE speakerId and listenerId!)\n"
-                "- \"silent_emotion\": %8%% (3-6s clips revealing silent emotional reaction; dialogueText=\"\")\n"
+                "- \"silent_emotion\": %8%% (1-3s clips ONLY revealing silent emotional reaction; NEVER > 3.0s; dialogueText=\"\")\n"
                 "- \"env_product\": %9%% (1-3s clips establishing place, props, shoes, or detail; hasPeople=false or detail shot; dialogueText=\"\")\n"
-                "- \"other_action\": %10%% (2-5s clips showing a clear decision or simple movement; dialogueText=\"\")\n\n"
+                "- \"other_action\": %10%% (1-3s clips ONLY showing a clear decision or simple movement; NEVER > 3.0s; dialogueText=\"\")\n\n"
                 "STRICT RULES:\n"
                 "- Use ONLY exact character IDs and location IDs from the Bible below.\n"
                 "- Number sceneId starting from 'scene_%11' (2-digit or 3-digit sequential).\n"
@@ -1489,6 +1490,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             for (const QJsonValue &v : blockScenes)
             {
                 World3dScene sc = World3dScene::fromJson(v.toObject());
+                clampSilentSceneDuration(sc);
                 sc.orderIndex = int(m_state.scenes.size());
                 sc.partNumber = blk.partNumber;
                 sc.sceneId = QStringLiteral("scene_%1").arg(sc.orderIndex + 1, 3, 10, QLatin1Char('0'));
@@ -1668,6 +1670,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             for (const QJsonValue &v : updatedArr)
             {
                 World3dScene sc = World3dScene::fromJson(v.toObject());
+                clampSilentSceneDuration(sc);
                 sc.orderIndex = idx;
                 if (sc.sceneId.isEmpty())
                 {
@@ -2244,6 +2247,7 @@ World3dScene sanitizeOpeningScene(const QJsonObject &rawObj,
                                   const QList<World3dCharacter> &allChars)
 {
     World3dScene sc = World3dScene::fromJson(rawObj);
+    clampSilentSceneDuration(sc);
     sc.sceneId = sceneId;
     sc.partNumber = 1;
     sc.orderIndex = orderIndex;
@@ -2925,7 +2929,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ge
                 "DO NOT call any tools, DO NOT inspect files, and DO NOT run shell commands. Output ONLY raw JSON.\n\n"
                 "Create ALTERNATE OPENING VERSION #%1 of %2 engineered for MAXIMUM FIRST-5-SECONDS RETENTION.\n"
                 "MINIMUM OPENING DURATION: STRICTLY GREATER THAN %3 seconds (e.g. %4-%5 seconds total), "
-                "built from COMPLETE small scenes (2-5s dialogue / 2-4s emotion / 1-3s detail / 2-4s action). "
+                "built from COMPLETE small scenes (2-5s dialogue / 1-3s emotion / 1-3s detail / 1-3s action). "
                 "NEVER cut mid-scene at exactly %3s — every small scene must finish cleanly.\n\n"
                 "%10\n\n"
                 "HARD FIRST-5-SECONDS RULES:\n"
@@ -3253,9 +3257,13 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
                 speechEndRel = qMax(speechStartRel + 0.5, bounds.value("speechEndSec").toDouble(te) - ts + 0.18);
             }
         }
-        else if (scene.targetDurationSec > 1.2 && keepEnd > scene.targetDurationSec + 0.45)
+        else
         {
-            keepEnd = qMin(keepEnd, qMax(2.0, scene.targetDurationSec + 0.25));
+            const double silentCapSec = qBound(1.0, scene.targetDurationSec, 3.0);
+            if (keepEnd > silentCapSec)
+            {
+                keepEnd = silentCapSec;
+            }
         }
 
         const double keepDur = qMax(1.0, keepEnd - keepStart);
@@ -3431,17 +3439,30 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
     // Auto-normalize accidental landscape clips (e.g. Gemini 1280x720) to full-bleed 9:16 vertical 720x1280
     // so merging with 9:16 Flow/Grok clips never creates ugly black letterbox bars, AND upscale low-res
     // styled portrait clips (e.g. 360x640) to 720x1280 before burning subtitles so text stays crisp HD.
+    const double silentCapSec = (!hasDialogue) ? qBound(1.0, scene.targetDurationSec, 3.0) : 0.0;
+    const bool needsSilentTrim = (!hasDialogue && inputMeta.durationSec > silentCapSec + 0.08);
     const QString silentVideoPath = QDir(_videosDir()).absoluteFilePath(
         QStringLiteral("%1_video_only.mp4").arg(scene.sceneId));
     QStringList stripArgs;
     stripArgs << QStringLiteral("-y") << QStringLiteral("-v") << QStringLiteral("error")
-              << QStringLiteral("-i") << inputVideoPath
-              << QStringLiteral("-an");
+              << QStringLiteral("-i") << inputVideoPath;
+    if (needsSilentTrim)
+    {
+        stripArgs << QStringLiteral("-t") << QString::number(silentCapSec, 'f', 3);
+    }
+    stripArgs << QStringLiteral("-an");
     if (needsPortraitCrop || needsPortraitUpscale)
     {
         stripArgs << QStringLiteral("-vf")
                   << QStringLiteral("scale=720:1280:force_original_aspect_ratio=increase:flags=lanczos,crop=720:1280,setsar=1")
                   << QStringLiteral("-c:v") << QStringLiteral("libx264")
+                  << QStringLiteral("-preset") << QStringLiteral("fast")
+                  << QStringLiteral("-crf") << QStringLiteral("18")
+                  << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p");
+    }
+    else if (needsSilentTrim)
+    {
+        stripArgs << QStringLiteral("-c:v") << QStringLiteral("libx264")
                   << QStringLiteral("-preset") << QStringLiteral("fast")
                   << QStringLiteral("-crf") << QStringLiteral("18")
                   << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p");
@@ -3658,7 +3679,14 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
     QList<Example> examples;
     QStringList warnings;
     QSet<QString> seen;
+    QMap<QString, QString> itemVisualHashes;
     QCryptographicHash fingerprint(QCryptographicHash::Sha256);
+    const auto allDesigns = m_state.world3dSceneSpec.value(QStringLiteral("designs")).toObject();
+    auto hashVisualJson = [&](const QJsonObject &obj) -> QString {
+        return QString::fromLatin1(
+            QCryptographicHash::hash(QJsonDocument(obj).toJson(QJsonDocument::Compact),
+                                     QCryptographicHash::Sha256).toHex());
+    };
     auto inspect = [&](const World3dScene &scene) {
         if (part > 0 && scene.partNumber != part) return;
         auto staging = stageShot(m_state, scene);
@@ -3668,18 +3696,61 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         if (!location) return;
         if (scene.hasPeople)
         {
-            keys << "room/" + scene.locationId;
+            const QString roomKey = QStringLiteral("room/") + scene.locationId;
+            keys << roomKey;
+            if (!itemVisualHashes.contains(roomKey))
+            {
+                itemVisualHashes.insert(roomKey, hashVisualJson(QJsonObject{
+                    {QStringLiteral("style"), m_state.config.styleId},
+                    {QStringLiteral("location"), location->toJson()},
+                    {QStringLiteral("design"), allDesigns.value(roomKey)},
+                    {QStringLiteral("locDesign"), allDesigns.value(scene.locationId)},
+                }));
+            }
             for (const auto &entry : staging["characters"].toArray())
             {
                 const auto actor = entry.toObject();
+                const auto cid = actor["id"].toString();
                 const auto clothes = actor["baseOutfit"].toString();
-                keys << "actor/" + actor["id"].toString() + "/" + clothes;
+                const QString actorKey = QStringLiteral("actor/") + cid + QLatin1Char('/') + clothes;
+                keys << actorKey;
                 labels << actor["name"].toString() + " — " + clothes;
+                if (!itemVisualHashes.contains(actorKey))
+                {
+                    QJsonObject actorVisual{
+                        {QStringLiteral("style"), m_state.config.styleId},
+                        {QStringLiteral("id"), cid},
+                        {QStringLiteral("gender"), actor["gender"]},
+                        {QStringLiteral("appearance"), actor["appearance"]},
+                        {QStringLiteral("baseOutfit"), clothes},
+                        {QStringLiteral("primaryColorHex"), actor["primaryColorHex"]},
+                        {QStringLiteral("accentColorHex"), actor["accentColorHex"]},
+                        {QStringLiteral("heightMeters"), actor["heightMeters"]},
+                        {QStringLiteral("design"), allDesigns.value(QStringLiteral("actor/") + cid)},
+                    };
+                    if (const auto *ch = m_state.findCharacter(cid))
+                    {
+                        actorVisual.insert(QStringLiteral("ageGroup"), ch->ageGroup);
+                    }
+                    itemVisualHashes.insert(actorKey, hashVisualJson(actorVisual));
+                }
             }
             if (shot.contains("holder"))
             {
-                keys << "held/" + shot["holder"].toString() + "/" + shot["detail"].toString();
+                const QString detail = shot["detail"].toString();
+                const QString heldKey = QStringLiteral("held/") + shot["holder"].toString() + QLatin1Char('/') + detail;
+                keys << heldKey;
                 labels << scene.actionSummary.left(220);
+                if (!itemVisualHashes.contains(heldKey))
+                {
+                    itemVisualHashes.insert(heldKey, hashVisualJson(QJsonObject{
+                        {QStringLiteral("style"), m_state.config.styleId},
+                        {QStringLiteral("holder"), shot["holder"]},
+                        {QStringLiteral("detail"), detail},
+                        {QStringLiteral("design"), allDesigns.value(heldKey)},
+                        {QStringLiteral("propDesign"), allDesigns.value(QStringLiteral("prop/") + detail)},
+                    }));
+                }
             }
             // Show clothes head to toe even when a character first speaks in close-up.
             shot["size"] = "wide";
@@ -3702,6 +3773,16 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
             keys << key;
             labels << scene.sceneId + " — " + (scene.actionSummary.isEmpty()
                             ? scene.visualDescription : scene.actionSummary).left(220);
+            if (!itemVisualHashes.contains(key))
+            {
+                itemVisualHashes.insert(key, hashVisualJson(QJsonObject{
+                    {QStringLiteral("style"), m_state.config.styleId},
+                    {QStringLiteral("location"), location->toJson()},
+                    {QStringLiteral("shot"), shot},
+                    {QStringLiteral("design"), allDesigns.value(key)},
+                    {QStringLiteral("sceneDesign"), allDesigns.value(scene.sceneId)},
+                }));
+            }
         }
         if (std::all_of(keys.cbegin(), keys.cend(), [&](const QString &key) { return seen.contains(key); })) return;
         for (const auto &key : keys) seen.insert(key);
@@ -3729,13 +3810,29 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
     const QString key = QString::number(part);
     const QString revision = QString::fromLatin1(fingerprint.result().toHex());
     auto approved = m_state.world3dSceneSpec.value("referenceApprovals").toObject();
-    if (approved.value(key).toString() == revision) co_return StepResult{true, {}, {}};
+    auto approvedItems = m_state.world3dSceneSpec.value(QStringLiteral("referenceApprovedItems")).toObject();
+    bool allItemsAlreadyApproved = !itemVisualHashes.isEmpty();
+    for (auto it = itemVisualHashes.cbegin(); it != itemVisualHashes.cend(); ++it)
+    {
+        if (approvedItems.value(it.key()).toString() != it.value())
+        {
+            allItemsAlreadyApproved = false;
+            break;
+        }
+    }
+    if (approved.value(key).toString() == revision || allItemsAlreadyApproved)
+    {
+        co_return StepResult{true, {}, {}};
+    }
     // Keep requests part-local, deduplicate sets, and bound the number of models per call.
     auto design = [&](const QMap<QString, QJsonObject> &requests) -> QCoro::Task<bool> {
         bool changed = false;
+        const int batchCount = (int(requests.size()) + 3) / 4;
+        int batchIndex = 0;
         auto it = requests.cbegin();
         while (it != requests.cend() && !m_cancelled && ctx.threeDGenCli)
         {
+            ++batchIndex;
             QJsonArray batch;
             QSet<QString> pending;
             while (it != requests.cend() && batch.size() < 4)
@@ -3744,7 +3841,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 pending.insert(it.key());
                 ++it;
             }
-            emit stageProgress(6, 9, tr("Designing missing props for the 3D review…"));
+            emit stageProgress(6, 9, batchCount > 1
+                ? tr("Designing missing props for the 3D review (%1/%2)…").arg(batchIndex).arg(batchCount)
+                : tr("Designing missing props for the 3D review…"));
             const auto response = co_await ctx.threeDGenCli->runPrompt(designPrompt(batch), m_projectDir);
             if (m_cancelled || !response.processStarted || response.exitCode != 0) break;
             const auto models = extractJsonObject(response.output)["models"].toArray();
@@ -3935,11 +4034,18 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
     if (m_cancelled || !action.approve)
         co_return StepResult{false, tr("Stopped before animation. Resume to review the references again."), {}};
     const auto previous = approved;
+    const auto previousItems = approvedItems;
     approved.insert(key, revision);
+    for (auto it = itemVisualHashes.cbegin(); it != itemVisualHashes.cend(); ++it)
+    {
+        approvedItems.insert(it.key(), it.value());
+    }
     m_state.world3dSceneSpec["referenceApprovals"] = approved;
+    m_state.world3dSceneSpec[QStringLiteral("referenceApprovedItems")] = approvedItems;
     if (!saveManifest())
     {
         m_state.world3dSceneSpec["referenceApprovals"] = previous;
+        m_state.world3dSceneSpec[QStringLiteral("referenceApprovedItems")] = previousItems;
         co_return StepResult{false, tr("Could not save reference approval."), {}};
     }
     co_return StepResult{true, {}, {}};
@@ -4067,6 +4173,19 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
         }
     }
 
+    int renderTotal = 0;
+    for (int i = 0; i < m_state.scenes.size(); ++i)
+    {
+        const bool partMatches = (targetPartNumber <= 0) || (m_state.scenes[i].partNumber == targetPartNumber);
+        const bool shouldRun = (onlySceneIdx < 0)
+            ? (partMatches && needsRender(m_state.scenes[i]))
+            : (i == onlySceneIdx);
+        if (shouldRun && !(skipOriginalOpening && i < m_state.openingPrefixSceneCount))
+        {
+            ++renderTotal;
+        }
+    }
+    int renderDone = 0;
     double offsetSec = 0.0;
     for (int i = 0; i < m_state.scenes.size(); ++i)
     {
@@ -4080,13 +4199,14 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             : (i == onlySceneIdx);
         if (shouldRun && !(skipOriginalOpening && i < m_state.openingPrefixSceneCount))
         {
+            ++renderDone;
             if (!m_state.beginVariants.isEmpty() && i < m_state.beginVariants.first().scenes.size())
             {
                 m_state.beginVariants.first().preview3dPath.clear();
                 m_state.beginVariants.first().assembledPath.clear();
             }
             emit stageProgress(6, 9, tr("Step 6/9: Rendering 3D scene %1/%2 (%3, Part %4)…")
-                                         .arg(i + 1).arg(m_state.scenes.size())
+                                         .arg(renderDone).arg(qMax(1, renderTotal))
                                          .arg(m_state.scenes[i].sceneId).arg(m_state.scenes[i].partNumber));
             emit logMessage(tr("[Step 6] Rendering 3D + locked voice for %1 (Part %2)…")
                                 .arg(m_state.scenes[i].sceneId).arg(m_state.scenes[i].partNumber));
@@ -4125,6 +4245,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 {
                     variant.preview3dPath.clear();
                     variant.assembledPath.clear();
+                    emit stageProgress(6, 9, tr("Step 6/9: Rendering 3D Begin %1 scene %2/%3 (%4)…")
+                                                 .arg(variant.variantIndex).arg(s + 1).arg(variant.scenes.size()).arg(bsc.sceneId));
                     emit logMessage(tr("[Step 6] Rendering Begin %1 scene %2/%3 (%4)…")
                                         .arg(variant.variantIndex).arg(s + 1).arg(variant.scenes.size()).arg(bsc.sceneId));
                     const StepResult br = co_await _render3dSceneObject(ctx, bsc, bOff);
@@ -6538,6 +6660,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::in
     }
 
     World3dScene inserted = World3dScene::fromJson(obj);
+    clampSilentSceneDuration(inserted);
     const QString risk = validateSimpleAction(inserted.actionSummary + QLatin1Char(' ') + inserted.visualDescription);
     if (!risk.isEmpty())
     {
@@ -6747,6 +6870,70 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::as
     saveManifest();
     emit stateChanged();
     co_return StepResult{true, tr("Assembled %1 clip(s) into %2.").arg(clips.size()).arg(outName), merged.path};
+}
+
+QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::assemblePart1PreviewForOpening(
+    int openingIndex)
+{
+    if (openingIndex < 0 || openingIndex >= m_state.beginVariants.size())
+    {
+        co_return StepResult{false, tr("Invalid opening index."), {}};
+    }
+    const int targetPart = m_state.config.totalParts > 1 ? 1 : 0;
+    QStringList clips;
+    const QString err = deliveryClips(clips, /*force3dOnly=*/true, targetPart, openingIndex);
+    if (!err.isEmpty())
+    {
+        co_return StepResult{false, err, {}};
+    }
+
+    const QString partSuffix = (targetPart > 0 && m_state.config.totalParts > 1)
+        ? QStringLiteral("_part%1").arg(targetPart)
+        : QString{};
+    const QString beginSuffix = (m_state.beginVariants.size() > 1)
+        ? QStringLiteral("_b%1").arg(m_state.beginVariants[openingIndex].variantIndex)
+        : QString{};
+    const QString outName = QStringLiteral("preview_3d%1%2.mp4").arg(partSuffix, beginSuffix);
+    const QString outPath = QDir(_videosDir()).absoluteFilePath(outName);
+
+    // Reuse cached file immediately if it exists and is newer than every input clip.
+    bool cacheFresh = false;
+    const QFileInfo outInfo(outPath);
+    if (outInfo.exists() && outInfo.size() > 1024)
+    {
+        const QDateTime outMod = outInfo.lastModified();
+        cacheFresh = true;
+        for (const QString &clip : clips)
+        {
+            const QFileInfo ci(clip);
+            if (!ci.exists() || ci.lastModified() > outMod)
+            {
+                cacheFresh = false;
+                break;
+            }
+        }
+    }
+
+    QString finalPath = outPath;
+    if (!cacheFresh)
+    {
+        const auto merged = co_await VideoClipProcessing::merge(clips, outPath);
+        if (!merged.error.isEmpty() || merged.path.isEmpty())
+        {
+            co_return StepResult{false, tr("Part 1 opening preview failed: %1").arg(merged.error), {}};
+        }
+        finalPath = merged.path;
+    }
+
+    if (openingIndex == m_state.activeBeginIndex() && hasCurrentStage(1))
+    {
+        m_state.preview3dVideoPath = finalPath;
+        m_state.partPreview3dPaths.insert(1, finalPath);
+        m_state.previewRevisions.insert(1, previewRevision(1));
+        saveManifest();
+        emit stateChanged();
+    }
+    co_return StepResult{true, tr("Part 1 preview ready for Begin %1.").arg(m_state.beginVariants[openingIndex].variantIndex), finalPath};
 }
 
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::exportApprovedOpenings(QString directory)

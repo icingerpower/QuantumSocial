@@ -73,6 +73,7 @@ import re
 import sys
 import time
 import urllib.parse
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -256,13 +257,139 @@ def parse_vtt_cues(raw_text: str) -> List[Tuple[float, float, str]]:
     return cues
 
 
+def is_matching_youtube_timedtext_url(url: str, expected_video_id: str) -> bool:
+    """Returns True only if `url` is a YouTube timedtext endpoint for `expected_video_id`.
+
+    Pre-roll and mid-roll YouTube ads fire `/api/timedtext?v=<AD_VIDEO_ID>...` with a
+    different `v=` parameter than the target video; this filter strictly rejects them.
+    """
+    vid = (expected_video_id or "").strip()
+    if not vid or not url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    if "timedtext" not in (parsed.path or "").lower():
+        return False
+    qs = urllib.parse.parse_qs(parsed.query)
+    return vid in qs.get("v", [])
+
+
+def build_youtube_json3_url(base_url: str) -> str:
+    """Returns a YouTube timedtext `baseUrl` normalized with `fmt=json3`."""
+    if not base_url:
+        return ""
+    parts = urllib.parse.urlsplit(base_url)
+    pairs = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() != "fmt"
+    ]
+    pairs.append(("fmt", "json3"))
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(pairs), parts.fragment))
+
+
+def select_best_youtube_caption_track(
+    tracks: Sequence[Dict[str, Any]],
+    pref_lang: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Selects the best caption track from `ytInitialPlayerResponse` captionTracks."""
+    pref = (pref_lang or "").strip().lower()
+    pref_base = pref.split("-")[0] if pref else ""
+    best: Optional[Dict[str, Any]] = None
+    best_score = -10_000
+    for tr in tracks or []:
+        if not isinstance(tr, dict):
+            continue
+        base_url = str(tr.get("baseUrl") or "").strip()
+        if not base_url:
+            continue
+        lc = str(tr.get("languageCode") or "").strip().lower()
+        lc_base = lc.split("-")[0] if lc else ""
+        kind = str(tr.get("kind") or "").strip().lower()
+        score = 0
+        if pref:
+            if lc == pref:
+                score += 100
+            elif lc_base and lc_base == pref_base:
+                score += 80
+        else:
+            if lc == "en" or lc_base == "en":
+                score += 40
+        if kind != "asr":
+            score += 25
+        if "tlang=" not in base_url.lower():
+            score += 10
+        if score > best_score:
+            best_score = score
+            best = tr
+    return best
+
+
+def _parse_youtube_xml_cues(raw_text: str) -> List[Tuple[float, float, str]]:
+    """Parses YouTube timedtext XML (srv3 `<p t= d=>` or legacy `<text start= dur=>`)."""
+    try:
+        root = ET.fromstring(raw_text)
+    except Exception:
+        return []
+    cues: List[Tuple[float, float, str]] = []
+    p_nodes = root.findall(".//p")
+    if p_nodes:
+        for node in p_nodes:
+            t_attr = node.attrib.get("t")
+            if t_attr is None:
+                continue
+            try:
+                t_start = float(t_attr) / 1000.0
+                d_sec = float(node.attrib.get("d") or 2000.0) / 1000.0
+            except ValueError:
+                continue
+            txt = "".join(node.itertext()).replace("\n", " ")
+            txt = html.unescape(re.sub(r"\s+", " ", txt)).strip()
+            if txt.startswith(">>"):
+                txt = "- " + txt.lstrip(">").strip()
+            if not txt or txt.lower() in ("[music]", "[applause]"):
+                continue
+            t_end = max(t_start + 0.2, t_start + d_sec)
+            if cues and abs(cues[-1][0] - t_start) < 0.05 and cues[-1][2] == txt:
+                continue
+            cues.append((t_start, t_end, txt))
+    else:
+        for node in root.findall(".//text"):
+            s_attr = node.attrib.get("start")
+            if s_attr is None:
+                continue
+            try:
+                t_start = float(s_attr)
+                d_sec = float(node.attrib.get("dur") or 2.0)
+            except ValueError:
+                continue
+            txt = "".join(node.itertext()).replace("\n", " ")
+            txt = html.unescape(re.sub(r"\s+", " ", txt)).strip()
+            if txt.startswith(">>"):
+                txt = "- " + txt.lstrip(">").strip()
+            if not txt or txt.lower() in ("[music]", "[applause]"):
+                continue
+            t_end = max(t_start + 0.2, t_start + d_sec)
+            if cues and abs(cues[-1][0] - t_start) < 0.05 and cues[-1][2] == txt:
+                continue
+            cues.append((t_start, t_end, txt))
+    cues.sort(key=lambda c: (c[0], c[1]))
+    return cues
+
+
 def parse_youtube_json3_cues(raw_text: str) -> List[Tuple[float, float, str]]:
-    """Parses YouTube timedtext JSON3 format into sorted (startSec, endSec, text) cues."""
+    """Parses YouTube timedtext JSON3, XML (srv3/transcript), or WebVTT into sorted cues."""
     if not raw_text:
         return []
     try:
         data = json.loads(raw_text)
     except Exception:
+        if raw_text.lstrip().startswith("<"):
+            xml_cues = _parse_youtube_xml_cues(raw_text)
+            if xml_cues:
+                return xml_cues
         return parse_vtt_cues(raw_text)
     cues: List[Tuple[float, float, str]] = []
     for ev in data.get("events") or []:
@@ -282,6 +409,96 @@ def parse_youtube_json3_cues(raw_text: str) -> List[Tuple[float, float, str]]:
         cues.append((t_start, t_end, txt))
     cues.sort(key=lambda c: (c[0], c[1]))
     return cues
+
+
+def parse_youtube_timestamp_sec(ts_text: str) -> Optional[float]:
+    """Parses a YouTube transcript timestamp like '0:00', '12:34', or '1:02:05' into seconds."""
+    cleaned = re.sub(r"[^\d:]", "", (ts_text or "").strip())
+    if not cleaned:
+        return None
+    parts = [p for p in cleaned.split(":") if p != ""]
+    if len(parts) not in (2, 3):
+        return None
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        return float(nums[0] * 60 + nums[1])
+    return float(nums[0] * 3600 + nums[1] * 60 + nums[2])
+
+
+def parse_youtube_transcript_segments(
+    segments: Sequence[Dict[str, Any]],
+    video_duration_sec: float = 0.0,
+) -> List[Tuple[float, float, str]]:
+    """Converts YouTube 'Show transcript' panel `{timestamp, text}` items into timed cues."""
+    parsed: List[Tuple[float, str]] = []
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        t_sec = parse_youtube_timestamp_sec(str(seg.get("timestamp") or ""))
+        if t_sec is None:
+            continue
+        txt = html.unescape(re.sub(r"\s+", " ", str(seg.get("text") or ""))).strip()
+        if txt.startswith(">>"):
+            txt = "- " + txt.lstrip(">").strip()
+        if not txt or txt.lower() in ("[music]", "[applause]"):
+            continue
+        if parsed and abs(parsed[-1][0] - t_sec) < 0.05 and parsed[-1][1] == txt:
+            continue
+        parsed.append((t_sec, txt))
+    parsed.sort(key=lambda item: item[0])
+    cues: List[Tuple[float, float, str]] = []
+    for idx, (t_start, txt) in enumerate(parsed):
+        if idx + 1 < len(parsed):
+            nxt = parsed[idx + 1][0]
+            t_end = max(t_start + 0.5, min(nxt, t_start + 15.0)) if nxt > t_start else t_start + 4.0
+        else:
+            if video_duration_sec > t_start + 0.5:
+                t_end = min(float(video_duration_sec), t_start + 10.0)
+            else:
+                t_end = t_start + 4.0
+        cues.append((t_start, t_end, txt))
+    return cues
+
+
+def pick_best_youtube_timedtext_blob(
+    blobs: Sequence[Tuple[str, str, str]],
+    pref_lang: str = "",
+) -> Tuple[List[Tuple[float, float, str]], str]:
+    """Picks the highest-quality parsed cue list from captured `(lang, url, raw_text)` blobs."""
+    pref = (pref_lang or "").strip().lower()
+    pref_base = pref.split("-")[0] if pref else ""
+    best_cues: List[Tuple[float, float, str]] = []
+    best_lang = pref_lang or "en"
+    best_score = -10_000.0
+    for lang, url, txt in blobs:
+        cues = parse_youtube_json3_cues(txt)
+        if not cues:
+            continue
+        lc = (lang or "").strip().lower()
+        lc_base = lc.split("-")[0] if lc else ""
+        url_l = (url or "").lower()
+        score = 0.0
+        if pref:
+            if lc == pref:
+                score += 100.0
+            elif lc_base and lc_base == pref_base:
+                score += 80.0
+        elif lc == "en" or lc_base == "en":
+            score += 40.0
+        if "kind=asr" not in url_l:
+            score += 20.0
+        if "tlang=" not in url_l:
+            score += 10.0
+        # Break ties / reward fuller transcripts
+        score += min(len(cues), 500) * 0.05
+        if score > best_score:
+            best_score = score
+            best_cues = cues
+            best_lang = lang or best_lang
+    return best_cues, best_lang
 
 
 def detect_loop_and_cold_open(
@@ -1175,55 +1392,279 @@ def run_fetch(req: Dict[str, Any]) -> int:
 
             if parsed_url["kind"] == "youtube":
                 yt_url = parsed_url["canonical_url"]
-                yt_blobs: List[str] = []
+                target_vid_id = parsed_url["video_id"]
+                yt_blobs: List[Tuple[str, str, str]] = []
+                yt_ads_encountered = 0
 
                 def on_yt_resp(resp: Any) -> None:
+                    nonlocal yt_ads_encountered
                     try:
-                        if "timedtext" in resp.url:
-                            txt = resp.text()
-                            if len(txt) > 50:
-                                yt_blobs.append(txt)
-                                logger.emit("API", f"Captured YouTube timedtext ({len(txt)} chars)")
+                        parsed_resp = urllib.parse.urlparse(resp.url)
+                        if "timedtext" not in (parsed_resp.path or "").lower():
+                            return
+                        qs_resp = urllib.parse.parse_qs(parsed_resp.query)
+                        if not is_matching_youtube_timedtext_url(resp.url, target_vid_id):
+                            other_v = (qs_resp.get("v") or ["?"])[0]
+                            yt_ads_encountered += 1
+                            logger.emit(
+                                "AD",
+                                f"Ignored YouTube timedtext for unrelated/ad video v={other_v} (expected v={target_vid_id})",
+                            )
+                            return
+                        txt = resp.text()
+                        if len(txt) > 50:
+                            lang_val = (qs_resp.get("tlang") or qs_resp.get("lang") or [""])[0]
+                            yt_blobs.append((lang_val, resp.url, txt))
+                            logger.emit(
+                                "API",
+                                f"Captured YouTube timedtext for {target_vid_id} ({len(txt)} chars, lang={lang_val or '?'})",
+                            )
                     except Exception:
                         pass
 
                 page.on("response", on_yt_resp)
                 logger.emit("NAVIGATION", f"Opening YouTube video {yt_url} ...")
                 page.goto(yt_url, wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(3500)
+                page.wait_for_timeout(3000)
 
                 for label in ("Reject all", "Tout refuser", "Accept all", "Tout accepter"):
                     try:
                         btn = page.locator(f'button:has-text("{label}")').first
                         if btn.count() > 0 and btn.is_visible():
                             btn.click(timeout=3000)
-                            page.wait_for_timeout(2500)
+                            page.wait_for_timeout(2000)
                             break
                     except Exception:
                         pass
 
-                if not yt_blobs:
+                # Read video metadata + target video's captionTracks directly from ytInitialPlayerResponse
+                # (immune to pre-roll ads, because ytInitialPlayerResponse belongs to the requested video).
+                yt_meta: Dict[str, Any] = {}
+                caption_tracks: List[Dict[str, Any]] = []
+                meta_deadline = time.monotonic() + 5.0
+                while time.monotonic() < meta_deadline:
                     try:
-                        cc = page.locator("button.ytp-subtitles-button").first
-                        if cc.count() > 0:
-                            cc.click(timeout=4000)
-                            page.wait_for_timeout(3500)
-                    except Exception as exc:
-                        logger.emit("SUBTITLE", f"YouTube CC click warning: {exc}")
+                        yt_meta = page.evaluate(
+                            """(expectedId) => {
+                                const pr = window.ytInitialPlayerResponse || {};
+                                const vd = pr.videoDetails || {};
+                                const tracks = (
+                                    pr.captions
+                                    && pr.captions.playerCaptionsTracklistRenderer
+                                    && Array.isArray(pr.captions.playerCaptionsTracklistRenderer.captionTracks)
+                                ) ? pr.captions.playerCaptionsTracklistRenderer.captionTracks : [];
+                                return {
+                                    videoId: vd.videoId || '',
+                                    matchesExpected: !expectedId || (vd.videoId === expectedId),
+                                    title: vd.title || document.title || '',
+                                    author: vd.author || '',
+                                    lengthSeconds: Number(vd.lengthSeconds || 0),
+                                    description: (vd.shortDescription || '').slice(0, 800),
+                                    captionTracks: tracks.map(t => ({
+                                        baseUrl: t.baseUrl || '',
+                                        languageCode: t.languageCode || '',
+                                        kind: t.kind || '',
+                                        vssId: t.vssId || '',
+                                    })),
+                                };
+                            }""",
+                            target_vid_id,
+                        )
+                        if yt_meta.get("matchesExpected") and (yt_meta.get("captionTracks") or yt_meta.get("title")):
+                            caption_tracks = yt_meta.get("captionTracks") or []
+                            break
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(400)
 
-                yt_meta = page.evaluate(
-                    """() => {
-                        const pr = window.ytInitialPlayerResponse || {};
-                        const vd = pr.videoDetails || {};
-                        return {
-                            title: vd.title || document.title || '',
-                            author: vd.author || '',
-                            lengthSeconds: Number(vd.lengthSeconds || 0),
-                            description: (vd.shortDescription || '').slice(0, 800)
-                        };
-                    }"""
-                )
-                raw_cues = parse_youtube_json3_cues(yt_blobs[0]) if yt_blobs else []
+                raw_cues: List[Tuple[float, float, str]] = []
+                detected_lang = pref_lang or "en"
+
+                # Primary strategy: directly fetch the target video's captionTrack URL inside page context
+                best_track = select_best_youtube_caption_track(caption_tracks, pref_lang)
+                if best_track is not None:
+                    direct_url = build_youtube_json3_url(str(best_track.get("baseUrl") or ""))
+                    track_lang = str(best_track.get("languageCode") or "")
+                    logger.emit(
+                        "API",
+                        f"Attempting direct captionTrack fetch for {target_vid_id} "
+                        f"(lang={track_lang or '?'}, kind={best_track.get('kind') or 'manual'})",
+                    )
+                    try:
+                        direct_txt = page.evaluate(
+                            """async (u) => {
+                                try {
+                                    const r = await fetch(u, { credentials: 'include' });
+                                    if (!r.ok) return '';
+                                    return await r.text();
+                                } catch (e) {
+                                    return '';
+                                }
+                            }""",
+                            direct_url,
+                        )
+                        if isinstance(direct_txt, str) and len(direct_txt) > 50:
+                            direct_cues = parse_youtube_json3_cues(direct_txt)
+                            if direct_cues:
+                                raw_cues = direct_cues
+                                detected_lang = track_lang or detected_lang
+                                logger.emit(
+                                    "SUBTITLE",
+                                    f"Fetched {len(raw_cues)} YouTube cues directly from captionTracks (lang={detected_lang}).",
+                                )
+                    except Exception as exc:
+                        logger.emit("SUBTITLE", f"Direct YouTube captionTrack fetch warning: {exc}")
+
+                # Secondary strategy (immune to pre-roll ads, PO-tokens, and empty hl= auto-dub tracks):
+                # Open YouTube's built-in "Show transcript" / "Afficher la transcription" panel and read
+                # all timestamped segments directly from the DOM.
+                if not raw_cues:
+                    try:
+                        for expand_sel in (
+                            "tp-yt-paper-button#expand",
+                            "#description-inline-expander #expand",
+                            "ytd-text-inline-expander #expand",
+                        ):
+                            try:
+                                eloc = page.locator(expand_sel).first
+                                if eloc.count() > 0 and eloc.is_visible():
+                                    eloc.click(timeout=2500)
+                                    page.wait_for_timeout(900)
+                                    break
+                            except Exception:
+                                pass
+
+                        transcript_clicked = False
+                        for tr_sel in (
+                            "ytd-video-description-transcript-section-renderer button",
+                            "button:has-text('Show transcript')",
+                            "button:has-text('Afficher la transcription')",
+                            "button[aria-label*='transcript' i]",
+                            "button[aria-label*='transcription' i]",
+                        ):
+                            try:
+                                tloc = page.locator(tr_sel).first
+                                if tloc.count() > 0:
+                                    tloc.scroll_into_view_if_needed(timeout=3000)
+                                    tloc.click(timeout=3000)
+                                    transcript_clicked = True
+                                    logger.emit("API", f"Opened YouTube transcript panel ({tr_sel}).")
+                                    break
+                            except Exception:
+                                pass
+
+                        if transcript_clicked:
+                            tr_deadline = time.monotonic() + 8.0
+                            dom_segments: List[Dict[str, str]] = []
+                            while time.monotonic() < tr_deadline:
+                                dom_segments = page.evaluate(
+                                    """() => {
+                                        const nodes = document.querySelectorAll(
+                                            'transcript-segment-view-model, ytd-transcript-segment-renderer'
+                                        );
+                                        if (!nodes.length) return [];
+                                        const out = [];
+                                        for (const n of nodes) {
+                                            const tsEl = n.querySelector(
+                                                '.ytwTranscriptSegmentViewModelTimestamp, .segment-timestamp, [class*="Timestamp"]:not([class*="A11y"])'
+                                            );
+                                            const txtEl = n.querySelector(
+                                                'span.ytAttributedStringHost, span[role="text"], yt-formatted-string.segment-text, .segment-text'
+                                            );
+                                            const ts = (tsEl ? tsEl.textContent : '').trim();
+                                            const txt = (txtEl ? txtEl.textContent : '').trim();
+                                            if (ts && txt) out.push({ timestamp: ts, text: txt });
+                                        }
+                                        return out;
+                                    }"""
+                                ) or []
+                                if dom_segments:
+                                    break
+                                page.wait_for_timeout(400)
+
+                            if dom_segments:
+                                tr_cues = parse_youtube_transcript_segments(
+                                    dom_segments,
+                                    video_duration_sec=float(yt_meta.get("lengthSeconds") or 0),
+                                )
+                                if tr_cues:
+                                    raw_cues = tr_cues
+                                    if best_track and best_track.get("languageCode"):
+                                        detected_lang = str(best_track.get("languageCode"))
+                                    logger.emit(
+                                        "SUBTITLE",
+                                        f"Extracted {len(raw_cues)} YouTube cues from transcript panel "
+                                        f"(dur={raw_cues[-1][1]:.1f}s, lang={detected_lang}).",
+                                    )
+                    except Exception as exc:
+                        logger.emit("SUBTITLE", f"YouTube transcript panel warning: {exc}")
+
+                # Fallback strategy: if direct fetch & transcript panel yielded 0 cues,
+                # wait/skip any pre-roll ad and let the YouTube player itself request timedtext for target_vid_id.
+                if not raw_cues and not yt_blobs:
+                    ad_deadline = time.monotonic() + min(max(ad_wait_max_sec, 15), 45)
+                    ad_logged = False
+                    while time.monotonic() < ad_deadline:
+                        if yt_blobs:
+                            break
+                        try:
+                            ad_showing = bool(
+                                page.evaluate(
+                                    """() => {
+                                        const p = document.querySelector('#movie_player, .html5-video-player');
+                                        return Boolean(p && (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting')));
+                                    }"""
+                                )
+                            )
+                        except Exception:
+                            ad_showing = False
+                        if not ad_showing:
+                            break
+                        if not ad_logged:
+                            yt_ads_encountered = max(yt_ads_encountered, 1)
+                            logger.emit("AD", "YouTube pre-roll ad is playing; waiting/skipping before requesting video captions...")
+                            ad_logged = True
+                        for skip_sel in (
+                            "button.ytp-skip-ad-button",
+                            "button.ytp-ad-skip-button",
+                            "button.ytp-ad-skip-button-modern",
+                            ".ytp-skip-ad-button",
+                            ".ytp-ad-skip-button-modern",
+                        ):
+                            try:
+                                sbtn = page.locator(skip_sel).first
+                                if sbtn.count() > 0 and sbtn.is_visible():
+                                    sbtn.click(timeout=2000)
+                                    logger.emit("AD", f"Clicked YouTube ad skip button ({skip_sel}).")
+                                    page.wait_for_timeout(1200)
+                                    break
+                            except Exception:
+                                pass
+                        page.wait_for_timeout(800)
+
+                    if not yt_blobs:
+                        try:
+                            cc = page.locator("button.ytp-subtitles-button").first
+                            if cc.count() > 0:
+                                pressed = (cc.get_attribute("aria-pressed") or "").lower() == "true"
+                                if pressed:
+                                    # Toggle off then on so the player issues a fresh timedtext request for the main video
+                                    cc.click(timeout=4000)
+                                    page.wait_for_timeout(600)
+                                cc.click(timeout=4000)
+                                wait_cc = time.monotonic() + 7.0
+                                while time.monotonic() < wait_cc and not yt_blobs:
+                                    page.wait_for_timeout(350)
+                        except Exception as exc:
+                            logger.emit("SUBTITLE", f"YouTube CC click warning: {exc}")
+
+                if not raw_cues and yt_blobs:
+                    raw_cues, detected_lang = pick_best_youtube_timedtext_blob(yt_blobs, pref_lang)
+                    logger.emit(
+                        "SUBTITLE",
+                        f"Selected {len(raw_cues)} YouTube cues from intercepted timedtext (lang={detected_lang}).",
+                    )
+
                 trimmed_cues, cold_info = detect_loop_and_cold_open(raw_cues)
                 if cold_info.get("loopTrimmedAtSec", 0) > 0:
                     logger.emit("ANALYSIS", f"Detected compilation loop; trimmed to unique story ({cold_info['loopTrimmedAtSec']}s).")
@@ -1238,9 +1679,9 @@ def run_fetch(req: Dict[str, Any]) -> int:
                 srt_content, total_dur, summaries = stitch_episodes_to_srt([
                     {
                         "episodeNumber": 1,
-                        "videoId": parsed_url["video_id"],
+                        "videoId": target_vid_id,
                         "durationSec": ep_dur,
-                        "language": pref_lang or "en",
+                        "language": detected_lang or pref_lang or "en",
                         "isPreview": False,
                         "source": "youtube_timedtext",
                         "cues": trimmed_cues,
@@ -1262,7 +1703,7 @@ def run_fetch(req: Dict[str, Any]) -> int:
                     "fetchedEpisodes": summaries,
                     "skippedEpisodes": [],
                     "stoppedReason": "",
-                    "adsEncountered": 0,
+                    "adsEncountered": yt_ads_encountered,
                     "totalDurationSec": total_dur,
                     "coldOpenPreview": cold_info,
                     "srtPath": out_srt_path if (out_srt_path and srt_content) else "",

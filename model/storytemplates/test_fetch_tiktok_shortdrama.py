@@ -87,6 +87,119 @@ class TestFetchTiktokShortDrama(unittest.TestCase):
         self.assertGreaterEqual(info["replayStartSec"], 99.0)
         self.assertLessEqual(info["replayEndSec"], 120.0)
 
+    def test_youtube_ad_timedtext_filter_and_track_selection(self) -> None:
+        # Target video timedtext URL passes; pre-roll ad timedtext URL with different v= is rejected.
+        self.assertTrue(
+            mod.is_matching_youtube_timedtext_url(
+                "https://www.youtube.com/api/timedtext?v=xGfs24mPZY0&lang=en&fmt=json3",
+                "xGfs24mPZY0",
+            )
+        )
+        self.assertFalse(
+            mod.is_matching_youtube_timedtext_url(
+                "https://www.youtube.com/api/timedtext?v=OralBAd1234&lang=fr&fmt=json3",
+                "xGfs24mPZY0",
+            )
+        )
+        self.assertFalse(
+            mod.is_matching_youtube_timedtext_url(
+                "https://www.youtube.com/api/timedtext?lang=fr&fmt=json3",
+                "xGfs24mPZY0",
+            )
+        )
+        self.assertFalse(
+            mod.is_matching_youtube_timedtext_url(
+                "https://www.youtube.com/watch?v=xGfs24mPZY0",
+                "xGfs24mPZY0",
+            )
+        )
+
+        # Direct captionTracks selection prefers requested language & manual captions over ASR
+        tracks = [
+            {
+                "baseUrl": "https://www.youtube.com/api/timedtext?v=xGfs24mPZY0&lang=en&kind=asr",
+                "languageCode": "en",
+                "kind": "asr",
+            },
+            {
+                "baseUrl": "https://www.youtube.com/api/timedtext?v=xGfs24mPZY0&lang=fr",
+                "languageCode": "fr",
+                "kind": "",
+            },
+            {
+                "baseUrl": "https://www.youtube.com/api/timedtext?v=xGfs24mPZY0&lang=en",
+                "languageCode": "en",
+                "kind": "",
+            },
+        ]
+        en_manual = mod.select_best_youtube_caption_track(tracks, "")
+        self.assertIsNotNone(en_manual)
+        self.assertEqual(en_manual["languageCode"], "en")
+        self.assertEqual(en_manual["kind"], "")
+
+        fr_pref = mod.select_best_youtube_caption_track(tracks, "fr")
+        self.assertIsNotNone(fr_pref)
+        self.assertEqual(fr_pref["languageCode"], "fr")
+
+        normalized = mod.build_youtube_json3_url("https://www.youtube.com/api/timedtext?v=xGfs24mPZY0&fmt=srv3&lang=en")
+        self.assertIn("fmt=json3", normalized)
+        self.assertNotIn("fmt=srv3", normalized)
+
+        # XML fallback parsing (srv3 & legacy transcript)
+        srv3 = '<timedtext><body><p t="1500" d="2500"><s>&gt;&gt; Hello</s><s> there.</s></p></body></timedtext>'
+        cues_srv3 = mod.parse_youtube_json3_cues(srv3)
+        self.assertEqual(len(cues_srv3), 1)
+        self.assertAlmostEqual(cues_srv3[0][0], 1.5, places=2)
+        self.assertEqual(cues_srv3[0][2], "- Hello there.")
+
+        legacy_xml = '<transcript><text start="2.0" dur="3.5">First line &amp; test.</text></transcript>'
+        cues_legacy = mod.parse_youtube_json3_cues(legacy_xml)
+        self.assertEqual(len(cues_legacy), 1)
+        self.assertAlmostEqual(cues_legacy[0][0], 2.0, places=2)
+        self.assertEqual(cues_legacy[0][2], "First line & test.")
+
+        # pick_best_youtube_timedtext_blob picks richer / preferred language blob
+        short_blob = json.dumps({"events": [{"tStartMs": 0, "dDurationMs": 2000, "segs": [{"utf8": "Hi"}]}]})
+        rich_blob = json.dumps(
+            {
+                "events": [
+                    {"tStartMs": i * 3000, "dDurationMs": 2500, "segs": [{"utf8": f"Line {i}"}]}
+                    for i in range(10)
+                ]
+            }
+        )
+        best_cues, best_lang = mod.pick_best_youtube_timedtext_blob(
+            [
+                ("fr", "https://www.youtube.com/api/timedtext?v=xGfs24mPZY0&lang=fr&kind=asr", short_blob),
+                ("en", "https://www.youtube.com/api/timedtext?v=xGfs24mPZY0&lang=en", rich_blob),
+            ],
+            "",
+        )
+        self.assertEqual(best_lang, "en")
+        self.assertEqual(len(best_cues), 10)
+
+        # YouTube transcript panel DOM segment parser
+        self.assertAlmostEqual(mod.parse_youtube_timestamp_sec("0:00"), 0.0, places=2)
+        self.assertAlmostEqual(mod.parse_youtube_timestamp_sec("42:35"), 2555.0, places=2)
+        self.assertAlmostEqual(mod.parse_youtube_timestamp_sec("1:02:05"), 3725.0, places=2)
+        self.assertIsNone(mod.parse_youtube_timestamp_sec("not-a-time"))
+
+        tr_cues = mod.parse_youtube_transcript_segments(
+            [
+                {"timestamp": "0:00", "text": "I have never been good at pretending."},
+                {"timestamp": "0:10", "text": ">> Elena, hold this for me."},
+                {"timestamp": "0:19", "text": "[Music]"},
+                {"timestamp": "0:24", "text": "No one asked me again."},
+            ],
+            video_duration_sec=30.0,
+        )
+        self.assertEqual(len(tr_cues), 3)
+        self.assertAlmostEqual(tr_cues[0][0], 0.0, places=2)
+        self.assertAlmostEqual(tr_cues[0][1], 10.0, places=2)
+        self.assertEqual(tr_cues[1][2], "- Elena, hold this for me.")
+        self.assertAlmostEqual(tr_cues[2][0], 24.0, places=2)
+        self.assertAlmostEqual(tr_cues[2][1], 30.0, places=2)
+
     def test_parse_vtt_cues_and_dedup(self) -> None:
         vtt = """WEBVTT
 

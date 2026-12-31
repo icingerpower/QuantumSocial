@@ -3257,6 +3257,158 @@ void checkWorld3dWorkflow(const QDir &root)
                        && stagedHeels["shot"].toObject()["redesigned"].toBool(false),
                        "Human feedback redesign overrides built-in prop insert with custom redesigned 3D model");
         }
+
+        // 19. Silent reaction + silent action strict 1-3s bounds & 180-minute max target duration
+        {
+            double mn = 0.0, mx = 0.0;
+            World3d::clipTypeDurationBounds(QStringLiteral("silent_emotion"), &mn, &mx);
+            requireW3d(qFuzzyCompare(mn, 1.0) && qFuzzyCompare(mx, 3.0),
+                       "silent_emotion duration bounds must be strictly 1-3s");
+            World3d::clipTypeDurationBounds(QStringLiteral("other_action"), &mn, &mx);
+            requireW3d(qFuzzyCompare(mn, 1.0) && qFuzzyCompare(mx, 3.0),
+                       "other_action duration bounds must be strictly 1-3s");
+
+            auto clampedEmo = World3d::World3dScene::fromJson(QJsonObject{
+                {QStringLiteral("sceneId"), QStringLiteral("emo_long")},
+                {QStringLiteral("clipType"), QStringLiteral("silent_emotion")},
+                {QStringLiteral("targetDurationSec"), 5.5},
+            });
+            requireW3d(qFuzzyCompare(clampedEmo.targetDurationSec, 5.5),
+                       "World3dScene::fromJson preserves persisted legacy durations on reload");
+            World3d::clampSilentSceneDuration(clampedEmo);
+            requireW3d(qFuzzyCompare(clampedEmo.targetDurationSec, 3.0),
+                       "clampSilentSceneDuration clamps >3s silent_emotion down to 3.0s");
+
+            auto clampedAct = World3d::World3dScene::fromJson(QJsonObject{
+                {QStringLiteral("sceneId"), QStringLiteral("act_long")},
+                {QStringLiteral("clipType"), QStringLiteral("other_action")},
+                {QStringLiteral("targetDurationSec"), 4.8},
+            });
+            World3d::clampSilentSceneDuration(clampedAct);
+            requireW3d(qFuzzyCompare(clampedAct.targetDurationSec, 3.0),
+                       "clampSilentSceneDuration clamps >3s other_action down to 3.0s");
+
+            World3d::World3dProductionState overState;
+            overState.config.targetDurationSec = 10;
+            overState.config.sourceStoryTemplateId = QStringLiteral("tpl_test");
+            overState.config.sourceTemplateDurationSec = 10;
+            World3d::World3dScene badSilent;
+            badSilent.sceneId = QStringLiteral("bad_silent");
+            badSilent.clipType = QStringLiteral("silent_emotion");
+            badSilent.targetDurationSec = 3.5;
+            badSilent.actionSummary = QStringLiteral("Claire exhales slowly.");
+            overState.scenes << badSilent;
+            const QStringList planIssues = World3d::validateScenePlan(overState, 100.0);
+            bool flaggedOver3s = false;
+            for (const QString &iss : planIssues)
+            {
+                if (iss.contains(QStringLiteral("bad_silent")) && iss.contains(QStringLiteral("1-3s")))
+                {
+                    flaggedOver3s = true;
+                }
+            }
+            requireW3d(flaggedOver3s, "validateScenePlan rejects >3s silent_emotion scene");
+
+            QTemporaryDir durDir;
+            requireW3d(durDir.isValid(), "temp dir for 180-min duration UI check");
+            World3d::World3dProductionState longSt;
+            longSt.config.sourceStoryTemplateId = QStringLiteral("tpl_42m");
+            longSt.config.sourceStoryTemplateName = QStringLiteral("42-min Drama");
+            longSt.config.sourceTemplateDurationSec = 2564;
+            longSt.config.targetDurationSec = 2564;
+            longSt.saveToFile(QDir(durDir.path()).filePath(QStringLiteral("world_3d_production.json")));
+
+            WidgetWorld3dStudio durStudio({}, nullptr, nullptr, durDir.path());
+            durStudio.setProjectDir(durDir.path());
+            auto *spinMins = durStudio.findChild<QDoubleSpinBox *>(QStringLiteral("spinWorld3dTargetMinutes"));
+            requireW3d(spinMins != nullptr, "spinWorld3dTargetMinutes widget present");
+            requireW3d(qFuzzyCompare(spinMins->maximum(), 180.0),
+                       "Target duration spinbox maximum raised to 180 minutes");
+            requireW3d(std::abs(spinMins->value() - (2564.0 / 60.0)) < 0.05,
+                       "42.73-min (2564s) Story DNA duration is preserved without clamping to 30 min");
+            spinMins->setValue(180.0);
+            requireW3d(qFuzzyCompare(spinMins->value(), 180.0),
+                       "Target duration spinbox accepts full 180.0 minutes");
+            auto *spinParts = durStudio.findChild<QSpinBox *>(QStringLiteral("spinWorld3dTotalParts"));
+            requireW3d(spinParts != nullptr && spinParts->maximum() == 60,
+                       "Total parts spinbox maximum raised to 60 parts");
+            spinParts->setValue(21);
+            requireW3d(spinParts->value() == 21,
+                       "Total parts spinbox accepts 21 parts");
+            spinParts->setValue(60);
+            requireW3d(spinParts->value() == 60,
+                       "Total parts spinbox accepts up to 60 parts");
+            World3d::World3dConfig cfg21;
+            cfg21.totalParts = 21;
+            requireW3d(World3d::World3dConfig::fromJson(cfg21.toJson()).totalParts == 21,
+                       "World3dConfig JSON round-trip preserves 21 parts (up to 60)");
+        }
+
+        // 20. Rejecting openings never re-triggers character/set approval & fast Full-Part-1 opening switching
+        {
+            QTemporaryDir fastDir;
+            requireW3d(fastDir.isValid(), "temp dir for opening-rejection & fast switch check");
+            World3d::World3dProductionWorkflow fastWf;
+            fastWf.setProjectDir(fastDir.path());
+            auto &fs = fastWf.mutableState();
+            fs.config.idea = QStringLiteral("Opening rejection keeps reference approval");
+            fs.config.styleId = QStringLiteral("realistic");
+            fs.config.threeDOnly = false;
+            fs.config.humanValidate3dFirst = true;
+            fs.config.reviewStage = true;
+            fs.config.totalParts = 1;
+            fs.config.numberOfBegins = 2;
+            fs.openingPrefixSceneCount = 1;
+
+            World3d::World3dLocation loc;
+            loc.id = QStringLiteral("hall"); loc.name = QStringLiteral("Grand Hall");
+            fs.locations << loc;
+            World3d::World3dCharacter ch;
+            ch.id = QStringLiteral("elena"); ch.name = QStringLiteral("Elena");
+            ch.gender = QStringLiteral("female"); ch.baseOutfit = QStringLiteral("Navy dress");
+            fs.characters << ch;
+
+            World3d::World3dScene s1;
+            s1.sceneId = QStringLiteral("s1"); s1.partNumber = 1; s1.locationId = loc.id;
+            s1.characterIds = {ch.id}; s1.hasPeople = true; s1.clipType = QStringLiteral("silent_emotion");
+            s1.targetDurationSec = 2.0; s1.actionSummary = QStringLiteral("Elena enters the hall.");
+            World3d::World3dScene s2 = s1;
+            s2.sceneId = QStringLiteral("s2"); s2.actionSummary = QStringLiteral("Elena pauses at the table.");
+            fs.scenes << s1 << s2;
+
+            World3d::World3dBeginVariant b1;
+            b1.variantIndex = 1; b1.label = QStringLiteral("Begin 1"); b1.scenes << s1;
+            World3d::World3dBeginVariant b2;
+            b2.variantIndex = 2; b2.label = QStringLiteral("Begin 2");
+            World3d::World3dScene b2s1 = s1;
+            b2s1.sceneId = QStringLiteral("b2_s1"); b2s1.actionSummary = QStringLiteral("Elena looks back sharply.");
+            b2.scenes << b2s1;
+            fs.beginVariants << b1 << b2;
+
+            int reviewVisits = 0;
+            World3d::World3dProductionWorkflow::RunContext fctx;
+            fctx.reviewStage = [&](const QList<QPair<QString, QString>> &, const QString &) {
+                ++reviewVisits;
+                return true;
+            };
+            const auto firstRun = awaitW3d(fastWf.runStep6Render3dWorld(fctx, -1, 1));
+            requireW3d(firstRun.ok && reviewVisits == 1,
+                       "First Step 6 run shows character/set reference review exactly once");
+
+            // Reject Begin 1 -> Begin 2 becomes active; re-running Step 6 must NOT re-open reference approval!
+            requireW3d(fastWf.setOpeningDecision(0, World3d::OpeningDecision::Rejected).ok,
+                       "Reject Begin 1 succeeds");
+            const auto secondRun = awaitW3d(fastWf.runStep6Render3dWorld(fctx, -1, 1));
+            requireW3d(secondRun.ok && reviewVisits == 1,
+                       "Rejecting Begin 1 keeps per-item reference approval without re-asking character approval");
+
+            // Fast Full Part 1 opening preview assembles cleanly for Begin 2 and updates active preview revision
+            const auto fastB2 = awaitW3d(fastWf.assemblePart1PreviewForOpening(1));
+            requireW3d(fastB2.ok && QFileInfo::exists(fastB2.outputPath)
+                       && fastB2.outputPath.contains(QStringLiteral("_b2"))
+                       && !fastWf.state().previewRevisions.value(1).isEmpty(),
+                       "assemblePart1PreviewForOpening builds Full Part 1 cut for Begin 2 and keeps approval ready");
+        }
     }
 
     qunsetenv("QS_WORLD3D_ALLOW_SYNTH_VOICE_FALLBACK");
