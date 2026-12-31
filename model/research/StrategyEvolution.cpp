@@ -215,7 +215,9 @@ StrategyEvolution::StrategyCard StrategyEvolution::StrategyCard::fromJson(const 
     c.targetDurationSec = obj.value(QStringLiteral("targetDurationSec")).toInt(
         c.executionFormat == QLatin1String("inspiring_outfit_quote")
             ? 5
-            : (c.executionFormat == QLatin1String("walking_outfit_upgrade") ? 7 : 6));
+            : (c.executionFormat == QLatin1String("walking_outfit_upgrade")
+                   ? 7
+                   : (c.executionFormat == QLatin1String("multi_camera_views_10") ? 8 : 6)));
     c.targetCategory = obj.value(QStringLiteral("targetCategory")).toString(QStringLiteral("all")).trimmed();
     c.comparisonAxis = obj.value(QStringLiteral("comparisonAxis")).toString(QStringLiteral("style_debate")).trimmed();
     c.beliefTopicId = obj.value(QStringLiteral("beliefTopicId")).toString().trimmed();
@@ -954,6 +956,21 @@ StrategyEvolution::EvolutionResult StrategyEvolution::evaluateAndEvolve(
         QString overlayPolicy;
     };
     static const QList<ExploreTemplate> kExploreCatalog = {
+        {
+            QStringLiteral("winner_10_camera_views_gemini"),
+            QStringLiteral("Proven Winner + 10 Dynamic Camera Views (Gemini)"),
+            QStringLiteral("multi_camera_views_10"),
+            QStringLiteral("video"),
+            8,
+            QStringLiteral("all"),
+            QStringLiteral("outfit_pairing"),
+            QStringLiteral("winner_10_camera_views"),
+            QString{},
+            {},
+            QStringLiteral("Same proven image-inspiration starting frame (reference_swap on top >1k inspirations & top-3 backgrounds with our exact catalog footwear), animated on Gemini with 10 dynamic editorial camera views keeping the exact same woman, outfit, setting, and heels across every cut."),
+            QStringLiteral("Would you wear 12cm heels with this outfit?"),
+            QStringLiteral("classic_black_pill")
+        },
         {
             QStringLiteral("women_confidence_quote_5s"),
             QStringLiteral("5s Women's Confidence & Style Quote"),

@@ -7656,6 +7656,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     }
     int batchVideoSlotCounter = safeStartProd * videoFormatsPerProd * generationsPerFormat;
     int batchStillSlotCounter = safeStartProd * stillFormatsPerProd * generationsPerFormat;
+    int batchCarouselSlotCounter = safeStartProd * (includeCarousel ? generationsPerFormat : 0);
+    int batchImageSlotCounter = safeStartProd * (includeImage ? generationsPerFormat : 0);
     QHash<QString, int> globalRefUseCounts;
     QHash<QString, int> recentRefUseCounts;
     // Build a 14-day (productId, referenceId) cooldown set + recent per-reference usage counts
@@ -7932,6 +7934,22 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             {
                 return method && method->isTwoStepVideoStrategy();
             }
+            bool hasExplicitStructuredCard() const
+            {
+                const QString fmt = cardExecutionFormat();
+                return fmt == QLatin1String("walking_outfit_upgrade")
+                    || fmt == QLatin1String("multi_camera_views_10")
+                    || fmt == QLatin1String("inspiring_outfit_quote")
+                    || fmt == QLatin1String("belief_opposition_cut")
+                    || fmt == QLatin1String("outfit_upgrade_steps")
+                    || fmt == QLatin1String("reference_swap")
+                    || fmt == QLatin1String("multi_product_same_outfit_swap")
+                    || fmt == QLatin1String("multi_product_occasion_lineup")
+                    || fmt == QLatin1String("multi_product_2slide_battle")
+                    || fmt == QLatin1String("single_product_4_outfits_carousel")
+                    || fmt == QLatin1String("single_image_women_quote_reel")
+                    || fmt == QLatin1String("single_image_4pair_grid_reel");
+            }
             bool isBeliefOpposition() const
             {
                 const QString fmt = cardExecutionFormat();
@@ -7941,22 +7959,38 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             bool isOutfitUpgrade() const
             {
                 const QString fmt = cardExecutionFormat();
-                return !isTwoStepMethod() && !hasDedicatedKeywordScene()
-                    && (fmt == QLatin1String("outfit_upgrade_steps")
-                        || (useCardExecution && creatorSearchMatch.strategyId == QLatin1String("outfit_upgrade_steps")));
+                if (isTwoStepMethod())
+                {
+                    return false;
+                }
+                if (fmt == QLatin1String("outfit_upgrade_steps"))
+                {
+                    return !hasDedicatedKeywordScene();
+                }
+                return !hasExplicitStructuredCard() && !hasDedicatedKeywordScene()
+                    && useCardExecution && creatorSearchMatch.strategyId == QLatin1String("outfit_upgrade_steps");
             }
             bool isWalkingOutfitUpgrade() const
             {
                 const QString fmt = cardExecutionFormat();
-                return !isTwoStepMethod() && !hasDedicatedKeywordScene()
+                return !isTwoStepMethod()
                     && fmt == QLatin1String("walking_outfit_upgrade");
+            }
+            bool isMultiCameraViews10() const
+            {
+                const QString fmt = cardExecutionFormat();
+                return kind == GenerationJob::Video && !isTwoStepMethod()
+                    && fmt == QLatin1String("multi_camera_views_10");
             }
             bool isInspiringQuote() const
             {
                 const QString fmt = cardExecutionFormat();
-                return !hasDedicatedKeywordScene()
-                    && (fmt == QLatin1String("inspiring_outfit_quote")
-                        || (useCardExecution && creatorSearchMatch.strategyId == QLatin1String("inspiring_outfit_quote")));
+                if (fmt == QLatin1String("inspiring_outfit_quote"))
+                {
+                    return true;
+                }
+                return !hasExplicitStructuredCard() && !hasDedicatedKeywordScene()
+                    && useCardExecution && creatorSearchMatch.strategyId == QLatin1String("inspiring_outfit_quote");
             }
             bool isMultiProductSameOutfitSwap() const
             {
@@ -8020,6 +8054,17 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 if (isOutfitUpgrade())
                 {
                     return true;
+                }
+                if (isMultiCameraViews10())
+                {
+                    const QString propLow = propName.trimmed().toLower();
+                    const QString combined = (valName + QLatin1Char(' ') + fragment).toLower();
+                    if (propLow.contains(QLatin1String("camera"))
+                        && (combined.contains(QLatin1String("single")) || combined.contains(QLatin1String("one "))))
+                    {
+                        return true;
+                    }
+                    return false;
                 }
                 if (!isBeliefOpposition() && !isInspiringQuote() && !isWalkingOutfitUpgrade()
                     && !isMultiProductCarousel() && !isSingleProductFourOutfits()
@@ -8113,6 +8158,9 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             slot.kind = enabledFormats[s % enabledFormats.size()];
             const bool isVideoSlot = (slot.kind == GenerationJob::Video);
             const int poolSlotIdx = isVideoSlot ? batchVideoSlotCounter++ : batchStillSlotCounter++;
+            const int cardSlotIdx = isVideoSlot
+                ? poolSlotIdx
+                : (slot.kind == GenerationJob::Slideshow ? batchCarouselSlotCounter++ : batchImageSlotCounter++);
             const int methodSlotIndex = poolSlotIdx + roundOrdinal;
             slot.formatName = slot.kind == GenerationJob::StoryVideo
                 ? QStringLiteral("story_video")
@@ -8307,7 +8355,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 ? QStringLiteral("video")
                 : (slot.kind == GenerationJob::Image ? QStringLiteral("image") : QStringLiteral("carousel"));
             slot.strategyCard = StrategyEvolution::selectCardForSlot(
-                wdPathForCard, inferredProdCat, isVideoSlot, globalSlot, productSummary, slotMediaKind);
+                wdPathForCard, inferredProdCat, isVideoSlot, cardSlotIdx, productSummary, slotMediaKind);
             const bool slotMethodCalibrating = forceFullCalibrationPriority
                 || refExp.calibratingStrategies.contains(slot.strategy);
             slot.useCardExecution = !slot.strategyCard.id.isEmpty() && !slotMethodCalibrating;
@@ -8498,6 +8546,16 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 planPrompt += QStringLiteral("  Assigned Strategy Card: [%1] format=%2 | hook inspiration=\"%3\" | direction: %4\n")
                     .arg(sl.strategyCard.id, sl.strategyCard.executionFormat,
                          sl.strategyCard.hookTemplate, sl.strategyCard.visualDirection);
+                if (sl.isMultiCameraViews10())
+                {
+                    planPrompt += QStringLiteral(
+                        "  PROVEN WINNER + 10 CAMERA VIEWS RULE (GEMINI): Step 1 uses the exact same proven "
+                        "starting frame (reference_swap / top background + our exact catalog footwear). Step 2 "
+                        "directs Gemini Veo to begin identically from that starting frame and edit across 10 rapid, "
+                        "distinct fashion-editorial camera views (full-length, low-angle stride, heel close-up, "
+                        "side/rear tracking, macro detail, high-angle gaze) keeping the EXACT SAME woman, outfit, "
+                        "setting, and footwear in every view. Write a natural hook/description matching our proven winners.\n");
+                }
                 if (sl.isWalkingOutfitUpgrade())
                 {
                     if (!sl.strategyCard.stepActions.isEmpty())
@@ -8592,15 +8650,29 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             }
             if (!sl.creatorSearchMatch.keyword.isEmpty())
             {
-                planPrompt += QStringLiteral(
-                    "  Target TikTok Creator Search Keyword (product-compatible, in-season): \"%1\" — weave this exact phrase naturally "
-                    "into BOTH the on-screen hook text (TikTok OCR signal) and the opening sentence of \"description\"!\n")
-                    .arg(sl.creatorSearchMatch.keyword);
-                if (!sl.creatorSearchMatch.visualDirective.isEmpty())
+                const bool cardOwnsHookAndScene = sl.isInspiringQuote() || sl.isSingleImageQuoteReel()
+                    || sl.isWalkingOutfitUpgrade() || sl.isMultiCameraViews10()
+                    || sl.isMultiProductCarousel() || sl.isSingleProductFourOutfits()
+                    || sl.isSingleImageFourPairGrid();
+                if (cardOwnsHookAndScene)
                 {
-                    planPrompt += QStringLiteral("  MANDATORY Keyword Strategy (%1): %2\n")
-                        .arg(CreatorSearchKeywords::strategyDisplayLabel(sl.creatorSearchMatch.strategyId),
-                             sl.creatorSearchMatch.visualDirective);
+                    planPrompt += QStringLiteral(
+                        "  Optional TikTok SEO Keyword (weave naturally into \"description\" ONLY — do NOT replace this card's "
+                        "quote/poll/upgrade \"hook\" or scene structure): \"%1\"\n")
+                        .arg(sl.creatorSearchMatch.keyword);
+                }
+                else
+                {
+                    planPrompt += QStringLiteral(
+                        "  Target TikTok Creator Search Keyword (product-compatible, in-season): \"%1\" — weave this exact phrase naturally "
+                        "into BOTH the on-screen hook text (TikTok OCR signal) and the opening sentence of \"description\"!\n")
+                        .arg(sl.creatorSearchMatch.keyword);
+                    if (!sl.creatorSearchMatch.visualDirective.isEmpty())
+                    {
+                        planPrompt += QStringLiteral("  MANDATORY Keyword Strategy (%1): %2\n")
+                            .arg(CreatorSearchKeywords::strategyDisplayLabel(sl.creatorSearchMatch.strategyId),
+                                 sl.creatorSearchMatch.visualDirective);
+                    }
                 }
             }
             if (!propFrags.isEmpty() && sl.allowsSceneProperties())
@@ -8935,7 +9007,12 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             finalizeCtx.propertyFragments = slotPropFragments.join(QStringLiteral(". "));
             finalizeCtx.seasonalGuidance = productSeasonRule;
 
-            if (sl.kind == GenerationJob::Video && sl.method)
+            if (sl.kind == GenerationJob::Video && sl.isMultiCameraViews10())
+            {
+                sl.prompt = InspirationAdaptationMethod::buildMultiCameraViewsVideoPrompt(
+                    finalizeCtx, basePrompt, 10);
+            }
+            else if (sl.kind == GenerationJob::Video && sl.method)
             {
                 sl.prompt = sl.method->finalizeVideoAnimationPrompt(basePrompt, finalizeCtx);
                 if (sl.method->isTwoStepVideoStrategy())
@@ -9531,6 +9608,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 const bool isBeliefOpposition = sl.isBeliefOpposition();
                 const bool isOutfitUpgrade = sl.isOutfitUpgrade();
                 const bool isWalkingOutfitUpgrade = sl.isWalkingOutfitUpgrade();
+                const bool isMultiCameraViews10 = sl.isMultiCameraViews10();
                 const bool isInspiringQuote = sl.isInspiringQuote();
                 QStringList preHeroBeatImages; // Optional Beat-1/Beat-2 stills merged before the animated hero clip
                 QStringList walkingBeatFrames; // Chained Beat 1..3 walking start frames for multi-short-clip merge
@@ -10400,12 +10478,16 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 }
                 else
                 {
-                    QString currentGenId = videoRouter.pickNext();
+                    QString currentGenId = isMultiCameraViews10
+                        ? videoRouter.pickNextPreferring(QStringLiteral("gemini-browser"))
+                        : videoRouter.pickNext();
                     while (!currentGenId.isEmpty() && !m_batchCancelled)
                     {
                         VideoGeneratorRouter::releaseOtherWorkersIfNeeded(currentGenId, m_generationSettings);
-                        _logProgress(tr("[%1] Step 2/2 — Animating frame into video with %2...")
-                            .arg(slotTag, generatorDisplayName(currentGenId)));
+                        _logProgress(tr("[%1] Step 2/2 — Animating frame into %2 with %3...")
+                            .arg(slotTag,
+                                 isMultiCameraViews10 ? tr("10-camera-views video") : tr("video"),
+                                 generatorDisplayName(currentGenId)));
 
                         VideoGenerationWorkflow::Request req;
                         req.generatorId = currentGenId;
@@ -10415,13 +10497,18 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                             ? AbstractVideoGenerator::ImageInputMode::ComposedStartFrame
                             : AbstractVideoGenerator::ImageInputMode::SubjectReference;
                         req.strictStartFrameContinuity = isOutfitUpgrade || isBeliefOpposition || !preHeroBeatImages.isEmpty();
-                        // Format-matched Google Flow duration (always pure live motion from frame 0,
+                        // Format-matched duration (always pure live motion from frame 0,
                         // never prepending frozen still pre-beats that caused 1.88s swipe-aways):
                         // - 5s loopable clip for Inspiring Outfit + Quote (high female completion/re-watch!)
+                        // - 8s clip for Multi-Camera-Views (10 rapid ~0.8s angles on Gemini)
                         // - 6s (or card target) for standard styling / upgrade hero clips
                         if (isInspiringQuote)
                         {
                             req.durationSec = 5;
+                        }
+                        else if (isMultiCameraViews10)
+                        {
+                            req.durationSec = 8;
                         }
                         else if (sl.useCardExecution && sl.strategyCard.targetDurationSec >= 3)
                         {
@@ -10949,7 +11036,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 }
                 if (!savedVideoPath.isEmpty())
                 {
-                    const bool expectsMultiAngles = sl.method && sl.method->isTwoStepVideoStrategy();
+                    const bool expectsMultiAngles = (sl.method && sl.method->isTwoStepVideoStrategy())
+                        || sl.isMultiCameraViews10();
                     motionGrade = co_await VideoClipProcessing::gradeClipMotion(savedVideoPath, expectsMultiAngles);
                 }
             }
@@ -11053,6 +11141,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             else if (sl.kind == GenerationJob::Video && walkingMergedBeatCount >= 2)
             {
                 dna.insert(QStringLiteral("multiStepCount"), walkingMergedBeatCount);
+            }
+            if (sl.isMultiCameraViews10())
+            {
+                dna.insert(QStringLiteral("cameraViewCount"), 10);
             }
             if (sl.kind == GenerationJob::Video && motionGrade.error.isEmpty() && motionGrade.durationSec > 0.0)
             {

@@ -1028,7 +1028,7 @@ QWidget *PaneWorkflow::_buildStep1Page()
     videoRow->addWidget(m_comboVideoGen, 1);
     form->addRow(tr("Formats:"), videoRow);
 
-    m_chkFormatCarousel = new QCheckBox(tr("Photo Carousel / Slideshow (2–4 Slides, Multi-Product & Outfits)"), rightBox);
+    m_chkFormatCarousel = new QCheckBox(tr("Photo Carousel / Slideshow (2–4 Slides, Multi-Product && Outfits)"), rightBox);
     m_chkFormatCarousel->setObjectName(QStringLiteral("checkWorkflowFormatCarousel"));
     m_chkFormatCarousel->setChecked(uiSettings.value(QStringLiteral("autoBatch/includeCarousel"), true).toBool());
     form->addRow(QString{}, m_chkFormatCarousel);

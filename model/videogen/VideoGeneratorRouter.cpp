@@ -207,6 +207,23 @@ QString VideoGeneratorRouter::pickNext()
     return m_candidates[bestIdx].id;
 }
 
+QString VideoGeneratorRouter::pickNextPreferring(const QString &preferredId)
+{
+    refreshAvailable();
+    const QString cleanPref = preferredId.trimmed();
+    if (!cleanPref.isEmpty() && !m_pinned && !m_exhaustedIds.contains(cleanPref))
+    {
+        for (const Candidate &c : m_candidates)
+        {
+            if (c.id == cleanPref && c.weight > 0)
+            {
+                return c.id;
+            }
+        }
+    }
+    return pickNext();
+}
+
 QString VideoGeneratorRouter::failOverFrom(const QString &failedGeneratorId,
                                            const QDateTime &resetAtUtc)
 {

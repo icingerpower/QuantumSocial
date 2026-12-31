@@ -1762,6 +1762,60 @@ QString InspirationAdaptationMethod::buildWalkingOutfitUpgradeVideoPrompt(
     return out.trimmed();
 }
 
+QString InspirationAdaptationMethod::buildMultiCameraViewsVideoPrompt(
+    const PromptContext &ctx,
+    const QString &plannedPrompt,
+    int cameraViewCount)
+{
+    const int views = qBound(4, cameraViewCount, 12);
+    const QString prodLabel = ctx.productSummary.trimmed().isEmpty()
+        ? QStringLiteral("our exact catalog heels")
+        : ctx.productSummary.trimmed();
+
+    QString actionHint = plannedPrompt.trimmed();
+    actionHint.remove(QRegularExpression(QStringLiteral("^Generate\\s+a\\s+video:\\s*"),
+                                         QRegularExpression::CaseInsensitiveOption));
+    actionHint.remove(QRegularExpression(
+        QStringLiteral("\\b(with\\s+no\\s+cuts|zero\\s+camera\\s+cuts|no\\s+cuts|single\\s+static\\s+camera|one\\s+single\\s+camera\\s+view)\\b"),
+        QRegularExpression::CaseInsensitiveOption));
+    actionHint = actionHint.simplified();
+
+    QString out = QStringLiteral(
+        "Generate a video: Start seamlessly on frame 0 from the EXACT attached starting image with immediate "
+        "smooth live motion (same woman, same outfit, same setting, same %1), then elevate the clip with "
+        "a dynamic fashion-editorial multi-angle edit featuring %2 distinct, rapid camera views (~0.8s per view) "
+        "in crisp cinematic cuts:\n"
+        "1) Opening hero full-length view matching the exact starting frame as she begins moving,\n"
+        "2) Low-angle ground-level tracking view following the %1 stepping cleanly forward,\n"
+        "3) Tight side-profile close-up showcasing the exact heel height, curve, and toe silhouette,\n"
+        "4) Three-quarter front editorial stride capturing coat/dress flow and confident posture,\n"
+        "5) Rear three-quarter tracking angle highlighting the back heel profile mid-step,\n"
+        "6) Diagonal macro detail shot of the material sheen, straps, and hardware catching the light,\n"
+        "7) Medium waist-to-floor sweep framing outfit, handbag, and footwear together,\n"
+        "8) High-angle over-the-shoulder downward perspective looking toward the stepping heels,\n"
+        "9) Dramatic low-angle upward runway hero shot elongating her stride,\n"
+        "10) Confident full-length finishing editorial view showcasing the complete look and exact footwear.\n"
+        "STRICT CONTINUITY ACROSS ALL %2 CAMERA VIEWS: Keep the EXACT SAME subject count, exact same woman "
+        "(face, hair, build), exact same outfit, exact same environment/lighting, and exact same %1 from the "
+        "starting image in every single camera view — zero wardrobe changes, zero shoe morphing, zero frozen "
+        "frames, zero text overlays, zero watermarks.")
+        .arg(prodLabel)
+        .arg(views);
+    if (!actionHint.isEmpty())
+    {
+        out += QStringLiteral(" Scene motion cue: %1").arg(ensureTrailingPeriod(actionHint));
+    }
+    if (!ctx.seasonalGuidance.trimmed().isEmpty())
+    {
+        out += QStringLiteral(" %1").arg(ensureTrailingPeriod(ctx.seasonalGuidance));
+    }
+    if (!ctx.productSummary.trimmed().isEmpty())
+    {
+        out += QStringLiteral(" %1").arg(ensureTrailingPeriod(productStylingCoherenceInstruction(ctx.productSummary)));
+    }
+    return out.trimmed();
+}
+
 QString InspirationAdaptationMethod::buildMultiProductSameOutfitSlidePrompt(
     const PromptContext &ctx,
     int slideNumber,

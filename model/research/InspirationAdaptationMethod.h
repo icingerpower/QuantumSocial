@@ -118,6 +118,11 @@ public:
                                                         int totalBeats,
                                                         const QString &beatAction,
                                                         const QString &plannedPrompt = {});
+    // 5b. Multi-Camera-Views Winner Variation (opens identically from our proven starting frame,
+    //     then directs Gemini Veo through ~10 rapid editorial camera views of the exact same look & shoes)
+    static QString buildMultiCameraViewsVideoPrompt(const PromptContext &ctx,
+                                                    const QString &plannedPrompt = {},
+                                                    int cameraViewCount = 10);
     // 6. High-Contrast Multi-Product & Multi-Outfit Photo Carousels + Upgraded Single Images:
     //    - Multi-product same-outfit swap (Slide 1 establishes locked woman/outfit/setting; Slides 2..N swap ONLY footwear)
     static QString buildMultiProductSameOutfitSlidePrompt(const PromptContext &ctx,

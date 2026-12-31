@@ -796,6 +796,15 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
                     "and room will be stitched IMMEDIATELY before frame_01. Any jump in subject count, person identity, "
                     "outfit, or room between the source starting frame and frame_01 ruins the stitched video and MUST be rejected (ok=false).");
             }
+            if (expectsMultiAngleCuts)
+            {
+                inputModeGuidance += tr(
+                    "\nMULTI-CAMERA-VIEW CUTS ARE INTENTIONAL: This prompt explicitly requests multiple rapid camera "
+                    "views/angles of the EXACT SAME subject(s), outfit, setting, and catalog footwear. Do NOT reject "
+                    "the clip for intentional camera-angle cuts between views — instead verify that frame_01 opens "
+                    "cleanly from the starting scene and that every camera angle keeps the exact same person(s), "
+                    "outfit, footwear, and environment without morphing or freezing.");
+            }
         }
         else if (effectiveInputMode == QLatin1String("ingredients")
                  || effectiveInputMode == QLatin1String("subject_reference"))

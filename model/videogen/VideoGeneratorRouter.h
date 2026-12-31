@@ -42,6 +42,10 @@ public:
     // state when in WeightedSplit mode). Returns empty if all candidates are
     // exhausted.
     QString pickNext();
+    // Prefers `preferredId` when it is an active, non-exhausted candidate (and
+    // routing is not explicitly pinned to another backend); otherwise falls back
+    // to pickNext().
+    QString pickNextPreferring(const QString &preferredId);
 
     // Picks an alternative non-exhausted generator ID after `failedGeneratorId`
     // hit its quota limit (marks `failedGeneratorId` exhausted first).

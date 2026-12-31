@@ -6104,6 +6104,19 @@ void checkResearch(const QDir &callerWorkingDir)
                                         && carCardB.preferredMediaKind == QLatin1String("carousel")
                                         && carCardA.id != carCardB.id,
                                     "StrategyEvolution::selectCardForSlot rotates cleanly across carousel and single-image Ken Burns cards");
+
+                    // Verify 10-Camera-Views Winner Variation prompt builder
+                    const QString tenCamPrompt = InspirationAdaptationMethod::buildMultiCameraViewsVideoPrompt(
+                        wCtx,
+                        QStringLiteral("Generate a video: Smooth stride across the lobby with no cuts and one single camera view."),
+                        10);
+                    requireResearch(tenCamPrompt.startsWith(QStringLiteral("Generate a video:"))
+                                        && tenCamPrompt.contains(QStringLiteral("10 distinct, rapid camera views"))
+                                        && tenCamPrompt.contains(QStringLiteral("10) "))
+                                        && !tenCamPrompt.contains(QStringLiteral("with no cuts"), Qt::CaseInsensitive)
+                                        && !tenCamPrompt.contains(QStringLiteral("one single camera view"), Qt::CaseInsensitive)
+                                        && tenCamPrompt.contains(QStringLiteral("STRICT CONTINUITY ACROSS ALL 10 CAMERA VIEWS")),
+                                    "InspirationAdaptationMethod::buildMultiCameraViewsVideoPrompt builds 10-camera-view prompt preserving winning start and stripping no-cut conflicts");
                 }
 
                 // Verify direct per-card fast-kill after 4 male-skewed posts (<45% women)

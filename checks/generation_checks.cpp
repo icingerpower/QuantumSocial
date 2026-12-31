@@ -3117,6 +3117,158 @@ static void checkStartFrameContinuityAndCardSuppression(const QDir &root)
 
         if (!prevWd.isEmpty()) WorkingDirectoryManager::instance()->setWorkingDir(prevWd);
     }
+
+    // 6. End-to-end PaneGeneration::startAutoBatch test for Proven Winner + 10 Dynamic Camera Views
+    //    (multi_camera_views_10): identical opening frame + 10 camera views prompt + single-angle
+    //    Camera view suppression + intentional multi-angle QA guidance + cameraViewCount=10 in DNA.
+    {
+        QFile::remove(logFile);
+        QFile::remove(rejectOnceFlag);
+        softGen.seenPrompts.clear();
+        QTemporaryDir camTmp;
+        const QDir work(camTmp.path());
+        const QString prevWd = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+        WorkingDirectoryManager::instance()->setWorkingDir(work);
+
+        const QJsonObject stratDoc{
+            {QStringLiteral("schemaVersion"), 2},
+            {QStringLiteral("cards"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("winner_10_camera_views_gemini")},
+                    {QStringLiteral("name"), QStringLiteral("Proven Winner + 10 Dynamic Camera Views (Gemini)")},
+                    {QStringLiteral("archetype"), QStringLiteral("multi_camera_views_10")},
+                    {QStringLiteral("executionFormat"), QStringLiteral("multi_camera_views_10")},
+                    {QStringLiteral("preferredMediaKind"), QStringLiteral("video")},
+                    {QStringLiteral("targetDurationSec"), 8},
+                    {QStringLiteral("targetCategory"), QStringLiteral("all")},
+                    {QStringLiteral("comparisonAxis"), QStringLiteral("outfit_pairing")},
+                    {QStringLiteral("beliefTopicId"), QStringLiteral("winner_10_camera_views")},
+                    {QStringLiteral("visualDirection"), QStringLiteral("Same proven opening frame animated across 10 rapid camera views on Gemini")},
+                    {QStringLiteral("hookTemplate"), QStringLiteral("Would you wear 12cm heels with this outfit?")},
+                    {QStringLiteral("overlayPolicy"), QStringLiteral("classic_black_pill")},
+                    {QStringLiteral("status"), QStringLiteral("proven_winner")}
+                }
+            }}
+        };
+        writeFile(work.filePath(QStringLiteral("strategies.json")),
+                  QJsonDocument{stratDoc}.toJson(QJsonDocument::Indented));
+
+        TreeProperties props(work.filePath(QStringLiteral("props.json")));
+        const QModelIndex bgProp = props.addProperty(QStringLiteral("Background"));
+        props.addValue(bgProp, QStringLiteral("Luxury light colored hotel"),
+                       QStringLiteral("Luxury light colored hotel background"));
+        const QModelIndex camProp = props.addProperty(QStringLiteral("Camera view"));
+        props.addValue(camProp, QStringLiteral("One single camera front view"),
+                       QStringLiteral("One single camera front view."));
+        TreeProperties arch(work.filePath(QStringLiteral("arch.json")));
+        TableVideos vids(work.path());
+        TableGenerationSettings gSettings(work.path());
+        PreferredHashtags hashtags(work.path());
+        PromptLessons lessons(work.path());
+        FavoriteHooks hooks(work.path());
+        FavoriteVideoPrompts favPrompts(work.path());
+        SavedPrompts saved(work.path());
+
+        const QString prodImg = work.filePath(QStringLiteral("heels_10cam.png"));
+        {
+            QImage img(160, 288, QImage::Format_RGB32);
+            img.fill(Qt::darkRed);
+            require(img.save(prodImg), "save multi_camera_views_10 product image");
+        }
+        for (int i = 0; i < 10; ++i)
+        {
+            const QString genDir = work.filePath(QStringLiteral("projects/generations/seed_cam_%1").arg(i));
+            QDir{}.mkpath(genDir);
+            writeFile(QDir(genDir).filePath(QStringLiteral("creative_dna.json")),
+                      QJsonDocument{QJsonObject{
+                          {QStringLiteral("strategy"), QStringLiteral("editorial_ab")},
+                          {QStringLiteral("format"), QStringLiteral("video")}
+                      }}.toJson(QJsonDocument::Compact));
+        }
+
+        const QJsonObject batchSpec{
+            {QStringLiteral("accountId"), QStringLiteral("acc-10cam")},
+            {QStringLiteral("accountLabel"), QStringLiteral("TikTok · @pradize.test")},
+            {QStringLiteral("profile"), QJsonObject{
+                {QStringLiteral("brands"), QJsonArray{QStringLiteral("Pradize")}},
+                {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}}
+            }},
+            {QStringLiteral("products"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("prod-10cam")},
+                    {QStringLiteral("title"), QStringLiteral("Pradize Solange 12cm Stiletto Pumps")},
+                    {QStringLiteral("color"), QStringLiteral("Black")},
+                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("SHOES")}},
+                    {QStringLiteral("localImage"), prodImg}
+                }
+            }},
+            {QStringLiteral("approvedReferences"), QJsonArray{}},
+            {QStringLiteral("generationsPerProduct"), 1},
+            {QStringLiteral("includeImage"), false},
+            {QStringLiteral("includeCarousel"), false},
+            {QStringLiteral("includeVideo"), true},
+            {QStringLiteral("videoGeneratorId"), softGen.getId()},
+            {QStringLiteral("allowedVideoGenerators"), QJsonArray{softGen.getId()}},
+            {QStringLiteral("suppressModalProgressDialog"), true}
+        };
+
+        PaneGeneration genPane(&props, &arch, &vids, &gSettings, &hashtags,
+                               &lessons, &hooks, &favPrompts, &saved);
+        genPane.setAvailableClis({&spyCli});
+        require(genPane.startAutoBatch(batchSpec), "start multi_camera_views_10 auto-batch");
+        QElapsedTimer timer;
+        timer.start();
+        while (genPane.isAutoBatchRunning() && timer.elapsed() < 45000)
+        {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        require(!genPane.isAutoBatchRunning(), "multi_camera_views_10 auto-batch completed");
+        require(vids.rowCount() == 1, "multi_camera_views_10 produced 1 video");
+        require(!softGen.seenPrompts.isEmpty()
+                    && softGen.seenPrompts.first().contains(QStringLiteral("10 distinct, rapid camera views")),
+                "multi_camera_views_10 directs video generator through 10 distinct camera views");
+
+        const QStringList prompts = readLoggedPrompts();
+        QString planPromptSeen;
+        bool sawMultiAngleQaGuidance = false;
+        for (const QString &p : prompts)
+        {
+            if (p.contains(QStringLiteral("auto_plan.json"))) planPromptSeen = p;
+            if (p.contains(QStringLiteral("MULTI-CAMERA-VIEW CUTS ARE INTENTIONAL"))) sawMultiAngleQaGuidance = true;
+        }
+        require(planPromptSeen.contains(QStringLiteral("PROVEN WINNER + 10 CAMERA VIEWS RULE"))
+                    && planPromptSeen.contains(QStringLiteral("Luxury light colored hotel"))
+                    && !planPromptSeen.contains(QStringLiteral("One single camera front view")),
+                "multi_camera_views_10 keeps winning Background while suppressing single-camera-view property conflicts");
+        require(sawMultiAngleQaGuidance,
+                "VideoGenerationWorkflow QA critic explicitly permits intentional multi-camera-view cuts");
+
+        bool verifiedCamDna = false;
+        QDirIterator dnaIt(work.filePath(QStringLiteral("projects/generations")),
+                           {QStringLiteral("creative_dna.json")}, QDir::Files, QDirIterator::Subdirectories);
+        while (dnaIt.hasNext())
+        {
+            const QString dnaPath = dnaIt.next();
+            const QJsonObject dnaObj = QJsonDocument::fromJson(readFile(dnaPath)).object();
+            if (dnaObj.value(QStringLiteral("executionFormat")).toString() == QLatin1String("multi_camera_views_10"))
+            {
+                verifiedCamDna = dnaObj.value(QStringLiteral("cameraViewCount")).toInt() == 10;
+            }
+        }
+        require(verifiedCamDna, "multi_camera_views_10 records cameraViewCount=10 in creative_dna.json");
+
+        // Also verify VideoGeneratorRouter::pickNextPreferring prefers a named candidate when non-exhausted
+        VideoGeneratorRouter prefRouter = VideoGeneratorRouter::alternating({softGen.getId(), strictGen.getId()});
+        require(prefRouter.pickNextPreferring(strictGen.getId()) == strictGen.getId(),
+                "VideoGeneratorRouter::pickNextPreferring prefers specified available generator");
+        prefRouter.markQuotaExceeded(strictGen.getId());
+        require(prefRouter.pickNextPreferring(strictGen.getId()) == softGen.getId(),
+                "VideoGeneratorRouter::pickNextPreferring fails over cleanly when preferred generator is exhausted");
+
+        if (!prevWd.isEmpty()) WorkingDirectoryManager::instance()->setWorkingDir(prevWd);
+    }
 }
 
 class FakeStoryCli final : public AbstractCli
