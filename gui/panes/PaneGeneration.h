@@ -62,6 +62,7 @@ class CreatorSearchKeywords;
 class ResearchStore;
 class SavedPrompts;
 class VideoGenerationWorkflow;
+class VideoGeneratorRouter;
 class VideoPlanProxy;
 
 // Left: the project list (add through DialogNewProject, remove deletes the
@@ -183,6 +184,19 @@ public:
     void discardPausedAutoBatch();
     bool deleteUnpublishedCreative(const QString &shortCode, QString *outError = nullptr);
     bool openStoryContinuationForShortCode(const QString &shortCode);
+    bool queueVideoRegeneration(const QString &shortCode,
+                                const QString &promptCliOverride = QString{},
+                                const QString &imageCliOverride = QString{},
+                                const QString &videoGeneratorIdOverride = QString{},
+                                QString *outError = nullptr);
+    bool isVideoRegenerationRunning() const { return m_videoRegenRunning; }
+    bool hasPendingVideoRegenerations() const { return !m_pendingVideoRegens.isEmpty(); }
+    int pendingVideoRegenerationCount() const { return int(m_pendingVideoRegens.size()); }
+    QString activeVideoRegenerationShortCode() const { return m_activeVideoRegenShortCode; }
+    QString pausedVideoRegenerationReason() const { return m_videoRegenPausedReason; }
+    bool resumePendingVideoRegenerations(const QString &promptCliOverride = QString{},
+                                         const QString &imageCliOverride = QString{});
+    void cancelVideoRegenerations(bool clearPendingQueue = true);
 
     struct GenerationPromptEntry
     {
@@ -211,6 +225,10 @@ signals:
     void autoBatchPausedOnLimit(int completedCreatives, int totalCreatives, const QString &limitReason);
     void autoBatchFinished(int completedCreatives, int totalCreatives, bool cancelled, const QString &errorMessage);
     void pausedAutoBatchChanged();
+    void videoRegenerationQueueChanged(int pendingCount, const QString &activeShortCode);
+    void videoRegenerationProgress(const QString &originalShortCode, const QString &message);
+    void videoRegenerationCompleted(const QString &originalShortCode, const QString &newShortCode);
+    void videoRegenerationFailed(const QString &originalShortCode, const QString &errorMessage, bool pausedOnLimit);
 
 private slots:
     void _removeProject();
@@ -599,6 +617,81 @@ private:
                                     int startProductIdx = 0,
                                     int startSlotIdx = 0,
                                     int priorCompleted = 0);
+
+    struct PendingVideoRegenStep
+    {
+        QString generatorId;
+        QString prompt;
+        QStringList imagePaths;
+        QVariantMap settings;
+        QString imageInputMode;
+        int durationSec = 0;
+        double trimSec = 0.0;
+    };
+    struct PendingVideoRegenJob
+    {
+        QString jobId;
+        QUuid projectId;
+        QString originalShortCode;
+        QList<QUuid> propertyValueIds;
+        QString mode = QStringLiteral("single"); // "single" | "two_step" | "walking_beats"
+        QList<PendingVideoRegenStep> steps;
+        QString videoFormatLabel;
+        QString promptCliName;
+        QString imageCliName;
+        QString requestedVideoGeneratorId;
+        QString contextSummary;
+        QString hook;
+        QString description;
+        QList<QPair<QString, QString>> hooksList;
+        QJsonObject dna;
+        QJsonObject productJson;
+        QString stagingDirPath;
+        QString queuedAtUtc;
+    };
+    QList<PendingVideoRegenJob> m_pendingVideoRegens;
+    bool m_videoRegenRunning = false;
+    bool m_videoRegenCancelled = false;
+    QString m_activeVideoRegenShortCode;
+    QString m_videoRegenPausedReason;
+    QPointer<VideoGenerationWorkflow> m_activeRegenWorkflow;
+    std::unique_ptr<QCoro::Task<void>> m_videoRegenTask;
+
+    struct VideoRegenStepResult
+    {
+        QString videoPath;
+        QString conversationUrl;
+        QString nativeMergedVideoPath;
+        QString error;
+        bool quotaExceeded = false;
+    };
+    struct VideoRegenStepArgs
+    {
+        PendingVideoRegenStep step;
+        QString originalShortCode;
+        QString contextSummary;
+        QString videoFormatLabel;
+        QString genId;
+        QString stepOutputDir;
+        QString stepLabel;
+        QString overrideImagePath;
+        QString chatMode;
+        QString conversationUrl;
+        bool multiContinuation = false;
+        QString prevStepVideoPath;
+        bool keepConversation = false;
+        AbstractCli *decisionCli = nullptr;
+    };
+
+    QString _pendingVideoRegensFilePath() const;
+    QString _pendingVideoRegensRootDirPath() const;
+    void _loadPendingVideoRegenerations();
+    void _savePendingVideoRegenerations() const;
+    void _ensureVideoRegenerationRunner();
+    QCoro::Task<void> _runVideoRegenerationQueue();
+    QCoro::Task<VideoRegenStepResult> _runVideoRegenStepWorkflow(VideoRegenStepArgs args);
+    QCoro::Task<bool> _drainPendingVideoRegenerations(VideoGeneratorRouter *sharedRouter,
+                                                      QString *outQuotaReason);
 };
 
 #endif // PANEGENERATION_H

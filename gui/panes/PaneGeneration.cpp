@@ -680,6 +680,7 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
         discardPausedAutoBatch();
     });
     _loadPausedAutoBatch();
+    _loadPendingVideoRegenerations();
 
     // Default split: 1/4 for the project list, 3/4 for the source/generation
     // or any method-specific embedded Studio workspace.
@@ -1127,6 +1128,11 @@ PaneGeneration::PaneGeneration(TreeProperties *properties, TreeProperties *archi
 
 PaneGeneration::~PaneGeneration()
 {
+    m_videoRegenCancelled = true;
+    if (m_activeRegenWorkflow)
+    {
+        m_activeRegenWorkflow->cancel();
+    }
     _releaseMediaPlayer();
     AbstractVideoGenerator::stopAllWorkers();
     delete ui;
@@ -5668,7 +5674,7 @@ int PaneGeneration::_findOrCreateAutoBatchProject(const QString &accountId,
 
 bool PaneGeneration::startAutoBatch(const QJsonObject &batchSpec)
 {
-    if (m_autoBatchRunning)
+    if (m_autoBatchRunning || m_videoRegenRunning)
     {
         return false;
     }
@@ -5988,6 +5994,10 @@ void PaneGeneration::cancelAutoBatch()
     {
         m_activeStoryWorkflow->cancel();
     }
+    if (m_activeRegenWorkflow)
+    {
+        m_activeRegenWorkflow->cancel();
+    }
     _stopVideoGeneratorsIfConfigured();
     _logProgress(tr("Cancelling remaining generations after the current steps finish..."));
 }
@@ -6037,6 +6047,1334 @@ bool PaneGeneration::deleteUnpublishedCreative(const QString &shortCode, QString
         _refreshGenerationsView(projRow);
     }
     return true;
+}
+
+QString PaneGeneration::_pendingVideoRegensFilePath() const
+{
+    const QDir wd = WorkingDirectoryManager::instance()->workingDir();
+    return wd.exists() ? wd.filePath(QStringLiteral("pending_video_regenerations.json")) : QString{};
+}
+
+QString PaneGeneration::_pendingVideoRegensRootDirPath() const
+{
+    const QDir wd = WorkingDirectoryManager::instance()->workingDir();
+    return wd.exists() ? wd.filePath(QStringLiteral("pending_video_regenerations")) : QString{};
+}
+
+void PaneGeneration::_loadPendingVideoRegenerations()
+{
+    m_pendingVideoRegens.clear();
+    m_videoRegenPausedReason.clear();
+    const QString path = _pendingVideoRegensFilePath();
+    if (path.isEmpty() || !QFileInfo::exists(path))
+    {
+        return;
+    }
+    QFile f{path};
+    if (!f.open(QIODevice::ReadOnly))
+    {
+        return;
+    }
+    const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+    m_videoRegenPausedReason = root.value(QStringLiteral("pausedReason")).toString();
+    const QJsonArray jobsArr = root.value(QStringLiteral("jobs")).toArray();
+    for (const QJsonValue &jv : jobsArr)
+    {
+        const QJsonObject jo = jv.toObject();
+        PendingVideoRegenJob job;
+        job.jobId = jo.value(QStringLiteral("jobId")).toString().trimmed();
+        job.projectId = QUuid::fromString(jo.value(QStringLiteral("projectId")).toString());
+        job.originalShortCode = jo.value(QStringLiteral("originalShortCode")).toString().trimmed();
+        job.mode = jo.value(QStringLiteral("mode")).toString(QStringLiteral("single"));
+        job.videoFormatLabel = jo.value(QStringLiteral("videoFormatLabel")).toString(QStringLiteral("vertical (9:16)"));
+        job.promptCliName = jo.value(QStringLiteral("promptCliName")).toString();
+        job.imageCliName = jo.value(QStringLiteral("imageCliName")).toString();
+        job.requestedVideoGeneratorId = jo.value(QStringLiteral("requestedVideoGeneratorId")).toString();
+        job.contextSummary = jo.value(QStringLiteral("contextSummary")).toString();
+        job.hook = jo.value(QStringLiteral("hook")).toString();
+        job.description = jo.value(QStringLiteral("description")).toString();
+        job.dna = jo.value(QStringLiteral("dna")).toObject();
+        job.productJson = jo.value(QStringLiteral("productJson")).toObject();
+        job.stagingDirPath = jo.value(QStringLiteral("stagingDirPath")).toString();
+        job.queuedAtUtc = jo.value(QStringLiteral("queuedAtUtc")).toString();
+        for (const QJsonValue &pv : jo.value(QStringLiteral("propertyValueIds")).toArray())
+        {
+            const QUuid uid = QUuid::fromString(pv.toString());
+            if (!uid.isNull())
+            {
+                job.propertyValueIds.append(uid);
+            }
+        }
+        for (const QJsonValue &hv : jo.value(QStringLiteral("hooksList")).toArray())
+        {
+            const QJsonObject ho = hv.toObject();
+            job.hooksList.append(qMakePair(ho.value(QStringLiteral("hook")).toString(),
+                                           ho.value(QStringLiteral("description")).toString()));
+        }
+        for (const QJsonValue &sv : jo.value(QStringLiteral("steps")).toArray())
+        {
+            const QJsonObject so = sv.toObject();
+            PendingVideoRegenStep st;
+            st.generatorId = so.value(QStringLiteral("generatorId")).toString();
+            st.prompt = so.value(QStringLiteral("prompt")).toString();
+            for (const QJsonValue &iv : so.value(QStringLiteral("imagePaths")).toArray())
+            {
+                const QString ip = iv.toString();
+                if (!ip.isEmpty() && QFileInfo::exists(ip))
+                {
+                    st.imagePaths.append(ip);
+                }
+            }
+            st.settings = so.value(QStringLiteral("settings")).toObject().toVariantMap();
+            st.imageInputMode = so.value(QStringLiteral("imageInputMode")).toString();
+            st.durationSec = so.value(QStringLiteral("durationSec")).toInt(0);
+            st.trimSec = so.value(QStringLiteral("trimSec")).toDouble(0.0);
+            if (!st.prompt.trimmed().isEmpty())
+            {
+                job.steps.append(st);
+            }
+        }
+        if (!job.jobId.isEmpty() && !job.projectId.isNull() && !job.steps.isEmpty())
+        {
+            m_pendingVideoRegens.append(job);
+        }
+    }
+}
+
+void PaneGeneration::_savePendingVideoRegenerations() const
+{
+    const QString path = _pendingVideoRegensFilePath();
+    if (path.isEmpty())
+    {
+        return;
+    }
+    if (m_pendingVideoRegens.isEmpty())
+    {
+        QFile::remove(path);
+        return;
+    }
+    QJsonArray jobsArr;
+    for (const auto &job : m_pendingVideoRegens)
+    {
+        QJsonArray propArr;
+        for (const QUuid &uid : job.propertyValueIds)
+        {
+            propArr.append(uid.toString(QUuid::WithoutBraces));
+        }
+        QJsonArray hooksArr;
+        for (const auto &hp : job.hooksList)
+        {
+            hooksArr.append(QJsonObject{
+                {QStringLiteral("hook"), hp.first},
+                {QStringLiteral("description"), hp.second}
+            });
+        }
+        QJsonArray stepsArr;
+        for (const auto &st : job.steps)
+        {
+            stepsArr.append(QJsonObject{
+                {QStringLiteral("generatorId"), st.generatorId},
+                {QStringLiteral("prompt"), st.prompt},
+                {QStringLiteral("imagePaths"), QJsonArray::fromStringList(st.imagePaths)},
+                {QStringLiteral("settings"), QJsonObject::fromVariantMap(st.settings)},
+                {QStringLiteral("imageInputMode"), st.imageInputMode},
+                {QStringLiteral("durationSec"), st.durationSec},
+                {QStringLiteral("trimSec"), st.trimSec}
+            });
+        }
+        jobsArr.append(QJsonObject{
+            {QStringLiteral("jobId"), job.jobId},
+            {QStringLiteral("projectId"), job.projectId.toString(QUuid::WithoutBraces)},
+            {QStringLiteral("originalShortCode"), job.originalShortCode},
+            {QStringLiteral("propertyValueIds"), propArr},
+            {QStringLiteral("mode"), job.mode},
+            {QStringLiteral("steps"), stepsArr},
+            {QStringLiteral("videoFormatLabel"), job.videoFormatLabel},
+            {QStringLiteral("promptCliName"), job.promptCliName},
+            {QStringLiteral("imageCliName"), job.imageCliName},
+            {QStringLiteral("requestedVideoGeneratorId"), job.requestedVideoGeneratorId},
+            {QStringLiteral("contextSummary"), job.contextSummary},
+            {QStringLiteral("hook"), job.hook},
+            {QStringLiteral("description"), job.description},
+            {QStringLiteral("hooksList"), hooksArr},
+            {QStringLiteral("dna"), job.dna},
+            {QStringLiteral("productJson"), job.productJson},
+            {QStringLiteral("stagingDirPath"), job.stagingDirPath},
+            {QStringLiteral("queuedAtUtc"), job.queuedAtUtc}
+        });
+    }
+    QSaveFile sf{path};
+    if (sf.open(QIODevice::WriteOnly))
+    {
+        sf.write(QJsonDocument{QJsonObject{
+            {QStringLiteral("schemaVersion"), 1},
+            {QStringLiteral("pausedReason"), m_videoRegenPausedReason},
+            {QStringLiteral("jobs"), jobsArr}
+        }}.toJson(QJsonDocument::Indented));
+        sf.commit();
+    }
+}
+
+bool PaneGeneration::queueVideoRegeneration(const QString &shortCode,
+                                            const QString &promptCliOverride,
+                                            const QString &imageCliOverride,
+                                            const QString &videoGeneratorIdOverride,
+                                            QString *outError)
+{
+    if (!m_videos || !m_projects)
+    {
+        if (outError) *outError = tr("Models unavailable.");
+        return false;
+    }
+    const auto *rec = m_videos->recordFromShortCode(shortCode);
+    if (!rec)
+    {
+        if (outError) *outError = tr("Creative %1 was not found.").arg(shortCode);
+        return false;
+    }
+    if (rec->published || m_videos->hasRetrievedStatistics(rec->id))
+    {
+        if (outError) *outError = tr("Cannot regenerate %1 because it has already been published.").arg(rec->shortCode);
+        return false;
+    }
+    const int projRow = m_projects->rowOfId(rec->projectId);
+    if (projRow < 0)
+    {
+        if (outError) *outError = tr("Project for %1 was not found.").arg(rec->shortCode);
+        return false;
+    }
+    const QString exactCode = rec->shortCode;
+    const QDir genDir = m_projects->generationDir(projRow, exactCode, false);
+    if (!genDir.exists())
+    {
+        if (outError) *outError = tr("Generation directory for %1 does not exist.").arg(exactCode);
+        return false;
+    }
+    const QStringList vidFiles = genDir.entryList(
+        {QStringLiteral("*.mp4"), QStringLiteral("*.mov"), QStringLiteral("*.webm")},
+        QDir::Files, QDir::Name);
+    if (vidFiles.isEmpty())
+    {
+        if (outError) *outError = tr("Creative %1 is not a video and cannot be regenerated here.").arg(exactCode);
+        return false;
+    }
+
+    const QDir tempDir = m_projects->generationTempDir(projRow, exactCode);
+
+    // Load creative_dna.json, product.json, hook-description.txt, and hooks.json before deleting!
+    QJsonObject dna;
+    {
+        QFile df{genDir.filePath(QStringLiteral("creative_dna.json"))};
+        if (df.open(QIODevice::ReadOnly))
+        {
+            dna = QJsonDocument::fromJson(df.readAll()).object();
+        }
+    }
+    QJsonObject productJson;
+    {
+        QFile pf{genDir.filePath(QStringLiteral("product.json"))};
+        if (pf.open(QIODevice::ReadOnly))
+        {
+            productJson = QJsonDocument::fromJson(pf.readAll()).object();
+        }
+    }
+    QString savedHook;
+    QString savedDesc;
+    readHookDescriptionFile(genDir, &savedHook, &savedDesc);
+    if (savedHook.isEmpty())
+    {
+        savedHook = dna.value(QStringLiteral("hook")).toString().trimmed();
+    }
+    // Strip the old shortCode tag (qsXXXX or legacy #qsXXXX) so _saveChosenHookDescription writes only the new tag.
+    {
+        const QString oldTag = codeTagFromShortCode(exactCode);
+        if (!oldTag.isEmpty())
+        {
+            const QRegularExpression oldTagRe(
+                QStringLiteral("(?:^|\\s)#?%1(?=\\s|$)").arg(QRegularExpression::escape(oldTag)),
+                QRegularExpression::CaseInsensitiveOption);
+            savedDesc.replace(oldTagRe, QStringLiteral(" "));
+            savedDesc = savedDesc.simplified();
+        }
+    }
+    QList<QPair<QString, QString>> savedHooks = loadHooksFile(genDir);
+    if (savedHooks.isEmpty())
+    {
+        savedHooks = loadHooksFile(tempDir);
+    }
+
+    // Prepare persistent crash-safe staging folder for this regeneration job
+    const QString jobId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QDir jobStageDir(QDir(_pendingVideoRegensRootDirPath()).filePath(jobId));
+    const QDir jobInputsDir(jobStageDir.filePath(QStringLiteral("inputs")));
+    if (!QDir{}.mkpath(jobInputsDir.absolutePath()))
+    {
+        if (outError) *outError = tr("Could not create regeneration staging folder.");
+        return false;
+    }
+
+    int copiedImageCounter = 0;
+    const auto stageInputImages = [&](const QStringList &srcPaths) -> QStringList {
+        QStringList staged;
+        for (const QString &src : srcPaths)
+        {
+            if (src.isEmpty() || !QFileInfo::exists(src))
+            {
+                continue;
+            }
+            ++copiedImageCounter;
+            const QString ext = QFileInfo{src}.suffix().isEmpty()
+                ? QStringLiteral("png")
+                : QFileInfo{src}.suffix().toLower();
+            const QString dest = jobInputsDir.absoluteFilePath(
+                QStringLiteral("input_%1.%2").arg(copiedImageCounter, 2, 10, QLatin1Char('0')).arg(ext));
+            QFile::remove(dest);
+            if (QFile::copy(src, dest))
+            {
+                staged.append(dest);
+            }
+        }
+        return staged;
+    };
+
+    const auto inferFormatLabel = [](const QString &prompt, const QVariantMap &settings) -> QString {
+        const QString fromSettings = settings.value(QStringLiteral("videoFormatLabel")).toString().trimmed();
+        if (!fromSettings.isEmpty())
+        {
+            return fromSettings;
+        }
+        if (prompt.contains(QLatin1String("16:9")))
+        {
+            return QStringLiteral("horizontal (16:9)");
+        }
+        if (prompt.contains(QLatin1String("1:1")))
+        {
+            return QStringLiteral("square (1:1)");
+        }
+        return QStringLiteral("vertical (9:16)");
+    };
+
+    const auto readTextFile = [](const QString &path) -> QString {
+        QFile f{path};
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).trimmed() : QString{};
+    };
+
+    const auto collectFallbackImages = [&]() -> QStringList {
+        QStringList imgs;
+        if (tempDir.exists(QStringLiteral("generation_source.png")))
+        {
+            imgs << tempDir.absoluteFilePath(QStringLiteral("generation_source.png"));
+        }
+        else
+        {
+            const QStringList sources = tempDir.entryList({QStringLiteral("source.*")}, QDir::Files, QDir::Name);
+            if (!sources.isEmpty())
+            {
+                imgs << tempDir.absoluteFilePath(sources.first());
+            }
+        }
+        const QStringList secondary = tempDir.entryList({QStringLiteral("source2.*")}, QDir::Files, QDir::Name);
+        if (!secondary.isEmpty())
+        {
+            imgs << tempDir.absoluteFilePath(secondary.first());
+        }
+        if (imgs.isEmpty())
+        {
+            const QString projImg = m_projects->absoluteImagePath(projRow);
+            if (!projImg.isEmpty() && QFileInfo::exists(projImg))
+            {
+                imgs << projImg;
+            }
+        }
+        return imgs;
+    };
+
+    PendingVideoRegenJob job;
+    job.jobId = jobId;
+    job.projectId = rec->projectId;
+    job.originalShortCode = exactCode;
+    job.propertyValueIds = rec->propertyValueIds;
+    job.promptCliName = promptCliOverride.trimmed();
+    job.imageCliName = imageCliOverride.trimmed();
+    job.requestedVideoGeneratorId = videoGeneratorIdOverride.trimmed();
+    job.hook = savedHook;
+    job.description = savedDesc;
+    job.hooksList = savedHooks;
+    job.dna = dna;
+    job.productJson = productJson;
+    job.stagingDirPath = jobStageDir.absolutePath();
+    job.queuedAtUtc = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+
+    const QString prodSummary = !dna.value(QStringLiteral("productTitle")).toString().trimmed().isEmpty()
+        ? dna.value(QStringLiteral("productTitle")).toString().trimmed()
+        : m_projects->data(m_projects->index(projRow, TableProjects::IND_NAME)).toString();
+    job.contextSummary = savedHook.isEmpty()
+        ? prodSummary
+        : QStringLiteral("%1 — %2").arg(prodSummary, savedHook);
+
+    // Detect generation structure: walking_beats -> two_step -> single -> legacy fallback
+    QStringList walkBeatDirs;
+    for (int bi = 1; bi <= 10; ++bi)
+    {
+        const QDir bDir(tempDir.filePath(QStringLiteral("walk_beat_%1").arg(bi)));
+        if (bDir.exists(QStringLiteral("generation_config.json")))
+        {
+            walkBeatDirs << bDir.absolutePath();
+        }
+        else
+        {
+            break;
+        }
+    }
+
+    if (walkBeatDirs.size() >= 2)
+    {
+        job.mode = QStringLiteral("walking_beats");
+        for (int bi = 0; bi < walkBeatDirs.size(); ++bi)
+        {
+            VideoGenerationRecipe r;
+            QString rErr;
+            if (VideoGenerationRecipe::load(QDir(walkBeatDirs[bi]), &r, &rErr))
+            {
+                PendingVideoRegenStep st;
+                st.generatorId = r.generatorId;
+                st.prompt = r.prompt;
+                st.imagePaths = stageInputImages(r.imagePaths);
+                st.settings = r.settings;
+                st.imageInputMode = r.settings.value(QStringLiteral("imageInputMode"), QStringLiteral("composed_start_frame")).toString();
+                st.durationSec = r.settings.value(QStringLiteral("durationSec"), 4).toInt();
+                st.trimSec = (bi + 1 < walkBeatDirs.size()) ? 2.0 : 2.8;
+                job.steps.append(st);
+            }
+        }
+    }
+    else if (QDir(tempDir.filePath(QStringLiteral("two_step_1"))).exists(QStringLiteral("generation_config.json"))
+             || (dna.value(QStringLiteral("multiStepCount")).toInt(0) == 2
+                 && !dna.value(QStringLiteral("step2Prompt")).toString().trimmed().isEmpty()))
+    {
+        job.mode = QStringLiteral("two_step");
+        const QDir s1Dir(tempDir.filePath(QStringLiteral("two_step_1")));
+        const QDir s2Dir(tempDir.filePath(QStringLiteral("two_step_2")));
+        VideoGenerationRecipe r1;
+        QString rErr;
+        PendingVideoRegenStep st1;
+        if (s1Dir.exists(QStringLiteral("generation_config.json"))
+            && VideoGenerationRecipe::load(s1Dir, &r1, &rErr))
+        {
+            st1.generatorId = r1.generatorId;
+            st1.prompt = r1.prompt;
+            st1.imagePaths = stageInputImages(r1.imagePaths);
+            st1.settings = r1.settings;
+            st1.imageInputMode = r1.settings.value(QStringLiteral("imageInputMode"), QStringLiteral("composed_start_frame")).toString();
+        }
+        else
+        {
+            st1.generatorId = dna.value(QStringLiteral("step1VideoGeneratorId")).toString(
+                dna.value(QStringLiteral("videoGeneratorId")).toString());
+            st1.prompt = PromptLessons::stripPromptSection(readTextFile(tempDir.filePath(QStringLiteral("generation_prompt.txt"))));
+            if (st1.prompt.isEmpty())
+            {
+                st1.prompt = dna.value(QStringLiteral("prompt")).toString().trimmed();
+            }
+            st1.imagePaths = stageInputImages(collectFallbackImages());
+            st1.imageInputMode = tempDir.exists(QStringLiteral("generation_source.png"))
+                ? QStringLiteral("composed_start_frame")
+                : QStringLiteral("subject_reference");
+        }
+        PendingVideoRegenStep st2;
+        VideoGenerationRecipe r2;
+        if (s2Dir.exists(QStringLiteral("generation_config.json"))
+            && VideoGenerationRecipe::load(s2Dir, &r2, &rErr))
+        {
+            st2.generatorId = r2.generatorId;
+            st2.prompt = r2.prompt;
+            st2.settings = r2.settings;
+        }
+        else
+        {
+            st2.generatorId = dna.value(QStringLiteral("videoGeneratorId")).toString(st1.generatorId);
+            st2.prompt = dna.value(QStringLiteral("step2Prompt")).toString().trimmed();
+        }
+        if (!st1.prompt.isEmpty())
+        {
+            job.steps.append(st1);
+        }
+        if (!st2.prompt.isEmpty())
+        {
+            job.steps.append(st2);
+        }
+        if (job.steps.size() < 2)
+        {
+            job.mode = QStringLiteral("single");
+        }
+    }
+    else if (tempDir.exists(QStringLiteral("generation_config.json")))
+    {
+        VideoGenerationRecipe r;
+        QString rErr;
+        if (VideoGenerationRecipe::load(tempDir, &r, &rErr))
+        {
+            PendingVideoRegenStep st;
+            st.generatorId = r.generatorId;
+            st.prompt = r.prompt;
+            st.imagePaths = stageInputImages(r.imagePaths);
+            st.settings = r.settings;
+            st.imageInputMode = r.settings.value(QStringLiteral("imageInputMode"), QStringLiteral("auto")).toString();
+            if (st.imageInputMode == QLatin1String("auto") && tempDir.exists(QStringLiteral("generation_source.png")))
+            {
+                st.imageInputMode = QStringLiteral("composed_start_frame");
+            }
+            st.durationSec = r.settings.value(QStringLiteral("durationSec"),
+                                              dna.value(QStringLiteral("targetDurationSec")).toInt(0)).toInt();
+            job.steps.append(st);
+        }
+    }
+
+    if (job.steps.isEmpty())
+    {
+        // Legacy fallback: generation_prompt.txt or creative_dna.json["prompt"] + source images
+        QString fallbackPrompt = PromptLessons::stripPromptSection(
+            readTextFile(tempDir.filePath(QStringLiteral("generation_prompt.txt"))));
+        if (fallbackPrompt.isEmpty())
+        {
+            fallbackPrompt = PromptLessons::stripPromptSection(
+                dna.value(QStringLiteral("prompt")).toString().trimmed());
+        }
+        if (fallbackPrompt.isEmpty())
+        {
+            QDir{jobStageDir.absolutePath()}.removeRecursively();
+            if (outError)
+            {
+                *outError = tr("Cannot regenerate %1: saved prompt and generation recipe were not found.").arg(exactCode);
+            }
+            return false;
+        }
+        PendingVideoRegenStep st;
+        st.generatorId = dna.value(QStringLiteral("videoGeneratorId")).toString().trimmed();
+        st.prompt = fallbackPrompt;
+        st.imagePaths = stageInputImages(collectFallbackImages());
+        st.imageInputMode = tempDir.exists(QStringLiteral("generation_source.png"))
+            ? QStringLiteral("composed_start_frame")
+            : QStringLiteral("subject_reference");
+        st.durationSec = dna.value(QStringLiteral("targetDurationSec")).toInt(0);
+        job.steps.append(st);
+    }
+
+    job.videoFormatLabel = inferFormatLabel(job.steps.first().prompt, job.steps.first().settings);
+
+    // Ensure at least one video backend is registered before deleting the failed video
+    const auto &allGens = AbstractVideoGenerator::ALL_VIDEO_GENERATORS();
+    if (allGens.isEmpty())
+    {
+        QDir{jobStageDir.absolutePath()}.removeRecursively();
+        if (outError) *outError = tr("No video generator backend is registered.");
+        return false;
+    }
+
+    // Persist the regeneration job FIRST (crash-safe) before deleting the defective video
+    m_pendingVideoRegens.append(job);
+    m_videoRegenPausedReason.clear();
+    _savePendingVideoRegenerations();
+
+    // Delete the defective video immediately so it can never be selected or published
+    QString delErr;
+    if (!deleteUnpublishedCreative(exactCode, &delErr))
+    {
+        m_pendingVideoRegens.removeLast();
+        _savePendingVideoRegenerations();
+        QDir{jobStageDir.absolutePath()}.removeRecursively();
+        if (outError) *outError = delErr.isEmpty() ? tr("Could not delete defective video %1.").arg(exactCode) : delErr;
+        return false;
+    }
+
+    emit videoRegenerationQueueChanged(int(m_pendingVideoRegens.size()), m_activeVideoRegenShortCode);
+    emit videoRegenerationProgress(
+        exactCode,
+        m_autoBatchRunning
+            ? tr("Deleted defective %1 — queued for regeneration right after the current generation step.").arg(exactCode)
+            : (m_videoRegenRunning
+                   ? tr("Deleted defective %1 — queued for asynchronous regeneration (%2 in queue).").arg(exactCode).arg(m_pendingVideoRegens.size())
+                   : tr("Deleted defective %1 — starting asynchronous video regeneration…").arg(exactCode)));
+
+    _ensureVideoRegenerationRunner();
+    return true;
+}
+
+bool PaneGeneration::resumePendingVideoRegenerations(const QString &promptCliOverride,
+                                                     const QString &imageCliOverride)
+{
+    if (m_pendingVideoRegens.isEmpty() || m_autoBatchRunning || m_videoRegenRunning)
+    {
+        return false;
+    }
+    if (!promptCliOverride.trimmed().isEmpty())
+    {
+        setSelectedPromptCli(promptCliOverride.trimmed());
+        for (auto &job : m_pendingVideoRegens)
+        {
+            job.promptCliName = promptCliOverride.trimmed();
+        }
+    }
+    if (!imageCliOverride.trimmed().isEmpty())
+    {
+        QSettings().setValue(QStringLiteral("generation/imageCli"), imageCliOverride.trimmed());
+        for (auto &job : m_pendingVideoRegens)
+        {
+            job.imageCliName = imageCliOverride.trimmed();
+        }
+    }
+    m_videoRegenPausedReason.clear();
+    _savePendingVideoRegenerations();
+    _ensureVideoRegenerationRunner();
+    return true;
+}
+
+void PaneGeneration::cancelVideoRegenerations(bool clearPendingQueue)
+{
+    m_videoRegenCancelled = true;
+    if (m_activeRegenWorkflow)
+    {
+        m_activeRegenWorkflow->cancel();
+    }
+    if (clearPendingQueue)
+    {
+        for (const auto &job : m_pendingVideoRegens)
+        {
+            if (!job.stagingDirPath.isEmpty())
+            {
+                QDir{job.stagingDirPath}.removeRecursively();
+            }
+        }
+        m_pendingVideoRegens.clear();
+        m_videoRegenPausedReason.clear();
+        _savePendingVideoRegenerations();
+    }
+    if (!m_autoBatchRunning)
+    {
+        _stopVideoGeneratorsIfConfigured();
+    }
+    emit videoRegenerationQueueChanged(int(m_pendingVideoRegens.size()),
+                                       m_videoRegenRunning ? m_activeVideoRegenShortCode : QString{});
+}
+
+void PaneGeneration::_ensureVideoRegenerationRunner()
+{
+    if (m_pendingVideoRegens.isEmpty() || m_autoBatchRunning || m_videoRegenRunning)
+    {
+        return;
+    }
+    m_videoRegenTask = std::make_unique<QCoro::Task<void>>(_runVideoRegenerationQueue());
+}
+
+QCoro::Task<void> PaneGeneration::_runVideoRegenerationQueue()
+{
+    if (m_videoRegenRunning || m_autoBatchRunning || m_pendingVideoRegens.isEmpty())
+    {
+        co_return;
+    }
+    m_videoRegenRunning = true;
+    m_videoRegenCancelled = false;
+    const QPointer<PaneGeneration> self(this);
+
+    QString quotaReason;
+    bool hitQuota = false;
+    hitQuota = co_await _drainPendingVideoRegenerations(nullptr, &quotaReason);
+    if (!self)
+    {
+        co_return;
+    }
+
+    m_videoRegenRunning = false;
+    m_activeVideoRegenShortCode.clear();
+    if (!m_autoBatchRunning)
+    {
+        _stopVideoGeneratorsIfConfigured();
+    }
+    Q_UNUSED(hitQuota);
+    emit videoRegenerationQueueChanged(int(m_pendingVideoRegens.size()), QString{});
+}
+
+QCoro::Task<PaneGeneration::VideoRegenStepResult> PaneGeneration::_runVideoRegenStepWorkflow(
+    VideoRegenStepArgs args)
+{
+    VideoRegenStepResult out;
+    const QPointer<PaneGeneration> self(this);
+
+    VideoGeneratorRouter::releaseOtherWorkersIfNeeded(args.genId, m_generationSettings);
+
+    VideoGenerationWorkflow::Request req;
+    req.generatorId = args.genId;
+    req.repeatUnchanged = (args.decisionCli == nullptr);
+    req.prompt = ensureImperativeVideoPrefix(args.step.prompt);
+    if (!args.overrideImagePath.isEmpty())
+    {
+        req.imagePath = args.overrideImagePath;
+    }
+    else if (!args.multiContinuation && !args.step.imagePaths.isEmpty())
+    {
+        req.imagePath = args.step.imagePaths.first();
+        for (int ii = 1; ii < args.step.imagePaths.size(); ++ii)
+        {
+            req.extraImagePaths << args.step.imagePaths[ii];
+        }
+    }
+    if (!args.step.imageInputMode.isEmpty())
+    {
+        req.imageInputMode = AbstractVideoGenerator::imageInputModeFromString(args.step.imageInputMode);
+    }
+    else if (!req.imagePath.isEmpty())
+    {
+        req.imageInputMode = AbstractVideoGenerator::ImageInputMode::ComposedStartFrame;
+    }
+    req.durationSec = args.step.durationSec;
+    req.outputDir = args.stepOutputDir;
+    req.contextSummary = args.contextSummary;
+    req.videoFormatLabel = args.videoFormatLabel;
+
+    QVariantMap mergedSettings = m_generationSettings
+        ? m_generationSettings->settingsFor(args.genId)
+        : QVariantMap{};
+    if (args.genId == args.step.generatorId)
+    {
+        for (auto it = args.step.settings.cbegin(); it != args.step.settings.cend(); ++it)
+        {
+            if (it.key() == QLatin1String("chatMode")
+                || it.key() == QLatin1String("messageAction")
+                || it.key() == QLatin1String("conversationUrl")
+                || it.key() == QLatin1String("keepConversation")
+                || it.key() == QLatin1String("preservePrompt")
+                || it.key() == QLatin1String("_workerObserver"))
+            {
+                continue;
+            }
+            mergedSettings.insert(it.key(), it.value());
+        }
+    }
+    if (args.keepConversation)
+    {
+        mergedSettings.insert(QStringLiteral("keepConversation"), true);
+    }
+    req.settings = mergedSettings;
+    req.chatMode = args.chatMode;
+    req.messageAction = QStringLiteral("new");
+    req.conversationUrl = args.conversationUrl;
+    req.multiVideoContinuation = args.multiContinuation;
+    req.previousStepVideoPath = args.prevStepVideoPath;
+    req.decisionCli = args.decisionCli;
+    req.imageCli = nullptr; // Keep the approved starting frame; re-animate and Vision-QA check
+    req.knownPitfalls = m_promptLessons ? m_promptLessons->asPromptSection() : QString{};
+    req.recordLesson = [this](const QString &lesson) {
+        if (m_promptLessons)
+        {
+            m_promptLessons->addLesson(lesson);
+        }
+    };
+
+    auto wf = std::make_unique<VideoGenerationWorkflow>();
+    m_activeRegenWorkflow = wf.get();
+    const QString origCode = args.originalShortCode;
+    const QString sLabel = args.stepLabel;
+    connect(wf.get(), &VideoGenerationWorkflow::progress, this,
+            [this, origCode, sLabel](const QString &msg) {
+        const QString full = sLabel.isEmpty()
+            ? msg
+            : QStringLiteral("%1: %2").arg(sLabel, msg);
+        emit videoRegenerationProgress(origCode, full);
+    });
+
+    QString videoPath;
+    QString err;
+    bool done = false;
+    connect(wf.get(), &VideoGenerationWorkflow::finished, this,
+            [&videoPath, &err, &done](const QString &vp, const QString &e) {
+        videoPath = vp;
+        err = e;
+        done = true;
+    });
+
+    wf->start(req);
+    while (!done)
+    {
+        if (!self)
+        {
+            wf->cancel();
+            co_return out;
+        }
+        if (m_videoRegenCancelled || (m_autoBatchRunning && m_batchCancelled))
+        {
+            wf->cancel();
+        }
+        co_await QCoro::sleepFor(std::chrono::milliseconds(50));
+    }
+    if (!self)
+    {
+        co_return out;
+    }
+    if (m_activeRegenWorkflow == wf.get())
+    {
+        m_activeRegenWorkflow = nullptr;
+    }
+    out.videoPath = videoPath;
+    out.conversationUrl = wf->lastConversationUrl();
+    out.nativeMergedVideoPath = wf->nativeMergedVideoPath();
+    out.error = err;
+    out.quotaExceeded = wf->quotaExceeded();
+    co_return out;
+}
+
+QCoro::Task<bool> PaneGeneration::_drainPendingVideoRegenerations(VideoGeneratorRouter *sharedRouter,
+                                                                  QString *outQuotaReason)
+{
+    const QPointer<PaneGeneration> self(this);
+    auto isVideoQuotaFailure = [](const VideoGenerationWorkflow *wf, const QString &err) {
+        return (wf && wf->quotaExceeded())
+            || err.contains(QStringLiteral("quota"), Qt::CaseInsensitive)
+            || err.contains(QStringLiteral("daily limit"), Qt::CaseInsensitive)
+            || err.contains(QStringLiteral("full capacity"), Qt::CaseInsensitive)
+            || err.contains(QStringLiteral("limit reached"), Qt::CaseInsensitive)
+            || err.contains(QStringLiteral("out of credits"), Qt::CaseInsensitive)
+            || err.contains(QStringLiteral("insufficient credits"), Qt::CaseInsensitive)
+            || err.contains(QStringLiteral("usage limit"), Qt::CaseInsensitive);
+    };
+    auto generatorDisplayName = [](const QString &genId) {
+        if (auto *gen = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(genId))
+        {
+            return gen->getName();
+        }
+        return genId;
+    };
+    auto extractLastFramePng = [](const QString &videoPath, const QString &outPngPath) -> bool {
+        const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+        if (ffmpeg.isEmpty() || videoPath.isEmpty() || !QFileInfo::exists(videoPath))
+        {
+            return false;
+        }
+        QFile::remove(outPngPath);
+        QProcess proc;
+        proc.start(ffmpeg, {
+            QStringLiteral("-y"),
+            QStringLiteral("-sseof"), QStringLiteral("-0.15"),
+            QStringLiteral("-i"), videoPath,
+            QStringLiteral("-frames:v"), QStringLiteral("1"),
+            outPngPath
+        });
+        return proc.waitForFinished(15000)
+            && proc.exitCode() == 0
+            && QFileInfo::exists(outPngPath)
+            && QFileInfo{outPngPath}.size() > 0;
+    };
+    auto resolveCliByName = [this](const QString &name) -> AbstractCli * {
+        if (!name.isEmpty())
+        {
+            for (AbstractCli *cli : m_availableClis)
+            {
+                if (cli && cli->getName() == name)
+                {
+                    return cli;
+                }
+            }
+        }
+        return _promptCli();
+    };
+    auto isCancelledNow = [this]() -> bool {
+        return m_videoRegenCancelled || (m_autoBatchRunning && m_batchCancelled);
+    };
+
+    while (!m_pendingVideoRegens.isEmpty() && !isCancelledNow())
+    {
+        const PendingVideoRegenJob job = m_pendingVideoRegens.first();
+        m_activeVideoRegenShortCode = job.originalShortCode;
+        emit videoRegenerationQueueChanged(int(m_pendingVideoRegens.size()), m_activeVideoRegenShortCode);
+
+        const int projRow = m_projects ? m_projects->rowOfId(job.projectId) : -1;
+        if (projRow < 0 || job.steps.isEmpty())
+        {
+            const QString errMsg = tr("Could not regenerate %1: project or saved recipe missing.").arg(job.originalShortCode);
+            m_pendingVideoRegens.removeFirst();
+            if (!job.stagingDirPath.isEmpty())
+            {
+                QDir{job.stagingDirPath}.removeRecursively();
+            }
+            _savePendingVideoRegenerations();
+            emit videoRegenerationFailed(job.originalShortCode, errMsg, false);
+            continue;
+        }
+
+        // Build router for this job (reusing sharedRouter when running inside Auto-Batch)
+        VideoGeneratorRouter localRouter;
+        VideoGeneratorRouter *router = sharedRouter;
+        if (!router)
+        {
+            const QString reqId = job.requestedVideoGeneratorId;
+            if (!reqId.isEmpty() && reqId != QLatin1String("auto")
+                && AbstractVideoGenerator::ALL_VIDEO_GENERATORS().contains(reqId))
+            {
+                localRouter = VideoGeneratorRouter::pinned(reqId);
+            }
+            else
+            {
+                localRouter = VideoGeneratorRouter::fromSettings(m_generationSettings);
+                if (!localRouter.hasAvailable()
+                    && !job.steps.first().generatorId.isEmpty()
+                    && AbstractVideoGenerator::ALL_VIDEO_GENERATORS().contains(job.steps.first().generatorId))
+                {
+                    localRouter = VideoGeneratorRouter::pinned(job.steps.first().generatorId);
+                }
+            }
+            router = &localRouter;
+        }
+
+        if (!router->hasAvailable())
+        {
+            const QString errMsg = tr("No available video generator backend to regenerate %1.").arg(job.originalShortCode);
+            m_videoRegenPausedReason = errMsg;
+            _savePendingVideoRegenerations();
+            if (outQuotaReason) *outQuotaReason = errMsg;
+            emit videoRegenerationFailed(job.originalShortCode, errMsg, true);
+            co_return true;
+        }
+
+        AbstractCli *decisionCli = resolveCliByName(job.promptCliName);
+
+        const QDir workDir(QDir(job.stagingDirPath).filePath(QStringLiteral("work")));
+        QDir{workDir.absolutePath()}.removeRecursively();
+        QDir{}.mkpath(workDir.absolutePath());
+
+        QStringList producedOutputs;
+        QString usedGenId;
+        QString step1UsedGenId;
+        QString lastError;
+        bool hitQuota = false;
+
+        if (job.mode == QLatin1String("two_step") && job.steps.size() >= 2)
+        {
+            const QDir s1Dir(workDir.absoluteFilePath(QStringLiteral("two_step_1")));
+            const QDir s2Dir(workDir.absoluteFilePath(QStringLiteral("two_step_2")));
+            QDir{}.mkpath(s1Dir.absolutePath());
+            QDir{}.mkpath(s2Dir.absolutePath());
+
+            QString step1VideoPath;
+            QString step1ConvUrl;
+            QString s1GenId = router->pickNext();
+            while (!s1GenId.isEmpty() && !isCancelledNow())
+            {
+                emit videoRegenerationProgress(
+                    job.originalShortCode,
+                    tr("Regenerating Step 1/2 with %1…").arg(generatorDisplayName(s1GenId)));
+                VideoRegenStepArgs stepArgs;
+                stepArgs.step = job.steps[0];
+                stepArgs.originalShortCode = job.originalShortCode;
+                stepArgs.contextSummary = job.contextSummary;
+                stepArgs.videoFormatLabel = job.videoFormatLabel;
+                stepArgs.genId = s1GenId;
+                stepArgs.stepOutputDir = s1Dir.absolutePath();
+                stepArgs.stepLabel = tr("Step 1/2");
+                stepArgs.chatMode = QStringLiteral("fresh");
+                stepArgs.keepConversation = true;
+                stepArgs.decisionCli = decisionCli;
+                VideoRegenStepResult stepRes;
+                stepRes = co_await _runVideoRegenStepWorkflow(stepArgs);
+                if (!self) co_return false;
+                if (!stepRes.videoPath.isEmpty() && QFileInfo::exists(stepRes.videoPath) && !isCancelledNow())
+                {
+                    step1VideoPath = stepRes.videoPath;
+                    step1ConvUrl = stepRes.conversationUrl;
+                    step1UsedGenId = s1GenId;
+                    break;
+                }
+                const QVariantMap baseSet = m_generationSettings ? m_generationSettings->settingsFor(s1GenId) : QVariantMap{};
+                if (!stepRes.conversationUrl.isEmpty() && baseSet.value(QStringLiteral("deleteChatOnFinish"), true).toBool())
+                {
+                    if (auto *vGen = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(s1GenId))
+                    {
+                        const QString convToDel = stepRes.conversationUrl;
+                        co_await vGen->deleteConversation(convToDel, baseSet);
+                        if (!self) co_return false;
+                    }
+                }
+                if ((stepRes.quotaExceeded || isVideoQuotaFailure(nullptr, stepRes.error)) && !isCancelledNow())
+                {
+                    const QString nextId = router->failOverFrom(s1GenId);
+                    if (!nextId.isEmpty())
+                    {
+                        emit videoRegenerationProgress(
+                            job.originalShortCode,
+                            tr("⚠ %1 quota reached — switching to %2…").arg(generatorDisplayName(s1GenId), generatorDisplayName(nextId)));
+                        s1GenId = nextId;
+                        continue;
+                    }
+                    hitQuota = true;
+                    lastError = stepRes.error.isEmpty() ? tr("%1 video limit reached.").arg(generatorDisplayName(s1GenId)) : stepRes.error;
+                    break;
+                }
+                lastError = stepRes.error.isEmpty() ? tr("Step 1 produced no video.") : stepRes.error;
+                break;
+            }
+
+            if (!hitQuota && !isCancelledNow() && !step1VideoPath.isEmpty())
+            {
+                QString s2GenId = (!step1UsedGenId.isEmpty() && !router->isExhausted(step1UsedGenId))
+                    ? step1UsedGenId
+                    : router->pickNext();
+                QString step2VideoPath;
+                QString nativeMerged;
+                while (!s2GenId.isEmpty() && !isCancelledNow())
+                {
+                    const bool sameBackend = (!step1UsedGenId.isEmpty() && s2GenId == step1UsedGenId && !step1ConvUrl.isEmpty());
+                    QString bridgedImg;
+                    if (!sameBackend)
+                    {
+                        const QString bridged = s2Dir.absoluteFilePath(QStringLiteral("step1_last_frame.png"));
+                        bridgedImg = extractLastFramePng(step1VideoPath, bridged)
+                            ? bridged
+                            : (job.steps[0].imagePaths.isEmpty() ? QString{} : job.steps[0].imagePaths.first());
+                    }
+                    emit videoRegenerationProgress(
+                        job.originalShortCode,
+                        tr("Regenerating Step 2/2 with %1…").arg(generatorDisplayName(s2GenId)));
+                    VideoRegenStepArgs stepArgs;
+                    stepArgs.step = job.steps[1];
+                    stepArgs.originalShortCode = job.originalShortCode;
+                    stepArgs.contextSummary = job.contextSummary;
+                    stepArgs.videoFormatLabel = job.videoFormatLabel;
+                    stepArgs.genId = s2GenId;
+                    stepArgs.stepOutputDir = s2Dir.absolutePath();
+                    stepArgs.stepLabel = tr("Step 2/2");
+                    stepArgs.overrideImagePath = bridgedImg;
+                    stepArgs.chatMode = sameBackend ? QStringLiteral("conversation") : QStringLiteral("fresh");
+                    stepArgs.conversationUrl = sameBackend ? step1ConvUrl : QString{};
+                    stepArgs.multiContinuation = sameBackend;
+                    stepArgs.prevStepVideoPath = sameBackend ? step1VideoPath : QString{};
+                    stepArgs.keepConversation = false;
+                    stepArgs.decisionCli = decisionCli;
+                    VideoRegenStepResult stepRes;
+                    stepRes = co_await _runVideoRegenStepWorkflow(stepArgs);
+                    if (!self) co_return false;
+                    if (!stepRes.videoPath.isEmpty() && QFileInfo::exists(stepRes.videoPath) && !isCancelledNow())
+                    {
+                        step2VideoPath = stepRes.videoPath;
+                        nativeMerged = stepRes.nativeMergedVideoPath;
+                        usedGenId = s2GenId;
+                        break;
+                    }
+                    if ((stepRes.quotaExceeded || isVideoQuotaFailure(nullptr, stepRes.error)) && !isCancelledNow())
+                    {
+                        const QString nextId = router->failOverFrom(s2GenId);
+                        if (!nextId.isEmpty())
+                        {
+                            s2GenId = nextId;
+                            continue;
+                        }
+                        hitQuota = true;
+                        lastError = stepRes.error.isEmpty() ? tr("%1 video limit reached.").arg(generatorDisplayName(s2GenId)) : stepRes.error;
+                        break;
+                    }
+                    lastError = stepRes.error.isEmpty() ? tr("Step 2 produced no video.") : stepRes.error;
+                    break;
+                }
+
+                if (!step2VideoPath.isEmpty() && !isCancelledNow())
+                {
+                    const QString finalVideoPath = workDir.absoluteFilePath(QStringLiteral("final_video.mp4"));
+                    QFile::remove(finalVideoPath);
+                    if (!nativeMerged.isEmpty() && QFileInfo::exists(nativeMerged) && QFile::copy(nativeMerged, finalVideoPath))
+                    {
+                        producedOutputs << finalVideoPath;
+                    }
+                    else
+                    {
+                        const QStringList clipsToMerge{step1VideoPath, step2VideoPath};
+                        const std::function<bool()> alwaysCurrent{};
+                        VideoClipProcessing::Result mergeRes;
+                        mergeRes = co_await VideoClipProcessing::merge(
+                            clipsToMerge, finalVideoPath, alwaysCurrent);
+                        if (!self) co_return false;
+                        if (mergeRes.error.isEmpty() && QFileInfo::exists(mergeRes.path))
+                        {
+                            producedOutputs << mergeRes.path;
+                        }
+                        else
+                        {
+                            lastError = tr("Could not merge regenerated 2-step clips: %1").arg(mergeRes.error);
+                        }
+                    }
+                }
+            }
+        }
+        else if (job.mode == QLatin1String("walking_beats") && job.steps.size() >= 2)
+        {
+            QStringList trimmedClips;
+            for (int bi = 0; bi < job.steps.size() && !isCancelledNow() && !hitQuota; ++bi)
+            {
+                const QDir beatDir(workDir.absoluteFilePath(QStringLiteral("walk_beat_%1").arg(bi + 1)));
+                QDir{}.mkpath(beatDir.absolutePath());
+                QString beatGenId = router->pickNext();
+                QString beatVideoPath;
+                while (!beatGenId.isEmpty() && !isCancelledNow())
+                {
+                    emit videoRegenerationProgress(
+                        job.originalShortCode,
+                        tr("Regenerating Walk Beat %1/%2 with %3…")
+                            .arg(bi + 1).arg(job.steps.size()).arg(generatorDisplayName(beatGenId)));
+                    VideoRegenStepArgs stepArgs;
+                    stepArgs.step = job.steps[bi];
+                    stepArgs.originalShortCode = job.originalShortCode;
+                    stepArgs.contextSummary = job.contextSummary;
+                    stepArgs.videoFormatLabel = job.videoFormatLabel;
+                    stepArgs.genId = beatGenId;
+                    stepArgs.stepOutputDir = beatDir.absolutePath();
+                    stepArgs.stepLabel = tr("Beat %1/%2").arg(bi + 1).arg(job.steps.size());
+                    stepArgs.chatMode = QStringLiteral("fresh");
+                    stepArgs.decisionCli = decisionCli;
+                    VideoRegenStepResult stepRes;
+                    stepRes = co_await _runVideoRegenStepWorkflow(stepArgs);
+                    if (!self) co_return false;
+                    if (!stepRes.videoPath.isEmpty() && QFileInfo::exists(stepRes.videoPath) && !isCancelledNow())
+                    {
+                        beatVideoPath = stepRes.videoPath;
+                        usedGenId = beatGenId;
+                        break;
+                    }
+                    if ((stepRes.quotaExceeded || isVideoQuotaFailure(nullptr, stepRes.error)) && !isCancelledNow())
+                    {
+                        const QString nextId = router->failOverFrom(beatGenId);
+                        if (!nextId.isEmpty())
+                        {
+                            beatGenId = nextId;
+                            continue;
+                        }
+                        hitQuota = true;
+                        lastError = stepRes.error.isEmpty() ? tr("%1 video limit reached.").arg(generatorDisplayName(beatGenId)) : stepRes.error;
+                        break;
+                    }
+                    lastError = stepRes.error.isEmpty() ? tr("Beat %1 produced no video.").arg(bi + 1) : stepRes.error;
+                    break;
+                }
+                if (!beatVideoPath.isEmpty() && !isCancelledNow())
+                {
+                    const double trimSec = job.steps[bi].trimSec > 0.1
+                        ? job.steps[bi].trimSec
+                        : ((bi + 1 < job.steps.size()) ? 2.0 : 2.8);
+                    VideoClipProcessing::Result trimRes;
+                    trimRes = co_await VideoClipProcessing::trimHead(beatVideoPath, trimSec);
+                    if (!self) co_return false;
+                    trimmedClips << ((trimRes.error.isEmpty() && QFileInfo::exists(trimRes.path))
+                                         ? trimRes.path
+                                         : beatVideoPath);
+                }
+                else
+                {
+                    break;
+                }
+            }
+            if (!hitQuota && !isCancelledNow())
+            {
+                if (trimmedClips.size() >= 2)
+                {
+                    const QString finalVideoPath = workDir.absoluteFilePath(QStringLiteral("final_video.mp4"));
+                    QFile::remove(finalVideoPath);
+                    const std::function<bool()> alwaysCurrent{};
+                    VideoClipProcessing::Result mergeRes;
+                    mergeRes = co_await VideoClipProcessing::merge(trimmedClips, finalVideoPath, alwaysCurrent);
+                    if (!self) co_return false;
+                    producedOutputs << ((mergeRes.error.isEmpty() && QFileInfo::exists(mergeRes.path))
+                                            ? mergeRes.path
+                                            : trimmedClips.last());
+                }
+                else if (trimmedClips.size() == 1)
+                {
+                    producedOutputs << trimmedClips.first();
+                }
+            }
+        }
+        else
+        {
+            QString curGenId = router->pickNext();
+            while (!curGenId.isEmpty() && !isCancelledNow())
+            {
+                emit videoRegenerationProgress(
+                    job.originalShortCode,
+                    tr("Regenerating video with %1…").arg(generatorDisplayName(curGenId)));
+                VideoRegenStepArgs stepArgs;
+                stepArgs.step = job.steps.first();
+                stepArgs.originalShortCode = job.originalShortCode;
+                stepArgs.contextSummary = job.contextSummary;
+                stepArgs.videoFormatLabel = job.videoFormatLabel;
+                stepArgs.genId = curGenId;
+                stepArgs.stepOutputDir = workDir.absolutePath();
+                stepArgs.chatMode = QStringLiteral("fresh");
+                stepArgs.decisionCli = decisionCli;
+                VideoRegenStepResult stepRes;
+                stepRes = co_await _runVideoRegenStepWorkflow(stepArgs);
+                if (!self) co_return false;
+                if (!stepRes.videoPath.isEmpty() && QFileInfo::exists(stepRes.videoPath) && !isCancelledNow())
+                {
+                    usedGenId = curGenId;
+                    producedOutputs << stepRes.videoPath;
+                    break;
+                }
+                if ((stepRes.quotaExceeded || isVideoQuotaFailure(nullptr, stepRes.error)) && !isCancelledNow())
+                {
+                    const QString nextId = router->failOverFrom(curGenId);
+                    if (!nextId.isEmpty())
+                    {
+                        emit videoRegenerationProgress(
+                            job.originalShortCode,
+                            tr("⚠ %1 quota reached — switching to %2…")
+                                .arg(generatorDisplayName(curGenId), generatorDisplayName(nextId)));
+                        curGenId = nextId;
+                        continue;
+                    }
+                    hitQuota = true;
+                    lastError = stepRes.error.isEmpty() ? tr("%1 video limit reached.").arg(generatorDisplayName(curGenId)) : stepRes.error;
+                    break;
+                }
+                lastError = stepRes.error.isEmpty() ? tr("Video regeneration produced no output.") : stepRes.error;
+                break;
+            }
+        }
+
+        if (isCancelledNow())
+        {
+            break;
+        }
+        if (hitQuota)
+        {
+            m_videoRegenPausedReason = lastError;
+            _savePendingVideoRegenerations();
+            if (outQuotaReason) *outQuotaReason = lastError;
+            emit videoRegenerationFailed(job.originalShortCode, lastError, true);
+            co_return true;
+        }
+        if (producedOutputs.isEmpty())
+        {
+            const QString errMsg = lastError.isEmpty()
+                ? tr("Regeneration of %1 failed without output.").arg(job.originalShortCode)
+                : lastError;
+            m_pendingVideoRegens.removeFirst();
+            if (!job.stagingDirPath.isEmpty())
+            {
+                QDir{job.stagingDirPath}.removeRecursively();
+            }
+            _savePendingVideoRegenerations();
+            emit videoRegenerationFailed(job.originalShortCode, errMsg, false);
+            emit videoRegenerationQueueChanged(int(m_pendingVideoRegens.size()), QString{});
+            continue;
+        }
+
+        // Persist generation_prompt.txt and generation_config.json into workDir before _finalizeGeneration moves them to temp/
+        if (!workDir.exists(QStringLiteral("generation_prompt.txt")))
+        {
+            QFile pf{workDir.absoluteFilePath(QStringLiteral("generation_prompt.txt"))};
+            if (pf.open(QIODevice::WriteOnly))
+            {
+                pf.write(job.steps.first().prompt.toUtf8());
+            }
+        }
+        if (job.mode == QLatin1String("single") && !workDir.exists(QStringLiteral("generation_config.json")))
+        {
+            QString recipeErr;
+            const VideoGenerationRecipe fallbackRecipe{
+                usedGenId.isEmpty() ? job.steps.first().generatorId : usedGenId,
+                job.steps.first().prompt,
+                job.steps.first().imagePaths,
+                job.steps.first().settings};
+            fallbackRecipe.save(workDir, &recipeErr);
+        }
+
+        QString newShortCode;
+        const QDir genDir = _finalizeGeneration(
+            projRow, job.projectId, producedOutputs, workDir, job.propertyValueIds, &newShortCode);
+        const QDir tempDir = m_projects->generationTempDir(projRow, newShortCode);
+
+        if (!job.hooksList.isEmpty())
+        {
+            saveHooksFile(tempDir, job.hooksList, newShortCode, job.steps.first().prompt);
+            saveHooksFile(genDir, job.hooksList, newShortCode, job.steps.first().prompt);
+        }
+        if (!job.hook.isEmpty() || !job.description.isEmpty())
+        {
+            _saveChosenHookDescription(projRow, {{genDir, newShortCode}}, job.hook, job.description);
+        }
+        if (!job.productJson.isEmpty() && !genDir.exists(QStringLiteral("product.json")))
+        {
+            QSaveFile pf{genDir.filePath(QStringLiteral("product.json"))};
+            if (pf.open(QIODevice::WriteOnly))
+            {
+                pf.write(QJsonDocument{job.productJson}.toJson(QJsonDocument::Indented));
+                pf.commit();
+            }
+            ProductVideoIndex::syncWorkingDirectory(m_projects->workingDir().absolutePath());
+        }
+
+        // Grade replacement video motion and write updated creative_dna.json
+        VideoClipProcessing::MotionGrade motionGrade;
+        {
+            const QFileInfoList savedMp4s = genDir.entryInfoList(
+                {QStringLiteral("*.mp4"), QStringLiteral("*.mov"), QStringLiteral("*.webm")},
+                QDir::Files, QDir::Name);
+            if (!savedMp4s.isEmpty())
+            {
+                const QString savedVidPath = savedMp4s.first().absoluteFilePath();
+                const bool expectsMultiAngles = (job.mode == QLatin1String("two_step"));
+                motionGrade = co_await VideoClipProcessing::gradeClipMotion(
+                    savedVidPath, expectsMultiAngles);
+                if (!self) co_return false;
+            }
+        }
+
+        QJsonObject updatedDna = job.dna;
+        updatedDna.insert(QStringLiteral("schemaVersion"), 1);
+        updatedDna.insert(QStringLiteral("shortCode"), newShortCode);
+        updatedDna.insert(QStringLiteral("createdAt"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+        updatedDna.insert(QStringLiteral("format"), QStringLiteral("video"));
+        updatedDna.insert(QStringLiteral("regeneratedFrom"), job.originalShortCode);
+        updatedDna.insert(QStringLiteral("regenerationCount"),
+                          job.dna.value(QStringLiteral("regenerationCount")).toInt(0) + 1);
+        if (!usedGenId.isEmpty())
+        {
+            updatedDna.insert(QStringLiteral("videoGeneratorId"), usedGenId);
+        }
+        if (!step1UsedGenId.isEmpty() && step1UsedGenId != usedGenId)
+        {
+            updatedDna.insert(QStringLiteral("step1VideoGeneratorId"), step1UsedGenId);
+        }
+        if (motionGrade.error.isEmpty() && motionGrade.durationSec > 0.0)
+        {
+            updatedDna.insert(QStringLiteral("outcomeQualityScore"), motionGrade.qualityScore);
+            updatedDna.insert(QStringLiteral("openingFreezeSec"), motionGrade.openingFreezeSec);
+            updatedDna.insert(QStringLiteral("sceneCutCount"), motionGrade.sceneCutCount);
+        }
+        {
+            QSaveFile dnaFile{genDir.filePath(QStringLiteral("creative_dna.json"))};
+            if (dnaFile.open(QIODevice::WriteOnly))
+            {
+                dnaFile.write(QJsonDocument{updatedDna}.toJson(QJsonDocument::Indented));
+                dnaFile.commit();
+            }
+        }
+
+        // Remove completed regeneration job and its temporary staging dir
+        m_pendingVideoRegens.removeFirst();
+        if (!job.stagingDirPath.isEmpty())
+        {
+            QDir{job.stagingDirPath}.removeRecursively();
+        }
+        m_videoRegenPausedReason.clear();
+        _savePendingVideoRegenerations();
+
+        if (currentProjectRow() == projRow)
+        {
+            _refreshGenerationsView(projRow);
+        }
+        _logProgress(tr("↻ Regenerated %1 → %2.").arg(job.originalShortCode, newShortCode));
+        emit creativeGenerated(newShortCode);
+        emit videoRegenerationCompleted(job.originalShortCode, newShortCode);
+        emit videoRegenerationQueueChanged(int(m_pendingVideoRegens.size()), QString{});
+    }
+
+    m_activeVideoRegenShortCode.clear();
+    co_return false;
 }
 
 QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
@@ -7691,6 +9029,22 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         // Execute each planned slot unattended (resuming at firstSlotForProduct if paused earlier)
         for (int s = firstSlotForProduct; s < slotsForProduct.size() && !m_batchCancelled && !hitHardStopError && !reachedWindowCap; ++s)
         {
+            if (!m_pendingVideoRegens.isEmpty() && !m_batchCancelled && !hitHardStopError)
+            {
+                bool hitRegenQuota = false;
+                hitRegenQuota = co_await _drainPendingVideoRegenerations(&videoRouter, &hardStopReason);
+                if (hitRegenQuota)
+                {
+                    hitHardStopError = true;
+                    pausedProductIdx = pIdx;
+                    pausedSlotIdx = s;
+                    break;
+                }
+                if (m_batchCancelled)
+                {
+                    break;
+                }
+            }
             QJsonObject ckptSpec = batchSpec;
             if (maxThisRun > 0)
             {
@@ -9766,6 +11120,13 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         }
     }
 
+    if (!m_pendingVideoRegens.isEmpty() && !m_batchCancelled && !hitHardStopError)
+    {
+        bool hitRegenQuota = false;
+        hitRegenQuota = co_await _drainPendingVideoRegenerations(&videoRouter, &hardStopReason);
+        Q_UNUSED(hitRegenQuota);
+    }
+
     if (hitHardStopError)
     {
         QJsonObject pausedSpec = batchSpec;
@@ -9812,4 +11173,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         totalCreatives,
         m_batchCancelled,
         hitHardStopError ? hardStopReason : QString{});
+    if (!m_pendingVideoRegens.isEmpty() && !m_batchCancelled && !hitHardStopError)
+    {
+        QTimer::singleShot(0, this, [this]() {
+            _ensureVideoRegenerationRunner();
+        });
+    }
 }

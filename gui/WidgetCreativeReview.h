@@ -35,6 +35,7 @@ public:
     ~WidgetCreativeReview() override;
 
     void setDeleteButtonVisible(bool visible);
+    void setRegenerateButtonVisible(bool visible);
     void setBannerText(const QString &html);
 
     void setCandidates(const PanePublishing::PublishJobConfig &config,
@@ -56,6 +57,7 @@ public:
 
 signals:
     void selectionChanged(int checkedCount, int totalCount);
+    void regenerateCandidateRequested(const QString &shortCode);
     void deleteCandidateRequested(const QString &shortCode);
 
 protected:
@@ -99,7 +101,9 @@ private:
     QPushButton *m_btnMoveTop = nullptr;
     QPushButton *m_btnGroupTop = nullptr;
     QPushButton *m_btnResetAi = nullptr;
+    QPushButton *m_btnRegenerateCreative = nullptr;
     QPushButton *m_btnDeleteCreative = nullptr;
+    QPushButton *m_btnRegenerateInspector = nullptr;
     QPushButton *m_btnDeleteInspector = nullptr;
     QLabel *m_summaryLbl = nullptr;
 
@@ -132,6 +136,7 @@ private:
     bool m_scrubbingSlider = false;
     bool m_autoPlayVideosOnSelect = false;
     bool m_deleteEnabled = false;
+    bool m_regenerateEnabled = false;
     QString m_loadedVideoPath;
 };
 

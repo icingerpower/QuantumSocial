@@ -47,6 +47,7 @@
 #include <QImageReader>
 #include <QJsonDocument>
 #include <QLabel>
+#include <QLayout>
 #include <QListWidget>
 #include <QMediaPlayer>
 #include <QMessageBox>
@@ -2986,11 +2987,55 @@ void checkResearch(const QDir &callerWorkingDir)
                 }
             }
             const QString codeToDelete = wfCandTable->item(nonVideoDelRow, 2)->text().section(' ', 0, 0);
+            auto *wfInspectorRegenBtn = wfPane.findChild<QPushButton *>("buttonRegenerateInspectorCreative");
             auto *wfInspectorDelBtn = wfPane.findChild<QPushButton *>("buttonDeleteInspectorCreative");
+            auto *wfToolbarRegenBtn = wfPane.findChild<QPushButton *>("buttonRegenerateCandidateCreative");
+            auto *wfToolbarDelBtn = wfPane.findChild<QPushButton *>("buttonDeleteCandidateCreative");
             auto *wfRowDelBtn = wfPane.findChild<QPushButton *>(QStringLiteral("buttonDeleteRow_") + codeToDelete);
-            requireResearch(wfInspectorDelBtn && wfInspectorDelBtn->isVisible()
+            auto *wfNonVideoRowRegenBtn = wfPane.findChild<QPushButton *>(QStringLiteral("buttonRegenerateRow_") + codeToDelete);
+            requireResearch(wfInspectorRegenBtn && wfInspectorRegenBtn->isVisible()
+                                && wfInspectorDelBtn && wfInspectorDelBtn->isVisible()
+                                && wfToolbarRegenBtn && wfToolbarRegenBtn->isVisible()
+                                && wfToolbarDelBtn && wfToolbarDelBtn->isVisible()
                                 && wfRowDelBtn && !wfCandTable->isColumnHidden(4),
-                            "Step 2 exposes visible Delete buttons both under the right preview inspector and on each candidate row");
+                            "Step 2 exposes visible Regenerate and Delete buttons across toolbar, right inspector, and row action column");
+            // Verify Regenerate button is strictly positioned BEFORE Delete button in toolbar and inspector
+            {
+                auto *inspLay = wfInspectorDelBtn->parentWidget() ? wfInspectorDelBtn->parentWidget()->layout() : nullptr;
+                int regenIdx = -1;
+                int delIdx = -1;
+                const auto findInLayout = [](QLayout *lay, QWidget *w, auto &selfRef) -> int {
+                    if (!lay) return -1;
+                    for (int i = 0; i < lay->count(); ++i)
+                    {
+                        QLayoutItem *it = lay->itemAt(i);
+                        if (it->widget() == w) return i;
+                        if (QLayout *sub = it->layout())
+                        {
+                            const int subIdx = selfRef(sub, w, selfRef);
+                            if (subIdx >= 0) return subIdx;
+                        }
+                    }
+                    return -1;
+                };
+                regenIdx = findInLayout(inspLay, wfInspectorRegenBtn, findInLayout);
+                delIdx = findInLayout(inspLay, wfInspectorDelBtn, findInLayout);
+                auto *tbLay = wfToolbarDelBtn->parentWidget() ? wfToolbarDelBtn->parentWidget()->layout() : nullptr;
+                const int tbRegenIdx = findInLayout(tbLay, wfToolbarRegenBtn, findInLayout);
+                const int tbDelIdx = findInLayout(tbLay, wfToolbarDelBtn, findInLayout);
+                requireResearch(regenIdx >= 0 && delIdx >= 0 && regenIdx < delIdx
+                                    && tbRegenIdx >= 0 && tbDelIdx >= 0 && tbRegenIdx < tbDelIdx,
+                                "Regenerate button is placed before Delete button in both toolbar and inspector");
+            }
+            if (!wfCandTable->item(nonVideoDelRow, 2)->text().contains("VIDEO"))
+            {
+                wfCandTable->selectRow(nonVideoDelRow);
+                QApplication::processEvents();
+                requireResearch(wfNonVideoRowRegenBtn == nullptr
+                                    && !wfInspectorRegenBtn->isEnabled()
+                                    && !wfToolbarRegenBtn->isEnabled(),
+                                "Non-video candidate hides per-row Regenerate button and disables Regenerate actions");
+            }
             QTimer::singleShot(15, []() {
                 if (auto *msgBox = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
                 {
@@ -3009,6 +3054,225 @@ void checkResearch(const QDir &callerWorkingDir)
             requireResearch(wfCandTable->rowCount() == rowsBeforeDelete - 1
                                 && pubVideos.recordFromShortCode(codeToDelete) == nullptr,
                             "clicking per-row Delete button removes unwanted unpublished creative from disk, TableVideos, and review table");
+
+            // Test Step 2 "Regenerate" button on a VIDEO creative:
+            //   1) Row Regenerate button sits strictly BEFORE row Delete button,
+            //   2) Clicking Regenerate immediately deletes the defective video and runs regeneration asynchronously (no modal),
+            //   3) Replacement video preserves creative_dna.json (with regeneratedFrom), hook-description.txt (clean new tag),
+            //      propertyValueIds, and auto-reappears in Step 2 review table!
+            int regenTestRow = -1;
+            for (int r = 0; r < wfCandTable->rowCount(); ++r)
+            {
+                if (wfCandTable->item(r, 2) && wfCandTable->item(r, 2)->text().contains("VIDEO"))
+                {
+                    regenTestRow = r;
+                    break;
+                }
+            }
+            requireResearch(regenTestRow >= 0, "Step 2 has a VIDEO candidate to test Regenerate");
+            const QString origVideoCode = wfCandTable->item(regenTestRow, 2)->text().section(' ', 0, 0);
+            const auto *origVideoRec = pubVideos.recordFromShortCode(origVideoCode);
+            requireResearch(origVideoRec != nullptr, "original VIDEO record exists before Regenerate");
+            const int origProjRow = pubProjects.rowOfId(origVideoRec->projectId);
+            const QList<QUuid> origPropIds = origVideoRec->propertyValueIds;
+            const QDir origGenDir = pubProjects.generationDir(origProjRow, origVideoCode, false);
+            const QJsonObject origDna = QJsonDocument::fromJson(
+                readResearch(origGenDir.filePath("creative_dna.json"))).object();
+
+            auto *wfRowRegenBtn = wfPane.findChild<QPushButton *>(QStringLiteral("buttonRegenerateRow_") + origVideoCode);
+            auto *wfRowVidDelBtn = wfPane.findChild<QPushButton *>(QStringLiteral("buttonDeleteRow_") + origVideoCode);
+            requireResearch(wfRowRegenBtn && wfRowVidDelBtn,
+                            "VIDEO row exposes both per-row Regenerate and Delete buttons");
+            {
+                auto *cellLay = wfRowRegenBtn->parentWidget() ? wfRowRegenBtn->parentWidget()->layout() : nullptr;
+                const int rIdx = cellLay ? cellLay->indexOf(wfRowRegenBtn) : -1;
+                const int dIdx = cellLay ? cellLay->indexOf(wfRowVidDelBtn) : -1;
+                requireResearch(rIdx >= 0 && dIdx >= 0 && rIdx < dIdx,
+                                "per-row Regenerate button is positioned before Delete button");
+            }
+
+            QString regeneratedNewCode;
+            QString regeneratedOldCode;
+            auto regenConn = QObject::connect(
+                &liveGenPane, &PaneGeneration::videoRegenerationCompleted,
+                &wfPane, [&](const QString &oldCode, const QString &newCode) {
+                    regeneratedOldCode = oldCode;
+                    regeneratedNewCode = newCode;
+                });
+
+            bool sawModalDuringRegen = false;
+            wfRowRegenBtn->click();
+            QApplication::processEvents();
+            requireResearch(pubVideos.recordFromShortCode(origVideoCode) == nullptr
+                                && !origGenDir.exists(),
+                            "clicking Regenerate immediately deletes the failed video from TableVideos and disk so it cannot be published");
+
+            QElapsedTimer regenWait;
+            regenWait.start();
+            while ((regeneratedNewCode.isEmpty() || liveGenPane.isVideoRegenerationRunning()
+                    || liveGenPane.hasPendingVideoRegenerations())
+                   && regenWait.elapsed() < 30000)
+            {
+                if (QApplication::activeModalWidget() != nullptr)
+                {
+                    sawModalDuringRegen = true;
+                }
+                QApplication::processEvents();
+                QThread::msleep(20);
+            }
+            QApplication::processEvents();
+            QObject::disconnect(regenConn);
+
+            requireResearch(!sawModalDuringRegen
+                                && regeneratedOldCode == origVideoCode
+                                && !regeneratedNewCode.isEmpty()
+                                && regeneratedNewCode != origVideoCode
+                                && !liveGenPane.hasPendingVideoRegenerations()
+                                && !QFileInfo::exists(genWork.filePath("pending_video_regenerations.json")),
+                            "Regenerate runs asynchronously without modal blocking and completes with a new replacement video");
+
+            const auto *newVideoRec = pubVideos.recordFromShortCode(regeneratedNewCode);
+            requireResearch(newVideoRec != nullptr && newVideoRec->propertyValueIds == origPropIds,
+                            "regenerated video creates a fresh VideoRecord preserving A/B propertyValueIds");
+            const QDir newGenDir = pubProjects.generationDir(origProjRow, regeneratedNewCode, false);
+            const QDir newTempDir = pubProjects.generationTempDir(origProjRow, regeneratedNewCode);
+            const QJsonObject newDna = QJsonDocument::fromJson(
+                readResearch(newGenDir.filePath("creative_dna.json"))).object();
+            const QString newHookDesc = QString::fromUtf8(readResearch(newGenDir.filePath("hook-description.txt")));
+            const QString oldTagLower = PanePublishing::codeTagFromShortCode(origVideoCode);
+            const QString newTagLower = PanePublishing::codeTagFromShortCode(regeneratedNewCode);
+            requireResearch(newGenDir.exists()
+                                && !newGenDir.entryList({QStringLiteral("*.mp4")}, QDir::Files).isEmpty()
+                                && newTempDir.exists(QStringLiteral("generation_config.json"))
+                                && newDna.value("shortCode").toString() == regeneratedNewCode
+                                && newDna.value("regeneratedFrom").toString() == origVideoCode
+                                && newDna.value("productId").toString() == origDna.value("productId").toString()
+                                && newDna.value("referenceId").toString() == origDna.value("referenceId").toString()
+                                && newHookDesc.contains(newTagLower, Qt::CaseInsensitive)
+                                && !newHookDesc.contains(oldTagLower, Qt::CaseInsensitive),
+                            "regenerated video preserves Creative DNA, recipe config, and updates hook-description tracking tag cleanly");
+
+            bool foundNewCodeInStep2 = false;
+            for (int r = 0; r < wfCandTable->rowCount(); ++r)
+            {
+                if (wfCandTable->item(r, 2) && wfCandTable->item(r, 2)->text().startsWith(regeneratedNewCode))
+                {
+                    foundNewCodeInStep2 = true;
+                    break;
+                }
+            }
+            auto *wfStep2RegenLbl = wfPane.findChild<QLabel *>("labelWorkflowStep2RegenStatus");
+            requireResearch(foundNewCodeInStep2
+                                && wfStep2RegenLbl && wfStep2RegenLbl->isVisible()
+                                && wfStep2RegenLbl->text().contains(regeneratedNewCode),
+                            "regenerated replacement video automatically appears in Step 2 review table with status feedback");
+
+            // Also verify quota-limit pause + crash-safe pending_video_regenerations.json + Resume for Regenerate!
+            researchVideoBackend.quotaOnCallNumber = researchVideoBackend.prompts.size() + 1;
+            QString regen2NewCode;
+            auto regen2Conn = QObject::connect(
+                &liveGenPane, &PaneGeneration::videoRegenerationCompleted,
+                &wfPane, [&](const QString &, const QString &newCode) {
+                    regen2NewCode = newCode;
+                });
+            requireResearch(wfPane.regenerateVideoByShortCode(regeneratedNewCode),
+                            "regenerateVideoByShortCode accepts regenerating an already-regenerated video");
+            regenWait.restart();
+            while ((liveGenPane.isVideoRegenerationRunning()
+                    || liveGenPane.pausedVideoRegenerationReason().isEmpty())
+                   && regenWait.elapsed() < 15000)
+            {
+                QApplication::processEvents();
+                QThread::msleep(20);
+            }
+            QApplication::processEvents();
+            requireResearch(liveGenPane.hasPendingVideoRegenerations()
+                                && !liveGenPane.isVideoRegenerationRunning()
+                                && QFileInfo::exists(genWork.filePath("pending_video_regenerations.json"))
+                                && wfStep2RegenLbl && wfStep2RegenLbl->isVisible()
+                                && wfBtnStep1 && wfBtnStep1->text().contains("Regen Limit"),
+                            "Regenerate pauses cleanly on video quota, persists pending_video_regenerations.json, and flags Step 1/Step 2");
+
+            wfPane.setCurrentStep(0);
+            QApplication::processEvents();
+            requireResearch(wfLimitBanner && wfLimitBanner->isVisible()
+                                && wfBtnResume && wfBtnResume->isEnabled(),
+                            "Step 1 exposes visible Limit banner with Resume button for paused video regenerations");
+
+            researchVideoBackend.quotaOnCallNumber = 0;
+            wfBtnResume->click();
+            regenWait.restart();
+            while ((regen2NewCode.isEmpty() || liveGenPane.isVideoRegenerationRunning()
+                    || liveGenPane.hasPendingVideoRegenerations())
+                   && regenWait.elapsed() < 30000)
+            {
+                QApplication::processEvents();
+                QThread::msleep(20);
+            }
+            QApplication::processEvents();
+            QObject::disconnect(regen2Conn);
+            requireResearch(!regen2NewCode.isEmpty()
+                                && pubVideos.recordFromShortCode(regen2NewCode) != nullptr
+                                && !liveGenPane.hasPendingVideoRegenerations()
+                                && !QFileInfo::exists(genWork.filePath("pending_video_regenerations.json")),
+                            "Resuming after quota completes queued video regeneration and clears persisted regeneration queue");
+
+            // Also verify async integration WHILE an Auto-Batch is running:
+            // clicking Regenerate on an existing video mid-batch deletes the bad take immediately,
+            // queues it without colliding with the active batch, and drains it inside the async workflow!
+            {
+                QString midBatchRegenNewCode;
+                QString midBatchRegenOldCode;
+                auto midRegenConn = QObject::connect(
+                    &liveGenPane, &PaneGeneration::videoRegenerationCompleted,
+                    &wfPane, [&](const QString &oldCode, const QString &newCode) {
+                        midBatchRegenOldCode = oldCode;
+                        midBatchRegenNewCode = newCode;
+                    });
+                wfPane.setCurrentStep(0);
+                wfSpinPerProd->setValue(1);
+                wfChkVideo->setChecked(true);
+                wfChkCarousel->setChecked(false);
+                wfChkImage->setChecked(false);
+                wfBtnGen->click();
+                // Queue regeneration while Auto-Batch is actively running
+                requireResearch(liveGenPane.isAutoBatchRunning(),
+                                "Auto-Batch is actively running before queuing mid-batch video regeneration");
+                requireResearch(wfPane.regenerateVideoByShortCode(regen2NewCode),
+                                "Regenerate queues cleanly while Auto-Batch is actively running");
+                requireResearch(pubVideos.recordFromShortCode(regen2NewCode) == nullptr
+                                    && liveGenPane.hasPendingVideoRegenerations(),
+                                "mid-batch Regenerate immediately deletes bad video and queues regeneration asynchronously");
+                QElapsedTimer midWait;
+                midWait.start();
+                while ((liveGenPane.isAutoBatchRunning()
+                        || liveGenPane.isVideoRegenerationRunning()
+                        || liveGenPane.hasPendingVideoRegenerations())
+                       && midWait.elapsed() < 45000)
+                {
+                    QApplication::processEvents();
+                    QThread::msleep(20);
+                }
+                QApplication::processEvents();
+                QObject::disconnect(midRegenConn);
+                requireResearch(midBatchRegenOldCode == regen2NewCode
+                                    && !midBatchRegenNewCode.isEmpty()
+                                    && midBatchRegenNewCode != regen2NewCode
+                                    && pubVideos.recordFromShortCode(midBatchRegenNewCode) != nullptr
+                                    && !liveGenPane.hasPendingVideoRegenerations(),
+                                "mid-batch queued video regeneration drains cleanly inside the async workflow");
+                wfPane.setCurrentStep(1);
+                wfPane.refreshStep2Candidates(false);
+                QApplication::processEvents();
+                for (int r = 0; r < wfCandTable->rowCount(); ++r)
+                {
+                    if (wfCandTable->item(r, 0))
+                    {
+                        wfCandTable->item(r, 0)->setCheckState(Qt::Unchecked);
+                    }
+                }
+                QApplication::processEvents();
+            }
 
             // Start playing the VIDEO candidate in Step 2, then move to Step 3 and verify video/audio stops
             // and stays stopped even when Step 3 schedule settings refresh WidgetCreativeReview.

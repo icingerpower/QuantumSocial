@@ -104,6 +104,16 @@ WidgetCreativeReview::WidgetCreativeReview(QWidget *parent)
     m_btnGroupTop->setObjectName(QStringLiteral("buttonSortCheckedTop"));
     m_btnResetAi = new QPushButton(tr("↺ Reset to AI Plan"), leftBox);
     m_btnResetAi->setObjectName(QStringLiteral("buttonResetAiSelection"));
+    m_btnRegenerateCreative = new QPushButton(tr("↻ Regenerate"), leftBox);
+    m_btnRegenerateCreative->setObjectName(QStringLiteral("buttonRegenerateCandidateCreative"));
+    m_btnRegenerateCreative->setToolTip(
+        tr("Delete and regenerate this video asynchronously (use when generation failed visually, e.g. extra hand or foot)."));
+    m_btnRegenerateCreative->setStyleSheet(QStringLiteral(
+        "QPushButton { background: rgba(217, 119, 6, 0.22); border: 1px solid rgba(251, 191, 36, 0.55); "
+        "color: #fcd34d; font-weight: 700; padding: 4px 10px; border-radius: 5px; }"
+        "QPushButton:hover { background: rgba(217, 119, 6, 0.42); color: #ffffff; }"
+        "QPushButton:disabled { background: rgba(55, 65, 81, 0.35); border-color: rgba(107, 114, 128, 0.3); color: #6b7280; }"));
+    m_btnRegenerateCreative->setVisible(false);
     m_btnDeleteCreative = new QPushButton(tr("🗑 Delete Selected"), leftBox);
     m_btnDeleteCreative->setObjectName(QStringLiteral("buttonDeleteCandidateCreative"));
     m_btnDeleteCreative->setToolTip(tr("Permanently delete this unpublished creative from disk so it is never published (Del)."));
@@ -120,6 +130,7 @@ WidgetCreativeReview::WidgetCreativeReview(QWidget *parent)
     orderBar->addWidget(m_btnMoveTop);
     orderBar->addWidget(m_btnGroupTop);
     orderBar->addWidget(m_btnResetAi);
+    orderBar->addWidget(m_btnRegenerateCreative);
     orderBar->addWidget(m_btnDeleteCreative);
     orderBar->addStretch();
 
@@ -210,6 +221,16 @@ WidgetCreativeReview::WidgetCreativeReview(QWidget *parent)
     mediaActionRow->setSpacing(6);
     m_btnOpenMedia = new QPushButton(tr("Open Externally"), rightBox);
     m_btnOpenMedia->setObjectName(QStringLiteral("buttonOpenCandidateMedia"));
+    m_btnRegenerateInspector = new QPushButton(tr("↻ Regenerate"), rightBox);
+    m_btnRegenerateInspector->setObjectName(QStringLiteral("buttonRegenerateInspectorCreative"));
+    m_btnRegenerateInspector->setToolTip(
+        tr("Delete and regenerate this video asynchronously (use when generation failed visually, e.g. extra hand or foot)."));
+    m_btnRegenerateInspector->setStyleSheet(QStringLiteral(
+        "QPushButton { background: rgba(217, 119, 6, 0.24); border: 1px solid rgba(251, 191, 36, 0.60); "
+        "color: #fcd34d; font-weight: 700; padding: 5px 10px; border-radius: 5px; }"
+        "QPushButton:hover { background: rgba(217, 119, 6, 0.45); color: #ffffff; }"
+        "QPushButton:disabled { background: rgba(55, 65, 81, 0.35); border-color: rgba(107, 114, 128, 0.3); color: #6b7280; }"));
+    m_btnRegenerateInspector->setVisible(false);
     m_btnDeleteInspector = new QPushButton(tr("🗑 Delete Creative"), rightBox);
     m_btnDeleteInspector->setObjectName(QStringLiteral("buttonDeleteInspectorCreative"));
     m_btnDeleteInspector->setToolTip(tr("Permanently delete this unpublished creative from disk so it will never be published (Del)."));
@@ -220,6 +241,7 @@ WidgetCreativeReview::WidgetCreativeReview(QWidget *parent)
         "QPushButton:disabled { background: rgba(55, 65, 81, 0.35); border-color: rgba(107, 114, 128, 0.3); color: #6b7280; }"));
     m_btnDeleteInspector->setVisible(false);
     mediaActionRow->addWidget(m_btnOpenMedia, 1);
+    mediaActionRow->addWidget(m_btnRegenerateInspector, 1);
     mediaActionRow->addWidget(m_btnDeleteInspector, 1);
     rightLayout->addLayout(mediaActionRow);
 
@@ -364,6 +386,15 @@ WidgetCreativeReview::WidgetCreativeReview(QWidget *parent)
         m_btnMoveTop->setEnabled(currentRow > 0);
         m_btnToggleCheck->setEnabled(currentRow >= 0);
         const bool validSel = currentRow >= 0 && currentRow < m_rows.size();
+        const bool isVideoSel = validSel && m_rows[currentRow].creative.format == QLatin1String("video");
+        if (m_btnRegenerateCreative)
+        {
+            m_btnRegenerateCreative->setEnabled(isVideoSel);
+        }
+        if (m_btnRegenerateInspector)
+        {
+            m_btnRegenerateInspector->setEnabled(isVideoSel);
+        }
         m_btnDeleteCreative->setEnabled(validSel);
         if (m_btnDeleteInspector)
         {
@@ -420,6 +451,25 @@ WidgetCreativeReview::WidgetCreativeReview(QWidget *parent)
         m_rows = m_initialRows;
         _rebuildTable(0);
     });
+
+    const auto triggerRegenerateCurrent = [this]() {
+        if (!m_regenerateEnabled)
+        {
+            return;
+        }
+        const int r = m_table ? m_table->currentRow() : -1;
+        if (r < 0 || r >= m_rows.size() || m_rows[r].creative.format != QLatin1String("video"))
+        {
+            return;
+        }
+        const QString code = m_rows[r].creative.shortCode;
+        if (!code.isEmpty())
+        {
+            emit regenerateCandidateRequested(code);
+        }
+    };
+    connect(m_btnRegenerateCreative, &QPushButton::clicked, this, triggerRegenerateCurrent);
+    connect(m_btnRegenerateInspector, &QPushButton::clicked, this, triggerRegenerateCurrent);
 
     const auto triggerDeleteCurrent = [this]() {
         if (!m_deleteEnabled)
@@ -585,7 +635,29 @@ void WidgetCreativeReview::setDeleteButtonVisible(bool visible)
     }
     if (m_table)
     {
-        m_table->setColumnHidden(4, !visible);
+        m_table->setColumnHidden(4, !m_deleteEnabled && !m_regenerateEnabled);
+    }
+}
+
+void WidgetCreativeReview::setRegenerateButtonVisible(bool visible)
+{
+    m_regenerateEnabled = visible;
+    if (m_btnRegenerateCreative)
+    {
+        m_btnRegenerateCreative->setVisible(visible);
+    }
+    if (m_btnRegenerateInspector)
+    {
+        m_btnRegenerateInspector->setVisible(visible);
+    }
+    if (m_table)
+    {
+        m_table->setColumnWidth(4, visible ? 112 : 88);
+        m_table->setColumnHidden(4, !m_deleteEnabled && !m_regenerateEnabled);
+        if (!m_rows.isEmpty())
+        {
+            _rebuildTable(m_table->currentRow());
+        }
     }
 }
 
@@ -761,12 +833,20 @@ void WidgetCreativeReview::setCandidates(
     m_initialRows = builtRows;
     m_rows = builtRows;
 
-    QString bannerHtml = tr(
-        "Selected <b>%1</b> of <b>%2</b> eligible creative(s) in publish order. "
-        "Check/uncheck candidates, reorder with <b>Move Up / Move Down / Move to #1</b>, customize "
-        "each video's optional TikTok text overlay (<i>Aa Texte</i>), or click <b>🗑 Delete</b> to permanently remove unwanted content.")
-            .arg(initialPlannedQueue.size())
-            .arg(m_rows.size());
+    QString bannerHtml = m_regenerateEnabled
+        ? tr(
+            "Selected <b>%1</b> of <b>%2</b> eligible creative(s) in publish order. "
+            "Check/uncheck candidates, reorder with <b>Move Up / Move Down / Move to #1</b>, customize "
+            "each video's optional TikTok text overlay (<i>Aa Texte</i>), click <b>↻ Regenerate</b> to replace a defective video asynchronously, "
+            "or click <b>🗑 Delete</b> to permanently remove unwanted content.")
+                .arg(initialPlannedQueue.size())
+                .arg(m_rows.size())
+        : tr(
+            "Selected <b>%1</b> of <b>%2</b> eligible creative(s) in publish order. "
+            "Check/uncheck candidates, reorder with <b>Move Up / Move Down / Move to #1</b>, customize "
+            "each video's optional TikTok text overlay (<i>Aa Texte</i>), or click <b>🗑 Delete</b> to permanently remove unwanted content.")
+                .arg(initialPlannedQueue.size())
+                .arg(m_rows.size());
     if (!experimentSummaryLine.trimmed().isEmpty())
     {
         bannerHtml += QStringLiteral("<br><span style='color:#93c5fd; font-size:11px;'>📊 %1</span>")
@@ -999,6 +1079,11 @@ void WidgetCreativeReview::_refreshInspector(int row)
         m_slideStripWidget->setVisible(false);
         m_detailsBox->clear();
         m_btnOpenMedia->setEnabled(false);
+        if (m_btnRegenerateInspector)
+        {
+            m_btnRegenerateInspector->setEnabled(false);
+            m_btnRegenerateInspector->setText(tr("↻ Regenerate"));
+        }
         if (m_btnDeleteInspector)
         {
             m_btnDeleteInspector->setEnabled(false);
@@ -1114,6 +1199,14 @@ void WidgetCreativeReview::_refreshInspector(int row)
     m_btnOpenMedia->setToolTip(c.mediaPaths.isEmpty()
         ? QString{}
         : QDir::toNativeSeparators(c.mediaPaths.first()));
+    if (m_btnRegenerateInspector)
+    {
+        const bool isVid = (c.format == QLatin1String("video"));
+        m_btnRegenerateInspector->setEnabled(isVid);
+        m_btnRegenerateInspector->setText(isVid
+            ? tr("↻ Regenerate %1").arg(c.shortCode)
+            : tr("↻ Regenerate"));
+    }
     if (m_btnDeleteInspector)
     {
         m_btnDeleteInspector->setEnabled(true);
@@ -1277,21 +1370,41 @@ void WidgetCreativeReview::_rebuildTable(int selectRow)
         m_table->setItem(r, 3, timingItem);
 
         auto *actionWrap = new QWidget(m_table);
-        auto *actionLayout = new QHBoxLayout(actionWrap);
+        auto *actionLayout = new QVBoxLayout(actionWrap);
         actionLayout->setContentsMargins(4, 4, 4, 4);
+        actionLayout->setSpacing(4);
         actionLayout->setAlignment(Qt::AlignCenter);
-        auto *rowDelBtn = new QPushButton(tr("🗑 Delete"), actionWrap);
-        rowDelBtn->setObjectName(QStringLiteral("buttonDeleteRow_") + c.shortCode);
-        rowDelBtn->setToolTip(tr("Permanently delete %1 from disk so it is never published.").arg(c.shortCode));
-        rowDelBtn->setStyleSheet(QStringLiteral(
-            "QPushButton { background: rgba(220, 38, 38, 0.20); border: 1px solid rgba(248, 113, 113, 0.50); "
-            "color: #fca5a5; font-weight: 600; font-size: 11px; padding: 4px 7px; border-radius: 5px; }"
-            "QPushButton:hover { background: rgba(220, 38, 38, 0.42); color: #ffffff; }"));
         const QString rowCode = c.shortCode;
-        connect(rowDelBtn, &QPushButton::clicked, this, [this, rowCode]() {
-            emit deleteCandidateRequested(rowCode);
-        });
-        actionLayout->addWidget(rowDelBtn);
+        if (m_regenerateEnabled && c.format == QLatin1String("video"))
+        {
+            auto *rowRegenBtn = new QPushButton(tr("↻ Regenerate"), actionWrap);
+            rowRegenBtn->setObjectName(QStringLiteral("buttonRegenerateRow_") + c.shortCode);
+            rowRegenBtn->setToolTip(
+                tr("Delete and regenerate %1 asynchronously (use when the video has visual defects such as an extra hand or foot).")
+                    .arg(c.shortCode));
+            rowRegenBtn->setStyleSheet(QStringLiteral(
+                "QPushButton { background: rgba(217, 119, 6, 0.22); border: 1px solid rgba(251, 191, 36, 0.55); "
+                "color: #fcd34d; font-weight: 600; font-size: 11px; padding: 4px 7px; border-radius: 5px; }"
+                "QPushButton:hover { background: rgba(217, 119, 6, 0.45); color: #ffffff; }"));
+            connect(rowRegenBtn, &QPushButton::clicked, this, [this, rowCode]() {
+                emit regenerateCandidateRequested(rowCode);
+            });
+            actionLayout->addWidget(rowRegenBtn);
+        }
+        if (m_deleteEnabled)
+        {
+            auto *rowDelBtn = new QPushButton(tr("🗑 Delete"), actionWrap);
+            rowDelBtn->setObjectName(QStringLiteral("buttonDeleteRow_") + c.shortCode);
+            rowDelBtn->setToolTip(tr("Permanently delete %1 from disk so it is never published.").arg(c.shortCode));
+            rowDelBtn->setStyleSheet(QStringLiteral(
+                "QPushButton { background: rgba(220, 38, 38, 0.20); border: 1px solid rgba(248, 113, 113, 0.50); "
+                "color: #fca5a5; font-weight: 600; font-size: 11px; padding: 4px 7px; border-radius: 5px; }"
+                "QPushButton:hover { background: rgba(220, 38, 38, 0.42); color: #ffffff; }"));
+            connect(rowDelBtn, &QPushButton::clicked, this, [this, rowCode]() {
+                emit deleteCandidateRequested(rowCode);
+            });
+            actionLayout->addWidget(rowDelBtn);
+        }
         m_table->setCellWidget(r, 4, actionWrap);
         m_table->setRowHeight(r, 122);
     }
@@ -1312,6 +1425,15 @@ void WidgetCreativeReview::_rebuildTable(int selectRow)
     m_btnMoveTop->setEnabled(clampedSel > 0);
     m_btnToggleCheck->setEnabled(clampedSel >= 0);
     const bool hasValidSel = clampedSel >= 0 && clampedSel < m_rows.size();
+    const bool hasVideoSel = hasValidSel && m_rows[clampedSel].creative.format == QLatin1String("video");
+    if (m_btnRegenerateCreative)
+    {
+        m_btnRegenerateCreative->setEnabled(hasVideoSel);
+    }
+    if (m_btnRegenerateInspector)
+    {
+        m_btnRegenerateInspector->setEnabled(hasVideoSel);
+    }
     m_btnDeleteCreative->setEnabled(hasValidSel);
     if (m_btnDeleteInspector)
     {

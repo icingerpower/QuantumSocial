@@ -79,6 +79,7 @@ public:
         m_geminiGeneratorOverride = generator;
     }
     bool deleteCreativeByShortCode(const QString &shortCode, bool askConfirmation = true);
+    bool regenerateVideoByShortCode(const QString &shortCode, QString *outError = nullptr);
     bool needsStatsSyncBeforeGeneration() const;
     bool isGenerationDaemonActive() const { return m_genDaemonActive; }
     QDateTime nextGenerationCycleUtc() const { return m_genDaemonNextCycleUtc; }
@@ -248,6 +249,7 @@ private:
     QComboBox *m_comboPlannerCli = nullptr;
     QPushButton *m_btnAiSelect = nullptr;
     QPushButton *m_btnRefreshCandidates = nullptr;
+    QLabel *m_step2RegenStatusLabel = nullptr;
     WidgetCreativeReview *m_reviewWidget = nullptr;
     QPushButton *m_btnBackToStep1 = nullptr;
     QPushButton *m_btnOpenStoryContinuation = nullptr;

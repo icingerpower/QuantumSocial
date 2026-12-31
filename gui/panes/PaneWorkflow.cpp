@@ -469,6 +469,146 @@ PaneWorkflow::PaneWorkflow(TableAccounts *accounts,
                 setCurrentStep(1);
             }
         });
+        connect(m_paneGeneration, &PaneGeneration::videoRegenerationQueueChanged, this,
+                [this](int pendingCount, const QString &activeShortCode) {
+            if (m_step2RegenStatusLabel)
+            {
+                if (pendingCount > 0)
+                {
+                    m_step2RegenStatusLabel->setStyleSheet(QStringLiteral(
+                        "background: rgba(217, 119, 6, 0.16); border: 1px solid rgba(251, 191, 36, 0.45); "
+                        "color: #fde68a; border-radius: 6px; padding: 6px 10px; font-weight: 600;"));
+                    const QString pausedReason = m_paneGeneration->pausedVideoRegenerationReason();
+                    if (!pausedReason.isEmpty() && !m_paneGeneration->isVideoRegenerationRunning()
+                        && !m_paneGeneration->isAutoBatchRunning())
+                    {
+                        m_step2RegenStatusLabel->setText(
+                            tr("⚠ Regeneration paused on video limit (%1 queued): %2").arg(pendingCount).arg(pausedReason));
+                    }
+                    else if (!activeShortCode.isEmpty())
+                    {
+                        m_step2RegenStatusLabel->setText(
+                            tr("↻ Regenerating %1 in background (%2 queued)…").arg(activeShortCode).arg(pendingCount));
+                    }
+                    else
+                    {
+                        m_step2RegenStatusLabel->setText(
+                            tr("↻ %1 video regeneration(s) queued in async workflow…").arg(pendingCount));
+                    }
+                    m_step2RegenStatusLabel->setVisible(true);
+                }
+            }
+            if (!m_paneGeneration->isAutoBatchRunning())
+            {
+                if (pendingCount > 0 && m_paneGeneration->isVideoRegenerationRunning())
+                {
+                    m_genProgressBox->setVisible(true);
+                    m_genProgressBar->setRange(0, 0);
+                    m_btnCancelGen->setEnabled(true);
+                    m_btnCancelGen->setVisible(true);
+                }
+                else if (pendingCount == 0 && !m_syncingStats && !m_scoutingAi)
+                {
+                    m_btnCancelGen->setEnabled(false);
+                    m_btnCancelGen->setVisible(false);
+                    m_genProgressBar->setRange(0, 1);
+                    m_genProgressBar->setValue(1);
+                }
+            }
+            if (pendingCount == 0 && activeShortCode.isEmpty() && m_genDaemonActive)
+            {
+                _armGenerationDaemonTimer();
+            }
+            _updateLimitBanner();
+            _updateStep1SummaryAndButtons();
+            _updateHeaderAndStepBadges();
+        });
+        connect(m_paneGeneration, &PaneGeneration::videoRegenerationProgress, this,
+                [this](const QString &origCode, const QString &msg) {
+            const QString line = tr("[Regenerate %1] %2").arg(origCode, msg);
+            if (m_genLogConsole)
+            {
+                m_genLogConsole->appendPlainText(
+                    QTime::currentTime().toString(QStringLiteral("HH:mm:ss  ")) + line);
+            }
+            const QString compact = line.simplified();
+            const QString clipped = compact.size() > 160 ? (compact.left(159) + QStringLiteral("…")) : compact;
+            if (m_genStatusLabel && !m_paneGeneration->isAutoBatchRunning())
+            {
+                m_genProgressBox->setVisible(true);
+                m_genStatusLabel->setText(clipped);
+            }
+            if (m_step2RegenStatusLabel)
+            {
+                const int pending = m_paneGeneration->pendingVideoRegenerationCount();
+                m_step2RegenStatusLabel->setStyleSheet(QStringLiteral(
+                    "background: rgba(217, 119, 6, 0.16); border: 1px solid rgba(251, 191, 36, 0.45); "
+                    "color: #fde68a; border-radius: 6px; padding: 6px 10px; font-weight: 600;"));
+                m_step2RegenStatusLabel->setText(pending > 1
+                    ? tr("↻ %1 (%2 queued)").arg(clipped).arg(pending)
+                    : tr("↻ %1").arg(clipped));
+                m_step2RegenStatusLabel->setVisible(true);
+            }
+        });
+        connect(m_paneGeneration, &PaneGeneration::videoRegenerationCompleted, this,
+                [this](const QString &origCode, const QString &newCode) {
+            const QString msg = tr("✓ Regenerated %1 → %2 (added to Step 2 review list).").arg(origCode, newCode);
+            if (m_genLogConsole)
+            {
+                m_genLogConsole->appendPlainText(
+                    QTime::currentTime().toString(QStringLiteral("HH:mm:ss  ")) + msg);
+            }
+            if (m_genStatusLabel && !m_paneGeneration->isAutoBatchRunning())
+            {
+                m_genStatusLabel->setText(msg);
+            }
+            if (m_step2RegenStatusLabel)
+            {
+                const int remaining = m_paneGeneration->pendingVideoRegenerationCount();
+                if (remaining == 0)
+                {
+                    m_step2RegenStatusLabel->setStyleSheet(QStringLiteral(
+                        "background: rgba(22, 163, 74, 0.16); border: 1px solid rgba(74, 222, 128, 0.45); "
+                        "color: #86efac; border-radius: 6px; padding: 6px 10px; font-weight: 600;"));
+                    m_step2RegenStatusLabel->setText(msg);
+                    m_step2RegenStatusLabel->setVisible(true);
+                }
+            }
+            _updateHeaderAndStepBadges();
+        });
+        connect(m_paneGeneration, &PaneGeneration::videoRegenerationFailed, this,
+                [this](const QString &origCode, const QString &errMsg, bool pausedOnLimit) {
+            const QString msg = pausedOnLimit
+                ? tr("⚠ Regeneration of %1 paused on video limit: %2").arg(origCode, errMsg)
+                : tr("⚠ Regeneration of %1 failed: %2").arg(origCode, errMsg);
+            if (m_genLogConsole)
+            {
+                m_genLogConsole->appendPlainText(
+                    QTime::currentTime().toString(QStringLiteral("HH:mm:ss  ")) + msg);
+            }
+            if (m_genStatusLabel && !m_paneGeneration->isAutoBatchRunning())
+            {
+                m_genStatusLabel->setText(msg);
+            }
+            if (m_step2RegenStatusLabel)
+            {
+                m_step2RegenStatusLabel->setStyleSheet(QStringLiteral(
+                    "background: rgba(220, 38, 38, 0.18); border: 1px solid rgba(248, 113, 113, 0.50); "
+                    "color: #fca5a5; border-radius: 6px; padding: 6px 10px; font-weight: 600;"));
+                m_step2RegenStatusLabel->setText(msg);
+                m_step2RegenStatusLabel->setVisible(true);
+            }
+            if (pausedOnLimit && m_genDaemonActive && !m_paneGeneration->isAutoBatchRunning())
+            {
+                const qint64 retrySecs = qMin<qint64>(qint64(qMax(1, m_genDaemonIntervalHours)) * 3600, 3600);
+                m_genDaemonNextCycleUtc = QDateTime::currentDateTimeUtc().addSecs(retrySecs);
+                _saveGenerationDaemonState();
+                _armGenerationDaemonTimer();
+            }
+            _updateLimitBanner();
+            _updateStep1SummaryAndButtons();
+            _updateHeaderAndStepBadges();
+        });
     }
     if (m_panePublishing)
     {
@@ -1402,7 +1542,8 @@ QWidget *PaneWorkflow::_buildStep1Page()
         setCurrentStep(1);
     });
     connect(m_btnResumeBatch, &QPushButton::clicked, this, [this]() {
-        if (!m_paneGeneration || !m_paneGeneration->hasPausedAutoBatch() || m_paneGeneration->isAutoBatchRunning())
+        if (!m_paneGeneration || m_paneGeneration->isAutoBatchRunning()
+            || m_paneGeneration->isVideoRegenerationRunning())
         {
             return;
         }
@@ -1417,10 +1558,17 @@ QWidget *PaneWorkflow::_buildStep1Page()
         {
             imageCliName = iCli->getName();
         }
-        m_triggeredBatchFromWorkflow = true;
-        if (!m_paneGeneration->resumePausedAutoBatch(promptCliName, imageCliName))
+        if (m_paneGeneration->hasPausedAutoBatch())
         {
-            m_triggeredBatchFromWorkflow = false;
+            m_triggeredBatchFromWorkflow = true;
+            if (!m_paneGeneration->resumePausedAutoBatch(promptCliName, imageCliName))
+            {
+                m_triggeredBatchFromWorkflow = false;
+            }
+        }
+        else if (m_paneGeneration->hasPendingVideoRegenerations())
+        {
+            m_paneGeneration->resumePendingVideoRegenerations(promptCliName, imageCliName);
         }
     });
     connect(m_btnSkipToStep2, &QPushButton::clicked, this, [this]() {
@@ -1497,10 +1645,17 @@ QWidget *PaneWorkflow::_buildStep2Page()
 
     pageLayout->addLayout(topBar);
 
+    m_step2RegenStatusLabel = new QLabel(page);
+    m_step2RegenStatusLabel->setObjectName(QStringLiteral("labelWorkflowStep2RegenStatus"));
+    m_step2RegenStatusLabel->setWordWrap(true);
+    m_step2RegenStatusLabel->setVisible(false);
+    pageLayout->addWidget(m_step2RegenStatusLabel);
+
     // Embedded creative review widget (shared with PanePublishing!)
     m_reviewWidget = new WidgetCreativeReview(page);
     m_reviewWidget->setObjectName(QStringLiteral("widgetWorkflowCreativeReview"));
     m_reviewWidget->setDeleteButtonVisible(true);
+    m_reviewWidget->setRegenerateButtonVisible(true);
     pageLayout->addWidget(m_reviewWidget, 1);
 
     // Bottom navigation bar
@@ -1578,6 +1733,10 @@ QWidget *PaneWorkflow::_buildStep2Page()
         }
     });
     connect(m_btnAddSelectedToQueue, &QPushButton::clicked, this, &PaneWorkflow::addSelectedStep2ToPublishQueue);
+    connect(m_reviewWidget, &WidgetCreativeReview::regenerateCandidateRequested, this,
+            [this](const QString &shortCode) {
+        regenerateVideoByShortCode(shortCode);
+    });
     connect(m_reviewWidget, &WidgetCreativeReview::deleteCandidateRequested, this,
             [this](const QString &shortCode) {
         deleteCreativeByShortCode(shortCode, true);
@@ -2377,7 +2536,9 @@ void PaneWorkflow::_updateStep1SummaryAndButtons()
         && m_comboImageCli->currentData().value<AbstractCli *>() != nullptr;
     const int perFormat = m_spinGenPerProduct ? m_spinGenPerProduct->value() : 1;
     const int totalToGen = checkedCount * perFormat * formatCount;
-    const bool batchRunning = (m_paneGeneration && m_paneGeneration->isAutoBatchRunning())
+    const bool batchRunning = (m_paneGeneration
+                               && (m_paneGeneration->isAutoBatchRunning()
+                                   || m_paneGeneration->isVideoRegenerationRunning()))
         || m_syncingStats
         || m_scoutingAi;
 
@@ -3283,7 +3444,8 @@ void PaneWorkflow::startStep1Generation()
     {
         return;
     }
-    if (m_syncingStats || m_scoutingAi || m_paneGeneration->isAutoBatchRunning())
+    if (m_syncingStats || m_scoutingAi || m_paneGeneration->isAutoBatchRunning()
+        || m_paneGeneration->isVideoRegenerationRunning())
     {
         return;
     }
@@ -3656,7 +3818,8 @@ void PaneWorkflow::_onGenerationDaemonTimerTick()
     {
         return;
     }
-    if (m_paneGeneration->isAutoBatchRunning() || m_syncingStats || m_scoutingAi)
+    if (m_paneGeneration->isAutoBatchRunning() || m_paneGeneration->isVideoRegenerationRunning()
+        || m_syncingStats || m_scoutingAi)
     {
         _armGenerationDaemonTimer();
         return;
@@ -3681,6 +3844,22 @@ void PaneWorkflow::_onGenerationDaemonTimerTick()
     if (auto *iCli = m_comboImageCli ? m_comboImageCli->currentData().value<AbstractCli *>() : nullptr)
     {
         imageCliName = iCli->getName();
+    }
+
+    if (m_paneGeneration->hasPendingVideoRegenerations())
+    {
+        m_genLogConsole->appendPlainText(
+            QTime::currentTime().toString(QStringLiteral("HH:mm:ss  "))
+            + tr("↻ Recurring workflow: resuming %1 pending video regeneration(s)…")
+                  .arg(m_paneGeneration->pendingVideoRegenerationCount()));
+        if (!m_paneGeneration->resumePendingVideoRegenerations(promptCliName, imageCliName))
+        {
+            m_genDaemonNextCycleUtc = nowUtc.addSecs(300);
+            _saveGenerationDaemonState();
+            _armGenerationDaemonTimer();
+        }
+        _updateHeaderAndStepBadges();
+        return;
     }
 
     if (m_paneGeneration->hasPausedAutoBatch())
@@ -3805,6 +3984,32 @@ bool PaneWorkflow::restoreGenerationDaemon()
             recoveredAnything = true;
         }
     }
+    else if (m_paneGeneration && m_paneGeneration->hasPendingVideoRegenerations()
+             && !m_paneGeneration->isAutoBatchRunning() && !m_paneGeneration->isVideoRegenerationRunning()
+             && (m_paneGeneration->pausedVideoRegenerationReason().isEmpty()
+                 || (m_genDaemonActive && (!m_genDaemonNextCycleUtc.isValid()
+                                           || QDateTime::currentDateTimeUtc() >= m_genDaemonNextCycleUtc))))
+    {
+        QString promptCliName;
+        QString imageCliName;
+        if (auto *pCli = m_comboPromptCli ? m_comboPromptCli->currentData().value<AbstractCli *>() : nullptr)
+        {
+            promptCliName = pCli->getName();
+        }
+        if (auto *iCli = m_comboImageCli ? m_comboImageCli->currentData().value<AbstractCli *>() : nullptr)
+        {
+            imageCliName = iCli->getName();
+        }
+        m_genProgressBox->setVisible(true);
+        m_genLogConsole->appendPlainText(
+            QTime::currentTime().toString(QStringLiteral("HH:mm:ss  "))
+            + tr("↻ Crash recovery: automatically resuming %1 pending video regeneration(s)…")
+                  .arg(m_paneGeneration->pendingVideoRegenerationCount()));
+        if (m_paneGeneration->resumePendingVideoRegenerations(promptCliName, imageCliName))
+        {
+            recoveredAnything = true;
+        }
+    }
     else if (m_genDaemonActive)
     {
         _armGenerationDaemonTimer();
@@ -3868,7 +4073,12 @@ void PaneWorkflow::stopGenerationWorkflow()
         {
             m_paneGeneration->cancelAutoBatch();
         }
+        m_paneGeneration->cancelVideoRegenerations(true);
         m_paneGeneration->discardPausedAutoBatch();
+    }
+    if (m_step2RegenStatusLabel)
+    {
+        m_step2RegenStatusLabel->setVisible(false);
     }
     if (m_genStatusLabel && (!m_paneGeneration || !m_paneGeneration->isAutoBatchRunning()))
     {
@@ -4117,6 +4327,71 @@ bool PaneWorkflow::deleteCreativeByShortCode(const QString &shortCode, bool askC
         }
         return false;
     }
+    if (m_reviewWidget)
+    {
+        m_reviewWidget->removeCandidateByShortCode(shortCode);
+    }
+    _updateStep1SummaryAndButtons();
+    _updateHeaderAndStepBadges();
+    return true;
+}
+
+bool PaneWorkflow::regenerateVideoByShortCode(const QString &shortCode, QString *outError)
+{
+    if (!m_paneGeneration || shortCode.trimmed().isEmpty())
+    {
+        if (outError) *outError = tr("Generation pane unavailable.");
+        return false;
+    }
+    if (m_panePublishing && m_panePublishing->queuedOrActiveShortCodes().contains(shortCode))
+    {
+        const QString err = tr("Cannot regenerate %1 because it is already in the Publish Queue.").arg(shortCode);
+        if (outError)
+        {
+            *outError = err;
+        }
+        else
+        {
+            QMessageBox::warning(this, tr("Cannot regenerate video"), err);
+        }
+        return false;
+    }
+
+    if (m_reviewWidget)
+    {
+        m_reviewWidget->stopPlayback();
+    }
+
+    QString promptCliName;
+    QString imageCliName;
+    QString videoGenId;
+    if (auto *pCli = m_comboPromptCli ? m_comboPromptCli->currentData().value<AbstractCli *>() : nullptr)
+    {
+        promptCliName = pCli->getName();
+    }
+    if (auto *iCli = m_comboImageCli ? m_comboImageCli->currentData().value<AbstractCli *>() : nullptr)
+    {
+        imageCliName = iCli->getName();
+    }
+    if (m_comboVideoGen)
+    {
+        videoGenId = m_comboVideoGen->currentData().toString().trimmed();
+    }
+
+    QString err;
+    if (!m_paneGeneration->queueVideoRegeneration(shortCode, promptCliName, imageCliName, videoGenId, &err))
+    {
+        if (outError)
+        {
+            *outError = err;
+        }
+        else if (!err.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Cannot regenerate video"), err);
+        }
+        return false;
+    }
+
     if (m_reviewWidget)
     {
         m_reviewWidget->removeCandidateByShortCode(shortCode);
@@ -4514,11 +4789,29 @@ void PaneWorkflow::_updateLimitBanner()
     {
         return;
     }
-    const bool hasPaused = m_paneGeneration && m_paneGeneration->hasPausedAutoBatch()
+    const bool hasPausedBatch = m_paneGeneration && m_paneGeneration->hasPausedAutoBatch()
         && !m_paneGeneration->isAutoBatchRunning();
-    m_limitBanner->setVisible(hasPaused);
-    if (!hasPaused)
+    const bool hasPausedRegen = m_paneGeneration && !hasPausedBatch
+        && m_paneGeneration->hasPendingVideoRegenerations()
+        && !m_paneGeneration->pausedVideoRegenerationReason().isEmpty()
+        && !m_paneGeneration->isAutoBatchRunning()
+        && !m_paneGeneration->isVideoRegenerationRunning();
+    m_limitBanner->setVisible(hasPausedBatch || hasPausedRegen);
+    if (!hasPausedBatch && !hasPausedRegen)
     {
+        return;
+    }
+    if (hasPausedRegen)
+    {
+        const int rem = m_paneGeneration->pendingVideoRegenerationCount();
+        const QString reason = m_paneGeneration->pausedVideoRegenerationReason();
+        m_limitBannerLabel->setText(
+            tr("⚠ Video regeneration paused on limit — %1 video(s) waiting to regenerate.\n%2\n"
+               "Resume once quota resets, or continue reviewing and publishing other approved creatives.")
+                .arg(rem)
+                .arg(reason.isEmpty() ? tr("Provider quota or rate limit reached.") : reason));
+        m_btnResumeBatch->setText(tr("▶ Resume Regenerations (%1)").arg(rem));
+        m_btnResumeBatch->setEnabled(!m_syncingStats);
         return;
     }
     const int done = m_paneGeneration->pausedAutoBatchCompleted();
@@ -4600,7 +4893,10 @@ void PaneWorkflow::_updateHeaderAndStepBadges()
     const bool genActiveOrPaused = m_genDaemonActive
         || m_syncingStats
         || m_scoutingAi
-        || (m_paneGeneration && (m_paneGeneration->isAutoBatchRunning() || m_paneGeneration->hasPausedAutoBatch()));
+        || (m_paneGeneration && (m_paneGeneration->isAutoBatchRunning()
+                                 || m_paneGeneration->hasPausedAutoBatch()
+                                 || m_paneGeneration->isVideoRegenerationRunning()
+                                 || m_paneGeneration->hasPendingVideoRegenerations()));
     const bool pubRunning = m_panePublishing && m_panePublishing->isJobRunning();
     const bool pubArmed = m_panePublishing && m_panePublishing->isPublicationArmed();
     const int queuedPublishCount = m_panePublishing ? m_panePublishing->queuedItemCount() : 0;
@@ -4619,6 +4915,20 @@ void PaneWorkflow::_updateHeaderAndStepBadges()
         {
             m_btnStep1->setText(tr("1. Pick Products (⚠ Limit · %1 left)")
                 .arg(m_paneGeneration->pausedAutoBatchRemaining()));
+            if (currentStep() != 0)
+            {
+                m_btnStep1->setStyleSheet(QStringLiteral(
+                    "QPushButton { background: rgba(217, 119, 6, 0.25); color: #fde68a; font-weight: 700; "
+                    "border: 1px solid rgba(251, 191, 36, 0.70); border-radius: 6px; padding: 6px 12px; }"));
+            }
+        }
+        else if (m_paneGeneration && m_paneGeneration->hasPendingVideoRegenerations()
+                 && !m_paneGeneration->pausedVideoRegenerationReason().isEmpty()
+                 && !m_paneGeneration->isAutoBatchRunning()
+                 && !m_paneGeneration->isVideoRegenerationRunning())
+        {
+            m_btnStep1->setText(tr("1. Pick Products (⚠ Regen Limit · %1 left)")
+                .arg(m_paneGeneration->pendingVideoRegenerationCount()));
             if (currentStep() != 0)
             {
                 m_btnStep1->setStyleSheet(QStringLiteral(
@@ -4669,9 +4979,15 @@ void PaneWorkflow::_updateHeaderAndStepBadges()
     _updateLimitBanner();
     if (m_btnStep2)
     {
+        const int pendingRegens = m_paneGeneration ? m_paneGeneration->pendingVideoRegenerationCount() : 0;
+        const QString regenTag = pendingRegens > 0
+            ? tr(" · ↻ %1 regenerating").arg(pendingRegens)
+            : QString{};
         m_btnStep2->setText(m_step2Initialized
-            ? tr("2. Review Generated Content (%1/%2 selected)").arg(reviewedChecked).arg(m_reviewWidget->totalCount())
-            : tr("2. Review Generated Content (%1 ready)").arg(qMax(0, unpublishedCount - queuedPublishCount)));
+            ? tr("2. Review Generated Content (%1/%2 selected%3)")
+                  .arg(reviewedChecked).arg(m_reviewWidget->totalCount()).arg(regenTag)
+            : tr("2. Review Generated Content (%1 ready%2)")
+                  .arg(qMax(0, unpublishedCount - queuedPublishCount)).arg(regenTag));
     }
     if (m_btnStep3)
     {
