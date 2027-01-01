@@ -7177,6 +7177,30 @@ void checkResearch(const QDir &callerWorkingDir)
                             "ten_products_10s_photo fetches 10 clean MCP products and skips 16cm extreme shoe");
             requireResearch(tenRes.twoWordProductTags.size() == 10,
                             "ten_products_10s_photo produces 10 crisp 2-word product tags");
+            // Verify exact ~10.0s duration (regression check: createKenBurnsVideoFromImage must NOT clamp 1.0s to 2.0s!)
+            {
+                QEventLoop durLoop;
+                double tenDur = 0.0;
+                QCoro::connect(VideoClipProcessing::durationSeconds(tenRes.outputVideoPath), &durLoop, [&](double d) {
+                    tenDur = d;
+                    durLoop.quit();
+                });
+                durLoop.exec();
+                requireResearch(tenDur >= 9.2 && tenDur <= 11.0,
+                                "ten_products_10s_photo outputs exact ~10s video (not 20s clamped)");
+            }
+            // Verify pickBestImageUrl rejects Overhead Insole flatlay at order=6 and selects Image 7 On-Model!
+            {
+                const QJsonObject fakeProd{
+                    {QStringLiteral("images"), QJsonArray{
+                        QJsonObject{{QStringLiteral("display_order"), 1}, {QStringLiteral("shot_role"), QStringLiteral("hero")}, {QStringLiteral("is_worn"), false}, {QStringLiteral("url"), QStringLiteral("https://example.com/01.jpg")}, {QStringLiteral("alt_text"), QStringLiteral("Side Profile Studio View")}},
+                        QJsonObject{{QStringLiteral("display_order"), 6}, {QStringLiteral("shot_role"), QStringLiteral("lifestyle")}, {QStringLiteral("is_worn"), true}, {QStringLiteral("url"), QStringLiteral("https://example.com/06.jpg")}, {QStringLiteral("alt_text"), QStringLiteral("Solange (Overhead Insole & Strap Layout Studio View)")}},
+                        QJsonObject{{QStringLiteral("display_order"), 7}, {QStringLiteral("shot_role"), QStringLiteral("lifestyle")}, {QStringLiteral("is_worn"), true}, {QStringLiteral("url"), QStringLiteral("https://example.com/07.jpg")}, {QStringLiteral("alt_text"), QStringLiteral("Solange (On-Model Studio Leg Stride View)")}}
+                    }}
+                };
+                requireResearch(McpCatalogClient::pickBestImageUrl(fakeProd, true) == QLatin1String("https://example.com/07.jpg"),
+                                "pickBestImageUrl(preferWorn=true) skips Overhead Insole image 6 and picks On-Model image 7");
+            }
         }
         McpCatalogClient::setMockTransportForTests({}, {});
 

@@ -829,14 +829,21 @@ QImage UpgradeOverlayComposer::renderTextCueLayer(const TextCue &cue, int canvas
 
         QFont mainf(QStringLiteral("Sans"));
         mainf.setBold(true);
-        mainf.setPixelSize(qMax(20, qRound(w * 0.052)));
-
         const QString eyebrow = QStringLiteral("EQUIPPED  •  PRADIZE.COM");
         const int padX = qMax(22, w / 24);
         const int padY = qMax(12, h / 95);
+        const int maxBoxW = qRound(w * 0.80);
+        const int maxInnerW = qMax(120, maxBoxW - 2 * padX);
+        int mainPx = qMax(20, qRound(w * 0.052));
+        mainf.setPixelSize(mainPx);
+        while (mainPx > 16 && QFontMetrics(mainf).horizontalAdvance(upper) > maxInnerW)
+        {
+            --mainPx;
+            mainf.setPixelSize(mainPx);
+        }
         const int textW = qMax(QFontMetrics(mainf).horizontalAdvance(upper),
                                QFontMetrics(eyef).horizontalAdvance(eyebrow));
-        const int boxW = qMin(qRound(w * 0.78), textW + 2 * padX);
+        const int boxW = qMin(maxBoxW, textW + 2 * padX);
         const int boxH = QFontMetrics(eyef).height() + QFontMetrics(mainf).height() + 2 * padY + 6;
         const QRectF cardRect(qRound(w * 0.07), qRound(h * 0.67), boxW, boxH);
         const QColor accent(196, 152, 244);

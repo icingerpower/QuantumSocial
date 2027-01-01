@@ -670,13 +670,13 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::createKenBurnsVide
     {
         co_return Result{{}, QObject::tr("Ken Burns source image does not exist.")};
     }
-    const double dur = qBound(2.0, durationSec, 12.0);
+    const double dur = qBound(0.4, durationSec, 15.0);
     const int w = (qMax(160, width) + 1) / 2 * 2;
     const int h = (qMax(160, height) + 1) / 2 * 2;
     const int superW = ((w * 3) / 2 + 1) / 2 * 2;
     const int superH = ((h * 3) / 2 + 1) / 2 * 2;
     const int fps = 24;
-    const int totalFrames = qMax(fps * 2, qRound(dur * double(fps)));
+    const int totalFrames = qMax(10, qRound(dur * double(fps)));
     QTemporaryDir temp(QFileInfo(destination).absolutePath() + QStringLiteral("/.kenburns-XXXXXX"));
     if (!temp.isValid()) co_return Result{{}, QObject::tr("Could not create a temporary Ken Burns directory.")};
     const QString output = temp.filePath(QStringLiteral("editorial_zoom.mp4"));

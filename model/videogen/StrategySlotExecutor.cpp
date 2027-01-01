@@ -262,9 +262,12 @@ QCoro::Task<StrategySlotExecutor::Result> execTenProducts10s(const StrategySlotE
         }
     }
 
-    // Apply pinned "pradize.com" header + crisp 2-word tag on each product beat
+    // Apply pinned "pradize.com" header + crisp 2-word tag synchronized to the ACTUAL merged duration
+    // so every product label switches in exact lockstep with its product cut.
     const QString finalOut = QDir(ctx.slotStagingDir).filePath(QStringLiteral("ten_products_10s.mp4"));
-    const double totalDur = beatSec * stagedImages.size();
+    const double probedDur = co_await VideoClipProcessing::durationSeconds(rawMergedPath);
+    const double totalDur = (probedDur > 0.5) ? probedDur : (beatSec * stagedImages.size());
+    const double syncedBeatSec = totalDur / double(qMax(1, int(tags.size())));
     UpgradeOverlayComposer::ComposeRequest comp;
     comp.inputVideoPath = rawMergedPath;
     comp.outputVideoPath = finalOut;
@@ -273,8 +276,8 @@ QCoro::Task<StrategySlotExecutor::Result> execTenProducts10s(const StrategySlotE
     });
     for (int i = 0; i < tags.size(); ++i)
     {
-        const double st = i * beatSec;
-        const double en = qMin(totalDur, (i + 1) * beatSec - 0.04);
+        const double st = i * syncedBeatSec;
+        const double en = qMin(totalDur, (i + 1) * syncedBeatSec - 0.04);
         if (en > st + 0.15)
         {
             comp.textCues.append(UpgradeOverlayComposer::TextCue{

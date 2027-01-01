@@ -215,8 +215,32 @@ QString McpCatalogClient::makeTwoWordProductTag(const QString &title, const QStr
 
 QString McpCatalogClient::pickBestImageUrl(const QJsonObject &mcpItem, bool preferWornImage)
 {
+    auto isFlatlayOrOverhead = [](const QString &alt) {
+        const QString low = alt.toLower();
+        return low.contains(QLatin1String("overhead"))
+            || low.contains(QLatin1String("insole"))
+            || low.contains(QLatin1String("top-down"))
+            || low.contains(QLatin1String("flatlay"))
+            || low.contains(QLatin1String("flat lay"))
+            || low.contains(QLatin1String("strap layout"))
+            || low.contains(QLatin1String("sole view"));
+    };
+    auto isExplicitOnModel = [](const QString &alt) {
+        const QString low = alt.toLower();
+        return low.contains(QLatin1String("on-model"))
+            || low.contains(QLatin1String("leg stride"))
+            || low.contains(QLatin1String("stride"))
+            || low.contains(QLatin1String("lifestyle"))
+            || low.contains(QLatin1String("editorial"))
+            || low.contains(QLatin1String("poised"))
+            || low.contains(QLatin1String("stance"));
+    };
+
     const QJsonArray images = mcpItem.value(QStringLiteral("images")).toArray();
-    QString wornUrl;
+    QString img7OnModelUrl;
+    QString explicitOnModelUrl;
+    QString cleanWornUrl;
+    QString anyWornUrl;
     QString heroUrl;
     QString firstUrl;
     for (const QJsonValue &iv : images)
@@ -225,11 +249,32 @@ QString McpCatalogClient::pickBestImageUrl(const QJsonObject &mcpItem, bool pref
         const QString url = img.value(QStringLiteral("url")).toString().trimmed();
         if (url.isEmpty()) continue;
         if (firstUrl.isEmpty()) firstUrl = url;
-        if (img.value(QStringLiteral("is_worn")).toBool(false) && wornUrl.isEmpty())
-        {
-            wornUrl = url;
-        }
+
+        const int order = img.value(QStringLiteral("display_order")).toInt(0);
         const QString role = img.value(QStringLiteral("shot_role")).toString().toLower();
+        const QString alt = img.value(QStringLiteral("alt_text")).toString();
+        const bool worn = img.value(QStringLiteral("is_worn")).toBool(false);
+        const bool flatlay = isFlatlayOrOverhead(alt);
+
+        if (worn || role == QLatin1String("lifestyle"))
+        {
+            if (anyWornUrl.isEmpty()) anyWornUrl = url;
+            if (!flatlay)
+            {
+                if (order == 7 && img7OnModelUrl.isEmpty())
+                {
+                    img7OnModelUrl = url;
+                }
+                if (isExplicitOnModel(alt) && explicitOnModelUrl.isEmpty())
+                {
+                    explicitOnModelUrl = url;
+                }
+                if (cleanWornUrl.isEmpty())
+                {
+                    cleanWornUrl = url;
+                }
+            }
+        }
         if ((img.value(QStringLiteral("is_primary")).toBool(false) || role == QLatin1String("hero"))
             && heroUrl.isEmpty())
         {
@@ -238,13 +283,19 @@ QString McpCatalogClient::pickBestImageUrl(const QJsonObject &mcpItem, bool pref
     }
     const QString primaryUrl = mcpItem.value(QStringLiteral("primary_image")).toObject()
         .value(QStringLiteral("url")).toString().trimmed();
-    if (preferWornImage && !wornUrl.isEmpty())
+    if (preferWornImage)
     {
-        return wornUrl;
+        // Prefer Image 7 (uniform on-model lifestyle shot across Pradize pumps & boots),
+        // then explicitly tagged on-model/lifestyle shots, avoiding Overhead Insole flatlays.
+        if (!img7OnModelUrl.isEmpty()) return img7OnModelUrl;
+        if (!explicitOnModelUrl.isEmpty()) return explicitOnModelUrl;
+        if (!cleanWornUrl.isEmpty()) return cleanWornUrl;
+        if (!anyWornUrl.isEmpty()) return anyWornUrl;
     }
     if (!heroUrl.isEmpty()) return heroUrl;
     if (!primaryUrl.isEmpty()) return primaryUrl;
-    if (!wornUrl.isEmpty()) return wornUrl;
+    if (!cleanWornUrl.isEmpty()) return cleanWornUrl;
+    if (!anyWornUrl.isEmpty()) return anyWornUrl;
     return firstUrl;
 }
 
@@ -870,19 +921,51 @@ QCoro::Task<McpCatalogClient::FetchResult> McpCatalogClient::fetchProductsForSlo
         co_return out;
     }
 
-    for (const QJsonObject &item : acceptedRaw)
+    for (const QJsonObject &rawItem : acceptedRaw)
     {
+        QJsonObject item = rawItem;
         const int id = item.value(QStringLiteral("id")).toInt(0);
+
+        // search_catalog returns only 3 preview images [1, 2, 6] where image 6 is sometimes an
+        // Overhead Insole studio flatlay (no feet), whereas image 7 (display_order == 7) in
+        // get_product is consistently an authentic on-model worn lifestyle shot!
+        if (req.preferWornImage && id > 0)
+        {
+            bool hasOrder7 = false;
+            for (const QJsonValue &iv : item.value(QStringLiteral("images")).toArray())
+            {
+                if (iv.toObject().value(QStringLiteral("display_order")).toInt(0) == 7)
+                {
+                    hasOrder7 = true;
+                    break;
+                }
+            }
+            if (!hasOrder7)
+            {
+                QString gpErr;
+                QJsonObject gpArgs{{QStringLiteral("product_id"), id}};
+                if (!cfg.language.trimmed().isEmpty())
+                {
+                    gpArgs.insert(QStringLiteral("language"), cfg.language.trimmed());
+                }
+                const QJsonObject fullItem = co_await callTool(cfg, QStringLiteral("get_product"), gpArgs, &gpErr);
+                if (gpErr.isEmpty() && !fullItem.value(QStringLiteral("images")).toArray().isEmpty())
+                {
+                    item.insert(QStringLiteral("images"), fullItem.value(QStringLiteral("images")));
+                }
+            }
+        }
+
         const QString imgUrl = pickBestImageUrl(item, req.preferWornImage);
         const QString altUrl = pickBestImageUrl(item, !req.preferWornImage);
         const QString primaryLocal = co_await ensureCachedImage(
-            cfg, id, imgUrl, req.preferWornImage ? QStringLiteral("worn") : QStringLiteral("hero"));
+            cfg, id, imgUrl, req.preferWornImage ? QStringLiteral("worn_onmodel") : QStringLiteral("hero"));
         QStringList locals;
         if (!primaryLocal.isEmpty()) locals.append(primaryLocal);
         if (!altUrl.isEmpty() && altUrl != imgUrl)
         {
             const QString secondLocal = co_await ensureCachedImage(
-                cfg, id, altUrl, req.preferWornImage ? QStringLiteral("hero") : QStringLiteral("worn"));
+                cfg, id, altUrl, req.preferWornImage ? QStringLiteral("hero") : QStringLiteral("worn_onmodel"));
             if (!secondLocal.isEmpty()) locals.append(secondLocal);
         }
         out.products.append(mcpItemToProductJson(item, primaryLocal, locals, cfg.brandName));
