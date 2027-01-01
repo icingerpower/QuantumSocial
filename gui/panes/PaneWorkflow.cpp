@@ -333,6 +333,7 @@ PaneWorkflow::PaneWorkflow(TableAccounts *accounts,
             m_btnCancelGen->setEnabled(true);
             m_btnCancelGen->setVisible(true);
             m_btnGenerateAndNext->setEnabled(false);
+            if (m_btnGenerateLoop) m_btnGenerateLoop->setEnabled(false);
         });
         connect(m_paneGeneration, &PaneGeneration::pausedAutoBatchChanged, this, [this]() {
             _updateLimitBanner();
@@ -373,8 +374,14 @@ PaneWorkflow::PaneWorkflow(TableAccounts *accounts,
                 if (!hitLimitPause)
                 {
                     ++m_genDaemonCyclesCompleted;
+                    const int genThisCall = m_paneGeneration && m_paneGeneration->lastAutoBatchGeneratedCount() > 0
+                        ? m_paneGeneration->lastAutoBatchGeneratedCount()
+                        : completed;
+                    m_genDaemonPassGenerated += qMax(0, genThisCall);
                     const bool cappedMidPass = m_paneGeneration && m_paneGeneration->lastAutoBatchReachedWindowCap();
-                    if (cappedMidPass)
+                    const bool reachedPassTarget = (m_genDaemonPassTotal > 0 && m_genDaemonPassGenerated >= m_genDaemonPassTotal);
+                    const bool stillMidPass = cappedMidPass && !reachedPassTarget;
+                    if (stillMidPass)
                     {
                         m_genDaemonNextProdIdx = m_paneGeneration->lastAutoBatchNextProductIndex();
                         m_genDaemonNextSlotIdx = m_paneGeneration->lastAutoBatchNextSlotIndex();
@@ -382,54 +389,99 @@ PaneWorkflow::PaneWorkflow(TableAccounts *accounts,
                     else
                     {
                         ++m_genDaemonPassesCompleted;
-                        ++m_genDaemonProductOffset;
                         m_genDaemonNextProdIdx = 0;
                         m_genDaemonNextSlotIdx = 0;
-                    }
-                    m_genDaemonNextCycleUtc = QDateTime::currentDateTimeUtc().addSecs(
-                        qint64(qMax(1, m_genDaemonIntervalHours)) * 3600);
-                    const QString nextLocalStr = m_genDaemonNextCycleUtc.toLocalTime().toString(QStringLiteral("HH:mm"));
-                    if (m_genDaemonPassTotal > m_genDaemonMaxPerWindow && m_genDaemonMaxPerWindow > 0)
-                    {
-                        int fmtCnt = 0;
-                        if (m_genDaemonBatchSpec.value(QStringLiteral("includeImage")).toBool()) ++fmtCnt;
-                        if (m_genDaemonBatchSpec.value(QStringLiteral("includeCarousel")).toBool()) ++fmtCnt;
-                        if (m_genDaemonBatchSpec.value(QStringLiteral("includeVideo")).toBool()) ++fmtCnt;
-                        if (AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
-                            && m_genDaemonBatchSpec.value(QStringLiteral("includeStoryVideo")).toBool())
+                        m_genDaemonPassGenerated = 0;
+                        if (m_genDaemonContinuousLoop)
                         {
-                            ++fmtCnt;
+                            ++m_genDaemonProductOffset;
+                            m_genDaemonNeedsPassRefresh = true;
                         }
-                        const int slotsPerEntry = qMax(1, m_genDaemonBatchSpec.value(QStringLiteral("generationsPerProduct")).toInt(1))
-                            * qMax(1, fmtCnt);
-                        const int doneInPass = cappedMidPass
-                            ? qBound(0, m_genDaemonNextProdIdx * slotsPerEntry + m_genDaemonNextSlotIdx, m_genDaemonPassTotal)
-                            : m_genDaemonPassTotal;
-                        const int passDisp = cappedMidPass ? (m_genDaemonPassesCompleted + 1) : m_genDaemonPassesCompleted;
+                    }
+
+                    if (!stillMidPass && !m_genDaemonContinuousLoop)
+                    {
+                        // Finite multi-window campaign finished all target creatives -> stop automatically!
+                        const int finishedTotal = m_genDaemonPassTotal > 0 ? m_genDaemonPassTotal : qMax(completed, total);
+                        const int windowsUsed = m_genDaemonCyclesCompleted;
+                        m_genDaemonActive = false;
+                        m_genDaemonNeedsPassRefresh = false;
+                        m_genDaemonNextCycleUtc = QDateTime{};
+                        if (m_genDaemonTimer)
+                        {
+                            m_genDaemonTimer->stop();
+                        }
+                        _armContinuousStatsTimer();
+                        _saveGenerationDaemonState();
                         m_genStatusLabel->setText(
-                            tr("✓ Window #%1 finished (%2/%3 saved · %4/%5 in pass #%6) — next ≤%7 scheduled at %8 (or click Stop Generation).")
-                                .arg(m_genDaemonCyclesCompleted)
-                                .arg(completed)
-                                .arg(total)
-                                .arg(doneInPass)
-                                .arg(m_genDaemonPassTotal)
-                                .arg(qMax(1, passDisp))
-                                .arg(m_genDaemonMaxPerWindow)
-                                .arg(nextLocalStr));
+                            tr("✓ Target reached: all %1/%1 creative(s) generated across %2 window(s) — stopped automatically.")
+                                .arg(finishedTotal)
+                                .arg(qMax(1, windowsUsed)));
                     }
                     else
                     {
-                        m_genStatusLabel->setText(
-                            tr("✓ Cycle #%1 finished (%2/%3 saved) — next batch scheduled at %4 (or click Stop Generation).")
-                                .arg(m_genDaemonCyclesCompleted)
-                                .arg(completed)
-                                .arg(total)
-                                .arg(nextLocalStr));
+                        m_genDaemonNextCycleUtc = QDateTime::currentDateTimeUtc().addSecs(
+                            qint64(qMax(1, m_genDaemonIntervalHours)) * 3600);
+                        const QString nextLocalStr = m_genDaemonNextCycleUtc.toLocalTime().toString(QStringLiteral("HH:mm"));
+                        if (m_genDaemonPassTotal > m_genDaemonMaxPerWindow && m_genDaemonMaxPerWindow > 0)
+                        {
+                            int fmtCnt = 0;
+                            if (m_genDaemonBatchSpec.value(QStringLiteral("includeImage")).toBool()) ++fmtCnt;
+                            if (m_genDaemonBatchSpec.value(QStringLiteral("includeCarousel")).toBool()) ++fmtCnt;
+                            if (m_genDaemonBatchSpec.value(QStringLiteral("includeVideo")).toBool()) ++fmtCnt;
+                            if (AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
+                                && m_genDaemonBatchSpec.value(QStringLiteral("includeStoryVideo")).toBool())
+                            {
+                                ++fmtCnt;
+                            }
+                            const int slotsPerEntry = qMax(1, m_genDaemonBatchSpec.value(QStringLiteral("generationsPerProduct")).toInt(1))
+                                * qMax(1, fmtCnt);
+                            const int doneInPass = stillMidPass
+                                ? qBound(0, qMax(m_genDaemonPassGenerated, m_genDaemonNextProdIdx * slotsPerEntry + m_genDaemonNextSlotIdx), m_genDaemonPassTotal)
+                                : m_genDaemonPassTotal;
+                            const int passDisp = stillMidPass ? (m_genDaemonPassesCompleted + 1) : m_genDaemonPassesCompleted;
+                            if (stillMidPass)
+                            {
+                                m_genStatusLabel->setText(
+                                    tr("✓ Window #%1 finished (%2/%3 saved · %4/%5 in pass #%6) — next ≤%7 scheduled at %8%9.")
+                                        .arg(m_genDaemonCyclesCompleted)
+                                        .arg(completed)
+                                        .arg(total)
+                                        .arg(doneInPass)
+                                        .arg(m_genDaemonPassTotal)
+                                        .arg(qMax(1, passDisp))
+                                        .arg(m_genDaemonMaxPerWindow)
+                                        .arg(nextLocalStr,
+                                             m_genDaemonContinuousLoop
+                                                 ? tr(" (Auto-Loop)")
+                                                 : tr(" (will stop at %1/%1)").arg(m_genDaemonPassTotal)));
+                            }
+                            else
+                            {
+                                m_genStatusLabel->setText(
+                                    tr("✓ Pass #%1 complete (%2/%2 saved) — Pass #%3 starts at %4 (will sync latest stats, evolve strategies && re-pick products).")
+                                        .arg(m_genDaemonPassesCompleted)
+                                        .arg(m_genDaemonPassTotal)
+                                        .arg(m_genDaemonPassesCompleted + 1)
+                                        .arg(nextLocalStr));
+                            }
+                        }
+                        else
+                        {
+                            m_genStatusLabel->setText(
+                                tr("✓ Pass #%1 finished (%2/%3 saved) — next auto-improve pass scheduled at %4 (sync stats, evolve strategies && re-pick products).")
+                                    .arg(m_genDaemonPassesCompleted)
+                                    .arg(completed)
+                                    .arg(total)
+                                    .arg(nextLocalStr));
+                        }
+                        _saveGenerationDaemonState();
+                        _armGenerationDaemonTimer();
                     }
                 }
                 else
                 {
-                    // Limit/quota hit while recurring daemon is active: retry automatically at next interval (max 1h)
+                    // Limit/quota hit while daemon is active: retry automatically at next interval (max 1h)
                     const qint64 retrySecs = qMin<qint64>(qint64(qMax(1, m_genDaemonIntervalHours)) * 3600, 3600);
                     m_genDaemonNextCycleUtc = QDateTime::currentDateTimeUtc().addSecs(retrySecs);
                     m_genStatusLabel->setText(
@@ -437,9 +489,9 @@ PaneWorkflow::PaneWorkflow(TableAccounts *accounts,
                             .arg(completed)
                             .arg(total)
                             .arg(m_genDaemonNextCycleUtc.toLocalTime().toString(QStringLiteral("HH:mm")), errorMsg));
+                    _saveGenerationDaemonState();
+                    _armGenerationDaemonTimer();
                 }
-                _saveGenerationDaemonState();
-                _armGenerationDaemonTimer();
             }
             else if (!errorMsg.isEmpty())
             {
@@ -882,7 +934,7 @@ QWidget *PaneWorkflow::_buildStep1Page()
            "unless a strategy enables 'Pick all product types' (such as full outfit strategies)."));
     m_spinMcpProductCount = new QSpinBox(rightBox);
     m_spinMcpProductCount->setObjectName(QStringLiteral("spinWorkflowMcpProductCount"));
-    m_spinMcpProductCount->setRange(1, 20);
+    m_spinMcpProductCount->setRange(1, 100);
     m_spinMcpProductCount->setSuffix(tr(" MCP prod(s)"));
     m_spinMcpProductCount->setValue(uiSettings.value(QStringLiteral("autoBatch/mcpProductCount"), 3).toInt());
     m_spinMcpProductCount->setEnabled(m_comboProductSource->currentData().toString() == QLatin1String("mcp_auto"));
@@ -892,39 +944,33 @@ QWidget *PaneWorkflow::_buildStep1Page()
 
     auto *repeatRow = new QHBoxLayout;
     repeatRow->setContentsMargins(0, 0, 0, 0);
-    m_chkRepeatGeneration = new QCheckBox(tr("Repeat automatically every"), rightBox);
+    m_chkRepeatGeneration = new QCheckBox(tr("Pace in windows every"), rightBox);
     m_chkRepeatGeneration->setObjectName(QStringLiteral("checkWorkflowRepeatEveryHours"));
     m_chkRepeatGeneration->setToolTip(
-        tr("Continuously generate a new window of creatives every N hours until you click \"Stop Generation\" "
-           "(automatically recovers and resumes after an app crash or restart)."));
+        tr("Splits a large campaign (e.g. 30 creatives) into paced windows of at most M creatives every H hours.\n"
+           "• Use \"Generate N & Stop\" to finish all N creatives across windows and then stop automatically.\n"
+           "• Use \"∞ Auto-Loop\" to keep going pass after pass — syncing latest stats, evolving strategies, and re-picking products after every pass."));
     m_chkRepeatGeneration->setChecked(uiSettings.value(QStringLiteral("autoBatch/repeatEveryHoursEnabled"), false).toBool());
     m_spinRepeatHours = new QSpinBox(rightBox);
     m_spinRepeatHours->setObjectName(QStringLiteral("spinWorkflowRepeatHours"));
     m_spinRepeatHours->setRange(1, 168);
     m_spinRepeatHours->setSuffix(tr(" hour(s)"));
     m_spinRepeatHours->setValue(uiSettings.value(QStringLiteral("autoBatch/repeatIntervalHours"), 6).toInt());
-    m_spinRepeatHours->setEnabled(m_chkRepeatGeneration->isChecked());
     auto *lblMaxCap = new QLabel(tr("· max"), rightBox);
     m_spinMaxPerWindow = new QSpinBox(rightBox);
     m_spinMaxPerWindow->setObjectName(QStringLiteral("spinWorkflowMaxPerWindow"));
     m_spinMaxPerWindow->setRange(1, 500);
     m_spinMaxPerWindow->setSuffix(tr(" / window"));
     m_spinMaxPerWindow->setToolTip(
-        tr("Maximum creatives generated in each repetition window.\n"
-           "Example: select 25 products × 2 = 50 creatives total and set max 6 / window every 6 hours — "
-           "QuantumSocial will walk across all selected products 6 at a time every 6 hours, then wrap around."));
-    m_spinMaxPerWindow->setValue(qMax(1, uiSettings.value(QStringLiteral("autoBatch/maxCreativesPerWindow"), 6).toInt()));
-    m_spinMaxPerWindow->setEnabled(m_chkRepeatGeneration->isChecked());
-    lblMaxCap->setEnabled(m_chkRepeatGeneration->isChecked());
-    connect(m_chkRepeatGeneration, &QCheckBox::toggled, m_spinRepeatHours, &QWidget::setEnabled);
-    connect(m_chkRepeatGeneration, &QCheckBox::toggled, m_spinMaxPerWindow, &QWidget::setEnabled);
-    connect(m_chkRepeatGeneration, &QCheckBox::toggled, lblMaxCap, &QWidget::setEnabled);
+        tr("Exact creative target generated in each window until the pass target is completed.\n"
+           "Example: 30 creatives total with 10 / window every 6 hours -> Window 1 saves 10, Window 2 saves 10 more, Window 3 saves the final 10."));
+    m_spinMaxPerWindow->setValue(qMax(1, uiSettings.value(QStringLiteral("autoBatch/maxCreativesPerWindow"), 10).toInt()));
     repeatRow->addWidget(m_chkRepeatGeneration);
     repeatRow->addWidget(m_spinRepeatHours);
     repeatRow->addWidget(lblMaxCap);
     repeatRow->addWidget(m_spinMaxPerWindow);
     repeatRow->addStretch();
-    form->addRow(tr("Recurring schedule:"), repeatRow);
+    form->addRow(tr("Window pacing:"), repeatRow);
 
     m_comboPromptCli = new QComboBox(rightBox);
     m_comboPromptCli->setObjectName(QStringLiteral("comboWorkflowPromptCli"));
@@ -1354,16 +1400,30 @@ QWidget *PaneWorkflow::_buildStep1Page()
     m_btnSkipToStep2->setObjectName(QStringLiteral("buttonWorkflowSkipToStep2"));
     m_btnSkipToStep2->setMinimumHeight(36);
 
-    m_btnGenerateAndNext = new QPushButton(tr("✨ Generate Selected Products && Continue to Step 2 →"), page);
+    m_btnGenerateAndNext = new QPushButton(tr("✨ Generate Selected Products && Stop →"), page);
     m_btnGenerateAndNext->setObjectName(QStringLiteral("buttonWorkflowGenerate"));
     m_btnGenerateAndNext->setMinimumHeight(36);
+    m_btnGenerateAndNext->setToolTip(
+        tr("Generate the exact target number of creatives (paced across windows if enabled), then stop automatically once the full count is reached."));
     m_btnGenerateAndNext->setStyleSheet(QStringLiteral(
-        "QPushButton { background: #2563eb; color: white; font-weight: 700; padding: 6px 16px; border-radius: 6px; }"
+        "QPushButton { background: #2563eb; color: white; font-weight: 700; padding: 6px 14px; border-radius: 6px; }"
         "QPushButton:disabled { background: #374151; color: #9ca3af; }"));
+
+    m_btnGenerateLoop = new QPushButton(tr("∞ Auto-Loop (Sync Stats, Evolve && Repeat)"), page);
+    m_btnGenerateLoop->setObjectName(QStringLiteral("buttonWorkflowGenerateLoop"));
+    m_btnGenerateLoop->setMinimumHeight(36);
+    m_btnGenerateLoop->setToolTip(
+        tr("Continuous self-improving loop until you click \"■ Stop Generation\":\n"
+           "1) Generates up to M creatives per window every H hours until the full N-creative pass is done.\n"
+           "2) After each full pass (e.g. 30/30), retrieves latest account statistics, evolves & prunes strategies from the stats, re-picks fresh products, and starts the next pass automatically."));
+    m_btnGenerateLoop->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #4f46e5; border: 1px solid #818cf8; color: white; font-weight: 700; padding: 6px 14px; border-radius: 6px; }"
+        "QPushButton:disabled { background: #374151; border-color: #4b5563; color: #9ca3af; }"));
 
     bottomBar->addStretch();
     bottomBar->addWidget(m_btnSkipToStep2);
     bottomBar->addWidget(m_btnGenerateAndNext);
+    bottomBar->addWidget(m_btnGenerateLoop);
     pageLayout->addLayout(bottomBar);
 
     // Step 1 signal connections
@@ -1639,6 +1699,7 @@ QWidget *PaneWorkflow::_buildStep1Page()
         setCurrentStep(1);
     });
     connect(m_btnGenerateAndNext, &QPushButton::clicked, this, &PaneWorkflow::startStep1Generation);
+    connect(m_btnGenerateLoop, &QPushButton::clicked, this, &PaneWorkflow::startStep1ContinuousLoopGeneration);
 
     _updateLimitBanner();
     return page;
@@ -2622,8 +2683,10 @@ void PaneWorkflow::_updateStep1SummaryAndButtons()
 
     const bool repeatEnabled = m_chkRepeatGeneration && m_chkRepeatGeneration->isChecked();
     const int repeatHours = m_spinRepeatHours ? m_spinRepeatHours->value() : 6;
-    const int maxPerWindow = m_spinMaxPerWindow ? qMax(1, m_spinMaxPerWindow->value()) : 6;
+    const int maxPerWindow = m_spinMaxPerWindow ? qMax(1, m_spinMaxPerWindow->value()) : 10;
     const bool windowCapped = repeatEnabled && totalToGen > maxPerWindow;
+    const bool loopWindowCapped = totalToGen > maxPerWindow;
+    const QString srcPrefix = mcpAutoMode ? tr("MCP Auto:") : tr("Selected:");
 
     if (m_selectedProductsLabel)
     {
@@ -2631,25 +2694,25 @@ void PaneWorkflow::_updateStep1SummaryAndButtons()
         {
             const int windowsPerPass = (totalToGen + maxPerWindow - 1) / maxPerWindow;
             m_selectedProductsLabel->setText(
-                tr("Selected: %1 product(s) × %2 per format × %3 format(s) = %4 creative(s) total · capped at %5 per %6h window (%7 windows/pass)")
-                    .arg(checkedCount).arg(perFormat).arg(formatCount).arg(totalToGen)
+                tr("%1 %2 product(s) × %3 per format × %4 format(s) = %5 creative(s) total · capped at %6 per %7h window (%8 windows/pass)")
+                    .arg(srcPrefix).arg(checkedCount).arg(perFormat).arg(formatCount).arg(totalToGen)
                     .arg(maxPerWindow).arg(repeatHours).arg(windowsPerPass));
         }
         else
         {
             m_selectedProductsLabel->setText(
-                tr("Selected: %1 product(s) × %2 per format × %3 format(s) = %4 creative(s) to generate")
-                    .arg(checkedCount).arg(perFormat).arg(formatCount).arg(totalToGen));
+                tr("%1 %2 product(s) × %3 per format × %4 format(s) = %5 creative(s) to generate")
+                    .arg(srcPrefix).arg(checkedCount).arg(perFormat).arg(formatCount).arg(totalToGen));
         }
         m_selectedProductsLabel->setStyleSheet(checkedCount > 0
             ? QStringLiteral("color: #8fd19e; font-weight: 600;")
             : QStringLiteral("color: #e89774; font-weight: 600;"));
     }
+    const bool canLaunch = !batchRunning && checkedCount > 0 && anyFormat
+        && hasPromptCli && hasImageCli && !_selectedAccountId().isEmpty();
     if (m_btnGenerateAndNext)
     {
-        m_btnGenerateAndNext->setEnabled(
-            !batchRunning && checkedCount > 0 && anyFormat
-            && hasPromptCli && hasImageCli && !_selectedAccountId().isEmpty());
+        m_btnGenerateAndNext->setEnabled(canLaunch);
         if (!hasPromptCli || !hasImageCli)
         {
             m_btnGenerateAndNext->setText(tr("Select valid Content && Image CLIs above"));
@@ -2658,12 +2721,28 @@ void PaneWorkflow::_updateStep1SummaryAndButtons()
         {
             m_btnGenerateAndNext->setText(checkedCount > 0
                 ? (windowCapped
-                       ? tr("✨ Generate %1 Now (of %2) && Repeat ≤%1 Every %3h →")
-                             .arg(maxPerWindow).arg(totalToGen).arg(repeatHours)
-                       : (repeatEnabled
-                              ? tr("✨ Generate %1 Creative(s) && Repeat Every %2h →").arg(totalToGen).arg(repeatHours)
-                              : tr("✨ Generate %1 Creative(s) && Continue to Step 2 →").arg(totalToGen)))
+                       ? tr("▶ Generate %1 && Stop (%2 / %3h) →")
+                             .arg(totalToGen).arg(maxPerWindow).arg(repeatHours)
+                       : tr("✨ Generate %1 Creative(s) && Stop →").arg(totalToGen))
                 : tr("Select at least 1 product to generate"));
+        }
+    }
+    if (m_btnGenerateLoop)
+    {
+        m_btnGenerateLoop->setEnabled(canLaunch);
+        if (!hasPromptCli || !hasImageCli)
+        {
+            m_btnGenerateLoop->setText(tr("∞ Auto-Loop"));
+        }
+        else
+        {
+            m_btnGenerateLoop->setText(checkedCount > 0
+                ? (loopWindowCapped
+                       ? tr("∞ Auto-Loop: Generate %1 Now (of %2) · Every %3h (Stats && Evolve)")
+                             .arg(maxPerWindow).arg(totalToGen).arg(repeatHours)
+                       : tr("∞ Auto-Loop: Generate %1 Creative(s) && Repeat Every %2h (Stats && Evolve)")
+                             .arg(totalToGen).arg(repeatHours))
+                : tr("∞ Auto-Loop (Select product first)"));
         }
     }
 
@@ -2953,6 +3032,12 @@ QCoro::Task<void> PaneWorkflow::_syncStatsCoroutine(bool startGenerationAfter, b
 
     if (startGenerationAfter && !m_statsSyncCancelled)
     {
+        if (m_genDaemonNeedsPassRefresh)
+        {
+            _evolveStrategiesAfterPassAndLog();
+            m_genDaemonNeedsPassRefresh = false;
+            _saveGenerationDaemonState();
+        }
         if (_needsAiScoutBeforeBatch())
         {
             m_aiScoutTask = std::make_unique<QCoro::Task<void>>(_runAiScoutCoroutine(true));
@@ -3539,6 +3624,42 @@ void PaneWorkflow::openAiScoutSettingsDialog()
 
 void PaneWorkflow::startStep1Generation()
 {
+    _startStep1GenerationInternal(/*continuousLoop=*/false);
+}
+
+void PaneWorkflow::startStep1ContinuousLoopGeneration()
+{
+    _startStep1GenerationInternal(/*continuousLoop=*/true);
+}
+
+void PaneWorkflow::_evolveStrategiesAfterPassAndLog()
+{
+    if (!m_videos)
+    {
+        return;
+    }
+    const QString wd = m_store ? m_store->workspaceDirPath()
+                               : WorkingDirectoryManager::instance()->workingDir().absolutePath();
+    const auto exp = SocialStatistics::summarizeReferenceExperiment(m_videos);
+    const bool autoArch = m_chkAutoArchiveStrategies
+        ? m_chkAutoArchiveStrategies->isChecked()
+        : SocialStatistics::isAutoArchiveStrategiesEnabled();
+    if (autoArch)
+    {
+        SocialStatistics::applyAutoArchiveStrategiesFromExperiment(exp);
+    }
+    const auto evo = StrategyEvolution::evaluateAndEvolve(wd, exp, true);
+    if (m_genLogConsole)
+    {
+        m_genLogConsole->appendPlainText(
+            QTime::currentTime().toString(QStringLiteral("HH:mm:ss  "))
+            + tr("🧬 Auto-Loop strategy refresh from latest stats: %1")
+                  .arg(evo.summaryLine.isEmpty() ? tr("evaluated & updated active strategy pool.") : evo.summaryLine));
+    }
+}
+
+void PaneWorkflow::_startStep1GenerationInternal(bool continuousLoop)
+{
     if (!m_paneResearch || !m_paneGeneration)
     {
         return;
@@ -3549,6 +3670,11 @@ void PaneWorkflow::startStep1Generation()
         return;
     }
     _syncResearchAccountSelection();
+    if (continuousLoop && m_chkRepeatGeneration && !m_chkRepeatGeneration->isChecked())
+    {
+        const QSignalBlocker b(m_chkRepeatGeneration);
+        m_chkRepeatGeneration->setChecked(true);
+    }
     _saveStep1Settings();
 
     const QStringList chosenIds = _checkedStep1ProductIds();
@@ -3559,14 +3685,30 @@ void PaneWorkflow::startStep1Generation()
         return;
     }
 
-    m_genDaemonActive = m_chkRepeatGeneration && m_chkRepeatGeneration->isChecked();
+    int formatCount = 0;
+    if (m_chkFormatVideo && m_chkFormatVideo->isChecked()) ++formatCount;
+    if (m_chkFormatCarousel && m_chkFormatCarousel->isChecked()) ++formatCount;
+    if (m_chkFormatImage && m_chkFormatImage->isChecked()) ++formatCount;
+    if (m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked()) ++formatCount;
+    const int effProdCount = mcpAutoMode
+        ? (m_spinMcpProductCount ? qMax(1, m_spinMcpProductCount->value()) : 3)
+        : chosenIds.size();
+    const int totalToGen = effProdCount * qMax(1, m_spinGenPerProduct ? m_spinGenPerProduct->value() : 1) * qMax(1, formatCount);
+    const int maxPerWin = m_spinMaxPerWindow ? qMax(1, m_spinMaxPerWindow->value()) : 10;
+    const bool pacedFinite = !continuousLoop && m_chkRepeatGeneration && m_chkRepeatGeneration->isChecked()
+        && totalToGen > maxPerWin;
+
+    m_genDaemonActive = continuousLoop || pacedFinite;
+    m_genDaemonContinuousLoop = continuousLoop;
+    m_genDaemonNeedsPassRefresh = false;
     m_genDaemonIntervalHours = m_spinRepeatHours ? m_spinRepeatHours->value() : 6;
-    m_genDaemonMaxPerWindow = m_spinMaxPerWindow ? qMax(1, m_spinMaxPerWindow->value()) : 6;
+    m_genDaemonMaxPerWindow = maxPerWin;
     m_genDaemonCyclesCompleted = 0;
     m_genDaemonProductOffset = 0;
     m_genDaemonNextProdIdx = 0;
     m_genDaemonNextSlotIdx = 0;
     m_genDaemonPassTotal = 0;
+    m_genDaemonPassGenerated = 0;
     m_genDaemonPassesCompleted = 0;
     m_genDaemonNextCycleUtc = QDateTime{};
     if (m_genDaemonTimer)
@@ -3621,7 +3763,21 @@ QJsonObject PaneWorkflow::_buildUnrolledDaemonSpec(const QStringList &chosenIds)
     {
         return spec;
     }
-    const QJsonArray baseProducts = spec.value(QStringLiteral("products")).toArray();
+    QJsonArray baseProducts = spec.value(QStringLiteral("products")).toArray();
+    if (mcpAutoMode)
+    {
+        const int mcpCount = m_spinMcpProductCount ? qMax(1, m_spinMcpProductCount->value()) : 3;
+        QJsonArray mcpPlaceholders;
+        for (int i = 0; i < mcpCount; ++i)
+        {
+            mcpPlaceholders.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("mcp_auto_slot_%1").arg(i + 1)},
+                {QStringLiteral("title"), QStringLiteral("MCP Auto Product #%1").arg(i + 1)},
+                {QStringLiteral("mcpAutoPlaceholder"), true}
+            });
+        }
+        baseProducts = mcpPlaceholders;
+    }
     const int rounds = qMax(1, m_spinGenPerProduct ? m_spinGenPerProduct->value() : 1);
     QJsonArray unrolledProducts;
     for (int r = 0; r < rounds; ++r)
@@ -3696,48 +3852,66 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
     }
     else if (!chosenIds.isEmpty() || mcpAutoMode)
     {
-        spec = m_paneResearch->buildAutoBatchSpec(
-            chosenIds,
-            m_spinGenPerProduct->value(),
-            m_chkFormatImage->isChecked(),
-            m_chkFormatCarousel->isChecked(),
-            m_chkFormatVideo->isChecked(),
-            m_chkCarouselOverlay->isChecked(),
-            m_comboAspectFormat->currentText(),
-            m_comboVideoGen->currentData().toString());
-        if (auto *pCli = m_comboPromptCli ? m_comboPromptCli->currentData().value<AbstractCli *>() : nullptr)
+        if (mcpAutoMode)
         {
-            spec.insert(QStringLiteral("promptCli"), pCli->getName());
+            spec = _buildUnrolledDaemonSpec(chosenIds);
+            if (!spec.isEmpty())
+            {
+                int fmtCount = 0;
+                if (spec.value(QStringLiteral("includeImage")).toBool()) ++fmtCount;
+                if (spec.value(QStringLiteral("includeCarousel")).toBool()) ++fmtCount;
+                if (spec.value(QStringLiteral("includeVideo")).toBool()) ++fmtCount;
+                if (spec.value(QStringLiteral("includeStoryVideo")).toBool()) ++fmtCount;
+                const int targetTotal = spec.value(QStringLiteral("products")).toArray().size() * qMax(1, fmtCount);
+                spec.insert(QStringLiteral("maxCreativesThisRun"), targetTotal);
+                spec.insert(QStringLiteral("enforceWindowTarget"), true);
+            }
         }
-        if (auto *iCli = m_comboImageCli ? m_comboImageCli->currentData().value<AbstractCli *>() : nullptr)
+        else
         {
-            spec.insert(QStringLiteral("imageCli"), iCli->getName());
+            spec = m_paneResearch->buildAutoBatchSpec(
+                chosenIds,
+                m_spinGenPerProduct->value(),
+                m_chkFormatImage->isChecked(),
+                m_chkFormatCarousel->isChecked(),
+                m_chkFormatVideo->isChecked(),
+                m_chkCarouselOverlay->isChecked(),
+                m_comboAspectFormat->currentText(),
+                m_comboVideoGen->currentData().toString());
+            if (auto *pCli = m_comboPromptCli ? m_comboPromptCli->currentData().value<AbstractCli *>() : nullptr)
+            {
+                spec.insert(QStringLiteral("promptCli"), pCli->getName());
+            }
+            if (auto *iCli = m_comboImageCli ? m_comboImageCli->currentData().value<AbstractCli *>() : nullptr)
+            {
+                spec.insert(QStringLiteral("imageCli"), iCli->getName());
+            }
+            spec.insert(QStringLiteral("includeStoryVideo"),
+                    AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
+                        && m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked());
+            spec.insert(QStringLiteral("storyTemplateId"),
+                        m_comboStoryTemplate ? m_comboStoryTemplate->currentData().toString() : QStringLiteral("mix"));
+            spec.insert(QStringLiteral("storyUpgradePolicy"),
+                        m_comboStoryUpgradePolicy ? m_comboStoryUpgradePolicy->currentData().toString() : QStringLiteral("ab_test"));
+            spec.insert(QStringLiteral("storyShowPrice"), !m_chkStoryShowPrice || m_chkStoryShowPrice->isChecked());
+            spec.insert(QStringLiteral("storyTeaserMode"), !m_chkStoryTeaserMode || m_chkStoryTeaserMode->isChecked());
+            spec.insert(QStringLiteral("autoArchiveStrategies"),
+                        m_chkAutoArchiveStrategies
+                            ? m_chkAutoArchiveStrategies->isChecked()
+                            : SocialStatistics::isAutoArchiveStrategiesEnabled());
+            spec.insert(QStringLiteral("newStrategiesOnly"),
+                        m_chkNewStrategiesOnly && m_chkNewStrategiesOnly->isChecked());
+            spec.insert(QStringLiteral("productSelectionSource"), prodSource);
+            spec.insert(QStringLiteral("mcpProductCount"), m_spinMcpProductCount ? m_spinMcpProductCount->value() : 3);
+            if (m_store)
+            {
+                spec.insert(QStringLiteral("mcpEndpoint"), m_store->workspaceMcpEndpoint());
+                spec.insert(QStringLiteral("mcpToken"), m_store->workspaceMcpToken());
+                spec.insert(QStringLiteral("workspaceMajorProductType"), m_store->workspaceMajorProductType());
+                spec.insert(QStringLiteral("workspaceBrand"), m_store->workspaceBrand());
+            }
+            spec.insert(QStringLiteral("suppressModalProgressDialog"), true);
         }
-        spec.insert(QStringLiteral("includeStoryVideo"),
-                AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
-                    && m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked());
-        spec.insert(QStringLiteral("storyTemplateId"),
-                    m_comboStoryTemplate ? m_comboStoryTemplate->currentData().toString() : QStringLiteral("mix"));
-        spec.insert(QStringLiteral("storyUpgradePolicy"),
-                    m_comboStoryUpgradePolicy ? m_comboStoryUpgradePolicy->currentData().toString() : QStringLiteral("ab_test"));
-        spec.insert(QStringLiteral("storyShowPrice"), !m_chkStoryShowPrice || m_chkStoryShowPrice->isChecked());
-        spec.insert(QStringLiteral("storyTeaserMode"), !m_chkStoryTeaserMode || m_chkStoryTeaserMode->isChecked());
-        spec.insert(QStringLiteral("autoArchiveStrategies"),
-                    m_chkAutoArchiveStrategies
-                        ? m_chkAutoArchiveStrategies->isChecked()
-                        : SocialStatistics::isAutoArchiveStrategiesEnabled());
-        spec.insert(QStringLiteral("newStrategiesOnly"),
-                    m_chkNewStrategiesOnly && m_chkNewStrategiesOnly->isChecked());
-        spec.insert(QStringLiteral("productSelectionSource"), prodSource);
-        spec.insert(QStringLiteral("mcpProductCount"), m_spinMcpProductCount ? m_spinMcpProductCount->value() : 3);
-        if (m_store)
-        {
-            spec.insert(QStringLiteral("mcpEndpoint"), m_store->workspaceMcpEndpoint());
-            spec.insert(QStringLiteral("mcpToken"), m_store->workspaceMcpToken());
-            spec.insert(QStringLiteral("workspaceMajorProductType"), m_store->workspaceMajorProductType());
-            spec.insert(QStringLiteral("workspaceBrand"), m_store->workspaceBrand());
-        }
-        spec.insert(QStringLiteral("suppressModalProgressDialog"), true);
     }
     if (spec.isEmpty())
     {
@@ -3801,7 +3975,11 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
         spec.insert(QStringLiteral("startProductIndex"), m_genDaemonNextProdIdx);
         spec.insert(QStringLiteral("startSlotIndex"), m_genDaemonNextSlotIdx);
         spec.insert(QStringLiteral("priorCampaignCompleted"), 0);
-        spec.insert(QStringLiteral("maxCreativesThisRun"), qMax(1, m_genDaemonMaxPerWindow));
+        const int cursorDone = m_genDaemonNextProdIdx * slotsPerEntry + m_genDaemonNextSlotIdx;
+        const int effectiveDone = qBound(0, qMax(m_genDaemonPassGenerated, cursorDone), m_genDaemonPassTotal);
+        const int remainingInPass = qMax(1, m_genDaemonPassTotal - effectiveDone);
+        spec.insert(QStringLiteral("maxCreativesThisRun"), qMin(qMax(1, m_genDaemonMaxPerWindow), remainingInPass));
+        spec.insert(QStringLiteral("enforceWindowTarget"), true);
 
         m_genDaemonBatchSpec = spec;
         _saveGenerationDaemonState();
@@ -3837,11 +4015,14 @@ void PaneWorkflow::_saveGenerationDaemonState() const
     QJsonObject root{
         {QStringLiteral("schemaVersion"), 2},
         {QStringLiteral("active"), m_genDaemonActive},
+        {QStringLiteral("continuousLoop"), m_genDaemonContinuousLoop},
+        {QStringLiteral("needsPassRefresh"), m_genDaemonNeedsPassRefresh},
         {QStringLiteral("intervalHours"), qMax(1, m_genDaemonIntervalHours)},
         {QStringLiteral("maxPerWindow"), qMax(1, m_genDaemonMaxPerWindow)},
         {QStringLiteral("cyclesCompleted"), m_genDaemonCyclesCompleted},
         {QStringLiteral("passesCompleted"), m_genDaemonPassesCompleted},
         {QStringLiteral("passTotal"), m_genDaemonPassTotal},
+        {QStringLiteral("passGenerated"), m_genDaemonPassGenerated},
         {QStringLiteral("productOffset"), m_genDaemonProductOffset},
         {QStringLiteral("nextProductIndex"), m_genDaemonNextProdIdx},
         {QStringLiteral("nextSlotIndex"), m_genDaemonNextSlotIdx},
@@ -4008,9 +4189,46 @@ void PaneWorkflow::_onGenerationDaemonTimerTick()
         return;
     }
 
+    if (m_genDaemonNeedsPassRefresh)
+    {
+        m_genLogConsole->appendPlainText(
+            QTime::currentTime().toString(QStringLiteral("HH:mm:ss  "))
+            + tr("↻ Auto-Loop Pass #%1 starting: retrieving latest statistics, evolving strategies && re-picking fresh products…")
+                  .arg(m_genDaemonPassesCompleted + 1));
+        bool hasPublishedVideos = false;
+        if (m_videos)
+        {
+            for (int r = 0; r < m_videos->rowCount(); ++r)
+            {
+                const auto *rec = m_videos->recordAt(r);
+                if (rec && (rec->published || !rec->publications.isEmpty()))
+                {
+                    hasPublishedVideos = true;
+                    break;
+                }
+            }
+        }
+        if (hasPublishedVideos
+            && SocialStatistics::isStatisticsRetrievalDue(m_accounts, /*maxAgeSeconds=*/60, m_videos))
+        {
+            m_statsSyncTask = std::make_unique<QCoro::Task<void>>(_syncStatsCoroutine(true, false));
+            return;
+        }
+        _evolveStrategiesAfterPassAndLog();
+        m_genDaemonNeedsPassRefresh = false;
+        _saveGenerationDaemonState();
+        if (_needsAiScoutBeforeBatch())
+        {
+            m_aiScoutTask = std::make_unique<QCoro::Task<void>>(_runAiScoutCoroutine(true));
+            return;
+        }
+        _launchStep1AutoBatchNow();
+        return;
+    }
+
     m_genLogConsole->appendPlainText(
         QTime::currentTime().toString(QStringLiteral("HH:mm:ss  "))
-        + tr("↻ Recurring workflow: starting scheduled generation cycle #%1…").arg(m_genDaemonCyclesCompleted + 1));
+        + tr("↻ Recurring workflow: starting scheduled generation window #%1…").arg(m_genDaemonCyclesCompleted + 1));
 
     const bool statsDue12h = SocialStatistics::isStatisticsRetrievalDue(
         m_accounts, SocialStatistics::kAutoStatsSyncIntervalSeconds, m_videos);
@@ -4040,12 +4258,15 @@ bool PaneWorkflow::restoreGenerationDaemon()
             if (root.value(QStringLiteral("active")).toBool(false))
             {
                 m_genDaemonActive = true;
+                m_genDaemonContinuousLoop = root.value(QStringLiteral("continuousLoop")).toBool(true);
+                m_genDaemonNeedsPassRefresh = root.value(QStringLiteral("needsPassRefresh")).toBool(false);
                 m_genDaemonIntervalHours = qMax(1, root.value(QStringLiteral("intervalHours")).toInt(6));
                 m_genDaemonMaxPerWindow = qMax(1, root.value(QStringLiteral("maxPerWindow")).toInt(
-                    m_spinMaxPerWindow ? m_spinMaxPerWindow->value() : 6));
+                    m_spinMaxPerWindow ? m_spinMaxPerWindow->value() : 10));
                 m_genDaemonCyclesCompleted = qMax(0, root.value(QStringLiteral("cyclesCompleted")).toInt(0));
                 m_genDaemonPassesCompleted = qMax(0, root.value(QStringLiteral("passesCompleted")).toInt(0));
                 m_genDaemonPassTotal = qMax(0, root.value(QStringLiteral("passTotal")).toInt(0));
+                m_genDaemonPassGenerated = qMax(0, root.value(QStringLiteral("passGenerated")).toInt(0));
                 m_genDaemonProductOffset = qMax(0, root.value(QStringLiteral("productOffset")).toInt(0));
                 m_genDaemonNextProdIdx = qMax(0, root.value(QStringLiteral("nextProductIndex")).toInt(0));
                 m_genDaemonNextSlotIdx = qMax(0, root.value(QStringLiteral("nextSlotIndex")).toInt(0));
@@ -4156,9 +4377,11 @@ bool PaneWorkflow::restoreGenerationDaemon()
 void PaneWorkflow::stopGenerationWorkflow()
 {
     m_genDaemonActive = false;
+    m_genDaemonNeedsPassRefresh = false;
     m_genDaemonNextProdIdx = 0;
     m_genDaemonNextSlotIdx = 0;
     m_genDaemonPassTotal = 0;
+    m_genDaemonPassGenerated = 0;
     m_genDaemonPassesCompleted = 0;
     m_genDaemonNextCycleUtc = QDateTime{};
     if (m_genDaemonTimer)
@@ -5087,9 +5310,10 @@ void PaneWorkflow::_updateHeaderAndStepBadges()
                     * qMax(1, fmtCnt);
                 const int doneInPass = qBound(
                     0,
-                    m_genDaemonNextProdIdx * slotsPerEntry + m_genDaemonNextSlotIdx,
+                    qMax(m_genDaemonPassGenerated, m_genDaemonNextProdIdx * slotsPerEntry + m_genDaemonNextSlotIdx),
                     m_genDaemonPassTotal);
-                m_btnStep1->setText(tr("1. Pick Products (● %1/%2 · ≤%3/%4h · next %5)")
+                m_btnStep1->setText(tr("1. Pick Products (%1 %2/%3 · ≤%4/%5h · next %6)")
+                    .arg(m_genDaemonContinuousLoop ? QStringLiteral("∞") : QStringLiteral("●"))
                     .arg(doneInPass)
                     .arg(m_genDaemonPassTotal)
                     .arg(m_genDaemonMaxPerWindow)

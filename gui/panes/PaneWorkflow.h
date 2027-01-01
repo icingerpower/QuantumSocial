@@ -82,6 +82,7 @@ public:
     bool regenerateVideoByShortCode(const QString &shortCode, QString *outError = nullptr);
     bool needsStatsSyncBeforeGeneration() const;
     bool isGenerationDaemonActive() const { return m_genDaemonActive; }
+    bool isGenerationDaemonContinuousLoop() const { return m_genDaemonContinuousLoop; }
     QDateTime nextGenerationCycleUtc() const { return m_genDaemonNextCycleUtc; }
     QString generationDaemonStatePath() const;
     bool restoreGenerationDaemon();
@@ -104,6 +105,7 @@ public slots:
     void openStrategyArchiveDialog();
     void scoutAiInspirationsNow();
     void startStep1Generation();
+    void startStep1ContinuousLoopGeneration();
     void addSelectedStep2ToPublishQueue();
     void startStep3PublishJob();
     void stopGenerationWorkflow();
@@ -123,6 +125,8 @@ private:
     void _openSelectedStep2Story();
     void _updateLimitBanner();
     void _saveStep1Settings() const;
+    void _startStep1GenerationInternal(bool continuousLoop);
+    void _evolveStrategiesAfterPassAndLog();
     void _launchStep1AutoBatchNow();
     void _saveGenerationDaemonState() const;
     void _armGenerationDaemonTimer();
@@ -218,9 +222,12 @@ private:
     QPlainTextEdit *m_genLogConsole = nullptr;
     QPushButton *m_btnSkipToStep2 = nullptr;
     QPushButton *m_btnGenerateAndNext = nullptr;
+    QPushButton *m_btnGenerateLoop = nullptr;
     QSet<QString> m_checkedProductIds;
     bool m_triggeredBatchFromWorkflow = false;
     bool m_genDaemonActive = false;
+    bool m_genDaemonContinuousLoop = true;
+    bool m_genDaemonNeedsPassRefresh = false;
     int m_genDaemonIntervalHours = 6;
     int m_genDaemonMaxPerWindow = 6;
     int m_genDaemonCyclesCompleted = 0;
@@ -228,6 +235,7 @@ private:
     int m_genDaemonNextProdIdx = 0;
     int m_genDaemonNextSlotIdx = 0;
     int m_genDaemonPassTotal = 0;
+    int m_genDaemonPassGenerated = 0;
     int m_genDaemonPassesCompleted = 0;
     QDateTime m_genDaemonNextCycleUtc;
     QJsonObject m_genDaemonBatchSpec;

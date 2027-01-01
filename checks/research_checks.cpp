@@ -3733,15 +3733,16 @@ void checkResearch(const QDir &callerWorkingDir)
                         auto *spinPerProd = cwWf.findChild<QSpinBox *>("spinWorkflowGenPerProduct");
                         auto *btnCheckAll = cwWf.findChild<QPushButton *>("buttonWorkflowCheckAllProducts");
                         auto *btnGen = cwWf.findChild<QPushButton *>("buttonWorkflowGenerate");
+                        auto *btnGenLoop = cwWf.findChild<QPushButton *>("buttonWorkflowGenerateLoop");
                         auto *btnStopGenTop = cwWf.findChild<QPushButton *>("buttonWorkflowStopGeneration");
                         auto *btnStopPubTop = cwWf.findChild<QPushButton *>("buttonWorkflowStopPublication");
                         auto *btnAddQueue = cwWf.findChild<QPushButton *>("buttonWorkflowAddToQueue");
                         auto *radioFixed = cwWf.findChild<QRadioButton *>("radioWorkflowSpacingFixed");
                         auto *spinFixed = cwWf.findChild<QSpinBox *>("spinWorkflowFixedMinutes");
                         auto *chkDryRun = cwWf.findChild<QCheckBox *>("checkWorkflowDryRun");
-                        requireResearch(chkRepeat && spinRepeat && btnStopGenTop && btnStopPubTop && btnAddQueue
+                        requireResearch(chkRepeat && spinRepeat && btnGen && btnGenLoop && btnStopGenTop && btnStopPubTop && btnAddQueue
                                             && !btnStopGenTop->isEnabled() && !btnStopPubTop->isEnabled(),
-                                        "Continuous workflow exposes recurring schedule controls, Add to Queue button, and top Stop switches");
+                                        "Continuous workflow exposes two Start buttons (Finite + Auto-Loop), pacing controls, Add to Queue, and top Stop switches");
 
                         radioFixed->setChecked(true);
                         spinFixed->setValue(60);
@@ -3756,11 +3757,11 @@ void checkResearch(const QDir &callerWorkingDir)
                         spinRepeat->setValue(4);
                         btnCheckAll->click();
                         QApplication::processEvents();
-                        requireResearch(btnGen->text().contains("Generate 4 Creative(s)")
-                                            && btnGen->text().contains("Repeat Every 4h"),
-                                        "Generate button reflects recurring N-hour daemon schedule");
+                        requireResearch(btnGenLoop->text().contains("Generate 4 Creative(s)")
+                                            && btnGenLoop->text().contains("Repeat Every 4h"),
+                                        "Auto-Loop button reflects recurring N-hour self-improving loop schedule");
 
-                        btnGen->click();
+                        btnGenLoop->click();
                         QElapsedTimer cwWait;
                         cwWait.start();
                         while (cwGen.isAutoBatchRunning() && cwWait.elapsed() < 30000)
@@ -4440,8 +4441,10 @@ void checkResearch(const QDir &callerWorkingDir)
                             auto *btnCheckAll = wcWf.findChild<QPushButton *>("buttonWorkflowCheckAllProducts");
                             auto *lblSelected = wcWf.findChild<QLabel *>("labelWorkflowSelectedProducts");
                             auto *btnGen = wcWf.findChild<QPushButton *>("buttonWorkflowGenerate");
+                            auto *btnGenLoop = wcWf.findChild<QPushButton *>("buttonWorkflowGenerateLoop");
                             auto *btnStep1 = wcWf.findChild<QPushButton *>("buttonWorkflowStep1");
-                            requireResearch(spinMaxWin != nullptr, "Step 1B exposes spinWorkflowMaxPerWindow control");
+                            requireResearch(spinMaxWin != nullptr && btnGen != nullptr && btnGenLoop != nullptr,
+                                            "Step 1B exposes spinWorkflowMaxPerWindow and both Finite + Auto-Loop Start buttons");
 
                             chkVid->setChecked(false);
                             chkCar->setChecked(false);
@@ -4455,11 +4458,13 @@ void checkResearch(const QDir &callerWorkingDir)
 
                             requireResearch(lblSelected->text().contains("= 10 creative(s) total")
                                                 && lblSelected->text().contains("capped at 3 per 6h window (4 windows/pass)")
-                                                && btnGen->text().contains("Generate 3 Now (of 10)")
-                                                && btnGen->text().contains("Every 6h"),
-                                            "Step 1 summary & Generate button show 10 total creatives capped at 3 per 6h window");
+                                                && btnGen->text().contains("Generate 10")
+                                                && btnGen->text().contains("Stop")
+                                                && btnGenLoop->text().contains("Generate 3 Now (of 10)")
+                                                && btnGenLoop->text().contains("Every 6h"),
+                                            "Step 1 summary & both Start buttons show 10 total creatives capped at 3 per 6h window");
 
-                            btnGen->click();
+                            btnGenLoop->click();
                             QElapsedTimer wcWait;
                             wcWait.start();
                             while (wcGen.isAutoBatchRunning() && wcWait.elapsed() < 30000)
@@ -4622,12 +4627,148 @@ void checkResearch(const QDir &callerWorkingDir)
                             const QJsonObject dState4 = QJsonDocument::fromJson(readResearch(dPath)).object();
                             requireResearch(wcVideos4.rowCount() == 9
                                                 && dState4.value("passesCompleted").toInt() == 1
+                                                && dState4.value("needsPassRefresh").toBool()
+                                                && dState4.value("continuousLoop").toBool()
                                                 && dState4.value("nextProductIndex").toInt() == 0
                                                 && dState4.value("nextSlotIndex").toInt() == 0
                                                 && dState4.value("productOffset").toInt() == 1,
-                                            "Window #4 finishes final 1 creative of Pass #1, increments passesCompleted=1, and wraps cursor to (0,0) for Pass #2");
+                                            "Window #4 finishes Pass #1 in Auto-Loop mode, flags needsPassRefresh for stats+strategy evolution, and wraps cursor to (0,0) for Pass #2");
                             wcWf4.stopGenerationWorkflow();
                             wcWf4.close();
+                        }
+
+                        // Finite Paced Mode ("Generate N & Stop" button):
+                        // Configure 2 products × 2 rounds = 4 total creatives, paced at max 2 / 6h window.
+                        // Window #1 generates 2 (continuousLoop=false, active=true); Window #2 finishes 4/4 -> STOPS AUTOMATICALLY (active=false)!
+                        {
+                            QTemporaryDir finTmp;
+                            const QDir finWork(finTmp.path());
+                            WorkingDirectoryManager::instance()->setWorkingDir(finWork);
+                            SocialStatistics::recordStatisticsRetrievalCompleted(0);
+
+                            TableAccounts finAccounts(finWork.path());
+                            finAccounts.addAccount();
+                            finAccounts.setData(finAccounts.index(0, TableAccounts::IND_TYPE), QStringLiteral("TikTok"));
+                            finAccounts.setData(finAccounts.index(0, TableAccounts::IND_URL), QStringLiteral("https://www.tiktok.com/@fin_test"));
+                            const QString finAccId = finAccounts.accountId(0).toString(QUuid::WithoutBraces);
+
+                            ResearchStore finStore(finWork.path());
+                            requireResearch(finStore.setProfile(finAccId, QJsonObject{
+                                {QStringLiteral("brands"), QJsonArray{QStringLiteral("Pradize")}},
+                                {QStringLiteral("categories"), QJsonArray{QStringLiteral("Heels")}}
+                            }), "configure finite paced profile");
+
+                            QJsonArray finProducts;
+                            for (int pi = 1; pi <= 2; ++pi)
+                            {
+                                finProducts.append(QJsonObject{
+                                    {QStringLiteral("id"), QStringLiteral("fin-prod-%1").arg(pi)},
+                                    {QStringLiteral("asin"), QStringLiteral("B0FINPRD0%1").arg(pi)},
+                                    {QStringLiteral("title"), QStringLiteral("Fin Heel %1").arg(pi)},
+                                    {QStringLiteral("brand"), QStringLiteral("Pradize")},
+                                    {QStringLiteral("categories"), QJsonArray{QStringLiteral("Heels")}},
+                                    {QStringLiteral("sizingFolder"), QStringLiteral("APlus")},
+                                    {QStringLiteral("localImage"), spyImgPath}
+                                });
+                            }
+                            requireResearch(finStore.replaceProducts(finProducts, finWork.path()),
+                                            "seed 2 products for finite paced workflow");
+
+                            TreeProperties finProps(finWork.filePath("props.json"));
+                            TreeProperties finArch(finWork.filePath("arch.json"));
+                            TableGenerationSettings finSettings(finWork.path());
+                            PreferredHashtags finHashtags(finWork.path());
+                            PromptLessons finLessons(finWork.path());
+                            FavoriteHooks finHooks(finWork.path());
+                            FavoriteVideoPrompts finFavPrompts(finWork.path());
+                            SavedPrompts finSaved(finWork.path());
+
+                            {
+                                TableVideos finVideos(finWork.path());
+                                PaneResearch finRes(&finAccounts, &finStore, {&swapCli});
+                                PaneGeneration finGen(&finProps, &finArch, &finVideos, &finSettings, &finHashtags,
+                                                      &finLessons, &finHooks, &finFavPrompts, &finSaved);
+                                finGen.setAvailableClis({&swapCli});
+                                PanePublishing finPub(&finAccounts, finGen.projectsModel(), &finVideos, {&swapCli}, nullptr, &finHashtags, &finHooks);
+                                PaneWorkflow finWf(&finAccounts, &finStore, &finRes, &finGen, &finPub, &finVideos, {&swapCli}, &finHooks, nullptr, &finHashtags);
+                                finWf.show();
+                                QApplication::processEvents();
+
+                                auto *chkVid = finWf.findChild<QCheckBox *>("checkWorkflowFormatVideo");
+                                auto *chkCar = finWf.findChild<QCheckBox *>("checkWorkflowFormatCarousel");
+                                auto *chkImg = finWf.findChild<QCheckBox *>("checkWorkflowFormatImage");
+                                auto *spinPerProd = finWf.findChild<QSpinBox *>("spinWorkflowGenPerProduct");
+                                auto *chkRepeat = finWf.findChild<QCheckBox *>("checkWorkflowRepeatEveryHours");
+                                auto *spinRepeat = finWf.findChild<QSpinBox *>("spinWorkflowRepeatHours");
+                                auto *spinMaxWin = finWf.findChild<QSpinBox *>("spinWorkflowMaxPerWindow");
+                                auto *btnCheckAll = finWf.findChild<QPushButton *>("buttonWorkflowCheckAllProducts");
+                                auto *btnGenFinite = finWf.findChild<QPushButton *>("buttonWorkflowGenerate");
+
+                                chkVid->setChecked(false);
+                                chkCar->setChecked(false);
+                                chkImg->setChecked(true);
+                                spinPerProd->setValue(2); // 2 prods * 2 = 4 total
+                                chkRepeat->setChecked(true);
+                                spinRepeat->setValue(6);
+                                spinMaxWin->setValue(2);  // 2 per window -> 2 windows then STOP!
+                                btnCheckAll->click();
+                                QApplication::processEvents();
+
+                                btnGenFinite->click();
+                                QElapsedTimer fWait;
+                                fWait.start();
+                                while (finGen.isAutoBatchRunning() && fWait.elapsed() < 30000)
+                                {
+                                    QApplication::processEvents();
+                                    QThread::msleep(20);
+                                }
+                                QApplication::processEvents();
+
+                                const QJsonObject fState1 = QJsonDocument::fromJson(
+                                    readResearch(finWf.generationDaemonStatePath())).object();
+                                requireResearch(finVideos.rowCount() == 2
+                                                    && fState1.value("active").toBool()
+                                                    && !fState1.value("continuousLoop").toBool()
+                                                    && fState1.value("passTotal").toInt() == 4
+                                                    && fState1.value("passGenerated").toInt() == 2,
+                                                "Finite paced Window #1 generates 2/4 and keeps daemon armed (continuousLoop=false) for Window #2");
+                                finWf.close();
+                            }
+
+                            // Trigger Window #2 -> generates final 2 (4/4) and STOPS AUTOMATICALLY (active=false)!
+                            {
+                                const QString fdPath = finWork.filePath("workflow_generation_daemon.json");
+                                QJsonObject fdObj = QJsonDocument::fromJson(readResearch(fdPath)).object();
+                                fdObj.insert("nextCycleUtc", QDateTime::currentDateTimeUtc().addSecs(-60).toString(Qt::ISODate));
+                                writeResearch(fdPath, QJsonDocument(fdObj).toJson(QJsonDocument::Indented));
+
+                                TableVideos finVideos2(finWork.path());
+                                PaneResearch finRes2(&finAccounts, &finStore, {&swapCli});
+                                PaneGeneration finGen2(&finProps, &finArch, &finVideos2, &finSettings, &finHashtags,
+                                                       &finLessons, &finHooks, &finFavPrompts, &finSaved);
+                                finGen2.setAvailableClis({&swapCli});
+                                PanePublishing finPub2(&finAccounts, finGen2.projectsModel(), &finVideos2, {&swapCli}, nullptr, &finHashtags, &finHooks);
+                                PaneWorkflow finWf2(&finAccounts, &finStore, &finRes2, &finGen2, &finPub2, &finVideos2, {&swapCli}, &finHooks, nullptr, &finHashtags);
+
+                                QElapsedTimer fWait2;
+                                fWait2.start();
+                                while ((finVideos2.rowCount() < 4 || finGen2.isAutoBatchRunning()) && fWait2.elapsed() < 30000)
+                                {
+                                    QApplication::processEvents();
+                                    QThread::msleep(20);
+                                }
+                                QApplication::processEvents();
+
+                                const QJsonObject fState2 = QJsonDocument::fromJson(readResearch(fdPath)).object();
+                                requireResearch(finVideos2.rowCount() == 4
+                                                    && !finWf2.isGenerationDaemonActive()
+                                                    && !fState2.value("active").toBool()
+                                                    && fState2.value("passesCompleted").toInt() == 1,
+                                                "Finite paced Window #2 finishes 4/4 and STOPS AUTOMATICALLY (active=false)");
+                                finWf2.close();
+                            }
+
+                            WorkingDirectoryManager::instance()->setWorkingDir(wcWork);
                         }
                     }
 

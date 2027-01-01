@@ -7407,7 +7407,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     const QString productSelectionSource = batchSpec.value(QStringLiteral("productSelectionSource"))
         .toString(QStringLiteral("hybrid")).trimmed();
     const bool newStrategiesOnly = batchSpec.value(QStringLiteral("newStrategiesOnly")).toBool(false);
-    const int mcpProductCount = qBound(1, batchSpec.value(QStringLiteral("mcpProductCount")).toInt(3), 20);
+    const int mcpProductCount = qBound(1, batchSpec.value(QStringLiteral("mcpProductCount")).toInt(3), 100);
     McpCatalogClient::Config mcpCfg;
     mcpCfg.workingDir = WorkingDirectoryManager::instance()->workingDir().absolutePath();
     if (newStrategiesOnly)
@@ -7452,29 +7452,68 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
 
     if ((productSelectionSource == QLatin1String("mcp_auto") || products.isEmpty()) && mcpEnabled)
     {
+        const int desiredPassEntries = qMax(int(products.size()), mcpProductCount);
+        const int maxThisRunEarly = batchSpec.value(QStringLiteral("maxCreativesThisRun")).toInt(0);
+        const int remainingEntries = qMax(1, desiredPassEntries - qMax(0, startProductIdx));
+        const int fetchWant = (maxThisRunEarly > 0)
+            ? qMin(maxThisRunEarly, remainingEntries)
+            : remainingEntries;
+
         McpCatalogClient::SlotSelectionRequest mreq;
-        mreq.count = mcpProductCount;
+        mreq.count = qBound(1, fetchWant, 20);
         mreq.sameProductTypeGroup = false;
         mreq.allowAllProductTypes = false;
         mreq.preferWornImage = false;
         mreq.excludeMcpIds = McpCatalogClient::collectPreviouslyUsedMcpIds(mcpCfg.workingDir).values();
-        const auto mres = co_await McpCatalogClient::fetchProductsForSlot(mcpCfg, mreq);
+        auto mres = co_await McpCatalogClient::fetchProductsForSlot(mcpCfg, mreq);
+        if (mres.products.isEmpty() && !mreq.excludeMcpIds.isEmpty())
+        {
+            // Catalog already explored once — allow cycling back through bestsellers so window targets never stall!
+            mreq.excludeMcpIds.clear();
+            mres = co_await McpCatalogClient::fetchProductsForSlot(mcpCfg, mreq);
+        }
         if (!mres.products.isEmpty())
         {
-            QJsonArray mcpProducts;
-            for (const QJsonObject &mp : mres.products)
+            QJsonArray filledProducts;
+            const int baseOffset = qMax(0, startProductIdx);
+            for (int i = 0; i < desiredPassEntries; ++i)
             {
-                mcpProducts.append(mp);
+                const int pickIdx = qMax(0, i - baseOffset) % mres.products.size();
+                QJsonObject mp = mres.products.at(pickIdx);
+                if (i < products.size() && products.at(i).toObject().contains(QStringLiteral("roundOrdinal")))
+                {
+                    mp.insert(QStringLiteral("roundOrdinal"),
+                              products.at(i).toObject().value(QStringLiteral("roundOrdinal")).toInt(0));
+                }
+                else
+                {
+                    mp.insert(QStringLiteral("roundOrdinal"), qMax(0, i - baseOffset) / mres.products.size());
+                }
+                filledProducts.append(mp);
             }
-            products = mcpProducts;
-            _logProgress(tr("🔌 MCP Auto-Discovery loaded %1 fresh %2 product(s) from %3 (Major Type: %4).")
-                .arg(products.size())
+            products = filledProducts;
+            _logProgress(tr("🔌 MCP Auto-Discovery loaded %1 fresh %2 product(s) from %3 (Major Type: %4 · filled %5 pass slot(s)).")
+                .arg(mres.products.size())
                 .arg(mres.chosenGroupLabel.isEmpty() ? mcpCfg.majorProductType : mres.chosenGroupLabel)
-                .arg(mcpCfg.endpoint, McpCatalogClient::majorProductTypeLabel(mcpCfg.majorProductType)));
+                .arg(mcpCfg.endpoint, McpCatalogClient::majorProductTypeLabel(mcpCfg.majorProductType))
+                .arg(products.size()));
         }
-        else if (!mres.error.isEmpty())
+        else
         {
-            _logProgress(tr("⚠ MCP Auto-Discovery failed (%1); falling back to checked products.").arg(mres.error));
+            // Strip any synthetic mcp_auto placeholder entries before falling back to real local products
+            QJsonArray realLocalProducts;
+            for (const QJsonValue &pv : products)
+            {
+                if (!pv.toObject().value(QStringLiteral("mcpAutoPlaceholder")).toBool(false))
+                {
+                    realLocalProducts.append(pv);
+                }
+            }
+            products = realLocalProducts;
+            if (!mres.error.isEmpty())
+            {
+                _logProgress(tr("⚠ MCP Auto-Discovery failed (%1); falling back to checked products.").arg(mres.error));
+            }
         }
     }
     if (products.isEmpty())
@@ -7910,14 +7949,36 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             .arg(retiredLowPerformerRefs));
     }
 
+    const bool enforceWindowTarget = batchSpec.value(QStringLiteral("enforceWindowTarget")).toBool(false);
     bool hitHardStopError = false;
     QString hardStopReason;
     int pausedProductIdx = safeStartProd;
     int pausedSlotIdx = safeStartSlot;
+    int consecutiveProductNoProgress = 0;
+    const int maxLoopSteps = (enforceWindowTarget && maxThisRun > 0 && !products.isEmpty())
+        ? (int(products.size()) + qMin(targetThisWindow, 10))
+        : int(products.size());
 
-    for (int pIdx = safeStartProd; pIdx < products.size() && !m_batchCancelled && !hitHardStopError && !reachedWindowCap; ++pIdx)
+    for (int loopStep = safeStartProd;
+         loopStep < maxLoopSteps && !products.isEmpty() && !m_batchCancelled && !hitHardStopError && !reachedWindowCap;
+         ++loopStep)
     {
-        const int firstSlotForProduct = (pIdx == safeStartProd) ? safeStartSlot : 0;
+        const bool wrappedFillPass = (loopStep >= int(products.size()));
+        if (wrappedFillPass)
+        {
+            if (!enforceWindowTarget || maxThisRun <= 0 || generatedThisCall >= targetThisWindow
+                || consecutiveProductNoProgress >= 3)
+            {
+                break;
+            }
+            _logProgress(tr("↻ Continuing window to hit target %1/%2 saved creative(s) (re-using product #%3)…")
+                .arg(generatedThisCall)
+                .arg(targetThisWindow)
+                .arg((loopStep % int(products.size())) + 1));
+        }
+        const int pIdx = loopStep % int(products.size());
+        const int genBeforeProduct = generatedThisCall;
+        const int firstSlotForProduct = (loopStep == safeStartProd) ? safeStartSlot : 0;
         const QJsonObject product = products[pIdx].toObject();
         const int roundOrdinal = qMax(0, product.value(QStringLiteral("roundOrdinal")).toInt(0));
         const QString productId = product.value(QStringLiteral("id")).toString();
@@ -9654,9 +9715,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 m_lastBatchGeneratedCount = generatedThisCall;
                 if (maxThisRun > 0 && generatedThisCall >= targetThisWindow)
                 {
-                    const int nextProd = (s + 1 < slotsForProduct.size()) ? pIdx : (pIdx + 1);
-                    const int nextSlot = (s + 1 < slotsForProduct.size()) ? (s + 1) : 0;
-                    if (nextProd < products.size())
+                    const int linearDone = startLinearSlot + generatedThisCall;
+                    const int nextProd = linearDone / qMax(1, generationsPerProduct);
+                    const int nextSlot = linearDone % qMax(1, generationsPerProduct);
+                    if (nextProd < products.size() && linearDone < totalCampaignSlots)
                     {
                         reachedWindowCap = true;
                         m_lastBatchReachedWindowCap = true;
@@ -9665,6 +9727,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     }
                     else
                     {
+                        reachedWindowCap = true;
                         m_lastBatchReachedWindowCap = false;
                         m_lastBatchNextProductIndex = 0;
                         m_lastBatchNextSlotIndex = 0;
@@ -11555,9 +11618,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             m_lastBatchGeneratedCount = generatedThisCall;
             if (maxThisRun > 0 && generatedThisCall >= targetThisWindow)
             {
-                const int nextProd = (s + 1 < slotsForProduct.size()) ? pIdx : (pIdx + 1);
-                const int nextSlot = (s + 1 < slotsForProduct.size()) ? (s + 1) : 0;
-                if (nextProd < products.size())
+                const int linearDone = startLinearSlot + generatedThisCall;
+                const int nextProd = linearDone / qMax(1, generationsPerProduct);
+                const int nextSlot = linearDone % qMax(1, generationsPerProduct);
+                if (nextProd < products.size() && linearDone < totalCampaignSlots)
                 {
                     reachedWindowCap = true;
                     m_lastBatchReachedWindowCap = true;
@@ -11566,6 +11630,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 }
                 else
                 {
+                    reachedWindowCap = true;
                     m_lastBatchReachedWindowCap = false;
                     m_lastBatchNextProductIndex = 0;
                     m_lastBatchNextSlotIndex = 0;
@@ -11577,6 +11642,18 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
         if (!hitHardStopError)
         {
             m_projects->stagingDir(row).removeRecursively();
+        }
+        if (generatedThisCall > genBeforeProduct)
+        {
+            consecutiveProductNoProgress = 0;
+        }
+        else if (!m_batchCancelled && !hitHardStopError)
+        {
+            ++consecutiveProductNoProgress;
+            if (wrappedFillPass && consecutiveProductNoProgress >= 3)
+            {
+                break;
+            }
         }
     }
 
