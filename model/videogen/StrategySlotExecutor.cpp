@@ -30,7 +30,8 @@ bool cancelled(const StrategySlotExecutor::Context &ctx)
 
 QString productLocalImage(const QJsonObject &prod)
 {
-    for (const QString &key : {QStringLiteral("localImagePath"), QStringLiteral("imagePath"), QStringLiteral("image")})
+    for (const QString &key : {QStringLiteral("localImagePath"), QStringLiteral("localImage"),
+                               QStringLiteral("imagePath"), QStringLiteral("image")})
     {
         const QString p = prod.value(key).toString().trimmed();
         if (!p.isEmpty() && QFileInfo::exists(p)) return p;
@@ -218,7 +219,8 @@ QCoro::Task<StrategySlotExecutor::Result> execTenProducts10s(const StrategySlotE
                 "Crisp 1-second 9:16 luxury editorial fashion showcase beat featuring OUR EXACT REAL "
                 "PRADIZE PRODUCT (%1): smooth dynamic glide and subtle movement highlighting the shoes "
                 "prominently from frame 0 (zero static freeze frames). Clean top 18% margin for "
-                "'pradize.com' title. Zero baked text or watermarks.").arg(sum);
+                "'pradize.com' title. Zero baked text or watermarks. Audio: crisp high-heel footsteps "
+                "and subtle ambience ONLY — strictly NO spoken voice, NO dialogue, NO music.").arg(sum);
             creq.imagePath = stagedImages.at(i);
             creq.outputDir = beatDir;
             creq.stepLabel = QStringLiteral("10-product AI beat %1/%2 (%3)").arg(i + 1).arg(stagedImages.size()).arg(tag);
@@ -373,17 +375,9 @@ QCoro::Task<StrategySlotExecutor::Result> execDelayedManReveal(const StrategySlo
         co_return res;
     }
 
-    // Subtle pradize.com header appears right as the woman enters at t=2.0s
-    const QString finalOut = QDir(ctx.slotStagingDir).filePath(QStringLiteral("delayed_reveal_final.mp4"));
-    const double dur = co_await VideoClipProcessing::durationSeconds(merged);
-    UpgradeOverlayComposer::ComposeRequest comp;
-    comp.inputVideoPath = merged;
-    comp.outputVideoPath = finalOut;
-    comp.textCues.append(UpgradeOverlayComposer::TextCue{
-        QStringLiteral("pradize.com"), 2.0, qMax(4.0, dur), QStringLiteral("brand_top")
-    });
-    const auto compRes = co_await UpgradeOverlayComposer::compose(comp);
-    res.outputVideoPath = (compRes.error.isEmpty() && !compRes.outputPath.isEmpty()) ? compRes.outputPath : merged;
+    // Keep the delayed man->couple reveal clean (no baked pradize.com banner over faces),
+    // allowing the publish-time quote overlay (overlayPolicy="elegance_serif") to sit cleanly on top.
+    res.outputVideoPath = merged;
     res.hook = QStringLiteral("Wait for who steps in beside him…");
     res.description = QStringLiteral("Elevated couple presence with %1 from pradize.com.").arg(shortTagForProduct(ctx.primaryProduct));
     co_return res;
@@ -401,37 +395,55 @@ QCoro::Task<StrategySlotExecutor::Result> execGamingGlowUp(const StrategySlotExe
         co_return res;
     }
 
-    // Optionally fetch a coordinated luxury Pradize outfit via MCP (allowAllProductTypes == true)
+    // Fetch a coordinated luxury Pradize outfit (garment + optional matching bag) via MCP
+    // so the top-model glow-up wears up to 3 real Pradize pieces (Outfit + Heels + Bag)
+    // and unlocks sequential RPG gaming cards for EACH equipped item!
     QString outfitFileName;
     QString outfitSummary;
-    QJsonObject upgradeProduct = ctx.primaryProduct;
+    QJsonObject outfitProduct;
+    QString bagFileName;
+    QString bagSummary;
+    QJsonObject bagProduct;
+    QJsonObject heelsProduct = ctx.primaryProduct;
     if (ctx.mcpEnabled && !ctx.mcpConfig.endpoint.trimmed().isEmpty())
     {
         McpCatalogClient::OutfitSelectionRequest oreq;
         oreq.outfitCount = 1;
-        oreq.primaryCategories = {QStringLiteral("dress"), QStringLiteral("coat")};
+        oreq.primaryCategories = {QStringLiteral("dress"), QStringLiteral("coat"), QStringLiteral("set")};
+        oreq.includeBag = true;
         oreq.slotSeed = ctx.slotSeed;
+        const QSet<int> used = McpCatalogClient::collectPreviouslyUsedMcpIds(ctx.workingDir);
+        oreq.excludeMcpIds = used.values();
         const auto ofRes = co_await McpCatalogClient::fetchOutfitsForSlot(ctx.mcpConfig, oreq);
         if (!ofRes.outfits.isEmpty())
         {
-            res.usedMcpIds.append(ofRes.allMcpIds);
             for (const auto &it : ofRes.outfits.first().items)
             {
+                const QString img = productLocalImage(it.product);
+                if (img.isEmpty()) continue;
+                const int pid = it.product.value(QStringLiteral("mcpProductId")).toInt(0);
                 if (it.role == QLatin1String("primary") && outfitFileName.isEmpty())
                 {
-                    const QString img = productLocalImage(it.product);
-                    if (!img.isEmpty())
-                    {
-                        const QString copied = stageCopyToDir(img, ctx.slotStagingDir, QStringLiteral("glowup_outfit.jpg"));
-                        outfitFileName = QFileInfo(copied).fileName();
-                        outfitSummary = summaryForProduct(it.product);
-                    }
+                    const QString copied = stageCopyToDir(img, ctx.slotStagingDir, QStringLiteral("glowup_outfit.jpg"));
+                    outfitFileName = QFileInfo(copied).fileName();
+                    outfitSummary = summaryForProduct(it.product);
+                    outfitProduct = it.product;
+                    if (pid > 0) res.usedMcpIds.append(pid);
+                }
+                else if (it.role == QLatin1String("bag") && bagFileName.isEmpty())
+                {
+                    const QString copied = stageCopyToDir(img, ctx.slotStagingDir, QStringLiteral("glowup_bag.jpg"));
+                    bagFileName = QFileInfo(copied).fileName();
+                    bagSummary = summaryForProduct(it.product);
+                    bagProduct = it.product;
+                    if (pid > 0) res.usedMcpIds.append(pid);
                 }
             }
         }
     }
 
-    logMsg(ctx, QStringLiteral("Gaming Glow-Up — Generating 3 story beats (2-view man -> underdressed surprise -> top-model glow-up)..."));
+    logMsg(ctx, QStringLiteral("Gaming Glow-Up — Generating 3 story beats (2-view man -> underdressed surprise -> top-model glow-up with %1 Pradize item(s))...")
+                    .arg(1 + (outfitProduct.isEmpty() ? 0 : 1) + (bagProduct.isEmpty() ? 0 : 1)));
     const QString f1 = QStringLiteral("glowup_b1_man.png");
     const QString f2 = QStringLiteral("glowup_b2_casual.png");
     const QString f3 = QStringLiteral("glowup_b3_topmodel.png");
@@ -451,7 +463,9 @@ QCoro::Task<StrategySlotExecutor::Result> execGamingGlowUp(const StrategySlotExe
         res.error = QStringLiteral("Failed to generate Beat 2 (underdressed arrival) frame.");
         co_return res;
     }
-    if (!(co_await ctx.generateImageFrame(f3, InspirationAdaptationMethod::buildGamingGlowUpTopModelFramePrompt(pc3, f2, outfitFileName, outfitSummary)))
+    if (!(co_await ctx.generateImageFrame(
+            f3, InspirationAdaptationMethod::buildGamingGlowUpTopModelFramePrompt(
+                    pc3, f2, outfitFileName, outfitSummary, bagFileName, bagSummary)))
         || cancelled(ctx))
     {
         res.error = QStringLiteral("Failed to generate Beat 3 (top-model glow-up) frame.");
@@ -495,32 +509,84 @@ QCoro::Task<StrategySlotExecutor::Result> execGamingGlowUp(const StrategySlotExe
         co_return res;
     }
 
-    // Apply RPG gaming transformation card + rpg_levelup_01 SFX right at the t=3.9s glow-up cut!
+    // Apply sequential RPG gaming transformation cards for EACH equipped Pradize product
+    // (Outfit -> Heels -> Bag) cleanly spaced across Beat 3 (t=3.85s..end) with crisp SFX!
     const QString finalOut = QDir(ctx.slotStagingDir).filePath(QStringLiteral("glowup_final.mp4"));
-    UpgradeOverlayComposer::UpgradeOverlaySpec card = UpgradeOverlayComposer::UpgradeOverlaySpec::fromProduct(
-        upgradeProduct, QStringLiteral("gaming_rpg"), false);
-    card.enabled = true;
-    card.eyebrow = QStringLiteral("PRADIZE.COM GLOW-UP UNLOCKED");
-    card.websiteDomain = QStringLiteral("pradize.com");
-    card.classification = QStringLiteral("Legendary");
-    card.statusLabel = QStringLiteral("TOP MODEL EQUIPPED");
-    card.triggerTimeSec = 3.85;
-    card.durationSec = 3.2;
-    card.soundEffectId = QStringLiteral("rpg_levelup_01");
-    card.sfxVolume = 0.85;
+    const double mergedDur = co_await VideoClipProcessing::durationSeconds(merged);
+    const double beat3Start = 3.85;
+    const double beat3End = qMax(beat3Start + 3.0, (mergedDur > 4.5 ? mergedDur : 9.0) - 0.12);
+
+    struct EquippedEntry
+    {
+        QJsonObject prod;
+        QString eyebrowLabel;
+        QString rarity;
+        QString sfxId;
+        QString fallbackThumb;
+    };
+    QList<EquippedEntry> equipped;
+    if (!outfitProduct.isEmpty())
+    {
+        equipped.append({outfitProduct, QStringLiteral("OUTFIT UNLOCKED"), QStringLiteral("Epic"),
+                         QStringLiteral("rpg_levelup_01"),
+                         outfitFileName.isEmpty() ? QString{} : QDir(ctx.slotStagingDir).filePath(outfitFileName)});
+    }
+    if (!heelsProduct.isEmpty())
+    {
+        equipped.append({heelsProduct, QStringLiteral("HEELS UNLOCKED"), QStringLiteral("Legendary"),
+                         equipped.isEmpty() ? QStringLiteral("rpg_levelup_01") : QStringLiteral("pradize_unlock_01"),
+                         ctx.stagedProdPath});
+    }
+    if (!bagProduct.isEmpty())
+    {
+        equipped.append({bagProduct, QStringLiteral("ACCESSORY UNLOCKED"), QStringLiteral("Rare"),
+                         QStringLiteral("luxury_chime_01"),
+                         bagFileName.isEmpty() ? QString{} : QDir(ctx.slotStagingDir).filePath(bagFileName)});
+    }
 
     UpgradeOverlayComposer::ComposeRequest comp;
     comp.inputVideoPath = merged;
     comp.outputVideoPath = finalOut;
-    comp.upgradeOverlays.append(card);
+
+    const int nCards = qMax(1, int(equipped.size()));
+    const double slotSpan = (beat3End - beat3Start) / double(nCards);
+    for (int i = 0; i < equipped.size(); ++i)
+    {
+        const auto &eq = equipped.at(i);
+        const QString tag2 = shortTagForProduct(eq.prod);
+        res.twoWordProductTags.append(tag2);
+
+        UpgradeOverlayComposer::UpgradeOverlaySpec card = UpgradeOverlayComposer::UpgradeOverlaySpec::fromProduct(
+            eq.prod, QStringLiteral("gaming_rpg"), false);
+        card.enabled = true;
+        card.eyebrow = QStringLiteral("%1 • %2/%3").arg(eq.eyebrowLabel).arg(i + 1).arg(nCards);
+        card.brandName = QStringLiteral("PRADIZE");
+        card.productName = tag2;
+        card.productType.clear(); // tag2 already includes concise type (e.g. "Élianne Coat", "Émeraude Pumps")
+        card.websiteDomain = QStringLiteral("pradize.com");
+        card.classification = eq.rarity;
+        card.statusLabel = (i + 1 == nCards) ? QStringLiteral("TOP MODEL EQUIPPED") : QStringLiteral("EQUIPPED");
+        QString thumb = productLocalImage(eq.prod);
+        if (thumb.isEmpty() && !eq.fallbackThumb.isEmpty() && QFileInfo::exists(eq.fallbackThumb))
+        {
+            thumb = eq.fallbackThumb;
+        }
+        if (!thumb.isEmpty()) card.thumbnailPath = thumb;
+        card.triggerTimeSec = beat3Start + i * slotSpan;
+        card.durationSec = qMax(1.1, slotSpan - 0.10);
+        card.soundEffectId = eq.sfxId;
+        card.sfxVolume = 0.85;
+        comp.upgradeOverlays.append(card);
+    }
+
     comp.textCues.append(UpgradeOverlayComposer::TextCue{
-        QStringLiteral("pradize.com"), 3.85, 8.8, QStringLiteral("brand_top")
+        QStringLiteral("pradize.com"), beat3Start, beat3End, QStringLiteral("brand_top")
     });
     const auto compRes = co_await UpgradeOverlayComposer::compose(comp);
     res.outputVideoPath = (compRes.error.isEmpty() && !compRes.outputPath.isEmpty()) ? compRes.outputPath : merged;
     res.hook = QStringLiteral("Wait for the pradize.com glow-up…");
-    res.description = QStringLiteral("From underdressed to instant top-model energy with %1 at pradize.com.")
-                          .arg(shortTagForProduct(upgradeProduct));
+    res.description = QStringLiteral("From underdressed to instant top-model energy (%1) at pradize.com.")
+                          .arg(res.twoWordProductTags.join(QStringLiteral(" + ")));
     co_return res;
 }
 

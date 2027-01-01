@@ -381,6 +381,16 @@ void drawHookTextOverSlidePub(const QString &imagePath, const QString &hookText)
     img.save(imagePath, "PNG");
 }
 
+bool isBakedOrCleanOverlayPolicyPub(const QString &rawPolicy)
+{
+    const QString p = rawPolicy.trimmed().toLower();
+    return p == QLatin1String("clean")
+        || p == QLatin1String("brand_top")
+        || p == QLatin1String("gaming_rpg")
+        || p == QLatin1String("gaming_tag")
+        || p == QLatin1String("quadrant_grid");
+}
+
 bool isReadableImageFile(const QString &path)
 {
     if (path.isEmpty())
@@ -1450,7 +1460,11 @@ QList<PanePublishing::EligibleCreative> PanePublishing::_collectEligibleCreative
                                                 Qt::CaseInsensitive) == 0)
                     item.hook.clear();
             }
-            if (dna.value(QStringLiteral("hasBakedImageText")).toBool(false))
+            const QString execFmt = dna.value(QStringLiteral("executionFormat")).toString().trimmed().toLower();
+            if (dna.value(QStringLiteral("hasBakedImageText")).toBool(false)
+                || dna.value(QStringLiteral("hasBakedVideoOverlay")).toBool(false)
+                || isBakedOrCleanOverlayPolicyPub(item.overlayPolicy)
+                || execFmt == QLatin1String("two_women_sisterhood_quotes"))
             {
                 item.overlayPolicy = QStringLiteral("clean");
             }
@@ -2204,7 +2218,7 @@ QList<PanePublishing::ScheduledItem> PanePublishing::buildDeterministicDefaultQu
         if (picked.format == QLatin1String("video"))
         {
             const QString pol = picked.overlayPolicy.trimmed().toLower();
-            if (pol == QLatin1String("clean"))
+            if (isBakedOrCleanOverlayPolicyPub(pol))
             {
                 item.addVideoText = false;
                 item.videoTextStyle = defaultVideoTextStyle(plannedVideoOrdinal);
@@ -2732,7 +2746,7 @@ QCoro::Task<QList<PanePublishing::ScheduledItem>> PanePublishing::buildAiPlanned
         if (item.creative.format == QLatin1String("video"))
         {
             const bool skipNativeText = item.creative.world3dStory
-                || item.creative.overlayPolicy == QLatin1String("clean");
+                || isBakedOrCleanOverlayPolicyPub(item.creative.overlayPolicy);
             item.addVideoText = !skipNativeText && (o.contains(QStringLiteral("addVideoText"))
                 ? o.value(QStringLiteral("addVideoText")).toBool()
                 : defaultVideoTextFlag(plannedVideoOrdinal));

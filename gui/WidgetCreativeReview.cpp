@@ -806,10 +806,30 @@ void WidgetCreativeReview::setCandidates(
         row.aiInitialRank = 0;
         if (c.format == QLatin1String("video"))
         {
-            row.addVideoText = !c.world3dStory && ((extraIdx % 2) == 0);
+            const QString pol = c.overlayPolicy.trimmed().toLower();
+            const bool skipNativeText = c.world3dStory
+                || pol == QLatin1String("clean")
+                || pol == QLatin1String("brand_top")
+                || pol == QLatin1String("gaming_rpg")
+                || pol == QLatin1String("gaming_tag")
+                || pol == QLatin1String("quadrant_grid");
+            if (skipNativeText)
+            {
+                row.addVideoText = false;
+            }
+            else if (!pol.isEmpty() && pol != QLatin1String("auto"))
+            {
+                row.addVideoText = true;
+            }
+            else
+            {
+                row.addVideoText = ((extraIdx % 2) == 0);
+            }
             row.aiSuggestedVideoText = row.addVideoText;
             const auto &styles = PanePublishing::curatedVideoTextStyleIds();
-            row.videoTextStyle = styles[extraIdx % styles.size()];
+            row.videoTextStyle = (!skipNativeText && !pol.isEmpty() && pol != QLatin1String("auto"))
+                ? PanePublishing::normalizeVideoTextStyleId(pol)
+                : styles[extraIdx % styles.size()];
             row.videoOverlayText = c.world3dStory ? c.storyPartLabel
                 : PanePublishing::cleanShortHookForOverlay(c.hook, c.productSummary);
         }

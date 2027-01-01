@@ -162,7 +162,9 @@ public:
     static QString buildGamingGlowUpTopModelFramePrompt(const PromptContext &ctx,
                                                         const QString &underdressedFrameFile,
                                                         const QString &outfitFile = {},
-                                                        const QString &outfitSummary = {});
+                                                        const QString &outfitSummary = {},
+                                                        const QString &bagFile = {},
+                                                        const QString &bagSummary = {});
     static QString buildGamingGlowUpTopModelVideoPrompt(const PromptContext &ctx);
     //    - Two women together + sisterhood quote
     static QString buildTwoWomenSisterhoodFramePrompt(const PromptContext &ctx,

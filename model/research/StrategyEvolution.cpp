@@ -670,7 +670,7 @@ QList<StrategyEvolution::StrategyCard> StrategyEvolution::advancedTrialCards()
             },
             QStringLiteral("2-beat delayed reveal: 2.0s solo handsome high-status man hook, followed by a radiant woman arriving at his side in our exact Pradize footwear and luxury winter look."),
             QStringLiteral("Wait for who walks in beside him…"),
-            QStringLiteral("clean"),
+            QStringLiteral("elegance_serif"),
             false,
             QStringLiteral("inherit"),
             1),

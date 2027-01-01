@@ -6209,6 +6209,19 @@ void checkResearch(const QDir &callerWorkingDir)
                                     && qItems[1].addVideoText && qItems[1].videoTextStyle == QLatin1String("elegance_serif"),
                                 "PanePublishing honors StrategyCard overlayPolicy (elegance_serif) on every video slot");
 
+                // Baked-overlay v3 video policies (brand_top, gaming_rpg, gaming_tag, quadrant_grid) must suppress
+                // publish-time native text so quotes never collide with baked pradize.com / RPG HUD overlays.
+                PanePublishing::EligibleCreative cBaked = c1;
+                cBaked.shortCode = QStringLiteral("QS-Q003");
+                cBaked.overlayPolicy = QStringLiteral("brand_top");
+                PanePublishing::EligibleCreative cRpg = c1;
+                cRpg.shortCode = QStringLiteral("QS-Q004");
+                cRpg.overlayPolicy = QStringLiteral("gaming_rpg");
+                const auto bakedItems = PanePublishing::buildDeterministicDefaultQueue(qCfg, {cBaked, cRpg}, nullptr, nullptr);
+                requireResearch(bakedItems.size() == 2
+                                    && !bakedItems[0].addVideoText && !bakedItems[1].addVideoText,
+                                "PanePublishing suppresses publish-time quote overlay on baked brand_top/gaming_rpg videos");
+
                 // 7. CreatorSearchKeywords model + optional checkable Seasons + Strategy / Rule + strict gating
                 CreatorSearchKeywords csk(r2Work);
                 csk.addKeyword(QStringLiteral("how to style pointed heels with jeans"), {}, CreatorSearchKeywords::SOURCE_HUMAN);
@@ -7212,7 +7225,9 @@ void checkResearch(const QDir &callerWorkingDir)
                     InspirationAdaptationMethod::buildDelayedManRevealBeat1FramePrompt(pc, true),
                     InspirationAdaptationMethod::buildDelayedManRevealBeat2FramePrompt(pc, QStringLiteral("b1.png")),
                     InspirationAdaptationMethod::buildGamingGlowUpUnderdressedFramePrompt(pc, QStringLiteral("b1.png")),
-                    InspirationAdaptationMethod::buildGamingGlowUpTopModelFramePrompt(pc, QStringLiteral("b2.png")),
+                    InspirationAdaptationMethod::buildGamingGlowUpTopModelFramePrompt(
+                        pc, QStringLiteral("b2.png"), QStringLiteral("outfit.jpg"), QStringLiteral("Élianne Coat"),
+                        QStringLiteral("bag.jpg"), QStringLiteral("Alicia Clutch")),
                     InspirationAdaptationMethod::buildTwoWomenSisterhoodFramePrompt(pc, QStringLiteral("p2.jpg"), QStringLiteral("Pradize Pumps")),
                     InspirationAdaptationMethod::buildCareerTalkBeatFramePrompt(pc, 1, 5, QStringLiteral("CEO"), QStringLiteral("Power blazer"))
                 };
@@ -7224,6 +7239,16 @@ void checkResearch(const QDir &callerWorkingDir)
                     requireResearch(framePrompts.at(i).contains(QStringLiteral("beat_out.png")),
                                     "v3 frame prompt builder includes outputImageFile save instruction");
                 }
+                requireResearch(framePrompts.at(3).contains(QStringLiteral("outfit.jpg"))
+                                    && framePrompts.at(3).contains(QStringLiteral("Élianne Coat"))
+                                    && framePrompts.at(3).contains(QStringLiteral("bag.jpg"))
+                                    && framePrompts.at(3).contains(QStringLiteral("Alicia Clutch")),
+                                "buildGamingGlowUpTopModelFramePrompt embeds outfit + matching bag references");
+                const QString careerVidPrompt = InspirationAdaptationMethod::buildCareerTalkBeatVideoPrompt(
+                    pc, QStringLiteral("CEO"), true);
+                requireResearch(careerVidPrompt.contains(QStringLiteral("NO spoken voice"))
+                                    && !careerVidPrompt.contains(QStringLiteral("speaks naturally")),
+                                "buildCareerTalkBeatVideoPrompt enforces heels-only audio with no spoken voice");
             }
         }
         McpCatalogClient::setMockTransportForTests({}, {});

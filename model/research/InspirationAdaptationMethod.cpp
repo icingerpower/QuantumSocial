@@ -1759,6 +1759,9 @@ QString InspirationAdaptationMethod::buildWalkingOutfitUpgradeVideoPrompt(
     {
         out += QStringLiteral(" %1").arg(ensureTrailingPeriod(ctx.seasonalGuidance));
     }
+    out += QStringLiteral(
+        " Audio: crisp high-heel footsteps clicking on the floor and subtle ambience ONLY — "
+        "strictly NO spoken voice, NO dialogue, NO narration, NO music.");
     return out.trimmed();
 }
 
@@ -2090,12 +2093,15 @@ QString InspirationAdaptationMethod::buildDelayedManRevealBeat1VideoPrompt(
             "cinematic camera views in 2 seconds: View 1 (0.0-1.0s) medium-wide tracking shot as he adjusts "
             "his cuff and glances expectantly toward the entrance; View 2 (1.0-2.0s) sleek three-quarter "
             "angle as he pauses waiting. Strictly solo man only — NO woman yet. Smooth 9:16 luxury cinema, "
-            "zero text or watermarks.");
+            "zero text or watermarks. Audio: subtle footsteps and quiet luxury lobby ambience ONLY — "
+            "strictly NO spoken voice, NO dialogue, NO narration, NO music.");
     }
     return QStringLiteral(
         "Smooth 2-second luxury editorial tracking shot of this exact handsome high-status man striding "
         "calmly through the exact same luxury marble lobby and looking warmly toward the side as someone "
-        "approaches off-camera. Strictly solo man only in these opening 2 seconds. Zero text or watermarks.");
+        "approaches off-camera. Strictly solo man only in these opening 2 seconds. Zero text or watermarks. "
+        "Audio: subtle footsteps and quiet luxury lobby ambience ONLY — strictly NO spoken voice, NO dialogue, "
+        "NO narration, NO music.");
 }
 
 QString InspirationAdaptationMethod::buildDelayedManRevealBeat2FramePrompt(
@@ -2138,7 +2144,8 @@ QString InspirationAdaptationMethod::buildDelayedManRevealBeat2VideoPrompt(const
         "footwear (%1) steps gracefully beside the handsome high-status man; he greets her with an admiring "
         "smile and offers his arm as the camera smoothly sweeps past her sharp heels and follows the "
         "high-status couple walking confidently forward together. Realistic stride, natural marble floor "
-        "reflections, zero text or watermarks.")
+        "reflections, zero text or watermarks. Audio: crisp high-heel footsteps clicking on marble floor and "
+        "subtle luxury lobby ambience ONLY — strictly NO spoken voice, NO dialogue, NO narration, NO music.")
         .arg(ctx.productSummary.isEmpty() ? QStringLiteral("exact catalog heels") : ctx.productSummary);
 }
 
@@ -2175,14 +2182,18 @@ QString InspirationAdaptationMethod::buildGamingGlowUpUnderdressedVideoPrompt(co
         "Short 2-second cinematic comedy-drama beat in 9:16: the overly casual woman in her baggy hoodie "
         "and sneakers walks up to the impeccably dressed high-status man in the luxury hotel lobby; he "
         "stops abruptly, glances from her sneakers up to her hoodie with unmistakable polite surprise, and "
-        "freezes right before a dramatic style transformation. Natural expressions, zero text or watermarks.");
+        "freezes right before a dramatic style transformation. Natural expressions, zero text or watermarks. "
+        "Audio: soft footsteps and subtle lobby ambience ONLY — strictly NO spoken voice, NO dialogue, "
+        "NO narration, NO music.");
 }
 
 QString InspirationAdaptationMethod::buildGamingGlowUpTopModelFramePrompt(
     const PromptContext &ctx,
     const QString &underdressedFrameFile,
     const QString &outfitFile,
-    const QString &outfitSummary)
+    const QString &outfitSummary,
+    const QString &bagFile,
+    const QString &bagSummary)
 {
     QString garmentClause;
     if (!outfitFile.trimmed().isEmpty())
@@ -2197,6 +2208,15 @@ QString InspirationAdaptationMethod::buildGamingGlowUpTopModelFramePrompt(
         garmentClause = QStringLiteral(
             "wearing a breathtaking runway-ready quiet-luxury tailored coat & evening midi dress paired with ");
     }
+    QString bagClause;
+    if (!bagFile.trimmed().isEmpty())
+    {
+        bagClause = QStringLiteral(
+            "\n- Matching Pradize Bag/Clutch (NON-NEGOTIABLE): she effortlessly carries the EXACT Pradize evening "
+            "bag/clutch shown in '%1'%2 in her free hand.")
+            .arg(bagFile,
+                 bagSummary.trimmed().isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(bagSummary.trimmed()));
+    }
     QString out = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n")
         + QStringLiteral(
         "Create ONE jaw-dropping %1 luxury fashion transformation photograph anchored directly to '%2':\n"
@@ -2204,16 +2224,17 @@ QString InspirationAdaptationMethod::buildGamingGlowUpTopModelFramePrompt(
         "high-status man, and the EXACT SAME luxury marble hotel lobby from '%2'.\n"
         "- TOP-MODEL GLOW-UP: The woman is now completely transformed from her casual hoodie into a "
         "supermodel-grade high-fashion icon — glossy styled hair, poised supermodel posture, %3"
-        "OUR EXACT REAL PRADIZE FOOTWEAR from '%4'%5 prominently visible on her feet!\n"
+        "OUR EXACT REAL PRADIZE FOOTWEAR from '%4'%5 prominently visible on her feet!%6\n"
         "- The handsome high-status man looks genuinely stunned and delighted, smiling warmly beside her "
         "as a magnetic high-status power couple.\n"
-        "- Full-length head-to-floor editorial framing with crisp visibility of her heels.\n"
-        "- Zero embedded text, zero watermarks (gaming UI overlay will be added deterministically in post).")
+        "- Full-length head-to-floor editorial framing with crisp visibility of her outfit, bag, and heels.\n"
+        "- Zero embedded text, zero watermarks (gaming UI overlays will be added deterministically in post).")
         .arg(ctx.videoFormatLabel,
              underdressedFrameFile,
              garmentClause,
              ctx.productImageFile,
-             ctx.productSummary.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(ctx.productSummary));
+             ctx.productSummary.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(ctx.productSummary),
+             bagClause);
     if (!ctx.productSummary.trimmed().isEmpty())
     {
         out += QStringLiteral("\n- Product-occasion & silhouette match: %1")
@@ -2236,7 +2257,9 @@ QString InspirationAdaptationMethod::buildGamingGlowUpTopModelVideoPrompt(const 
         "transformed woman strides forward like a top model in her tailored couture outfit and exact "
         "Pradize footwear (%1); the handsome high-status man smiles with admiration, takes her hand/arm, "
         "and the stunning power couple continues confidently down the marble luxury lobby while the camera "
-        "captures her sharp heels clicking forward. Cinematic lighting, zero baked text or watermarks.")
+        "captures her sharp heels clicking forward. Cinematic lighting, zero baked text or watermarks. "
+        "Audio: crisp high-heel footsteps clicking on marble floor and subtle luxury lobby ambience ONLY — "
+        "strictly NO spoken voice, NO dialogue, NO narration, NO music.")
         .arg(ctx.productSummary.isEmpty() ? QStringLiteral("exact catalog heels") : ctx.productSummary);
 }
 
@@ -2295,7 +2318,9 @@ QString InspirationAdaptationMethod::buildTwoWomenSisterhoodVideoPrompt(const Pr
         "Smooth, joyful 6-second 9:16 editorial tracking shot of these exact two stylish women walking "
         "side-by-side with genuine sisterhood warmth—sharing a knowing smile, adjusting a coat lapel, and "
         "striding confidently forward in perfect sync so both pairs of exact Pradize heels shine crisply "
-        "with every step. Keep upper margin clean for an editorial quote. Zero text or watermarks.");
+        "with every step. Keep upper margin clean for an editorial quote. Zero text or watermarks. "
+        "Audio: crisp synchronized high-heel footsteps clicking on the floor and subtle ambience ONLY — "
+        "strictly NO spoken voice, NO dialogue, NO laughter audio, NO narration, NO music.");
 }
 
 QString InspirationAdaptationMethod::buildCareerTalkBeatFramePrompt(
@@ -2310,14 +2335,14 @@ QString InspirationAdaptationMethod::buildCareerTalkBeatFramePrompt(
 {
     const QString anchorClause = previousFrameFile.trimmed().isEmpty()
         ? QStringLiteral(
-              "Establish ONE charismatic, articulate, polished woman (late 20s-early 30s) photographed "
-              "full-length in a bright upscale architectural luxury lobby or modern executive avenue, "
-              "speaking/presenting confidently toward camera while mid-stride.")
+              "Establish ONE charismatic, polished woman (late 20s-early 30s) photographed full-length in "
+              "a bright upscale architectural luxury lobby or modern executive avenue, striding confidently "
+              "toward camera with poised eye contact and a subtle confident smile (lips closed, silent).")
         : QStringLiteral(
               "LOCKED IDENTITY & SETTING CONTINUITY (NON-NEGOTIABLE): Use '%1' as the anchor — keep the "
-              "EXACT SAME woman (same face, hair, body, speaking energy), EXACT SAME luxury architectural "
-              "setting, lighting, and camera distance so cutting between career looks every 2 seconds "
-              "feels like an instant seamless outfit transformation!")
+              "EXACT SAME woman (same face, hair, body, charismatic executive poise), EXACT SAME luxury "
+              "architectural setting, lighting, and camera distance so cutting between career looks every "
+              "2 seconds feels like an instant seamless outfit transformation!")
               .arg(previousFrameFile);
 
     const QString garmentClause = garmentRefFile.trimmed().isEmpty()
@@ -2369,10 +2394,12 @@ QString InspirationAdaptationMethod::buildCareerTalkBeatVideoPrompt(
         "Crisp 2-second 9:16 editorial motion beat: this exact woman %1 in her tailored %2 Pradize power "
         "outfit and heels, striding smoothly forward through the exact same luxury architectural lobby "
         "with executive confidence and fluid coat/fabric movement. Keep her face and shoes sharp and "
-        "keep the top 24% uncluttered for title overlays. Zero baked text or watermarks.")
+        "keep the top 24% uncluttered for title overlays. Zero baked text or watermarks. "
+        "Audio: crisp rhythmic clicking of high heels on marble floor and subtle luxury lobby ambience "
+        "ONLY — strictly NO spoken voice, NO talking, NO dialogue, NO narration, NO background music.")
         .arg(expressiveTalking
-                 ? QStringLiteral("speaks naturally and gestures with poised charisma directly toward camera while walking")
-                 : QStringLiteral("strides confidently forward with commanding posture"),
+                 ? QStringLiteral("makes charismatic eye contact, smiles with poised executive confidence, and gestures gracefully toward camera while walking (mouth closed, silent — no talking)")
+                 : QStringLiteral("strides confidently forward with commanding posture (mouth closed, silent)"),
              jobTitle);
 }
 
@@ -2387,13 +2414,17 @@ QString InspirationAdaptationMethod::buildWinnerHybridRemixVideoPrompt(
             "High-retention 2.5-second 9:16 luxury editorial opening hook engineered to cut seamlessly into "
             "a proven viral heels video: dynamic close-to-full-length reveal of this exact chic woman in a "
             "quiet-luxury outfit stepping boldly forward in our exact Pradize footwear (%1), smooth tracking "
-            "motion from frame 1 (zero freeze frames!), crisp marble reflections. Zero text or watermarks.")
+            "motion from frame 1 (zero freeze frames!), crisp marble reflections. Zero text or watermarks. "
+            "Audio: crisp high-heel footsteps clicking on the floor and subtle ambience ONLY — strictly NO "
+            "spoken voice, NO dialogue, NO narration, NO music.")
             .arg(ctx.productSummary.isEmpty() ? winnerProductSummary : ctx.productSummary);
     }
     return QStringLiteral(
         "High-impact 4.5-second 9:16 luxury editorial payoff continuation starting seamlessly from this "
         "exact boundary frame of our proven winning clip: elevate the energy with 3 crisp editorial camera "
         "angles showcasing our exact Pradize footwear (%1) — low-angle stride, graceful turn, and poised "
-        "full-length silhouette finale. Smooth continuous motion, zero baked text or watermarks.")
+        "full-length silhouette finale. Smooth continuous motion, zero baked text or watermarks. "
+        "Audio: crisp high-heel footsteps clicking on the floor and subtle ambience ONLY — strictly NO "
+        "spoken voice, NO dialogue, NO narration, NO music.")
         .arg(ctx.productSummary.isEmpty() ? winnerProductSummary : ctx.productSummary);
 }
