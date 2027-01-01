@@ -16,6 +16,10 @@ SET(MODEL_FILES
     ${CMAKE_CURRENT_LIST_DIR}/research/ProductSource.cpp
     ${CMAKE_CURRENT_LIST_DIR}/research/ResearchStore.h
     ${CMAKE_CURRENT_LIST_DIR}/research/ResearchStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/research/McpCatalogClient.h
+    ${CMAKE_CURRENT_LIST_DIR}/research/McpCatalogClient.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/research/WinnerVideoSelector.h
+    ${CMAKE_CURRENT_LIST_DIR}/research/WinnerVideoSelector.cpp
     ${CMAKE_CURRENT_LIST_DIR}/research/ReferenceAssessor.h
     ${CMAKE_CURRENT_LIST_DIR}/research/ReferenceAssessor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/research/InspirationAdaptationMethod.h

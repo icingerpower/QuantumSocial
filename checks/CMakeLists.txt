@@ -4,7 +4,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 get_filename_component(REPO "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
-find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Network)
 include("${REPO}/common.cmake")
 setup_qcoro(COMPONENTS Core)
 include("${REPO}/../common/aicli/aicli.cmake")
@@ -23,7 +23,7 @@ target_compile_definitions(generation_checks PRIVATE
     WORLD3D_SCRIPT_DIR="${REPO}/model/world3d"
     STORY_TEMPLATES_SCRIPT_DIR="${REPO}/model/storytemplates")
 target_link_libraries(generation_checks PRIVATE Qt6::Widgets Qt6::Multimedia
-    Qt6::MultimediaWidgets QCoro::Core)
+    Qt6::MultimediaWidgets Qt6::Network QCoro::Core)
 enable_testing()
 add_test(NAME generation_checks COMMAND generation_checks)
 add_test(NAME wardrobe_review_handoff COMMAND generation_checks --wardrobe-review-handoff)

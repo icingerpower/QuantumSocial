@@ -3,6 +3,7 @@
 #include "model/research/AiInspirationScout.h"
 #include "model/research/AutopilotCommand.h"
 #include "model/research/InspirationAdaptationMethod.h"
+#include "model/research/McpCatalogClient.h"
 #include "model/research/ProductSource.h"
 #include "model/research/ProductVideoIndex.h"
 #include "model/research/ResearchCommand.h"
@@ -10,6 +11,9 @@
 #include "model/research/ResearchProject.h"
 #include "model/research/ReferenceAssessor.h"
 #include "model/research/StrategyEvolution.h"
+#include "model/research/WinnerVideoSelector.h"
+#include "model/videogen/StrategySlotExecutor.h"
+#include "model/videogen/UpgradeOverlayComposer.h"
 #include "gui/DialogGenerationOptions.h"
 #include "gui/DialogGenerationPlan.h"
 #include "gui/GenerationPlanSection.h"
@@ -6938,6 +6942,366 @@ void checkResearch(const QDir &callerWorkingDir)
         if (!prevApWd.isEmpty())
         {
             WorkingDirectoryManager::instance()->setWorkingDir(prevApWd);
+        }
+    }
+
+    // Verify MCP catalog client, workspace Major Product Type scoping, v3 strategies,
+    // WinnerVideoSelector (>=55% women & >=650 views), and StrategySlotExecutor end-to-end.
+    {
+        requireResearch(McpCatalogClient::inferMajorProductType(QStringLiteral("QuantumSocialPradizeHeels"), {})
+                            == QLatin1String("heels"),
+                        "inferMajorProductType detects 'heels' from heels workspace name");
+        requireResearch(McpCatalogClient::makeTwoWordProductTag(
+                            QStringLiteral("Frida Minimalist Center-Seam Knee-High Block-Heel Boots"),
+                            QStringLiteral("Knee-High Boots")) == QLatin1String("Frida Boots"),
+                        "makeTwoWordProductTag produces crisp 2-word tag for boots");
+        requireResearch(McpCatalogClient::makeTwoWordProductTag(
+                            QStringLiteral("Évelyne — Hepburn Noir & Ivory Midi Dress"),
+                            QStringLiteral("Midi Dress")) == QStringLiteral("Évelyne Dress"),
+                        "makeTwoWordProductTag produces crisp 2-word tag for dresses");
+
+        // Workspace Major Product Type scoping: heels account stays heels/boots when allowAllProductTypes=false,
+        // and opens dresses/coats/sets when allowAllProductTypes=true.
+        const auto heelsPlans = McpCatalogClient::buildQueryPlansForScope(
+            QStringLiteral("heels"), QStringLiteral("all"), false, 0, true);
+        requireResearch(!heelsPlans.isEmpty(), "heels scope builds non-empty MCP query plans");
+        bool hasNonFootwearInHeelsScope = false;
+        bool hasHeelsPrimary = false;
+        for (const auto &qp : heelsPlans)
+        {
+            const QString lbl = qp.groupLabel.toLower();
+            if (lbl.contains(QLatin1String("dress")) || lbl.contains(QLatin1String("coat")) || lbl.contains(QLatin1String("set")))
+            {
+                hasNonFootwearInHeelsScope = true;
+            }
+            if (lbl.contains(QLatin1String("heel")) || lbl.contains(QLatin1String("pump")))
+            {
+                hasHeelsPrimary = true;
+            }
+        }
+        requireResearch(hasHeelsPrimary && !hasNonFootwearInHeelsScope,
+                        "heels workspace keeps MCP picks focused on footwear when allowAllProductTypes=false");
+
+        const auto outfitPlans = McpCatalogClient::buildQueryPlansForScope(
+            QStringLiteral("heels"), QStringLiteral("all"), true, 0, true);
+        bool hasApparelInAllTypes = false;
+        for (const auto &qp : outfitPlans)
+        {
+            const QString lbl = qp.groupLabel.toLower();
+            if (lbl.contains(QLatin1String("dress")) || lbl.contains(QLatin1String("coat")) || lbl.contains(QLatin1String("set")))
+            {
+                hasApparelInAllTypes = true;
+            }
+        }
+        requireResearch(hasApparelInAllTypes,
+                        "allowAllProductTypes=true unlocks dresses/coats/sets even in a heels workspace");
+
+        // Workspace MCP & Major Product Type persistence in settings.ini
+        const QString mcpWd = root.filePath(QStringLiteral("mcp_workspace_PradizeHeels"));
+        QDir().mkpath(mcpWd);
+        {
+            ResearchStore mcpStore(mcpWd);
+            requireResearch(mcpStore.workspaceMajorProductType() == QLatin1String("heels"),
+                            "ResearchStore auto-infers majorProductType='heels' for PradizeHeels dir");
+            requireResearch(mcpStore.workspaceMcpEndpoint().contains(QLatin1String("pradize.com/mcp/v1")),
+                            "ResearchStore auto-infers pradize MCP endpoint for Pradize workspace");
+            requireResearch(mcpStore.setWorkspaceMcpConfig(
+                                QStringLiteral("shoes"),
+                                QStringLiteral("https://pradize.com/mcp/v1/"),
+                                QStringLiteral("pmcp_test_token_123")),
+                            "setWorkspaceMcpConfig saves major type, endpoint, and token");
+        }
+        {
+            ResearchStore reloaded(mcpWd);
+            requireResearch(reloaded.workspaceMajorProductType() == QLatin1String("shoes")
+                                && reloaded.workspaceMcpEndpoint() == QLatin1String("https://pradize.com/mcp/v1/")
+                                && reloaded.workspaceMcpToken() == QLatin1String("pmcp_test_token_123"),
+                            "ResearchStore reloads majorProductType, MCP endpoint, and bearer token from settings.ini");
+        }
+
+        // StrategyEvolution::registerAdvancedTrialCards idempotently adds all 9 new trial strategies
+        const int addedAdv = StrategyEvolution::registerAdvancedTrialCards(mcpWd);
+        requireResearch(addedAdv == 9, "registerAdvancedTrialCards adds all 9 new v3 strategy cards");
+        requireResearch(StrategyEvolution::registerAdvancedTrialCards(mcpWd) == 0,
+                        "registerAdvancedTrialCards is idempotent on second call");
+        const auto v3State = StrategyEvolution::loadOrSeed(mcpWd);
+        QSet<QString> cardIds;
+        for (const auto &c : v3State.cards)
+        {
+            cardIds.insert(c.id);
+            if (c.id == QLatin1String("walking_gaming_product_tags")
+                || c.id == QLatin1String("woman_talk_career_outfits")
+                || c.id == QLatin1String("high_status_man_gaming_glowup"))
+            {
+                requireResearch(c.allowAllProductTypes, "complete-outfit strategies set allowAllProductTypes=true");
+            }
+            if (c.id == QLatin1String("ten_products_10s_photo_beats")
+                || c.id == QLatin1String("two_women_sisterhood_quotes"))
+            {
+                requireResearch(!c.allowAllProductTypes, "footwear-focused strategies keep allowAllProductTypes=false");
+            }
+        }
+        for (const QString &expectedId : {
+                 QStringLiteral("ten_products_10s_photo_beats"),
+                 QStringLiteral("ten_products_10s_ai_beats"),
+                 QStringLiteral("high_status_man_delayed_reveal"),
+                 QStringLiteral("high_status_man_gaming_glowup"),
+                 QStringLiteral("two_women_sisterhood_quotes"),
+                 QStringLiteral("walking_gaming_product_tags"),
+                 QStringLiteral("woman_talk_career_outfits"),
+                 QStringLiteral("winner_grid_2x2"),
+                 QStringLiteral("winner_hybrid_remix")})
+        {
+            requireResearch(cardIds.contains(expectedId),
+                            ("StrategyEvolution v3 registers " + expectedId).toStdString().c_str());
+        }
+        requireResearch(StrategyEvolution::sisterhoodQuoteBank().size() >= 6
+                            && StrategyEvolution::highStatusCareerBank().size() >= 7,
+                        "sisterhood quote bank and high-status career bank populated");
+
+        // Regression test: recurring 5-video cycles (slotIndex resetting to 0..4 each cycle) must NOT
+        // starve trials[1..N], AND newStrategiesOnly=true must select 100% active_trial cards least-tested first.
+        {
+            QHash<QString, int> liveCounts = StrategyEvolution::countGeneratedByCard(mcpWd);
+            QSet<QString> normalCycleTrials;
+            for (int cycle = 0; cycle < 2; ++cycle)
+            {
+                for (int slot = 0; slot < 5; ++slot)
+                {
+                    const auto picked = StrategyEvolution::selectCardForSlot(
+                        mcpWd, QStringLiteral("pumps"), true, slot,
+                        QStringLiteral("Pradize Classic Black Pumps"), QStringLiteral("video"),
+                        &liveCounts, false);
+                    liveCounts[picked.id] = liveCounts.value(picked.id, 0) + 1;
+                    if (picked.status == QLatin1String("active_trial"))
+                    {
+                        normalCycleTrials.insert(picked.id);
+                    }
+                }
+            }
+            requireResearch(normalCycleTrials.size() >= 4,
+                            "recurring 5-video cycles pick >=4 distinct untested trials across 2 cycles (zero trials[0] starvation)");
+
+            // Now test newStrategiesOnly=true: 100% active_trial, strictly covering distinct least-tested trials
+            QHash<QString, int> freshCounts;
+            QSet<QString> newOnlyIds;
+            bool anyWinnerPicked = false;
+            for (int slot = 0; slot < 9; ++slot)
+            {
+                const auto picked = StrategyEvolution::selectCardForSlot(
+                    mcpWd, QStringLiteral("pumps"), true, slot,
+                    QStringLiteral("Pradize Classic Black Pumps"), QStringLiteral("video"),
+                    &freshCounts, true);
+                freshCounts[picked.id] = freshCounts.value(picked.id, 0) + 1;
+                if (picked.status == QLatin1String("proven_winner")) anyWinnerPicked = true;
+                newOnlyIds.insert(picked.id);
+            }
+            requireResearch(!anyWinnerPicked && newOnlyIds.size() == 9,
+                            "newStrategiesOnly=true selects 100% active_trial cards and covers 9 distinct strategies in 9 slots");
+        }
+
+        // Verify UpgradeOverlayComposer new placements render non-empty transparent RGBA overlays
+        for (const QString &pl : {QStringLiteral("brand_top"), QStringLiteral("job_sub"),
+                                  QStringLiteral("gaming_tag"), QStringLiteral("quadrant_grid")})
+        {
+            UpgradeOverlayComposer::TextCue cue{QStringLiteral("pradize.com"), 0.0, 2.0, pl};
+            const QImage rendered = UpgradeOverlayComposer::renderTextCueLayer(cue, 720, 1280);
+            requireResearch(!rendered.isNull() && rendered.width() == 720 && rendered.height() == 1280,
+                            ("renderTextCueLayer handles placement " + pl).toStdString().c_str());
+        }
+
+        // Mocked MCP fetchProductsForSlot + ten_products_10s_photo end-to-end FFmpeg showcase!
+        const QString mockImgPath = QDir(mcpWd).filePath(QStringLiteral("mock_shoe.png"));
+        {
+            QImage testImg(360, 640, QImage::Format_RGB32);
+            testImg.fill(QColor(40, 24, 52));
+            requireResearch(testImg.save(mockImgPath, "PNG"), "save mock MCP product image");
+        }
+        McpCatalogClient::setMockTransportForTests(
+            [](const QString &toolName, const QJsonObject &) -> QJsonObject {
+                QJsonArray arr;
+                if (toolName == QLatin1String("search_catalog") || toolName == QLatin1String("browse_collection"))
+                {
+                    // Include 1 extreme 16cm shoe (must be skipped) + 10 clean bestseller heels
+                    arr.append(QJsonObject{
+                        {QStringLiteral("id"), 99999},
+                        {QStringLiteral("title"), QStringLiteral("Mariposa — 16 cm Very High Platform Stiletto")},
+                        {QStringLiteral("product_type"), QStringLiteral("Stiletto Heels")},
+                        {QStringLiteral("popularity_tier"), QStringLiteral("bestseller")},
+                        {QStringLiteral("primary_image"), QJsonObject{{QStringLiteral("url"), QStringLiteral("https://example.com/skip.jpg")}}}
+                    });
+                    for (int k = 1; k <= 10; ++k)
+                    {
+                        arr.append(QJsonObject{
+                            {QStringLiteral("id"), 10000 + k},
+                            {QStringLiteral("title"), QStringLiteral("Model%1 — Pointed-Toe Classic Pumps").arg(k)},
+                            {QStringLiteral("product_type"), QStringLiteral("Pumps")},
+                            {QStringLiteral("popularity_tier"), QStringLiteral("bestseller")},
+                            {QStringLiteral("price"), QStringLiteral("49.00")},
+                            {QStringLiteral("primary_image"), QJsonObject{{QStringLiteral("url"), QStringLiteral("https://example.com/p%1.jpg").arg(k)}}}
+                        });
+                    }
+                    return QJsonObject{{QStringLiteral("results"), arr}, {QStringLiteral("total_matched"), arr.size()}};
+                }
+                return {};
+            },
+            [mockImgPath](int, const QString &, const QString &) -> QString { return mockImgPath; });
+
+        McpCatalogClient::Config mockCfg;
+        mockCfg.workingDir = mcpWd;
+        mockCfg.majorProductType = QStringLiteral("heels");
+        {
+            QEventLoop loop;
+            StrategySlotExecutor::Context execCtx;
+            execCtx.card = StrategyEvolution::StrategyCard::fromJson(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("ten_products_10s_photo_beats")},
+                {QStringLiteral("executionFormat"), QStringLiteral("ten_products_10s_photo")},
+                {QStringLiteral("allowAllProductTypes"), false}
+            });
+            execCtx.mcpConfig = mockCfg;
+            execCtx.mcpEnabled = true;
+            execCtx.workingDir = mcpWd;
+            execCtx.slotStagingDir = QDir(mcpWd).filePath(QStringLiteral("staging_ten"));
+            execCtx.slotTag = QStringLiteral("TEST-10P");
+            QDir().mkpath(execCtx.slotStagingDir);
+
+            StrategySlotExecutor::Result tenRes;
+            QCoro::connect(StrategySlotExecutor::execute(execCtx), &loop, [&](StrategySlotExecutor::Result r) {
+                tenRes = r;
+                loop.quit();
+            });
+            loop.exec();
+            requireResearch(tenRes.error.isEmpty() && !tenRes.outputVideoPath.isEmpty() && QFileInfo::exists(tenRes.outputVideoPath),
+                            "ten_products_10s_photo renders real 10s showcase MP4 with pradize.com overlay");
+            requireResearch(tenRes.usedMcpIds.size() == 10 && !tenRes.usedMcpIds.contains(99999),
+                            "ten_products_10s_photo fetches 10 clean MCP products and skips 16cm extreme shoe");
+            requireResearch(tenRes.twoWordProductTags.size() == 10,
+                            "ten_products_10s_photo produces 10 crisp 2-word product tags");
+        }
+        McpCatalogClient::setMockTransportForTests({}, {});
+
+        // WinnerVideoSelector (>=55% women AND >=650 views) + winner_grid_2x2 + winner_hybrid_remix
+        const QString winWd = root.filePath(QStringLiteral("winner_reuse_wd"));
+        QDir().mkpath(winWd);
+        TableVideos winTable(winWd);
+        QString sampleClipPath = QDir(winWd).filePath(QStringLiteral("sample_2s.mp4"));
+        {
+            QEventLoop mkLoop;
+            QCoro::connect(
+                VideoClipProcessing::createKenBurnsVideoFromImage(mockImgPath, sampleClipPath, 2.5, 360, 640, 0),
+                &mkLoop,
+                [&](VideoClipProcessing::Result r) {
+                    requireResearch(r.error.isEmpty() && QFileInfo::exists(r.path), "create synthetic 2.5s winner clip");
+                    mkLoop.quit();
+                });
+            mkLoop.exec();
+        }
+        auto seedWinner = [&](qint64 views, double femalePct, const QString &cat, const QString &prodName) -> QString {
+            const QUuid vid = winTable.addVideo({}, {}, QStringLiteral("original"), QUuid::createUuid());
+            const QString sc = winTable.recordFromId(vid)->shortCode;
+            const QString pubUrl = QStringLiteral("https://www.tiktok.com/@test/video/%1").arg(sc);
+            winTable.addPublication(vid, QStringLiteral("tiktok"), pubUrl, QDateTime::currentDateTimeUtc().addDays(-3), 100);
+            AbstractSocialAccount::VideoStatistics st;
+            st.views = views;
+            st.likes = views / 15;
+            st.saves = views / 100;
+            st.femalePercent = femalePct;
+            winTable.addSnapshot(vid, pubUrl, AbstractSocialAccount::StatSource::Analytics, st);
+
+            const QString gDir = QDir(winWd).filePath(QStringLiteral("projects/generations/001-test/%1").arg(sc));
+            QDir().mkpath(gDir);
+            QFile::copy(sampleClipPath, QDir(gDir).filePath(QStringLiteral("final.mp4")));
+            writeResearch(QDir(gDir).filePath(QStringLiteral("creative_dna.json")),
+                          QJsonDocument(QJsonObject{
+                              {QStringLiteral("shortCode"), sc},
+                              {QStringLiteral("productCategory"), cat},
+                              {QStringLiteral("productName"), prodName},
+                              {QStringLiteral("executionFormat"), QStringLiteral("reference_swap")}
+                          }).toJson());
+            return sc;
+        };
+
+        const QString w1 = seedWinner(820, 62.0, QStringLiteral("pumps"), QStringLiteral("Solange Black Pumps"));
+        const QString w2 = seedWinner(760, 71.0, QStringLiteral("pumps"), QStringLiteral("Vivienne Black Pumps"));
+        const QString w3 = seedWinner(710, 58.0, QStringLiteral("pumps"), QStringLiteral("Irmgard Black Pumps"));
+        const QString w4 = seedWinner(660, 56.0, QStringLiteral("pumps"), QStringLiteral("Sandrine Black Pumps"));
+        const QString badMale = seedWinner(950, 32.0, QStringLiteral("pumps"), QStringLiteral("Male Skewed Pumps"));
+        const QString badLowViews = seedWinner(520, 78.0, QStringLiteral("pumps"), QStringLiteral("Low View Pumps"));
+
+        const auto eligible = WinnerVideoSelector::findEligibleWinners(&winTable, winWd);
+        requireResearch(eligible.size() == 4, "WinnerVideoSelector keeps exactly the 4 clips >=650 views & >=55% women");
+        for (const auto &ec : eligible)
+        {
+            requireResearch(ec.shortCode != badMale && ec.shortCode != badLowViews,
+                            "WinnerVideoSelector rejects male-skewed and <650-view clips");
+        }
+
+        // Execute winner_grid_2x2 end-to-end with real FFmpeg
+        {
+            QEventLoop gridLoop;
+            StrategySlotExecutor::Context gCtx;
+            gCtx.card = StrategyEvolution::StrategyCard::fromJson(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("winner_grid_2x2")},
+                {QStringLiteral("executionFormat"), QStringLiteral("winner_grid_2x2")}
+            });
+            gCtx.workingDir = winWd;
+            gCtx.slotStagingDir = QDir(winWd).filePath(QStringLiteral("staging_grid"));
+            gCtx.slotTag = QStringLiteral("TEST-GRID");
+            gCtx.preferredCategory = QStringLiteral("pumps");
+            gCtx.videosModel = &winTable;
+            QDir().mkpath(gCtx.slotStagingDir);
+
+            StrategySlotExecutor::Result gRes;
+            QCoro::connect(StrategySlotExecutor::execute(gCtx), &gridLoop, [&](StrategySlotExecutor::Result r) {
+                gRes = r;
+                gridLoop.quit();
+            });
+            gridLoop.exec();
+            requireResearch(gRes.error.isEmpty() && QFileInfo::exists(gRes.outputVideoPath),
+                            "winner_grid_2x2 composes real 2x2 vertical grid video of 4 winners");
+            requireResearch(gRes.sourceWinnerShortCodes.size() == 4
+                                && gRes.derivation == QLatin1String("compilation")
+                                && !gRes.winnerCombinationKey.isEmpty(),
+                            "winner_grid_2x2 records 4 sourceWinnerShortCodes and derivation='compilation'");
+            Q_UNUSED(w1); Q_UNUSED(w2); Q_UNUSED(w3); Q_UNUSED(w4);
+        }
+
+        // Execute winner_hybrid_remix end-to-end (slicing real winner clip + mocked regenerated part)
+        {
+            QEventLoop remLoop;
+            StrategySlotExecutor::Context rCtx;
+            rCtx.card = StrategyEvolution::StrategyCard::fromJson(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("winner_hybrid_remix")},
+                {QStringLiteral("executionFormat"), QStringLiteral("winner_hybrid_remix")}
+            });
+            rCtx.workingDir = winWd;
+            rCtx.slotStagingDir = QDir(winWd).filePath(QStringLiteral("staging_remix"));
+            rCtx.slotTag = QStringLiteral("TEST-REMIX");
+            rCtx.preferredCategory = QStringLiteral("pumps");
+            rCtx.videosModel = &winTable;
+            rCtx.generateVideoClip = [sampleClipPath](const StrategySlotExecutor::ClipGenRequest &req)
+                -> QCoro::Task<StrategySlotExecutor::ClipGenResult> {
+                StrategySlotExecutor::ClipGenResult out;
+                const QString dst = QDir(req.outputDir).filePath(QStringLiteral("mock_regen.mp4"));
+                QFile::copy(sampleClipPath, dst);
+                out.videoPath = dst;
+                out.usedGeneratorId = QStringLiteral("mock-gen");
+                co_return out;
+            };
+            QDir().mkpath(rCtx.slotStagingDir);
+
+            StrategySlotExecutor::Result rRes;
+            QCoro::connect(StrategySlotExecutor::execute(rCtx), &remLoop, [&](StrategySlotExecutor::Result r) {
+                rRes = r;
+                remLoop.quit();
+            });
+            remLoop.exec();
+            requireResearch(rRes.error.isEmpty() && QFileInfo::exists(rRes.outputVideoPath),
+                            "winner_hybrid_remix slices proven winner and merges regenerated fresh segment");
+            requireResearch(rRes.derivation == QLatin1String("remix")
+                                && rRes.sourceWinnerShortCodes.size() == 1
+                                && !rRes.remixMode.isEmpty(),
+                            "winner_hybrid_remix records derivation='remix', sourceWinnerShortCodes, and remixMode");
         }
     }
 

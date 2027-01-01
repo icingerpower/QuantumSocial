@@ -22,6 +22,7 @@
 
 #include "AvailableCliTable.h"
 #include "gui/ProductTypeSelector.h"
+#include "model/research/McpCatalogClient.h"
 #include "model/research/ProductSource.h"
 #include "model/research/ResearchStore.h"
 #include "model/videogen/AbstractVideoGenerator.h"
@@ -135,6 +136,37 @@ void PaneSettings::_buildWorkspaceScopeUi()
     row->addWidget(m_btnReimportScopedCatalog);
 
     groupLayout->addLayout(row);
+
+    auto *mcpRow = new QHBoxLayout;
+    mcpRow->addWidget(new QLabel(tr("Major Product Type:"), group));
+    m_comboWorkspaceMajorProductType = new QComboBox(group);
+    m_comboWorkspaceMajorProductType->setObjectName(QStringLiteral("comboWorkspaceMajorProductType"));
+    for (const auto &opt : McpCatalogClient::majorProductTypeOptions())
+    {
+        m_comboWorkspaceMajorProductType->addItem(opt.second, opt.first);
+    }
+    m_comboWorkspaceMajorProductType->setToolTip(
+        tr("Primary product focus for this working directory (used by MCP auto-selection). "
+           "Strategies without 'Pick all product types' enabled stay focused on this major type (e.g. mostly Heels)."));
+    mcpRow->addWidget(m_comboWorkspaceMajorProductType, 1);
+
+    mcpRow->addWidget(new QLabel(tr("MCP Endpoint:"), group));
+    m_editWorkspaceMcpEndpoint = new QLineEdit(group);
+    m_editWorkspaceMcpEndpoint->setObjectName(QStringLiteral("editWorkspaceMcpEndpoint"));
+    m_editWorkspaceMcpEndpoint->setPlaceholderText(QStringLiteral("https://pradize.com/mcp/v1/"));
+    m_editWorkspaceMcpEndpoint->setToolTip(
+        tr("Store MCP Streamable-HTTP catalog endpoint (e.g. https://pradize.com/mcp/v1/)."));
+    mcpRow->addWidget(m_editWorkspaceMcpEndpoint, 1);
+
+    mcpRow->addWidget(new QLabel(tr("MCP Token (optional):"), group));
+    m_editWorkspaceMcpToken = new QLineEdit(group);
+    m_editWorkspaceMcpToken->setObjectName(QStringLiteral("editWorkspaceMcpToken"));
+    m_editWorkspaceMcpToken->setEchoMode(QLineEdit::Password);
+    m_editWorkspaceMcpToken->setPlaceholderText(tr("pmcp_... (leave blank for anonymous)"));
+    m_editWorkspaceMcpToken->setToolTip(
+        tr("Optional read-only Bearer token (e.g. from https://pradize.com/admin/mcp/) for exact sales metrics and 600 req/hr rate limits. Stored locally in settings.ini."));
+    mcpRow->addWidget(m_editWorkspaceMcpToken, 1);
+    groupLayout->addLayout(mcpRow);
 
     m_labelWorkspaceScopeStatus = new QLabel(group);
     m_labelWorkspaceScopeStatus->setObjectName(QStringLiteral("labelWorkspaceScopeStatus"));
@@ -286,6 +318,22 @@ void PaneSettings::_refreshWorkspaceScopeUi()
         const QSignalBlocker block(m_selectorWorkspaceCategories);
         m_selectorWorkspaceCategories->setSelectedValues(m_researchStore->workspaceCategories());
     }
+    if (m_comboWorkspaceMajorProductType)
+    {
+        const QSignalBlocker block(m_comboWorkspaceMajorProductType);
+        const int idx = m_comboWorkspaceMajorProductType->findData(m_researchStore->workspaceMajorProductType());
+        m_comboWorkspaceMajorProductType->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    if (m_editWorkspaceMcpEndpoint)
+    {
+        const QSignalBlocker block(m_editWorkspaceMcpEndpoint);
+        m_editWorkspaceMcpEndpoint->setText(m_researchStore->workspaceMcpEndpoint());
+    }
+    if (m_editWorkspaceMcpToken)
+    {
+        const QSignalBlocker block(m_editWorkspaceMcpToken);
+        m_editWorkspaceMcpToken->setText(m_researchStore->workspaceMcpToken());
+    }
 
     const int visibleCount = m_researchStore->products().size();
     const int storedCount = m_researchStore->allStoredProducts().size();
@@ -298,11 +346,17 @@ void PaneSettings::_refreshWorkspaceScopeUi()
     {
         const QString brandLabel = currentBrand.isEmpty() ? tr("(Unrestricted — any brand)") : currentBrand;
         const QString langLabel = m_researchStore->workspaceLanguage();
+        const QString majorLabel = McpCatalogClient::majorProductTypeLabel(m_researchStore->workspaceMajorProductType());
+        const QString mcpLabel = m_researchStore->workspaceMcpEndpoint().isEmpty()
+            ? tr("Disabled")
+            : (m_researchStore->workspaceMcpToken().isEmpty()
+                   ? tr("%1 (anonymous)").arg(m_researchStore->workspaceMcpEndpoint())
+                   : tr("%1 (authenticated)").arg(m_researchStore->workspaceMcpEndpoint()));
         const QStringList cats = m_researchStore->workspaceCategories();
         const QString catLabel = cats.isEmpty() ? tr("All categories") : cats.join(QStringLiteral(", "));
         m_labelWorkspaceScopeStatus->setText(
-            tr("Active workspace: Brand = %1 · Language = %2 (all voices & text) · Categories = %3 · Showing %4 of %5 stored catalog products (saved in settings.ini).")
-                .arg(brandLabel, langLabel, catLabel)
+            tr("Active workspace: Brand = %1 · Major Type = %2 · Language = %3 · Categories = %4 · MCP = %5 · Showing %6 of %7 stored catalog products (saved in settings.ini).")
+                .arg(brandLabel, majorLabel, langLabel, catLabel, mcpLabel)
                 .arg(visibleCount)
                 .arg(storedCount));
     }
@@ -319,7 +373,12 @@ void PaneSettings::_saveWorkspaceScope()
     const QString brand = m_comboWorkspaceBrand->currentText().trimmed();
     const QString language = m_comboWorkspaceLanguage ? m_comboWorkspaceLanguage->currentText().trimmed() : QString{};
     const QStringList categories = m_selectorWorkspaceCategories->selectedValues();
-    if (!m_researchStore->setWorkspaceScope(brand, categories, language))
+    const QString majorType = m_comboWorkspaceMajorProductType
+        ? m_comboWorkspaceMajorProductType->currentData().toString().trimmed()
+        : QString{};
+    const QString mcpEndpoint = m_editWorkspaceMcpEndpoint ? m_editWorkspaceMcpEndpoint->text().trimmed() : QString{};
+    const QString mcpToken = m_editWorkspaceMcpToken ? m_editWorkspaceMcpToken->text().trimmed() : QString{};
+    if (!m_researchStore->setWorkspaceScope(brand, categories, language, majorType, mcpEndpoint, mcpToken, true))
     {
         QMessageBox::warning(this, tr("Workspace scope"), m_researchStore->lastError());
         return;

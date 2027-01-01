@@ -19,8 +19,22 @@ public:
     QString workspaceBrand() const { return m_workspaceBrand; }
     QStringList workspaceCategories() const { return m_workspaceCategories; }
     QString workspaceLanguage() const { return m_workspaceLanguage; }
+    // Workspace major product type for MCP & strategy selection
+    // ("heels" | "shoes" | "pumps" | "boots" | "dresses" | "coats" | "sets" | "all").
+    QString workspaceMajorProductType() const { return m_workspaceMajorProductType; }
+    QString workspaceMcpEndpoint() const { return m_workspaceMcpEndpoint; }
+    QString workspaceMcpToken() const { return m_workspaceMcpToken; }
     bool hasWorkspaceScope() const { return !m_workspaceBrand.isEmpty() || !m_workspaceCategories.isEmpty(); }
-    bool setWorkspaceScope(const QString &brand, const QStringList &defaultCategories, const QString &language = {});
+    bool setWorkspaceScope(const QString &brand,
+                           const QStringList &defaultCategories,
+                           const QString &language = {},
+                           const QString &majorProductType = {},
+                           const QString &mcpEndpoint = {},
+                           const QString &mcpToken = {},
+                           bool updateMcpFields = false);
+    bool setWorkspaceMcpConfig(const QString &majorProductType,
+                               const QString &mcpEndpoint,
+                               const QString &mcpToken = {});
     bool setWorkspaceLanguage(const QString &language);
     bool autoInferWorkspaceScopeFromProfilesIfUnset();
     bool matchesWorkspaceScope(const QJsonObject &product) const;
@@ -104,6 +118,9 @@ private:
     QString m_workspaceBrand;
     QStringList m_workspaceCategories;
     QString m_workspaceLanguage = QStringLiteral("English (US)");
+    QString m_workspaceMajorProductType = QStringLiteral("all");
+    QString m_workspaceMcpEndpoint;
+    QString m_workspaceMcpToken;
     QJsonObject m_data;
     QByteArray m_revision;
     QString m_error;

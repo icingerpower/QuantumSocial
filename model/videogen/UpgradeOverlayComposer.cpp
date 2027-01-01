@@ -732,6 +732,152 @@ QImage UpgradeOverlayComposer::renderTextCueLayer(const TextCue &cue, int canvas
 
     const bool isHook = (cue.placement == QLatin1String("hook"));
     const bool isCta = (cue.placement == QLatin1String("cta"));
+    const bool isBrandTop = (cue.placement == QLatin1String("brand_top"));
+    const bool isJobSub = (cue.placement == QLatin1String("job_sub"));
+    const bool isGamingTag = (cue.placement == QLatin1String("gaming_tag"));
+    const bool isQuadrantGrid = (cue.placement == QLatin1String("quadrant_grid"));
+
+    if (isQuadrantGrid)
+    {
+        // Draws crisp 1 / 2 / 3 / 4 luxury circular pills in each quadrant of a 2x2 grid.
+        const int halfW = w / 2;
+        const int halfH = h / 2;
+        const int badgeSide = qMax(36, qRound(w * 0.072));
+        const int insetX = qMax(14, qRound(w * 0.028));
+        const int insetY = qMax(18, qRound(h * 0.020));
+        const QPoint anchors[4] = {
+            QPoint(insetX, qRound(h * 0.195)),
+            QPoint(halfW + insetX, qRound(h * 0.195)),
+            QPoint(insetX, halfH + insetY),
+            QPoint(halfW + insetX, halfH + insetY)
+        };
+        QFont nf(QStringLiteral("Sans"));
+        nf.setBold(true);
+        nf.setPixelSize(qMax(18, qRound(badgeSide * 0.56)));
+        p.setFont(nf);
+        for (int qi = 0; qi < 4; ++qi)
+        {
+            const QRectF r(anchors[qi].x(), anchors[qi].y(), badgeSide, badgeSide);
+            p.setPen(QPen(QColor(235, 205, 140, 230), 2.0));
+            p.setBrush(QColor(14, 14, 20, 215));
+            p.drawEllipse(r);
+            p.setPen(QColor(255, 255, 255));
+            p.drawText(r, Qt::AlignCenter, QString::number(qi + 1));
+        }
+        p.end();
+        return img;
+    }
+
+    if (isBrandTop)
+    {
+        // Pinned editorial luxury header ("pradize.com") safely inside TikTok's top zone.
+        QFont bf(QStringLiteral("Serif"));
+        bf.setBold(true);
+        bf.setLetterSpacing(QFont::PercentageSpacing, 114.0);
+        bf.setPixelSize(qMax(22, qRound(w * 0.056)));
+        p.setFont(bf);
+        const QFontMetrics fm(bf);
+        const int padX = qMax(20, w / 24);
+        const int padY = qMax(8, h / 110);
+        const int boxW = qMin(w - 40, fm.horizontalAdvance(text) + 2 * padX);
+        const int boxH = fm.height() + 2 * padY;
+        const QRect pill((w - boxW) / 2, qRound(h * 0.132), boxW, boxH);
+        p.setPen(QPen(QColor(235, 205, 140, 215), 1.6));
+        p.setBrush(QColor(14, 13, 20, 212));
+        p.drawRoundedRect(pill, boxH / 2.0, boxH / 2.0);
+        p.setPen(QColor(255, 250, 240));
+        p.drawText(pill, Qt::AlignCenter, text);
+        p.end();
+        return img;
+    }
+
+    if (isJobSub)
+    {
+        // Bold career / job title directly below brand_top (e.g. "CEO", "CORPORATE LAWYER").
+        QFont jf(QStringLiteral("Sans"));
+        jf.setBold(true);
+        jf.setLetterSpacing(QFont::PercentageSpacing, 108.0);
+        jf.setPixelSize(qMax(20, qRound(w * 0.052)));
+        p.setFont(jf);
+        const QString upper = text.toUpper();
+        const QFontMetrics fm(jf);
+        const int padX = qMax(20, w / 26);
+        const int padY = qMax(8, h / 120);
+        const int boxW = qMin(w - 48, fm.horizontalAdvance(upper) + 2 * padX);
+        const int boxH = fm.height() + 2 * padY;
+        const QRect pill((w - boxW) / 2, qRound(h * 0.195), boxW, boxH);
+        QLinearGradient grad(pill.topLeft(), pill.bottomRight());
+        grad.setColorAt(0.0, QColor(245, 240, 232, 236));
+        grad.setColorAt(1.0, QColor(228, 214, 186, 232));
+        p.setPen(QPen(QColor(28, 22, 18, 220), 1.5));
+        p.setBrush(grad);
+        p.drawRoundedRect(pill, 12.0, 12.0);
+        p.setPen(QColor(20, 16, 18));
+        p.drawText(pill, Qt::AlignCenter, upper);
+        p.end();
+        return img;
+    }
+
+    if (isGamingTag)
+    {
+        // Compact gaming HUD badge naming each product in 2 crisp words (e.g., "FRIDA BOOTS").
+        const QString upper = text.toUpper();
+        QFont eyef(QStringLiteral("Sans"));
+        eyef.setBold(true);
+        eyef.setLetterSpacing(QFont::PercentageSpacing, 118.0);
+        eyef.setPixelSize(qMax(11, qRound(w * 0.022)));
+
+        QFont mainf(QStringLiteral("Sans"));
+        mainf.setBold(true);
+        mainf.setPixelSize(qMax(20, qRound(w * 0.052)));
+
+        const QString eyebrow = QStringLiteral("EQUIPPED  •  PRADIZE.COM");
+        const int padX = qMax(22, w / 24);
+        const int padY = qMax(12, h / 95);
+        const int textW = qMax(QFontMetrics(mainf).horizontalAdvance(upper),
+                               QFontMetrics(eyef).horizontalAdvance(eyebrow));
+        const int boxW = qMin(qRound(w * 0.78), textW + 2 * padX);
+        const int boxH = QFontMetrics(eyef).height() + QFontMetrics(mainf).height() + 2 * padY + 6;
+        const QRectF cardRect(qRound(w * 0.07), qRound(h * 0.67), boxW, boxH);
+        const QColor accent(196, 152, 244);
+
+        // Glow + dark RPG backdrop
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 42));
+        p.drawRoundedRect(cardRect.adjusted(-4, -3, 4, 5), 14.0, 14.0);
+
+        QLinearGradient bg(cardRect.topLeft(), cardRect.bottomRight());
+        bg.setColorAt(0.0, QColor(18, 16, 36, 236));
+        bg.setColorAt(1.0, QColor(34, 18, 52, 230));
+        p.setBrush(bg);
+        p.setPen(QPen(accent, 2.0));
+        p.drawRoundedRect(cardRect, 11.0, 11.0);
+
+        // RPG corner brackets
+        p.setPen(QPen(QColor(245, 198, 86), 2.6));
+        const qreal bl = 11.0;
+        const QRectF r = cardRect.adjusted(4, 4, -4, -4);
+        p.drawLine(r.topLeft(), r.topLeft() + QPointF(bl, 0));
+        p.drawLine(r.topLeft(), r.topLeft() + QPointF(0, bl));
+        p.drawLine(r.bottomRight(), r.bottomRight() + QPointF(-bl, 0));
+        p.drawLine(r.bottomRight(), r.bottomRight() + QPointF(0, -bl));
+
+        p.setFont(eyef);
+        p.setPen(QColor(245, 198, 86));
+        p.drawText(QRectF(cardRect.left() + padX, cardRect.top() + padY,
+                          cardRect.width() - 2 * padX, QFontMetrics(eyef).height() + 2),
+                   Qt::AlignLeft | Qt::AlignVCenter, eyebrow);
+
+        p.setFont(mainf);
+        p.setPen(QColor(255, 255, 255));
+        p.drawText(QRectF(cardRect.left() + padX,
+                          cardRect.top() + padY + QFontMetrics(eyef).height() + 4,
+                          cardRect.width() - 2 * padX, QFontMetrics(mainf).height() + 4),
+                   Qt::AlignLeft | Qt::AlignVCenter,
+                   QFontMetrics(mainf).elidedText(upper, Qt::ElideRight, qRound(cardRect.width() - 2 * padX)));
+        p.end();
+        return img;
+    }
 
     QFont font(QStringLiteral("Sans"));
     font.setBold(true);
@@ -752,7 +898,7 @@ QImage UpgradeOverlayComposer::renderTextCueLayer(const TextCue &cue, int canvas
     int boxY = qRound(h * 0.78) - boxH / 2;
     if (isHook)
     {
-        boxY = qRound(h * 0.14);
+        boxY = qRound(h * 0.145);
     }
     else if (isCta)
     {

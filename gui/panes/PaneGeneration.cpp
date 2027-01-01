@@ -6,9 +6,12 @@
 #include "PaneGeneration.h"
 #include "model/research/InspirationAdaptationMethod.h"
 #include "model/research/ProductVideoIndex.h"
+#include "model/research/McpCatalogClient.h"
 #include "model/research/StrategyEvolution.h"
 #include "model/research/ResearchProject.h"
+#include "model/research/WinnerVideoSelector.h"
 #include "model/storytemplates/VideoStoryTemplateStore.h"
+#include "model/videogen/StrategySlotExecutor.h"
 #include "model/videogen/VideoClipProcessing.h"
 #include "model/videos/SocialStatistics.h"
 #include "model/world3d/World3dSchemas.h"
@@ -3409,10 +3412,15 @@ QDir PaneGeneration::_finalizeGeneration(int row, const QUuid &projectId,
                                          const QStringList &outputPaths,
                                          const QDir &jobStaging,
                                          const QList<QUuid> &keptValueIds,
-                                         QString *outShortCode)
+                                         QString *outShortCode,
+                                         const QList<QUuid> &sourceVideoIds,
+                                         const QString &derivation)
 {
+    const QString effDerivation = derivation.trimmed().isEmpty()
+        ? QStringLiteral("original")
+        : derivation.trimmed();
     const QUuid recordId
-        = m_videos->addVideo(keptValueIds, {}, QStringLiteral("original"), projectId);
+        = m_videos->addVideo(keptValueIds, sourceVideoIds, effDerivation, projectId);
     for (const QUuid &valueId : keptValueIds)
     {
         m_videos->setValueChecked(recordId, valueId,
@@ -5120,7 +5128,7 @@ void overlayHookTextOnSlide(const QString &imagePath,
         const int bw = bBounds.width() + 2 * bPadX;
         const int bh = bBounds.height() + 2 * bPadY;
         const QRect badgeRect(qMax(14, int(img.width() * 0.048)),
-                              qMax(14, int(img.height() * 0.052)),
+                              qMax(14, int(img.height() * 0.135)),
                               bw, bh);
         painter.setPen(QPen(QColor(255, 255, 255, 160), 1.5));
         painter.setBrush(QColor(18, 20, 26, 205));
@@ -5131,10 +5139,11 @@ void overlayHookTextOnSlide(const QString &imagePath,
 
     if (!text.isEmpty())
     {
-        // Place caption cleanly in the top safe margin (~5.6% from top, compact 1-2 lines)
-        // so it sits ABOVE full-length faces (~16-28%) AND leaves the footwear (~70-90%) 100% clear.
+        // Place caption cleanly in TikTok's feed + 3:4 profile-grid safe zone (~13.5% from top,
+        // compact 1-2 lines ending around ~21%) so it clears BOTH TikTok's top Search bar (~0-11%)
+        // AND the 3:4 profile thumbnail top crop (~0-12.5%) while staying above faces (~24%+) and shoes.
         QFont font = isEleganceSerif ? QFont(QStringLiteral("Georgia")) : painter.font();
-        font.setPixelSize(qMax(16, img.width() / 21));
+        font.setPixelSize(qMax(15, img.width() / 24));
         font.setBold(!isEleganceSerif);
         if (isEleganceSerif)
         {
@@ -5144,17 +5153,17 @@ void overlayHookTextOnSlide(const QString &imagePath,
 
         const int marginX = slideBadgeNumber > 0
             ? qMax(24, int(img.width() * 0.16))
-            : qMax(18, int(img.width() * 0.09));
+            : qMax(18, int(img.width() * 0.085));
         const int maxTextW = qMax(80, img.width() - 2 * marginX);
         const QRect textBounds = painter.fontMetrics().boundingRect(
-            QRect(0, 0, maxTextW, int(img.height() * 0.16)),
+            QRect(0, 0, maxTextW, int(img.height() * 0.14)),
             Qt::AlignCenter | Qt::TextWordWrap,
             text);
-        const int padX = qMax(14, img.width() / 32);
-        const int padY = qMax(8, img.height() / 80);
+        const int padX = qMax(14, img.width() / 34);
+        const int padY = qMax(7, img.height() / 96);
         const int boxW = qMin(img.width() - 24, textBounds.width() + 2 * padX);
         const int boxH = textBounds.height() + 2 * padY;
-        const int topY = qMax(14, int(img.height() * 0.056));
+        const int topY = qMax(18, int(img.height() * 0.135));
         const QRect pillRect((img.width() - boxW) / 2, topY, boxW, boxH);
 
         if (isEleganceSerif)
@@ -5207,7 +5216,7 @@ void overlayFourPairGridBadges(const QString &imagePath,
     painter.setRenderHint(QPainter::TextAntialiasing, true);
 
     const int n = qBound(2, pairCount, 4);
-    const int contentTop = int(img.height() * 0.14);
+    const int contentTop = int(img.height() * 0.21);
     const int contentH = img.height() - contentTop;
     const int cols = 2;
     const int rows = (n > 2) ? 2 : 1;
@@ -5701,12 +5710,14 @@ bool PaneGeneration::startAutoBatch(const QJsonObject &batchSpec)
         return false;
     }
     const QJsonArray products = batchSpec.value(QStringLiteral("products")).toArray();
+    const QString prodSource = batchSpec.value(QStringLiteral("productSelectionSource")).toString();
+    const bool mcpAutoMode = (prodSource == QLatin1String("mcp_auto"));
     const bool incImg = batchSpec.value(QStringLiteral("includeImage")).toBool(false);
     const bool incCar = batchSpec.value(QStringLiteral("includeCarousel")).toBool(false);
     const bool incVid = batchSpec.value(QStringLiteral("includeVideo")).toBool(false);
     const bool incStory = AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
         && batchSpec.value(QStringLiteral("includeStoryVideo")).toBool(false);
-    if (products.isEmpty() || (!incImg && !incCar && !incVid && !incStory))
+    if ((products.isEmpty() && !mcpAutoMode) || (!incImg && !incCar && !incVid && !incStory))
     {
         return false;
     }
@@ -7392,7 +7403,85 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     const QString accountId = batchSpec.value(QStringLiteral("accountId")).toString();
     const QString accountLabel = batchSpec.value(QStringLiteral("accountLabel")).toString();
     const QJsonObject profile = batchSpec.value(QStringLiteral("profile")).toObject();
-    const QJsonArray products = batchSpec.value(QStringLiteral("products")).toArray();
+    QJsonArray products = batchSpec.value(QStringLiteral("products")).toArray();
+    const QString productSelectionSource = batchSpec.value(QStringLiteral("productSelectionSource"))
+        .toString(QStringLiteral("hybrid")).trimmed();
+    const bool newStrategiesOnly = batchSpec.value(QStringLiteral("newStrategiesOnly")).toBool(false);
+    const int mcpProductCount = qBound(1, batchSpec.value(QStringLiteral("mcpProductCount")).toInt(3), 20);
+    McpCatalogClient::Config mcpCfg;
+    mcpCfg.workingDir = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+    if (newStrategiesOnly)
+    {
+        const int addedV3 = StrategyEvolution::registerAdvancedTrialCards(mcpCfg.workingDir);
+        if (addedV3 > 0)
+        {
+            _logProgress(tr("🧪 New strategies only: automatically enabled %1 new v3 trial strategy card(s) in strategies.json.")
+                .arg(addedV3));
+        }
+        else
+        {
+            _logProgress(tr("🧪 New strategies only mode active (100% active trials, least-tested first)."));
+        }
+    }
+    QHash<QString, int> liveCardGenCounts = StrategyEvolution::countGeneratedByCard(mcpCfg.workingDir);
+    mcpCfg.endpoint = batchSpec.value(QStringLiteral("mcpEndpoint")).toString().trimmed();
+    if (mcpCfg.endpoint.isEmpty() && m_researchStore)
+    {
+        mcpCfg.endpoint = m_researchStore->workspaceMcpEndpoint();
+    }
+    mcpCfg.bearerToken = batchSpec.value(QStringLiteral("mcpToken")).toString().trimmed();
+    if (mcpCfg.bearerToken.isEmpty() && m_researchStore)
+    {
+        mcpCfg.bearerToken = m_researchStore->workspaceMcpToken();
+    }
+    mcpCfg.majorProductType = batchSpec.value(QStringLiteral("workspaceMajorProductType")).toString().trimmed();
+    if (mcpCfg.majorProductType.isEmpty() && m_researchStore)
+    {
+        mcpCfg.majorProductType = m_researchStore->workspaceMajorProductType();
+    }
+    if (mcpCfg.majorProductType.isEmpty())
+    {
+        mcpCfg.majorProductType = QStringLiteral("heels");
+    }
+    mcpCfg.brandName = batchSpec.value(QStringLiteral("workspaceBrand")).toString().trimmed();
+    if (mcpCfg.brandName.isEmpty() && m_researchStore && !m_researchStore->workspaceBrand().isEmpty())
+    {
+        mcpCfg.brandName = m_researchStore->workspaceBrand();
+    }
+    const bool mcpEnabled = (productSelectionSource != QLatin1String("manual")) && !mcpCfg.endpoint.isEmpty();
+
+    if ((productSelectionSource == QLatin1String("mcp_auto") || products.isEmpty()) && mcpEnabled)
+    {
+        McpCatalogClient::SlotSelectionRequest mreq;
+        mreq.count = mcpProductCount;
+        mreq.sameProductTypeGroup = false;
+        mreq.allowAllProductTypes = false;
+        mreq.preferWornImage = false;
+        mreq.excludeMcpIds = McpCatalogClient::collectPreviouslyUsedMcpIds(mcpCfg.workingDir).values();
+        const auto mres = co_await McpCatalogClient::fetchProductsForSlot(mcpCfg, mreq);
+        if (!mres.products.isEmpty())
+        {
+            QJsonArray mcpProducts;
+            for (const QJsonObject &mp : mres.products)
+            {
+                mcpProducts.append(mp);
+            }
+            products = mcpProducts;
+            _logProgress(tr("🔌 MCP Auto-Discovery loaded %1 fresh %2 product(s) from %3 (Major Type: %4).")
+                .arg(products.size())
+                .arg(mres.chosenGroupLabel.isEmpty() ? mcpCfg.majorProductType : mres.chosenGroupLabel)
+                .arg(mcpCfg.endpoint, McpCatalogClient::majorProductTypeLabel(mcpCfg.majorProductType)));
+        }
+        else if (!mres.error.isEmpty())
+        {
+            _logProgress(tr("⚠ MCP Auto-Discovery failed (%1); falling back to checked products.").arg(mres.error));
+        }
+    }
+    if (products.isEmpty())
+    {
+        emit autoBatchFinished(0, 0, false, tr("No products available (neither checked nor fetched via MCP)."));
+        co_return;
+    }
     const QJsonArray rawApprovedRefs = batchSpec.value(QStringLiteral("approvedReferences")).toArray();
     const int generationsPerFormat = qMax(1, batchSpec.value(QStringLiteral("generationsPerProduct")).toInt(2));
     const bool includeImage = batchSpec.value(QStringLiteral("includeImage")).toBool(true);
@@ -7937,6 +8026,10 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             bool hasExplicitStructuredCard() const
             {
                 const QString fmt = cardExecutionFormat();
+                if (StrategySlotExecutor::handlesExecutionFormat(fmt))
+                {
+                    return true;
+                }
                 return fmt == QLatin1String("walking_outfit_upgrade")
                     || fmt == QLatin1String("multi_camera_views_10")
                     || fmt == QLatin1String("inspiring_outfit_quote")
@@ -8347,17 +8440,24 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             slot.strategy = slot.method ? slot.method->id() : QStringLiteral("editorial_ab");
 
             // Assign a concrete executable Strategy Card from strategies.json (65% proven winners,
-            // 35% active trials) matching product category, occasion compatibility & media kind. When a base
-            // method is actively in Cold-Start Calibration, keep the classic method execution untouched.
+            // 35% active trials — or 50% trials while untested cards exist, or 100% active trials
+            // when "New strategies only" is checked). Passes liveCardGenCounts so recurring 5-video
+            // daemon cycles always rotate least-tested trials first without starving trials[1..N].
             const QString wdPathForCard = WorkingDirectoryManager::instance()->workingDir().absolutePath();
             const QString inferredProdCat = SocialStatistics::inferProductCategory(productTitle, productCategory);
             const QString slotMediaKind = isVideoSlot
                 ? QStringLiteral("video")
                 : (slot.kind == GenerationJob::Image ? QStringLiteral("image") : QStringLiteral("carousel"));
             slot.strategyCard = StrategyEvolution::selectCardForSlot(
-                wdPathForCard, inferredProdCat, isVideoSlot, cardSlotIdx, productSummary, slotMediaKind);
-            const bool slotMethodCalibrating = forceFullCalibrationPriority
-                || refExp.calibratingStrategies.contains(slot.strategy);
+                wdPathForCard, inferredProdCat, isVideoSlot, cardSlotIdx, productSummary, slotMediaKind,
+                &liveCardGenCounts, newStrategiesOnly);
+            if (!slot.strategyCard.id.isEmpty())
+            {
+                liveCardGenCounts[slot.strategyCard.id] = liveCardGenCounts.value(slot.strategyCard.id, 0) + 1;
+            }
+            const bool slotMethodCalibrating = !newStrategiesOnly
+                && (forceFullCalibrationPriority
+                    || refExp.calibratingStrategies.contains(slot.strategy));
             slot.useCardExecution = !slot.strategyCard.id.isEmpty() && !slotMethodCalibrating;
             if (slot.useCardExecution
                 && slot.strategyCard.executionFormat == QLatin1String("educational_styling_carousel"))
@@ -8370,6 +8470,23 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 slot.companionProducts = pickCloseCompanionProducts(
                     product, products, wdPathForCard, m_researchStore,
                     neededCompanions, currentSeasonDate, globalSlot + pIdx);
+                if (mcpEnabled && slot.companionProducts.size() < neededCompanions)
+                {
+                    McpCatalogClient::SlotSelectionRequest compReq;
+                    compReq.count = neededCompanions - slot.companionProducts.size();
+                    compReq.sameProductTypeGroup = true;
+                    compReq.allowAllProductTypes = slot.strategyCard.allowAllProductTypes;
+                    compReq.targetCategory = inferredProdCat;
+                    compReq.slotSeed = globalSlot + pIdx;
+                    const int primaryMcpId = product.value(QStringLiteral("mcpProductId")).toInt(0);
+                    if (primaryMcpId > 0) compReq.excludeMcpIds.append(primaryMcpId);
+                    const auto mcpComp = co_await McpCatalogClient::fetchProductsForSlot(mcpCfg, compReq);
+                    for (const QJsonObject &cp : mcpComp.products)
+                    {
+                        if (slot.companionProducts.size() >= neededCompanions) break;
+                        slot.companionProducts.append(cp);
+                    }
+                }
             }
             const bool allowRoundup = (slot.kind == GenerationJob::Slideshow);
             if (m_creatorSearchKeywords)
@@ -9212,6 +9329,17 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             bool imageKenBurnsWrapped = false;
             bool hasBakedImageText = false;
             QStringList slotCompanionProductIds;
+            QString slotDerivation = QStringLiteral("original");
+            QList<QUuid> slotSourceVideoIds;
+            QStringList slotSourceWinnerShortCodes;
+            QString slotWinnerCombinationKey;
+            QString slotRemixMode;
+            QList<int> slotUsedMcpIds;
+            QStringList slotTwoWordProductTags;
+            if (const int pidMcp = product.value(QStringLiteral("mcpProductId")).toInt(0); pidMcp > 0)
+            {
+                slotUsedMcpIds.append(pidMcp);
+            }
 
             if (sl.kind == GenerationJob::StoryVideo)
             {
@@ -9544,6 +9672,208 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     break;
                 }
                 continue;
+            }
+            else if (sl.kind == GenerationJob::Video
+                     && StrategySlotExecutor::handlesExecutionFormat(sl.cardExecutionFormat()))
+            {
+                QStringList variantPropHints;
+                if (sl.allowsSceneProperties())
+                {
+                    for (const auto &sp : sl.sampledProps)
+                    {
+                        if (!sp.promptFragment.trimmed().isEmpty())
+                        {
+                            variantPropHints << sp.promptFragment.trimmed();
+                        }
+                    }
+                }
+
+                StrategySlotExecutor::Context execCtx;
+                execCtx.card = sl.strategyCard;
+                execCtx.primaryProduct = product;
+                for (const QJsonValue &pv : products)
+                {
+                    execCtx.extraProducts.append(pv.toObject());
+                }
+                execCtx.mcpConfig = mcpCfg;
+                execCtx.mcpEnabled = mcpEnabled;
+                execCtx.workingDir = WorkingDirectoryManager::instance()->workingDir().absolutePath();
+                execCtx.slotStagingDir = slotStaging.absolutePath();
+                execCtx.slotTag = slotTag;
+                execCtx.videoFormatLabel = videoFormatLabel;
+                execCtx.variantDirection = variantPropHints.join(QStringLiteral("; "));
+                execCtx.productSeasonRule = productSeasonRule;
+                execCtx.productSummary = productSummary;
+                execCtx.stagedProdPath = stagedProdPath;
+                execCtx.stagedProdName = stagedProdName;
+                execCtx.preferredCategory = SocialStatistics::inferProductCategory(productTitle, productCategory);
+                execCtx.slotSeed = (pIdx * slotsForProduct.size()) + s + roundOrdinal * 7;
+                execCtx.videosModel = m_videos;
+                execCtx.winnerCriteria.minViews = 650;
+                execCtx.winnerCriteria.minFemalePercent = 55.0;
+                execCtx.logProgress = [this](const QString &msg) { _logProgress(msg); };
+                execCtx.isCancelled = [this]() { return m_batchCancelled; };
+
+                execCtx.generateImageFrame = [&](const QString &fileName, const QString &framePrompt) -> QCoro::Task<bool> {
+                    const QString targetPath = slotStaging.absoluteFilePath(fileName);
+                    if (QFileInfo::exists(targetPath) && QFileInfo{targetPath}.size() > 0)
+                    {
+                        co_return true;
+                    }
+                    for (int tryIdx = 1; tryIdx <= 2 && !m_batchCancelled; ++tryIdx)
+                    {
+                        const QDateTime callStart = QDateTime::currentDateTime();
+                        CliRunResult res = co_await imgCli->runPrompt(framePrompt, slotStaging.absolutePath());
+                        if ((!res.processStarted || res.exitCode != 0)
+                            && imgCli->classifyError(res.errorOutput) != CliErrorKind::Other)
+                        {
+                            hitHardStopError = true;
+                            hardStopReason = friendlyCliError(imgCli, res);
+                            pausedProductIdx = pIdx;
+                            pausedSlotIdx = s;
+                            co_return false;
+                        }
+                        if (res.processStarted && res.exitCode == 0
+                            && recoverCliOutputFile(imgCli, callStart, fileName, targetPath))
+                        {
+                            co_return true;
+                        }
+                    }
+                    co_return false;
+                };
+
+                execCtx.generateVideoClip = [&](const StrategySlotExecutor::ClipGenRequest &creq)
+                    -> QCoro::Task<StrategySlotExecutor::ClipGenResult> {
+                    auto isQuotaErr = [](const VideoGenerationWorkflow *wf, const QString &err) {
+                        return (wf && wf->quotaExceeded())
+                            || err.contains(QStringLiteral("quota"), Qt::CaseInsensitive)
+                            || err.contains(QStringLiteral("daily limit"), Qt::CaseInsensitive)
+                            || err.contains(QStringLiteral("full capacity"), Qt::CaseInsensitive)
+                            || err.contains(QStringLiteral("limit reached"), Qt::CaseInsensitive)
+                            || err.contains(QStringLiteral("out of credits"), Qt::CaseInsensitive)
+                            || err.contains(QStringLiteral("insufficient credits"), Qt::CaseInsensitive)
+                            || err.contains(QStringLiteral("usage limit"), Qt::CaseInsensitive);
+                    };
+                    auto genDisplayName = [](const QString &genId) {
+                        if (auto *gen = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(genId))
+                        {
+                            return gen->getName();
+                        }
+                        return genId;
+                    };
+                    StrategySlotExecutor::ClipGenResult out;
+                    QString currentGenId = creq.preferGemini
+                        ? videoRouter.pickNextPreferring(QStringLiteral("gemini-browser"))
+                        : videoRouter.pickNext();
+                    while (!currentGenId.isEmpty() && !m_batchCancelled)
+                    {
+                        VideoGeneratorRouter::releaseOtherWorkersIfNeeded(currentGenId, m_generationSettings);
+                        _logProgress(tr("[%1] %2 via %3...")
+                            .arg(slotTag, creq.stepLabel, genDisplayName(currentGenId)));
+
+                        VideoGenerationWorkflow::Request req;
+                        req.generatorId = currentGenId;
+                        req.prompt = ensureImperativeVideoPrefix(creq.prompt);
+                        req.imagePath = creq.imagePath;
+                        req.imageInputMode = AbstractVideoGenerator::ImageInputMode::ComposedStartFrame;
+                        req.strictStartFrameContinuity = creq.strictStartFrameContinuity;
+                        req.durationSec = qBound(3, creq.durationSec, 15);
+                        req.outputDir = creq.outputDir;
+                        req.contextSummary = creq.contextSummary;
+                        req.videoFormatLabel = videoFormatLabel;
+                        req.settings = m_generationSettings->settingsFor(currentGenId);
+                        req.decisionCli = promptCli;
+                        req.imageCli = imgCli;
+                        req.knownPitfalls = m_promptLessons->asPromptSection();
+                        req.recordLesson = [this](const QString &lesson) {
+                            m_promptLessons->addLesson(lesson);
+                        };
+
+                        auto workflow = std::make_unique<VideoGenerationWorkflow>();
+                        if (m_progress.cancelBtn)
+                        {
+                            connect(m_progress.cancelBtn, &QPushButton::clicked,
+                                    workflow.get(), &VideoGenerationWorkflow::cancel);
+                        }
+                        connect(workflow.get(), &VideoGenerationWorkflow::progress,
+                                this, [this, slotTag](const QString &msg) {
+                            _logProgress(QStringLiteral("[%1] %2").arg(slotTag, msg));
+                        });
+
+                        QString generatedVideoPath;
+                        QString videoErr;
+                        bool videoDone = false;
+                        connect(workflow.get(), &VideoGenerationWorkflow::finished,
+                                this, [&generatedVideoPath, &videoErr, &videoDone](const QString &vp, const QString &err) {
+                            generatedVideoPath = vp;
+                            videoErr = err;
+                            videoDone = true;
+                        });
+                        workflow->start(req);
+                        while (!videoDone)
+                        {
+                            if (m_batchCancelled) workflow->cancel();
+                            co_await QCoro::sleepFor(std::chrono::milliseconds(50));
+                        }
+
+                        if (!generatedVideoPath.isEmpty() && QFileInfo::exists(generatedVideoPath))
+                        {
+                            out.videoPath = generatedVideoPath;
+                            out.usedGeneratorId = currentGenId;
+                            co_return out;
+                        }
+                        if (isQuotaErr(workflow.get(), videoErr) && !m_batchCancelled)
+                        {
+                            const QString prevName = genDisplayName(currentGenId);
+                            const QString nextId = videoRouter.failOverFrom(currentGenId);
+                            if (!nextId.isEmpty())
+                            {
+                                _logProgress(tr("[%1] ⚠ %2 quota reached — switching to %3 automatically!")
+                                    .arg(slotTag, prevName, genDisplayName(nextId)));
+                                currentGenId = nextId;
+                                continue;
+                            }
+                            out.quotaExhausted = true;
+                            out.error = videoErr.isEmpty() ? tr("%1 video limit reached.").arg(prevName) : videoErr;
+                            co_return out;
+                        }
+                        out.error = videoErr.isEmpty() ? tr("no video produced") : videoErr;
+                        co_return out;
+                    }
+                    co_return out;
+                };
+
+                const auto execRes = co_await StrategySlotExecutor::execute(execCtx);
+                if (execRes.hitHardStopError)
+                {
+                    hitHardStopError = true;
+                    hardStopReason = execRes.hardStopReason;
+                    pausedProductIdx = pIdx;
+                    pausedSlotIdx = s;
+                    break;
+                }
+                if (!execRes.outputVideoPath.isEmpty() && QFileInfo::exists(execRes.outputVideoPath))
+                {
+                    producedOutputs << execRes.outputVideoPath;
+                    if (!execRes.hook.isEmpty()) sl.hook = execRes.hook;
+                    if (!execRes.description.isEmpty()) sl.description = execRes.description;
+                    if (!execRes.usedVideoGeneratorId.isEmpty()) slotUsedVideoGeneratorId = execRes.usedVideoGeneratorId;
+                    slotDerivation = execRes.derivation;
+                    slotSourceVideoIds = execRes.sourceVideoIds;
+                    slotSourceWinnerShortCodes = execRes.sourceWinnerShortCodes;
+                    slotWinnerCombinationKey = execRes.winnerCombinationKey;
+                    slotRemixMode = execRes.remixMode;
+                    for (int mid : execRes.usedMcpIds)
+                    {
+                        if (mid > 0 && !slotUsedMcpIds.contains(mid)) slotUsedMcpIds.append(mid);
+                    }
+                    slotTwoWordProductTags = execRes.twoWordProductTags;
+                }
+                else if (!execRes.error.isEmpty())
+                {
+                    _logProgress(tr("[%1] Strategy '%2' skipped: %3")
+                        .arg(slotTag, sl.cardExecutionFormat(), execRes.error));
+                }
             }
             else if (sl.kind == GenerationJob::Video)
             {
@@ -11013,7 +11343,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
 
             QString shortCode;
             const QDir genDir = _finalizeGeneration(
-                row, projectId, producedOutputs, slotStaging, sl.keptValueIds, &shortCode);
+                row, projectId, producedOutputs, slotStaging, sl.keptValueIds, &shortCode,
+                slotSourceVideoIds, slotDerivation);
             const QDir tempDir = m_projects->generationTempDir(row, shortCode);
             saveHooksFile(tempDir, slotHooksList, shortCode, sl.prompt);
             saveHooksFile(genDir, slotHooksList, shortCode, sl.prompt);
@@ -11130,6 +11461,30 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             {
                 dna.insert(QStringLiteral("companionProductIds"), QJsonArray::fromStringList(slotCompanionProductIds));
                 dna.insert(QStringLiteral("multiProductCount"), slotCompanionProductIds.size() + 1);
+            }
+            if (!slotUsedMcpIds.isEmpty())
+            {
+                dna.insert(QStringLiteral("mcpProductId"), slotUsedMcpIds.first());
+                QJsonArray mcpArr;
+                for (int mid : slotUsedMcpIds) mcpArr.append(mid);
+                dna.insert(QStringLiteral("mcpProductIds"), mcpArr);
+            }
+            if (!slotTwoWordProductTags.isEmpty())
+            {
+                dna.insert(QStringLiteral("twoWordProductTags"), QJsonArray::fromStringList(slotTwoWordProductTags));
+            }
+            if (!slotSourceWinnerShortCodes.isEmpty())
+            {
+                dna.insert(QStringLiteral("sourceWinnerShortCodes"), QJsonArray::fromStringList(slotSourceWinnerShortCodes));
+                dna.insert(QStringLiteral("derivation"), slotDerivation);
+            }
+            if (!slotWinnerCombinationKey.isEmpty())
+            {
+                dna.insert(QStringLiteral("winnerCombinationKey"), slotWinnerCombinationKey);
+            }
+            if (!slotRemixMode.isEmpty())
+            {
+                dna.insert(QStringLiteral("remixMode"), slotRemixMode);
             }
             dna.insert(QStringLiteral("prompt"), sl.prompt);
             dna.insert(QStringLiteral("propertyValueIds"), propUuidArray);

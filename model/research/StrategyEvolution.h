@@ -2,6 +2,7 @@
 #define STRATEGYEVOLUTION_H
 
 #include <QDateTime>
+#include <QHash>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
@@ -45,6 +46,13 @@ public:
         QString visualDirection;    // Female-saveable scene/action guidance injected into planner prompts
         QString hookTemplate;       // Example high-debate or editorial women's hook
         QString overlayPolicy;      // "clean" | "classic_black_pill" | "elegance_serif" | "auto"
+        // Product selection integration with workspace Major Product Type & MCP catalog:
+        // - allowAllProductTypes = false (default): MCP respects workspace major type (e.g. mostly heels)
+        // - allowAllProductTypes = true: strategy can pull full outfits (dresses/coats/sets + heels + bags)
+        bool allowAllProductTypes = false;
+        // "inherit" | "mcp_bestsellers" | "mcp_same_type_group" | "mcp_outfit_set" | "winner_reuse"
+        QString productSelectionMode = QStringLiteral("inherit");
+        int requiredProductCount = 1; // 0 for pure winner_grid_2x2, 1..10 for product-backed formats
         QString status;             // "active_trial" | "proven_winner" | "discarded"
         QString origin;             // "seed" | "improve_winner" | "explore_new"
         QString parentCardId;
@@ -95,10 +103,19 @@ public:
     static EducationTopic pickEducationTopic(const QString &productCategory, int slotSeed = 0);
     // Curated Quotes-for-Women bank for inspiring_outfit_quote videos & editorial quote reels.
     static QStringList womenQuoteBank();
-    // Starter multi-product & multi-outfit carousel cards (all 4 female-first carousel strategies)
-    // and single-image editorial Ken Burns reel cards.
+    // Curated Sisterhood quotes for 2-women friendship/sisterhood reels.
+    static QStringList sisterhoodQuoteBank();
+    // Curated High-Status Women's Career bank: (JobTitle, OutfitBrief) for 2s career-switch videos.
+    static QList<QPair<QString, QString>> highStatusCareerBank();
+    // Starter multi-product & multi-outfit carousel cards (all 4 female-first carousel strategies),
+    // single-image editorial Ken Burns reel cards, and advanced v3 MCP/story/winner-reuse trial cards.
     static QList<StrategyCard> carouselStarterCards();
     static QList<StrategyCard> singleImageStarterCards();
+    static QList<StrategyCard> advancedTrialCards();
+    // Idempotently appends any missing v3 trial cards (10-product showcases, delayed reveal,
+    // gaming glow-up, sisterhood quotes, 2s gaming tags, career outfits, winner 2x2 grid & remix)
+    // to <workingDir>/strategies.json as active_trial cards. Returns number of newly added cards.
+    static int registerAdvancedTrialCards(const QString &workingDir);
 
     // Checks whether a Strategy Card matches a product's footwear category AND occasion/season
     // (e.g., blocks office/work cards for thigh-high stiletto boots or party/platform/glitter heels).
@@ -107,15 +124,23 @@ public:
                                             const QString &productSummary,
                                             QString *outReason = nullptr);
 
+    // Counts already-generated creatives per strategyCardId across <workingDir>/projects/generations/
+    // so short recurring batches always pick least-tested active trial cards first instead of
+    // repeatedly starving trials[1..N].
+    static QHash<QString, int> countGeneratedByCard(const QString &workingDir);
+
     // Picks a concrete executable Strategy Card for a generation slot (~65% proven winners,
-    // ~35% active trials), matching product category, occasion compatibility, and media kind.
+    // ~35% active trials — or 50% trials while untested 0-creative trials exist, or 100% trials
+    // when newStrategiesOnly is true), matching product category, occasion compatibility, and media kind.
     // explicitMediaKind (optional): "video" | "carousel" | "image" (defaults to isVideoSlot ? "video" : "carousel").
     static StrategyCard selectCardForSlot(const QString &workingDir,
                                           const QString &productCategory,
                                           bool isVideoSlot,
                                           int slotIndex,
                                           const QString &productSummary = {},
-                                          const QString &explicitMediaKind = {});
+                                          const QString &explicitMediaKind = {},
+                                          const QHash<QString, int> *generatedCountsByCard = nullptr,
+                                          bool newStrategiesOnly = false);
 
     // Evaluates active cards against direct per-card Save-First + Step-2 Creator Studio stats,
     // fast-kills losing beliefs/male-skewed trials (>=4 posts), promotes winners, and refills

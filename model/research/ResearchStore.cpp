@@ -1,4 +1,5 @@
 #include "ResearchStore.h"
+#include "McpCatalogClient.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -154,13 +155,20 @@ void ResearchStore::loadWorkspaceScope()
     bool hasIniBrand = false;
     bool hasIniCategories = false;
     bool hasIniLanguage = false;
+    bool hasIniMajorType = false;
+    bool hasIniMcpEndpoint = false;
     m_workspaceLanguage = QStringLiteral("English (US)");
+    m_workspaceMajorProductType.clear();
+    m_workspaceMcpEndpoint.clear();
+    m_workspaceMcpToken.clear();
     if (QFileInfo::exists(iniPath))
     {
         QSettings settings(iniPath, QSettings::IniFormat);
         hasIniBrand = settings.contains(QStringLiteral("Workspace/Brand"));
         hasIniCategories = settings.contains(QStringLiteral("Workspace/Categories"));
         hasIniLanguage = settings.contains(QStringLiteral("Workspace/Language"));
+        hasIniMajorType = settings.contains(QStringLiteral("Workspace/MajorProductType"));
+        hasIniMcpEndpoint = settings.contains(QStringLiteral("Workspace/McpEndpoint"));
         if (hasIniBrand)
         {
             m_workspaceBrand = settings.value(QStringLiteral("Workspace/Brand")).toString().trimmed();
@@ -184,6 +192,19 @@ void ResearchStore::loadWorkspaceScope()
             {
                 m_workspaceLanguage = lang;
             }
+        }
+        if (hasIniMajorType)
+        {
+            m_workspaceMajorProductType = settings.value(QStringLiteral("Workspace/MajorProductType"))
+                .toString().trimmed().toLower();
+        }
+        if (hasIniMcpEndpoint)
+        {
+            m_workspaceMcpEndpoint = settings.value(QStringLiteral("Workspace/McpEndpoint")).toString().trimmed();
+        }
+        if (settings.contains(QStringLiteral("Workspace/McpBearerToken")))
+        {
+            m_workspaceMcpToken = settings.value(QStringLiteral("Workspace/McpBearerToken")).toString().trimmed();
         }
     }
     if (!hasIniBrand && m_data.contains(QStringLiteral("workspaceBrand")))
@@ -223,6 +244,29 @@ void ResearchStore::loadWorkspaceScope()
             }
         }
     }
+    if (!hasIniMajorType || m_workspaceMajorProductType.isEmpty())
+    {
+        const QString jsonMajor = m_data.value(QStringLiteral("workspaceMajorProductType")).toString().trimmed().toLower();
+        m_workspaceMajorProductType = jsonMajor.isEmpty()
+            ? McpCatalogClient::inferMajorProductType(m_workspaceDir.dirName(), m_workspaceCategories)
+            : jsonMajor;
+    }
+    if (!hasIniMcpEndpoint && m_workspaceMcpEndpoint.isEmpty())
+    {
+        const QString jsonEp = m_data.value(QStringLiteral("workspaceMcpEndpoint")).toString().trimmed();
+        if (!jsonEp.isEmpty())
+        {
+            m_workspaceMcpEndpoint = jsonEp;
+        }
+        else
+        {
+            const QString brandHint = (m_workspaceBrand + QLatin1Char(' ') + m_workspaceDir.dirName()).toLower();
+            if (brandHint.contains(QLatin1String("pradize")))
+            {
+                m_workspaceMcpEndpoint = QStringLiteral("https://pradize.com/mcp/v1/");
+            }
+        }
+    }
 }
 
 bool ResearchStore::setWorkspaceLanguage(const QString &language)
@@ -230,7 +274,21 @@ bool ResearchStore::setWorkspaceLanguage(const QString &language)
     return setWorkspaceScope(m_workspaceBrand, m_workspaceCategories, language);
 }
 
-bool ResearchStore::setWorkspaceScope(const QString &brand, const QStringList &defaultCategories, const QString &language)
+bool ResearchStore::setWorkspaceMcpConfig(const QString &majorProductType,
+                                          const QString &mcpEndpoint,
+                                          const QString &mcpToken)
+{
+    return setWorkspaceScope(m_workspaceBrand, m_workspaceCategories, m_workspaceLanguage,
+                             majorProductType, mcpEndpoint, mcpToken, true);
+}
+
+bool ResearchStore::setWorkspaceScope(const QString &brand,
+                                      const QStringList &defaultCategories,
+                                      const QString &language,
+                                      const QString &majorProductType,
+                                      const QString &mcpEndpoint,
+                                      const QString &mcpToken,
+                                      bool updateMcpFields)
 {
     const QString cleanBrand = brand.trimmed();
     const QString cleanLanguage = language.trimmed().isEmpty()
@@ -245,6 +303,15 @@ bool ResearchStore::setWorkspaceScope(const QString &brand, const QStringList &d
             cleanCats.append(clean);
         }
     }
+    const QString cleanMajor = updateMcpFields
+        ? (majorProductType.trimmed().isEmpty()
+               ? McpCatalogClient::inferMajorProductType(m_workspaceDir.dirName(), cleanCats)
+               : majorProductType.trimmed().toLower())
+        : (m_workspaceMajorProductType.isEmpty()
+               ? McpCatalogClient::inferMajorProductType(m_workspaceDir.dirName(), cleanCats)
+               : m_workspaceMajorProductType);
+    const QString cleanMcpEndpoint = updateMcpFields ? mcpEndpoint.trimmed() : m_workspaceMcpEndpoint;
+    const QString cleanMcpToken = updateMcpFields ? mcpToken.trimmed() : m_workspaceMcpToken;
 
     if (!m_workspaceDir.exists())
     {
@@ -255,6 +322,22 @@ bool ResearchStore::setWorkspaceScope(const QString &brand, const QStringList &d
         settings.setValue(QStringLiteral("Workspace/Brand"), cleanBrand);
         settings.setValue(QStringLiteral("Workspace/Categories"), cleanCats);
         settings.setValue(QStringLiteral("Workspace/Language"), cleanLanguage);
+        settings.setValue(QStringLiteral("Workspace/MajorProductType"), cleanMajor);
+        if (updateMcpFields || !cleanMcpEndpoint.isEmpty())
+        {
+            settings.setValue(QStringLiteral("Workspace/McpEndpoint"), cleanMcpEndpoint);
+        }
+        if (updateMcpFields)
+        {
+            if (cleanMcpToken.isEmpty())
+            {
+                settings.remove(QStringLiteral("Workspace/McpBearerToken"));
+            }
+            else
+            {
+                settings.setValue(QStringLiteral("Workspace/McpBearerToken"), cleanMcpToken);
+            }
+        }
         settings.sync();
         if (settings.status() != QSettings::NoError)
         {
@@ -266,6 +349,9 @@ bool ResearchStore::setWorkspaceScope(const QString &brand, const QStringList &d
     m_workspaceBrand = cleanBrand;
     m_workspaceCategories = cleanCats;
     m_workspaceLanguage = cleanLanguage;
+    m_workspaceMajorProductType = cleanMajor;
+    m_workspaceMcpEndpoint = cleanMcpEndpoint;
+    m_workspaceMcpToken = cleanMcpToken;
 
     if (!m_readOnly)
     {
@@ -287,6 +373,15 @@ bool ResearchStore::setWorkspaceScope(const QString &brand, const QStringList &d
             next.insert(QStringLiteral("workspaceCategories"), QJsonArray::fromStringList(cleanCats));
         }
         next.insert(QStringLiteral("workspaceLanguage"), cleanLanguage);
+        next.insert(QStringLiteral("workspaceMajorProductType"), cleanMajor);
+        if (!cleanMcpEndpoint.isEmpty())
+        {
+            next.insert(QStringLiteral("workspaceMcpEndpoint"), cleanMcpEndpoint);
+        }
+        else
+        {
+            next.remove(QStringLiteral("workspaceMcpEndpoint"));
+        }
         return save(next);
     }
     emit changed();

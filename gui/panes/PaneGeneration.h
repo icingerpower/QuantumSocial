@@ -542,7 +542,9 @@ private:
     QDir _finalizeGeneration(int row, const QUuid &projectId,
                              const QStringList &outputPaths, const QDir &jobStaging,
                              const QList<QUuid> &keptValueIds,
-                             QString *outShortCode = nullptr);
+                             QString *outShortCode = nullptr,
+                             const QList<QUuid> &sourceVideoIds = {},
+                             const QString &derivation = QStringLiteral("original"));
     static void _copyDirRecursively(const QString &sourcePath, const QString &targetPath);
     // Shows the given generation's video/image(s) at the top level of its
     // folder in the embedded preview, or the empty page if none exists yet.

@@ -2,6 +2,7 @@
 #include "InspirationAdaptationMethod.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -9,6 +10,7 @@
 #include <QSet>
 
 #include <algorithm>
+#include <limits>
 
 namespace {
 
@@ -178,6 +180,9 @@ QJsonObject StrategyEvolution::StrategyCard::toJson() const
         {QStringLiteral("visualDirection"), visualDirection},
         {QStringLiteral("hookTemplate"), hookTemplate},
         {QStringLiteral("overlayPolicy"), overlayPolicy},
+        {QStringLiteral("allowAllProductTypes"), allowAllProductTypes},
+        {QStringLiteral("productSelectionMode"), productSelectionMode},
+        {QStringLiteral("requiredProductCount"), requiredProductCount},
         {QStringLiteral("status"), status},
         {QStringLiteral("origin"), origin},
         {QStringLiteral("parentCardId"), parentCardId},
@@ -230,6 +235,30 @@ StrategyEvolution::StrategyCard StrategyEvolution::StrategyCard::fromJson(const 
     c.visualDirection = obj.value(QStringLiteral("visualDirection")).toString().trimmed();
     c.hookTemplate = obj.value(QStringLiteral("hookTemplate")).toString().trimmed();
     c.overlayPolicy = obj.value(QStringLiteral("overlayPolicy")).toString(QStringLiteral("auto")).trimmed();
+    c.allowAllProductTypes = obj.value(QStringLiteral("allowAllProductTypes")).toBool(
+        c.executionFormat == QLatin1String("walking_gaming_product_tags")
+        || c.executionFormat == QLatin1String("woman_talk_career_outfits")
+        || c.executionFormat == QLatin1String("high_status_man_gaming_glowup"));
+    c.productSelectionMode = obj.value(QStringLiteral("productSelectionMode")).toString(
+        (c.executionFormat == QLatin1String("winner_grid_2x2")
+         || c.executionFormat == QLatin1String("winner_hybrid_remix"))
+            ? QStringLiteral("winner_reuse")
+            : ((c.executionFormat == QLatin1String("ten_products_10s_photo")
+                || c.executionFormat == QLatin1String("ten_products_10s_ai")
+                || c.executionFormat == QLatin1String("two_women_sisterhood_quotes"))
+                   ? QStringLiteral("mcp_same_type_group")
+                   : (c.allowAllProductTypes ? QStringLiteral("mcp_outfit_set") : QStringLiteral("inherit")))).trimmed();
+    c.requiredProductCount = obj.value(QStringLiteral("requiredProductCount")).toInt(
+        (c.executionFormat == QLatin1String("ten_products_10s_photo")
+         || c.executionFormat == QLatin1String("ten_products_10s_ai"))
+            ? 10
+            : (c.executionFormat == QLatin1String("woman_talk_career_outfits")
+                   ? 5
+                   : (c.executionFormat == QLatin1String("walking_gaming_product_tags")
+                          ? 4
+                          : (c.executionFormat == QLatin1String("two_women_sisterhood_quotes")
+                                 ? 2
+                                 : (c.executionFormat == QLatin1String("winner_grid_2x2") ? 0 : 1)))));
     c.status = obj.value(QStringLiteral("status")).toString(QStringLiteral("active_trial")).trimmed();
     c.origin = obj.value(QStringLiteral("origin")).toString(QStringLiteral("seed")).trimmed();
     c.parentCardId = obj.value(QStringLiteral("parentCardId")).toString().trimmed();
@@ -266,7 +295,7 @@ StrategyEvolution::EvolutionState StrategyEvolution::EvolutionState::fromJson(co
 {
     EvolutionState st;
     st.schemaVersion = obj.value(QStringLiteral("schemaVersion")).toInt(1);
-    st.maxConcurrentTrials = qBound(1, obj.value(QStringLiteral("maxConcurrentTrials")).toInt(3), 8);
+    st.maxConcurrentTrials = qBound(1, obj.value(QStringLiteral("maxConcurrentTrials")).toInt(3), 24);
     const QString mode = obj.value(QStringLiteral("nextReplacementMode")).toString().trimmed();
     st.nextReplacementMode = (mode == QLatin1String("explore_new"))
         ? QStringLiteral("explore_new")
@@ -327,6 +356,36 @@ StrategyEvolution::EvolutionState StrategyEvolution::loadOrSeed(const QString &w
     seeded.updatedAtUtc = nowUtc;
     seeded.cards = defaultSeedCards(nowUtc);
     return seeded;
+}
+
+int StrategyEvolution::registerAdvancedTrialCards(const QString &workingDir)
+{
+    if (workingDir.trimmed().isEmpty())
+    {
+        return 0;
+    }
+    EvolutionState st = loadOrSeed(workingDir);
+    QSet<QString> have;
+    for (const auto &c : st.cards)
+    {
+        have.insert(c.id);
+    }
+    int added = 0;
+    for (const auto &adv : advancedTrialCards())
+    {
+        if (!have.contains(adv.id))
+        {
+            st.cards.append(adv);
+            have.insert(adv.id);
+            ++added;
+        }
+    }
+    if (added > 0)
+    {
+        st.maxConcurrentTrials = qMax(st.maxConcurrentTrials, 12);
+        save(workingDir, st);
+    }
+    return added;
 }
 
 bool StrategyEvolution::save(const QString &workingDir, const EvolutionState &state)
@@ -497,6 +556,230 @@ QStringList StrategyEvolution::womenQuoteBank()
         QStringLiteral("Confidence starts the second your heels hit the floor.")
     };
     return kQuotes;
+}
+
+QStringList StrategyEvolution::sisterhoodQuoteBank()
+{
+    static const QStringList kSisterhoodQuotes = {
+        QStringLiteral("Real sisterhood is adjusting her crown—and lending her your best heels."),
+        QStringLiteral("Surround yourself with women who clap louder when you walk in taller."),
+        QStringLiteral("Two women, zero competition, effortless standards."),
+        QStringLiteral("Best friends don't let best friends settle for boring shoes."),
+        QStringLiteral("Send this to the friend who always makes you dress 10x better."),
+        QStringLiteral("When your best friend upgrades her standards, you both walk taller."),
+        QStringLiteral("Sisterhood means fixing her coat, hyping her outfit, and owning the room together."),
+        QStringLiteral("Find a friend who matches your ambition—and your heels.")
+    };
+    return kSisterhoodQuotes;
+}
+
+QList<QPair<QString, QString>> StrategyEvolution::highStatusCareerBank()
+{
+    static const QList<QPair<QString, QString>> kCareers = {
+        {QStringLiteral("CEO"),
+         QStringLiteral("Sculpted tailored charcoal or ivory power blazer dress, structured luxury leather tote, minimalist gold watch, and exact Pradize heels.")},
+        {QStringLiteral("Corporate Lawyer"),
+         QStringLiteral("Sharp midnight-navy double-breasted tailored pantsuit over crisp silk blouse, sleek leather folio, and exact Pradize pointed pumps.")},
+        {QStringLiteral("AI Engineer"),
+         QStringLiteral("Minimalist quiet-luxury black cashmere turtleneck, tailored architectural wool coat, sleek trousers, and exact Pradize heels.")},
+        {QStringLiteral("VP of Marketing"),
+         QStringLiteral("Belted warm camel wool coat draped over a chic monochrome midi dress with structured designer handbag and exact Pradize heels.")},
+        {QStringLiteral("Chief People Officer"),
+         QStringLiteral("Refined warm taupe cashmere knit paired with a tailored high-waisted midi skirt, pearl-gold accents, and exact Pradize heels.")},
+        {QStringLiteral("Architect"),
+         QStringLiteral("Sculptural all-black monochrome wool coat, razor-sharp wide-leg tailored trousers, sleek structured bag, and exact Pradize heels.")},
+        {QStringLiteral("Creative Director"),
+         QStringLiteral("Editorial belted oversized blazer, lustrous satin midi skirt, bold sculptural gold earrings, and exact Pradize statement heels.")},
+        {QStringLiteral("Founder"),
+         QStringLiteral("Timeless tailored bouclé two-piece skirt set with structured top-handle leather bag and exact Pradize heels.")},
+        {QStringLiteral("Investment Banker"),
+         QStringLiteral("Tailored obsidian pencil midi dress with long tailored wool coat over shoulders and exact Pradize stiletto pumps.")}
+    };
+    return kCareers;
+}
+
+QList<StrategyEvolution::StrategyCard> StrategyEvolution::advancedTrialCards()
+{
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+    auto makeAdv = [&](const QString &id,
+                       const QString &name,
+                       const QString &execFmt,
+                       int durSec,
+                       const QString &axis,
+                       const QString &topicId,
+                       const QStringList &steps,
+                       const QString &visDir,
+                       const QString &hook,
+                       const QString &overlayPol,
+                       bool allowAllTypes,
+                       const QString &prodMode,
+                       int reqCount) {
+        StrategyCard c = makeSeedCard(
+            id, name, execFmt, execFmt, QStringLiteral("video"), durSec,
+            QStringLiteral("all"), axis, topicId, QString{}, steps,
+            visDir, hook, overlayPol, QStringLiteral("active_trial"), nowUtc);
+        c.origin = QStringLiteral("seed_v3");
+        c.allowAllProductTypes = allowAllTypes;
+        c.productSelectionMode = prodMode;
+        c.requiredProductCount = reqCount;
+        return c;
+    };
+
+    return {
+        // 1A. 10 Pradize Products in 10s — Fast Photo/Worn Beats (Zero Video-AI Quota)
+        makeAdv(
+            QStringLiteral("ten_products_10s_photo_beats"),
+            QStringLiteral("10s Rapid Showcase: 10 Pradize Products (Photo Beats + pradize.com)"),
+            QStringLiteral("ten_products_10s_photo"),
+            10,
+            QStringLiteral("product_discovery"),
+            QStringLiteral("ten_products_10s_photo"),
+            {},
+            QStringLiteral("Exact 10.0s rapid showcase displaying 10 distinct Pradize catalog models (1.0s punch-zoom beat each) with pinned 'pradize.com' header and 2-word item tags."),
+            QStringLiteral("10 Pradize heels in 10 seconds — which # is yours?"),
+            QStringLiteral("brand_top"),
+            false,
+            QStringLiteral("mcp_same_type_group"),
+            10),
+        // 1B. 10 Pradize Products in 10s — AI-Animated Beats
+        makeAdv(
+            QStringLiteral("ten_products_10s_ai_beats"),
+            QStringLiteral("10s Rapid Showcase: 10 Pradize Products (AI-Animated Beats + pradize.com)"),
+            QStringLiteral("ten_products_10s_ai"),
+            10,
+            QStringLiteral("product_discovery"),
+            QStringLiteral("ten_products_10s_ai"),
+            {},
+            QStringLiteral("Exact 10.0s AI-animated rapid showcase featuring 10 distinct Pradize catalog products (1.0s live motion cut per model) with pinned 'pradize.com' header and 2-word item tags."),
+            QStringLiteral("10 Pradize pairs in 10s — pause on your favorite"),
+            QStringLiteral("brand_top"),
+            false,
+            QStringLiteral("mcp_same_type_group"),
+            10),
+        // 2. High-Status Handsome Man (2s) -> Woman Arrives at His Side Wearing Pradize
+        makeAdv(
+            QStringLiteral("high_status_man_delayed_reveal"),
+            QStringLiteral("High-Status Man Opener → Woman Enters at 2s in Pradize"),
+            QStringLiteral("high_status_man_delayed_reveal"),
+            8,
+            QStringLiteral("aspirational_couple"),
+            QStringLiteral("high_status_delayed_reveal"),
+            {
+                QStringLiteral("Opening 2.0s: Handsome high-status man in a tailored charcoal wool coat standing/walking alone in a luxury light-colored marble hotel lobby — zero woman in frame yet."),
+                QStringLiteral("Reveal (2.0s–8.0s): Elegant woman enters seamlessly at his side wearing OUR EXACT PRADIZE PRODUCT; camera glides to showcase her heels and the high-status couple walking together.")
+            },
+            QStringLiteral("2-beat delayed reveal: 2.0s solo handsome high-status man hook, followed by a radiant woman arriving at his side in our exact Pradize footwear and luxury winter look."),
+            QStringLiteral("Wait for who walks in beside him…"),
+            QStringLiteral("clean"),
+            false,
+            QStringLiteral("inherit"),
+            1),
+        // 3. High-Status Man (2 views) -> Underdressed Woman Arrives -> Surprise -> Gaming pradize.com Glow-Up
+        makeAdv(
+            QStringLiteral("high_status_man_gaming_glowup"),
+            QStringLiteral("High-Status Man (2 Views) → Underdressed Arrival → pradize.com Gaming Glow-Up"),
+            QStringLiteral("high_status_man_gaming_glowup"),
+            9,
+            QStringLiteral("gaming_transformation"),
+            QStringLiteral("high_status_gaming_glowup"),
+            {
+                QStringLiteral("Beat 1 (2.0s, 2 camera views): Handsome high-status man in a tailored suit/coat waiting at a luxury marble hotel entrance, shown across 2 sharp cinematic camera angles."),
+                QStringLiteral("Beat 2 (2.0s): Woman walks up visibly underdressed and overly casual (oversized baggy hoodie, worn sweatpants, messy bun, plain flat sneakers); the man pauses in unmistakable polite surprise."),
+                QStringLiteral("Beat 3 (5.0s, Gaming Glow-Up): Instant pradize.com gaming RPG level-up flash transforms her into a radiant top model wearing a tailored Pradize outfit and exact Pradize heels; the high-status couple smiles and strides off together.")
+            },
+            QStringLiteral("3-beat cinematic gaming transformation: 2-angle handsome high-status man -> underdressed casual arrival & surprise pause -> pradize.com RPG glow-up overlay + SFX into top-model couture & heels."),
+            QStringLiteral("Watch what happens after the pradize.com upgrade"),
+            QStringLiteral("gaming_rpg"),
+            true,
+            QStringLiteral("mcp_outfit_set"),
+            1),
+        // 4. Two Women Trying Outfits / Walking Together + Sisterhood Quotes
+        makeAdv(
+            QStringLiteral("two_women_sisterhood_quotes"),
+            QStringLiteral("2 Women Together + Sisterhood Quote"),
+            QStringLiteral("two_women_sisterhood_quotes"),
+            6,
+            QStringLiteral("women_sisterhood"),
+            QStringLiteral("sisterhood_quotes"),
+            {},
+            QStringLiteral("Two confident, stylish women (best friends / sisterhood energy) walking and laughing together in a bright luxury hotel lobby or upscale avenue, wearing 2 complementary exact Pradize pairs with clean upper space for a relatable sisterhood quote."),
+            QStringLiteral("Real sisterhood is adjusting her crown—and lending her your best heels."),
+            QStringLiteral("elegance_serif"),
+            false,
+            QStringLiteral("mcp_same_type_group"),
+            2),
+        // 5. Woman Walking in Pradize Outfits/Heels + Gaming 2-Word Product Tag Every 2s
+        makeAdv(
+            QStringLiteral("walking_gaming_product_tags"),
+            QStringLiteral("Walking Outfits + 2-Word Gaming Product Tags (2s / Outfit)"),
+            QStringLiteral("walking_gaming_product_tags"),
+            8,
+            QStringLiteral("gaming_product_showcase"),
+            QStringLiteral("walking_2word_gaming_tags"),
+            {
+                QStringLiteral("Beat 1 (0-2s): Woman walking confidently forward in Outfit #1 + Pradize footwear."),
+                QStringLiteral("Beat 2 (2-4s): Seamless mid-stride cut to Outfit #2 + Pradize footwear."),
+                QStringLiteral("Beat 3 (4-6s): Seamless mid-stride cut to Outfit #3 + Pradize footwear."),
+                QStringLiteral("Beat 4 (6-8s): Seamless mid-stride cut to Outfit #4 + Pradize footwear.")
+            },
+            QStringLiteral("4 concatenated 2.0s walking clips (8.0s total) showcasing real Pradize outfits/heels with a sleek gaming HUD popping up a 2-word product tag (e.g. 'Frida Boots', 'Évelyne Dress') + unlock chime every 2.0s."),
+            QStringLiteral("Which Pradize item are you equipping first?"),
+            QStringLiteral("gaming_tag"),
+            true,
+            QStringLiteral("mcp_outfit_set"),
+            4),
+        // 6. Woman Talking/Presenting + pradize.com Title + High-Status Job Title Every 2s
+        makeAdv(
+            QStringLiteral("woman_talk_career_outfits"),
+            QStringLiteral("High-Status Career Outfits: pradize.com + Job Title Every 2s"),
+            QStringLiteral("woman_talk_career_outfits"),
+            10,
+            QStringLiteral("women_career_status"),
+            QStringLiteral("career_outfits_2s"),
+            {
+                QStringLiteral("CEO"),
+                QStringLiteral("Corporate Lawyer"),
+                QStringLiteral("AI Engineer"),
+                QStringLiteral("VP of Marketing"),
+                QStringLiteral("Chief People Officer")
+            },
+            QStringLiteral("5 concatenated 2.0s clips (10.0s total) of an expressive woman talking/presenting confidently while her Pradize outfit + heels transform every 2.0s under a pinned 'pradize.com' title and bold high-status career title."),
+            QStringLiteral("Dress for the title you're claiming — which career look wins?"),
+            QStringLiteral("brand_top"),
+            true,
+            QStringLiteral("mcp_outfit_set"),
+            5),
+        // 7A. Winner Video Reuse #1 — 4 Close Successful Videos in a 2x2 Grid (Zero Video-AI Quota)
+        makeAdv(
+            QStringLiteral("winner_grid_2x2"),
+            QStringLiteral("Winner Reuse: 4 Close Top Videos in 2×2 Grid (>=55% Women, >=650 Views)"),
+            QStringLiteral("winner_grid_2x2"),
+            7,
+            QStringLiteral("winner_reuse"),
+            QStringLiteral("winner_quad_grid_2x2"),
+            {},
+            QStringLiteral("Synchronized 2x2 vertical grid playing 4 proven close winning videos (>=55% women, >=650 views) simultaneously with luxury 1-4 quadrant badges, 'pradize.com' header, and save-worthy poll hook."),
+            QStringLiteral("Which look wins: 1, 2, 3 or 4?"),
+            QStringLiteral("quadrant_grid"),
+            false,
+            QStringLiteral("winner_reuse"),
+            0),
+        // 7B. Winner Video Reuse #2 — Merge Winning Segment + Regenerate Fresh Part
+        makeAdv(
+            QStringLiteral("winner_hybrid_remix"),
+            QStringLiteral("Winner Reuse: Hybrid Remix (Keep Winning Cut + Regenerate Fresh Part)"),
+            QStringLiteral("winner_hybrid_remix"),
+            7,
+            QStringLiteral("winner_reuse"),
+            QStringLiteral("winner_hybrid_remix"),
+            {},
+            QStringLiteral("Slices the highest-impact segment from a proven winning video (>=55% women, >=650 views) and seamlessly merges it with a freshly regenerated opening hook or fresh Pradize payoff segment."),
+            QStringLiteral("Wait for the upgraded ending…"),
+            QStringLiteral("classic_black_pill"),
+            false,
+            QStringLiteral("winner_reuse"),
+            1)
+    };
 }
 
 QList<StrategyEvolution::StrategyCard> StrategyEvolution::carouselStarterCards()
@@ -679,13 +962,42 @@ bool StrategyEvolution::isCardCompatibleWithProduct(
     return true;
 }
 
+QHash<QString, int> StrategyEvolution::countGeneratedByCard(const QString &workingDir)
+{
+    QHash<QString, int> counts;
+    if (workingDir.trimmed().isEmpty())
+    {
+        return counts;
+    }
+    const QString gensRoot = QDir(workingDir).filePath(QStringLiteral("projects/generations"));
+    if (!QDir(gensRoot).exists())
+    {
+        return counts;
+    }
+    QDirIterator it(gensRoot, {QStringLiteral("creative_dna.json")}, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext())
+    {
+        QFile f(it.next());
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        const QJsonObject dna = QJsonDocument::fromJson(f.readAll()).object();
+        const QString cardId = dna.value(QStringLiteral("strategyCardId")).toString().trimmed();
+        if (!cardId.isEmpty())
+        {
+            counts[cardId] = counts.value(cardId, 0) + 1;
+        }
+    }
+    return counts;
+}
+
 StrategyEvolution::StrategyCard StrategyEvolution::selectCardForSlot(
     const QString &workingDir,
     const QString &productCategory,
     bool isVideoSlot,
     int slotIndex,
     const QString &productSummary,
-    const QString &explicitMediaKind)
+    const QString &explicitMediaKind,
+    const QHash<QString, int> *generatedCountsByCard,
+    bool newStrategiesOnly)
 {
     const EvolutionState st = loadOrSeed(workingDir);
     const QString catNorm = productCategory.trimmed().toLower();
@@ -781,18 +1093,57 @@ StrategyEvolution::StrategyCard StrategyEvolution::selectCardForSlot(
         }
         return {};
     }
-    // ~65% proven winners (slots 0, 1, 3, 4...), ~35% active trials (slots 2, 5, 8...).
-    // IMPORTANT: index trials by (slotAbs / 3) rather than (slotAbs % trials.size())!
-    // Otherwise when trials.size() == 3, (slotAbs % 3 == 2) ALWAYS maps to trials[2]
-    // and permanently starves trials[0] and trials[1].
+    // ~65% proven winners (slots 0, 1, 3, 4...), ~35% active trials (slots 2, 5, 8...),
+    // automatically boosted to 50% trials whenever untested (0-generated) active trials exist,
+    // or 100% active trials when newStrategiesOnly is requested.
+    // When generatedCountsByCard is provided, ALWAYS pick the least-generated active trial card
+    // first so short recurring daemon cycles (e.g. 5 videos/cycle) rotate evenly across ALL
+    // active trials instead of repeatedly picking trials[0].
     const int slotAbs = qAbs(slotIndex);
-    const bool pickTrial = (!trials.isEmpty()) && (winners.isEmpty() || ((slotAbs % 3) == 2));
+    bool hasUntestedTrial = false;
+    if (generatedCountsByCard)
+    {
+        for (const auto &t : trials)
+        {
+            if (generatedCountsByCard->value(t.id, 0) == 0)
+            {
+                hasUntestedTrial = true;
+                break;
+            }
+        }
+    }
+    const bool pickTrial = (!trials.isEmpty())
+        && (newStrategiesOnly
+            || winners.isEmpty()
+            || (hasUntestedTrial ? ((slotAbs % 2) == 1) : ((slotAbs % 3) == 2)));
     if (pickTrial)
     {
-        const int trialOrdinal = winners.isEmpty() ? slotAbs : (slotAbs / 3);
+        if (generatedCountsByCard)
+        {
+            int minGen = std::numeric_limits<int>::max();
+            for (const auto &t : trials)
+            {
+                minGen = qMin(minGen, generatedCountsByCard->value(t.id, 0));
+            }
+            QList<StrategyCard> leastTested;
+            for (const auto &t : trials)
+            {
+                if (generatedCountsByCard->value(t.id, 0) == minGen)
+                {
+                    leastTested.append(t);
+                }
+            }
+            const int tieOrdinal = (newStrategiesOnly || winners.isEmpty())
+                ? slotAbs
+                : (hasUntestedTrial ? (slotAbs / 2) : (slotAbs / 3));
+            return leastTested.at(tieOrdinal % leastTested.size());
+        }
+        const int trialOrdinal = (newStrategiesOnly || winners.isEmpty()) ? slotAbs : (slotAbs / 3);
         return trials.at(trialOrdinal % trials.size());
     }
-    const int winnerOrdinal = trials.isEmpty() ? slotAbs : (slotAbs - (slotAbs / 3));
+    const int winnerOrdinal = trials.isEmpty()
+        ? slotAbs
+        : (hasUntestedTrial ? (slotAbs - (slotAbs / 2)) : (slotAbs - (slotAbs / 3)));
     return winners.at(winnerOrdinal % winners.size());
 }
 
@@ -1161,8 +1512,24 @@ StrategyEvolution::EvolutionResult StrategyEvolution::evaluateAndEvolve(
             else
             {
                 bool foundExplore = false;
+                // First check advanced v3 trial cards so EXPLORE_NEW automatically explores them
+                for (const auto &adv : advancedTrialCards())
+                {
+                    if (!existingIds.contains(adv.id))
+                    {
+                        nextCard = adv;
+                        nextCard.origin = QStringLiteral("explore_new");
+                        nextCard.status = QStringLiteral("active_trial");
+                        nextCard.createdAtUtc = nowUtc;
+                        nextCard.updatedAtUtc = nowUtc;
+                        nextCard.statusReason = QStringLiteral("1:1 EXPLORE_NEW v3 strategy trial.");
+                        foundExplore = true;
+                        break;
+                    }
+                }
                 for (const auto &entry : kExploreCatalog)
                 {
+                    if (foundExplore) break;
                     if (!existingIds.contains(entry.id))
                     {
                         nextCard = makeSeedCard(

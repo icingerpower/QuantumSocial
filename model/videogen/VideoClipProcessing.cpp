@@ -739,6 +739,147 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::createKenBurnsVide
     co_return Result{err.isEmpty() ? destination : QString{}, err};
 }
 
+QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::createRapidShowcaseFromImages(
+    QStringList imagePaths, QString destination, double secondsPerImage, int width, int height)
+{
+    QStringList validImages;
+    for (const QString &p : imagePaths)
+    {
+        if (!p.trimmed().isEmpty() && QFileInfo::exists(p))
+        {
+            validImages.append(p);
+        }
+    }
+    if (validImages.isEmpty())
+    {
+        co_return Result{{}, QObject::tr("No valid images supplied for rapid product showcase.")};
+    }
+
+    const double beatSec = qBound(0.4, secondsPerImage, 4.0);
+    const int w = qMax(360, (width / 2) * 2);
+    const int h = qMax(640, (height / 2) * 2);
+    QDir().mkpath(QFileInfo(destination).absolutePath());
+    QTemporaryDir temp(QFileInfo(destination).absolutePath() + QStringLiteral("/.showcase-XXXXXX"));
+    if (!temp.isValid())
+    {
+        co_return Result{{}, QObject::tr("Could not create temporary showcase directory.")};
+    }
+
+    QStringList beatClips;
+    beatClips.reserve(validImages.size());
+    for (int i = 0; i < validImages.size(); ++i)
+    {
+        const QString beatOut = temp.filePath(QStringLiteral("beat_%1.mp4").arg(i, 2, 10, QLatin1Char('0')));
+        const auto beatRes = co_await createKenBurnsVideoFromImage(
+            validImages.at(i), beatOut, beatSec, w, h, i % 3);
+        if (!beatRes.error.isEmpty() || beatRes.path.isEmpty())
+        {
+            co_return Result{{}, beatRes.error.isEmpty()
+                ? QObject::tr("Failed to render showcase beat %1.").arg(i + 1)
+                : beatRes.error};
+        }
+        beatClips.append(beatRes.path);
+    }
+
+    if (beatClips.size() == 1)
+    {
+        const QString err = publish(beatClips.first(), destination);
+        co_return Result{err.isEmpty() ? destination : QString{}, err};
+    }
+    co_return co_await merge(beatClips, destination);
+}
+
+QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::composeGrid2x2(
+    QStringList fourClips, QString destination, double targetDurationSec, int width, int height)
+{
+    QStringList valid;
+    for (const QString &c : fourClips)
+    {
+        if (!c.trimmed().isEmpty() && QFileInfo::exists(c))
+        {
+            valid.append(c);
+        }
+    }
+    if (valid.size() < 4)
+    {
+        co_return Result{{}, QObject::tr("composeGrid2x2 requires 4 existing video clips (got %1).").arg(valid.size())};
+    }
+
+    double maxDur = 0.0;
+    double minDur = 1e9;
+    for (int i = 0; i < 4; ++i)
+    {
+        const auto info = co_await inspect(valid.at(i));
+        if (!info.error.isEmpty())
+        {
+            co_return Result{{}, info.error};
+        }
+        maxDur = qMax(maxDur, info.duration);
+        minDur = qMin(minDur, info.duration);
+    }
+    const double dur = (targetDurationSec > 0.5)
+        ? qBound(3.0, targetDurationSec, 15.0)
+        : qBound(4.5, (minDur > 0.5 && minDur < 1e8) ? qMax(minDur, 6.0) : maxDur, 10.0);
+
+    const int w = qMax(360, (width / 4) * 4);
+    const int h = qMax(640, (height / 4) * 4);
+    const int gap = 4;
+    const int cellW = ((w - gap) / 2 / 2) * 2;
+    const int cellH = ((h - gap) / 2 / 2) * 2;
+    const int totalW = cellW * 2 + gap;
+    const int totalH = cellH * 2 + gap;
+
+    QDir().mkpath(QFileInfo(destination).absolutePath());
+    QTemporaryDir temp(QFileInfo(destination).absolutePath() + QStringLiteral("/.grid2x2-XXXXXX"));
+    if (!temp.isValid())
+    {
+        co_return Result{{}, QObject::tr("Could not create temporary 2x2 grid directory.")};
+    }
+    const QString output = temp.filePath(QStringLiteral("grid_2x2.mp4"));
+
+    const QString filterComplex = QStringLiteral(
+        "color=c=#121216:s=%1x%2:r=30:d=%3[base];"
+        "[0:v]fps=30,scale=%4:%5:force_original_aspect_ratio=increase,crop=%4:%5,setsar=1,setpts=PTS-STARTPTS[v0];"
+        "[1:v]fps=30,scale=%4:%5:force_original_aspect_ratio=increase,crop=%4:%5,setsar=1,setpts=PTS-STARTPTS[v1];"
+        "[2:v]fps=30,scale=%4:%5:force_original_aspect_ratio=increase,crop=%4:%5,setsar=1,setpts=PTS-STARTPTS[v2];"
+        "[3:v]fps=30,scale=%4:%5:force_original_aspect_ratio=increase,crop=%4:%5,setsar=1,setpts=PTS-STARTPTS[v3];"
+        "[base][v0]overlay=x=0:y=0:shortest=1[b1];"
+        "[b1][v1]overlay=x=%6:y=0:shortest=1[b2];"
+        "[b2][v2]overlay=x=0:y=%7:shortest=1[b3];"
+        "[b3][v3]overlay=x=%6:y=%7:shortest=1,format=yuv420p[vout]")
+        .arg(totalW).arg(totalH)
+        .arg(QString::number(dur, 'f', 3))
+        .arg(cellW).arg(cellH)
+        .arg(cellW + gap).arg(cellH + gap);
+
+    QStringList args{
+        QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-threads"), QStringLiteral("2"),
+        QStringLiteral("-stream_loop"), QStringLiteral("-1"), QStringLiteral("-i"), valid.at(0),
+        QStringLiteral("-stream_loop"), QStringLiteral("-1"), QStringLiteral("-i"), valid.at(1),
+        QStringLiteral("-stream_loop"), QStringLiteral("-1"), QStringLiteral("-i"), valid.at(2),
+        QStringLiteral("-stream_loop"), QStringLiteral("-1"), QStringLiteral("-i"), valid.at(3),
+        QStringLiteral("-f"), QStringLiteral("lavfi"),
+        QStringLiteral("-i"), QStringLiteral("anullsrc=channel_layout=stereo:sample_rate=44100"),
+        QStringLiteral("-filter_complex"), filterComplex,
+        QStringLiteral("-map"), QStringLiteral("[vout]"),
+        QStringLiteral("-map"), QStringLiteral("4:a:0"),
+        QStringLiteral("-t"), QString::number(dur, 'f', 3),
+        QStringLiteral("-c:v"), QStringLiteral("libx264"),
+        QStringLiteral("-preset"), QStringLiteral("veryfast"), QStringLiteral("-crf"), QStringLiteral("19"),
+        QStringLiteral("-c:a"), QStringLiteral("aac"), QStringLiteral("-b:a"), QStringLiteral("128k"),
+        QStringLiteral("-movflags"), QStringLiteral("+faststart"),
+        output
+    };
+    const auto res = co_await run(QStringLiteral("ffmpeg"), args, 240000);
+    if (!res.error.isEmpty())
+    {
+        co_return Result{{}, res.error};
+    }
+    const QString err = publish(output, destination);
+    co_return Result{err.isEmpty() ? destination : QString{}, err};
+}
+
 QCoro::Task<VideoClipProcessing::VideoMetadata> VideoClipProcessing::probeMetadata(QString source)
 {
     const auto info = co_await inspect(source);

@@ -53,6 +53,9 @@ public:
         double startSec = 0.0;
         double endSec = 2.0;
         // "subtitle" (lower-middle) | "hook" (upper-safe) | "cta" (center-lower brand card)
+        // | "brand_top" (pinned pradize.com luxury header) | "job_sub" (career title directly below brand_top)
+        // | "gaming_tag" (compact 2-word gaming HUD tag with RPG brackets & pradize.com micro-badge)
+        // | "quadrant_grid" (subtle 1/2/3/4 numbered badges for a 2x2 winner video grid)
         QString placement = QStringLiteral("subtitle");
 
         QJsonObject toJson() const;

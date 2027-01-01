@@ -9,6 +9,7 @@ QT_END_NAMESPACE
 
 class QComboBox;
 class QLabel;
+class QLineEdit;
 class QPushButton;
 class QShowEvent;
 class QTableWidget;
@@ -52,6 +53,9 @@ private:
     ResearchStore *m_researchStore = nullptr;
     QComboBox *m_comboWorkspaceBrand = nullptr;
     QComboBox *m_comboWorkspaceLanguage = nullptr;
+    QComboBox *m_comboWorkspaceMajorProductType = nullptr;
+    QLineEdit *m_editWorkspaceMcpEndpoint = nullptr;
+    QLineEdit *m_editWorkspaceMcpToken = nullptr;
     ProductTypeSelector *m_selectorWorkspaceCategories = nullptr;
     QPushButton *m_btnSaveWorkspaceScope = nullptr;
     QPushButton *m_btnReimportScopedCatalog = nullptr;

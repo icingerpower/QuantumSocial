@@ -148,6 +148,43 @@ public:
                                                    const QString &subFormat,
                                                    const QStringList &companionProductFiles = {},
                                                    const QStringList &companionProductSummaries = {});
+    // 7. New v3 Narrative, Sisterhood, Career & Winner-Remix Prompt Builders:
+    //    - High-status handsome man alone opener (Beat 1, 2.0s) & woman delayed reveal at his side (Beat 2)
+    static QString buildDelayedManRevealBeat1FramePrompt(const PromptContext &ctx, bool twoCameraViews = false);
+    static QString buildDelayedManRevealBeat1VideoPrompt(const PromptContext &ctx, bool twoCameraViews = false);
+    static QString buildDelayedManRevealBeat2FramePrompt(const PromptContext &ctx,
+                                                         const QString &manBeat1FrameFile);
+    static QString buildDelayedManRevealBeat2VideoPrompt(const PromptContext &ctx);
+    //    - Gaming glow-up: Beat 2 (underdressed/casual woman + man's polite surprise) & Beat 3 (top-model glow-up)
+    static QString buildGamingGlowUpUnderdressedFramePrompt(const PromptContext &ctx,
+                                                            const QString &manBeat1FrameFile);
+    static QString buildGamingGlowUpUnderdressedVideoPrompt(const PromptContext &ctx);
+    static QString buildGamingGlowUpTopModelFramePrompt(const PromptContext &ctx,
+                                                        const QString &underdressedFrameFile,
+                                                        const QString &outfitFile = {},
+                                                        const QString &outfitSummary = {});
+    static QString buildGamingGlowUpTopModelVideoPrompt(const PromptContext &ctx);
+    //    - Two women together + sisterhood quote
+    static QString buildTwoWomenSisterhoodFramePrompt(const PromptContext &ctx,
+                                                      const QString &secondProductFile,
+                                                      const QString &secondProductSummary);
+    static QString buildTwoWomenSisterhoodVideoPrompt(const PromptContext &ctx);
+    //    - Woman walking/talking career outfit beat (2.0s per high-status career)
+    static QString buildCareerTalkBeatFramePrompt(const PromptContext &ctx,
+                                                  int beatNumber,
+                                                  int totalBeats,
+                                                  const QString &jobTitle,
+                                                  const QString &careerOutfitBrief,
+                                                  const QString &previousFrameFile = {},
+                                                  const QString &garmentRefFile = {},
+                                                  const QString &garmentSummary = {});
+    static QString buildCareerTalkBeatVideoPrompt(const PromptContext &ctx,
+                                                  const QString &jobTitle,
+                                                  bool expressiveTalking = true);
+    //    - Winner Hybrid Remix: fresh hook or fresh payoff anchored to a proven winner's boundary frame
+    static QString buildWinnerHybridRemixVideoPrompt(const PromptContext &ctx,
+                                                     const QString &remixMode,
+                                                     const QString &winnerProductSummary);
 
     // Seasonal, product-occasion & silhouette coherence helpers
     static QDate effectiveCurrentDate();

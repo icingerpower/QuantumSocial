@@ -18,6 +18,7 @@
 #include "model/research/AiInspirationScout.h"
 #include "model/research/InspirationAdaptationMethod.h"
 #include "model/research/ResearchStore.h"
+#include "model/research/StrategyEvolution.h"
 #include "model/storytelling/StorySchemas.h"
 #include "model/videogen/AbstractGenerationMethod.h"
 #include "model/videogen/AbstractVideoGenerator.h"
@@ -862,6 +863,33 @@ QWidget *PaneWorkflow::_buildStep1Page()
     m_spinGenPerProduct->setValue(uiSettings.value(QStringLiteral("autoBatch/generationsPerProduct"), 2).toInt());
     form->addRow(tr("Generations per product (each format):"), m_spinGenPerProduct);
 
+    auto *prodSrcRow = new QHBoxLayout;
+    prodSrcRow->setContentsMargins(0, 0, 0, 0);
+    prodSrcRow->setSpacing(6);
+    m_comboProductSource = new QComboBox(rightBox);
+    m_comboProductSource->setObjectName(QStringLiteral("comboWorkflowProductSource"));
+    m_comboProductSource->addItem(tr("Hybrid (Selected + MCP Outfits/Pairs)"), QStringLiteral("hybrid"));
+    m_comboProductSource->addItem(tr("MCP Auto-Discovery (Pradize Bestsellers)"), QStringLiteral("mcp_auto"));
+    m_comboProductSource->addItem(tr("Manual Selected Products Only"), QStringLiteral("manual"));
+    const QString savedProdSrc = uiSettings.value(
+        QStringLiteral("autoBatch/productSource"), QStringLiteral("hybrid")).toString();
+    const int psIdx = m_comboProductSource->findData(savedProdSrc);
+    m_comboProductSource->setCurrentIndex(psIdx >= 0 ? psIdx : 0);
+    m_comboProductSource->setToolTip(
+        tr("Choose whether products come from your checked list, Hybrid (checked hero + MCP companions/outfits), "
+           "or pure MCP Auto-Discovery.\n"
+           "MCP obeys this working directory's Major Product Type (Settings tab, e.g. mostly Heels) "
+           "unless a strategy enables 'Pick all product types' (such as full outfit strategies)."));
+    m_spinMcpProductCount = new QSpinBox(rightBox);
+    m_spinMcpProductCount->setObjectName(QStringLiteral("spinWorkflowMcpProductCount"));
+    m_spinMcpProductCount->setRange(1, 20);
+    m_spinMcpProductCount->setSuffix(tr(" MCP prod(s)"));
+    m_spinMcpProductCount->setValue(uiSettings.value(QStringLiteral("autoBatch/mcpProductCount"), 3).toInt());
+    m_spinMcpProductCount->setEnabled(m_comboProductSource->currentData().toString() == QLatin1String("mcp_auto"));
+    prodSrcRow->addWidget(m_comboProductSource, 1);
+    prodSrcRow->addWidget(m_spinMcpProductCount);
+    form->addRow(tr("Product source (MCP):"), prodSrcRow);
+
     auto *repeatRow = new QHBoxLayout;
     repeatRow->setContentsMargins(0, 0, 0, 0);
     m_chkRepeatGeneration = new QCheckBox(tr("Repeat automatically every"), rightBox);
@@ -1169,6 +1197,15 @@ QWidget *PaneWorkflow::_buildStep1Page()
     stratArchiveRow->addWidget(m_btnManageStrategies);
     form->addRow(QString{}, stratArchiveRow);
 
+    m_chkNewStrategiesOnly = new QCheckBox(
+        tr("🧪 New strategies only (100% active trials, least-tested first)"), rightBox);
+    m_chkNewStrategiesOnly->setObjectName(QStringLiteral("checkWorkflowNewStrategiesOnly"));
+    m_chkNewStrategiesOnly->setToolTip(
+        tr("When checked, skips proven-winner slots and tests ONLY active trial strategies (automatically enabling "
+           "all new v3 strategies if not yet registered and rotating strictly least-tested first across cycles)."));
+    m_chkNewStrategiesOnly->setChecked(uiSettings.value(QStringLiteral("autoBatch/newStrategiesOnly"), false).toBool());
+    form->addRow(QString{}, m_chkNewStrategiesOnly);
+
     auto *aiPickerBox = new QVBoxLayout;
     aiPickerBox->setContentsMargins(0, 2, 0, 2);
     aiPickerBox->setSpacing(4);
@@ -1399,6 +1436,25 @@ QWidget *PaneWorkflow::_buildStep1Page()
     connect(m_spinGenPerProduct, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) {
         _updateStep1SummaryAndButtons();
     });
+    if (m_comboProductSource)
+    {
+        connect(m_comboProductSource, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+            if (m_spinMcpProductCount)
+            {
+                m_spinMcpProductCount->setEnabled(
+                    m_comboProductSource->currentData().toString() == QLatin1String("mcp_auto"));
+            }
+            _saveStep1Settings();
+            _updateStep1SummaryAndButtons();
+        });
+    }
+    if (m_spinMcpProductCount)
+    {
+        connect(m_spinMcpProductCount, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) {
+            _saveStep1Settings();
+            _updateStep1SummaryAndButtons();
+        });
+    }
     connect(m_comboPromptCli, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         if (auto *cli = m_comboPromptCli->currentData().value<AbstractCli *>())
         {
@@ -1442,6 +1498,13 @@ QWidget *PaneWorkflow::_buildStep1Page()
     });
     connect(m_chkStoryShowPrice, &QCheckBox::toggled, this, [this](bool) { _saveStep1Settings(); });
     connect(m_chkStoryTeaserMode, &QCheckBox::toggled, this, [this](bool) { _saveStep1Settings(); });
+    if (m_chkNewStrategiesOnly)
+    {
+        connect(m_chkNewStrategiesOnly, &QCheckBox::toggled, this, [this](bool) {
+            _saveStep1Settings();
+            _updateStep1SummaryAndButtons();
+        });
+    }
     connect(m_chkRepeatGeneration, &QCheckBox::toggled, this, [this](bool) {
         _saveStep1Settings();
         _updateStep1SummaryAndButtons();
@@ -2523,7 +2586,13 @@ QStringList PaneWorkflow::_checkedStep1ProductIds() const
 
 void PaneWorkflow::_updateStep1SummaryAndButtons()
 {
-    const int checkedCount = m_checkedProductIds.size();
+    const QString prodSource = m_comboProductSource
+        ? m_comboProductSource->currentData().toString()
+        : QStringLiteral("manual");
+    const bool mcpAutoMode = (prodSource == QLatin1String("mcp_auto"));
+    const int checkedCount = mcpAutoMode
+        ? (m_spinMcpProductCount ? m_spinMcpProductCount->value() : 3)
+        : m_checkedProductIds.size();
     int formatCount = 0;
     if (m_chkFormatVideo && m_chkFormatVideo->isChecked()) ++formatCount;
     if (m_chkFormatCarousel && m_chkFormatCarousel->isChecked()) ++formatCount;
@@ -2616,6 +2685,18 @@ void PaneWorkflow::_saveStep1Settings() const
     }
     QSettings settings(m_store->directory().filePath(QStringLiteral("ui.ini")), QSettings::IniFormat);
     settings.setValue(QStringLiteral("autoBatch/generationsPerProduct"), m_spinGenPerProduct->value());
+    if (m_comboProductSource)
+    {
+        settings.setValue(QStringLiteral("autoBatch/productSource"), m_comboProductSource->currentData().toString());
+    }
+    if (m_spinMcpProductCount)
+    {
+        settings.setValue(QStringLiteral("autoBatch/mcpProductCount"), m_spinMcpProductCount->value());
+    }
+    if (m_chkNewStrategiesOnly)
+    {
+        settings.setValue(QStringLiteral("autoBatch/newStrategiesOnly"), m_chkNewStrategiesOnly->isChecked());
+    }
     if (m_chkRepeatGeneration)
     {
         settings.setValue(QStringLiteral("autoBatch/repeatEveryHoursEnabled"), m_chkRepeatGeneration->isChecked());
@@ -3056,6 +3137,11 @@ void PaneWorkflow::openStrategyArchiveDialog()
     auto *activeHdr = new QHBoxLayout;
     activeHdr->addWidget(new QLabel(tr("<b>Active && Testing Strategies</b>"), &dlg));
     activeHdr->addStretch();
+    auto *btnEnableV3 = new QPushButton(tr("✨ Enable New v3 Strategies"), &dlg);
+    btnEnableV3->setObjectName(QStringLiteral("buttonDialogEnableV3Strategies"));
+    btnEnableV3->setToolTip(
+        tr("Adds the 9 new MCP, narrative, gaming-tag, career-outfit, and winner-video-reuse strategy cards to strategies.json."));
+    activeHdr->addWidget(btnEnableV3);
     auto *btnArchSel = new QPushButton(tr("Archive Selected"), &dlg);
     btnArchSel->setObjectName(QStringLiteral("buttonDialogArchiveStrategy"));
     btnArchSel->setEnabled(false);
@@ -3208,6 +3294,19 @@ void PaneWorkflow::openStrategyArchiveDialog()
             const auto exp = SocialStatistics::summarizeReferenceExperiment(m_videos);
             SocialStatistics::applyAutoArchiveStrategiesFromExperiment(exp);
         }
+        populate();
+        refreshStep1Products();
+    });
+    connect(btnEnableV3, &QPushButton::clicked, &dlg, [&]() {
+        const QString wd = m_store ? m_store->workspaceDirPath()
+                                   : WorkingDirectoryManager::instance()->workingDir().absolutePath();
+        const int added = StrategyEvolution::registerAdvancedTrialCards(wd);
+        QMessageBox::information(
+            &dlg,
+            tr("v3 Strategies"),
+            added > 0
+                ? tr("Activated %1 new v3 strategy card(s) in strategies.json (10-product showcases, delayed man reveal, gaming glow-up, sisterhood quotes, 2s gaming tags, career outfits, 2x2 winner grid & hybrid remix).").arg(added)
+                : tr("All 9 v3 strategy cards are already registered in strategies.json."));
         populate();
         refreshStep1Products();
     });
@@ -3453,7 +3552,9 @@ void PaneWorkflow::startStep1Generation()
     _saveStep1Settings();
 
     const QStringList chosenIds = _checkedStep1ProductIds();
-    if (chosenIds.isEmpty())
+    const bool mcpAutoMode = m_comboProductSource
+        && m_comboProductSource->currentData().toString() == QLatin1String("mcp_auto");
+    if (chosenIds.isEmpty() && !mcpAutoMode)
     {
         return;
     }
@@ -3493,7 +3594,11 @@ void PaneWorkflow::startStep1Generation()
 
 QJsonObject PaneWorkflow::_buildUnrolledDaemonSpec(const QStringList &chosenIds) const
 {
-    if (!m_paneResearch || chosenIds.isEmpty())
+    const QString prodSource = m_comboProductSource
+        ? m_comboProductSource->currentData().toString()
+        : QStringLiteral("hybrid");
+    const bool mcpAutoMode = (prodSource == QLatin1String("mcp_auto"));
+    if (!m_paneResearch || (chosenIds.isEmpty() && !mcpAutoMode))
     {
         return QJsonObject{};
     }
@@ -3551,6 +3656,17 @@ QJsonObject PaneWorkflow::_buildUnrolledDaemonSpec(const QStringList &chosenIds)
                 m_chkAutoArchiveStrategies
                     ? m_chkAutoArchiveStrategies->isChecked()
                     : SocialStatistics::isAutoArchiveStrategiesEnabled());
+    spec.insert(QStringLiteral("newStrategiesOnly"),
+                m_chkNewStrategiesOnly && m_chkNewStrategiesOnly->isChecked());
+    spec.insert(QStringLiteral("productSelectionSource"), prodSource);
+    spec.insert(QStringLiteral("mcpProductCount"), m_spinMcpProductCount ? m_spinMcpProductCount->value() : 3);
+    if (m_store)
+    {
+        spec.insert(QStringLiteral("mcpEndpoint"), m_store->workspaceMcpEndpoint());
+        spec.insert(QStringLiteral("mcpToken"), m_store->workspaceMcpToken());
+        spec.insert(QStringLiteral("workspaceMajorProductType"), m_store->workspaceMajorProductType());
+        spec.insert(QStringLiteral("workspaceBrand"), m_store->workspaceBrand());
+    }
     spec.insert(QStringLiteral("suppressModalProgressDialog"), true);
     return spec;
 }
@@ -3562,10 +3678,14 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
         return;
     }
     const QStringList chosenIds = _checkedStep1ProductIds();
+    const QString prodSource = m_comboProductSource
+        ? m_comboProductSource->currentData().toString()
+        : QStringLiteral("hybrid");
+    const bool mcpAutoMode = (prodSource == QLatin1String("mcp_auto"));
     QJsonObject spec;
     if (m_genDaemonActive)
     {
-        if (!chosenIds.isEmpty())
+        if (!chosenIds.isEmpty() || mcpAutoMode)
         {
             spec = _buildUnrolledDaemonSpec(chosenIds);
         }
@@ -3574,7 +3694,7 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
             spec = m_genDaemonBatchSpec;
         }
     }
-    else if (!chosenIds.isEmpty())
+    else if (!chosenIds.isEmpty() || mcpAutoMode)
     {
         spec = m_paneResearch->buildAutoBatchSpec(
             chosenIds,
@@ -3606,6 +3726,17 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
                     m_chkAutoArchiveStrategies
                         ? m_chkAutoArchiveStrategies->isChecked()
                         : SocialStatistics::isAutoArchiveStrategiesEnabled());
+        spec.insert(QStringLiteral("newStrategiesOnly"),
+                    m_chkNewStrategiesOnly && m_chkNewStrategiesOnly->isChecked());
+        spec.insert(QStringLiteral("productSelectionSource"), prodSource);
+        spec.insert(QStringLiteral("mcpProductCount"), m_spinMcpProductCount ? m_spinMcpProductCount->value() : 3);
+        if (m_store)
+        {
+            spec.insert(QStringLiteral("mcpEndpoint"), m_store->workspaceMcpEndpoint());
+            spec.insert(QStringLiteral("mcpToken"), m_store->workspaceMcpToken());
+            spec.insert(QStringLiteral("workspaceMajorProductType"), m_store->workspaceMajorProductType());
+            spec.insert(QStringLiteral("workspaceBrand"), m_store->workspaceBrand());
+        }
         spec.insert(QStringLiteral("suppressModalProgressDialog"), true);
     }
     if (spec.isEmpty())

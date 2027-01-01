@@ -86,6 +86,18 @@ QCoro::Task<Result> createKenBurnsVideoFromImage(QString imagePath, QString dest
                                                  double durationSec = 5.0,
                                                  int width = 720, int height = 1280,
                                                  int panVariant = 0);
+// Render a fast multi-product showcase video (e.g. 10 Pradize products × 1.0s = 10.0s)
+// from real product/editorial images using alternating punch-zoom motion beats, merged into
+// a single normalized 9:16 H.264 MP4 with silent AAC audio ready for overlays / TikTok sound.
+QCoro::Task<Result> createRapidShowcaseFromImages(QStringList imagePaths, QString destination,
+                                                  double secondsPerImage = 1.0,
+                                                  int width = 720, int height = 1280);
+// Compose 4 successful videos into a synchronized 2x2 vertical grid playing all 4 clips
+// simultaneously (each quadrant scaled/cropped to half canvas with clean hairline dividers,
+// looping any shorter clip up to targetDurationSec, silent/single clean AAC audio).
+QCoro::Task<Result> composeGrid2x2(QStringList fourClips, QString destination,
+                                   double targetDurationSec = 7.0,
+                                   int width = 720, int height = 1280);
 // Detect whether a continuation download prepended previousClip (via duration + prefix SSIM):
 // - Standalone clip (no prepended prefix): returns source untouched (zero re-encode).
 // - Direct 2-clip merge (starts with previousClip): trims from exact previousClip duration

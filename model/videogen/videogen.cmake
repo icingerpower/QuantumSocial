@@ -9,6 +9,8 @@ set(VIDEOGEN_FILES
     ${CMAKE_CURRENT_LIST_DIR}/VideoClipProcessing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/UpgradeOverlayComposer.h
     ${CMAKE_CURRENT_LIST_DIR}/UpgradeOverlayComposer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/StrategySlotExecutor.h
+    ${CMAKE_CURRENT_LIST_DIR}/StrategySlotExecutor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/VideoGenerationRecipe.h
     ${CMAKE_CURRENT_LIST_DIR}/VideoGenerationRecipe.cpp
     ${CMAKE_CURRENT_LIST_DIR}/AbstractVideoGenerator.h

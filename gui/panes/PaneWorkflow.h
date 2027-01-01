@@ -177,6 +177,8 @@ private:
     QPushButton *m_btnEditStep1Product = nullptr;
     QLabel *m_inspirationsInfoLabel = nullptr;
     QSpinBox *m_spinGenPerProduct = nullptr;
+    QComboBox *m_comboProductSource = nullptr;
+    QSpinBox *m_spinMcpProductCount = nullptr;
     QCheckBox *m_chkRepeatGeneration = nullptr;
     QSpinBox *m_spinRepeatHours = nullptr;
     QSpinBox *m_spinMaxPerWindow = nullptr;
@@ -195,6 +197,7 @@ private:
     QCheckBox *m_chkStoryTeaserMode = nullptr;
     QCheckBox *m_chkAutoSyncStats = nullptr;
     QCheckBox *m_chkAutoArchiveStrategies = nullptr;
+    QCheckBox *m_chkNewStrategiesOnly = nullptr;
     QPushButton *m_btnManageStrategies = nullptr;
     QCheckBox *m_chkAiPicker = nullptr;
     QComboBox *m_comboAiShareMode = nullptr;
