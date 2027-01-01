@@ -573,6 +573,21 @@ QStringList StrategyEvolution::sisterhoodQuoteBank()
     return kSisterhoodQuotes;
 }
 
+QStringList StrategyEvolution::delayedRevealQuoteBank()
+{
+    static const QStringList kDelayedRevealQuotes = {
+        QStringLiteral("This is how you dress to attract a great man."),
+        QStringLiteral("Great men notice quiet elegance before you say a word."),
+        QStringLiteral("This is the elegance that elevates who walks beside you."),
+        QStringLiteral("Raise your standards—and watch who steps beside you."),
+        QStringLiteral("A great man matches a woman who never shrinks her style."),
+        QStringLiteral("How you dress tells the right man your standards."),
+        QStringLiteral("Quiet luxury, sharp heels, and a man who meets your level."),
+        QStringLiteral("Dress like the prize—attract a man who knows your worth.")
+    };
+    return kDelayedRevealQuotes;
+}
+
 QList<QPair<QString, QString>> StrategyEvolution::highStatusCareerBank()
 {
     static const QList<QPair<QString, QString>> kCareers = {
@@ -668,9 +683,9 @@ QList<StrategyEvolution::StrategyCard> StrategyEvolution::advancedTrialCards()
                 QStringLiteral("Opening 2.0s: Handsome high-status man in a tailored charcoal wool coat standing/walking alone in a luxury light-colored marble hotel lobby — zero woman in frame yet."),
                 QStringLiteral("Reveal (2.0s–8.0s): Elegant woman enters seamlessly at his side wearing OUR EXACT PRADIZE PRODUCT; camera glides to showcase her heels and the high-status couple walking together.")
             },
-            QStringLiteral("2-beat delayed reveal: 2.0s solo handsome high-status man hook, followed by a radiant woman arriving at his side in our exact Pradize footwear and luxury winter look."),
-            QStringLiteral("Wait for who walks in beside him…"),
-            QStringLiteral("elegance_serif"),
+            QStringLiteral("2-beat delayed reveal: 2.0s text-free solo handsome high-status man hook (filters out men), followed at t=2.0s by a radiant woman arriving at his side in exact Pradize footwear + fading in an aspirational women's quote."),
+            QStringLiteral("This is how you dress to attract a great man."),
+            QStringLiteral("delayed_quote"),
             false,
             QStringLiteral("inherit"),
             1),

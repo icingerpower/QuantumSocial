@@ -375,11 +375,26 @@ QCoro::Task<StrategySlotExecutor::Result> execDelayedManReveal(const StrategySlo
         co_return res;
     }
 
-    // Keep the delayed man->couple reveal clean (no baked pradize.com banner over faces),
-    // allowing the publish-time quote overlay (overlayPolicy="elegance_serif") to sit cleanly on top.
-    res.outputVideoPath = merged;
-    res.hook = QStringLiteral("Wait for who steps in beside him…");
-    res.description = QStringLiteral("Elevated couple presence with %1 from pradize.com.").arg(shortTagForProduct(ctx.primaryProduct));
+    // Keep 0.0s..2.0s completely text-free (solo handsome man filters out male viewers),
+    // then fade in an editorial Georgia Serif quote right at t=2.0s as the woman steps in beside him!
+    const QStringList quotes = StrategyEvolution::delayedRevealQuoteBank();
+    const quint32 prodMix = qHash(ctx.productSummary);
+    const QString quote = quotes.isEmpty()
+        ? QStringLiteral("This is how you dress to attract a great man.")
+        : quotes.at(int((quint32(qAbs(ctx.slotSeed)) + prodMix) % quint32(quotes.size())));
+    const QString finalOut = QDir(ctx.slotStagingDir).filePath(QStringLiteral("delayed_reveal_final.mp4"));
+    const double dur = co_await VideoClipProcessing::durationSeconds(merged);
+    UpgradeOverlayComposer::ComposeRequest comp;
+    comp.inputVideoPath = merged;
+    comp.outputVideoPath = finalOut;
+    comp.textCues.append(UpgradeOverlayComposer::TextCue{
+        quote, 2.0, qMax(4.0, (dur > 2.5 ? dur : 8.0) - 0.15), QStringLiteral("elegance_quote")
+    });
+    const auto compRes = co_await UpgradeOverlayComposer::compose(comp);
+    res.outputVideoPath = (compRes.error.isEmpty() && !compRes.outputPath.isEmpty()) ? compRes.outputPath : merged;
+    res.hook = quote;
+    res.description = QStringLiteral("%1 Featuring %2 from pradize.com.")
+                          .arg(quote, shortTagForProduct(ctx.primaryProduct));
     co_return res;
 }
 

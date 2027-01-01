@@ -809,6 +809,7 @@ void WidgetCreativeReview::setCandidates(
             const QString pol = c.overlayPolicy.trimmed().toLower();
             const bool skipNativeText = c.world3dStory
                 || pol == QLatin1String("clean")
+                || pol == QLatin1String("delayed_quote")
                 || pol == QLatin1String("brand_top")
                 || pol == QLatin1String("gaming_rpg")
                 || pol == QLatin1String("gaming_tag")

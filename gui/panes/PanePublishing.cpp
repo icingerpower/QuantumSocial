@@ -385,6 +385,7 @@ bool isBakedOrCleanOverlayPolicyPub(const QString &rawPolicy)
 {
     const QString p = rawPolicy.trimmed().toLower();
     return p == QLatin1String("clean")
+        || p == QLatin1String("delayed_quote")
         || p == QLatin1String("brand_top")
         || p == QLatin1String("gaming_rpg")
         || p == QLatin1String("gaming_tag")

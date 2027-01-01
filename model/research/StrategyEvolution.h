@@ -105,6 +105,8 @@ public:
     static QStringList womenQuoteBank();
     // Curated Sisterhood quotes for 2-women friendship/sisterhood reels.
     static QStringList sisterhoodQuoteBank();
+    // Curated high-standards / power-couple quotes for high_status_man_delayed_reveal (2s man -> woman reveal).
+    static QStringList delayedRevealQuoteBank();
     // Curated High-Status Women's Career bank: (JobTitle, OutfitBrief) for 2s career-switch videos.
     static QList<QPair<QString, QString>> highStatusCareerBank();
     // Starter multi-product & multi-outfit carousel cards (all 4 female-first carousel strategies),

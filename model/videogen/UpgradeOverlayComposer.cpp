@@ -732,10 +732,43 @@ QImage UpgradeOverlayComposer::renderTextCueLayer(const TextCue &cue, int canvas
 
     const bool isHook = (cue.placement == QLatin1String("hook"));
     const bool isCta = (cue.placement == QLatin1String("cta"));
+    const bool isEleganceQuote = (cue.placement == QLatin1String("elegance_quote"));
     const bool isBrandTop = (cue.placement == QLatin1String("brand_top"));
     const bool isJobSub = (cue.placement == QLatin1String("job_sub"));
     const bool isGamingTag = (cue.placement == QLatin1String("gaming_tag"));
     const bool isQuadrantGrid = (cue.placement == QLatin1String("quadrant_grid"));
+
+    if (isEleganceQuote)
+    {
+        // Editorial Georgia Serif quote with crisp outline/shadow and zero heavy box,
+        // centered at y=58% (safely below faces/arms, above heels & TikTok bottom UI, clear of right icons).
+        QFont qf(QStringLiteral("Georgia"));
+        qf.setStyleHint(QFont::Serif);
+        qf.setBold(true);
+        qf.setPixelSize(qMax(22, qRound(w * 0.056)));
+        p.setFont(qf);
+        const int marginX = qRound(w * 0.11);
+        const int maxW = qMax(120, w - 2 * marginX);
+        const QRect bounds = QFontMetrics(qf).boundingRect(
+            QRect(0, 0, maxW, h / 3),
+            Qt::AlignCenter | Qt::TextWordWrap,
+            text);
+        const int boxW = qMin(maxW, bounds.width() + 24);
+        const int boxH = bounds.height() + 16;
+        const int boxY = qBound(qRound(h * 0.28), qRound(h * 0.58) - boxH / 2, qRound(h * 0.70) - boxH);
+        const QRect textRect((w - boxW) / 2, boxY, boxW, boxH);
+
+        p.setPen(QColor(8, 10, 16, 225));
+        for (const QPoint &off : {QPoint(-2, 0), QPoint(2, 0), QPoint(0, -2), QPoint(0, 2),
+                                  QPoint(-2, 2), QPoint(2, 2), QPoint(0, 4), QPoint(2, 4)})
+        {
+            p.drawText(textRect.translated(off), Qt::AlignCenter | Qt::TextWordWrap, text);
+        }
+        p.setPen(QColor(255, 253, 248));
+        p.drawText(textRect, Qt::AlignCenter | Qt::TextWordWrap, text);
+        p.end();
+        return img;
+    }
 
     if (isQuadrantGrid)
     {

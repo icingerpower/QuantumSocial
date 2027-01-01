@@ -6217,10 +6217,15 @@ void checkResearch(const QDir &callerWorkingDir)
                 PanePublishing::EligibleCreative cRpg = c1;
                 cRpg.shortCode = QStringLiteral("QS-Q004");
                 cRpg.overlayPolicy = QStringLiteral("gaming_rpg");
-                const auto bakedItems = PanePublishing::buildDeterministicDefaultQueue(qCfg, {cBaked, cRpg}, nullptr, nullptr);
-                requireResearch(bakedItems.size() == 2
-                                    && !bakedItems[0].addVideoText && !bakedItems[1].addVideoText,
-                                "PanePublishing suppresses publish-time quote overlay on baked brand_top/gaming_rpg videos");
+                PanePublishing::EligibleCreative cDelayed = c1;
+                cDelayed.shortCode = QStringLiteral("QS-Q005");
+                cDelayed.overlayPolicy = QStringLiteral("delayed_quote");
+                qCfg.totalPosts = 3;
+                const auto bakedItems = PanePublishing::buildDeterministicDefaultQueue(qCfg, {cBaked, cRpg, cDelayed}, nullptr, nullptr);
+                requireResearch(bakedItems.size() == 3
+                                    && !bakedItems[0].addVideoText && !bakedItems[1].addVideoText
+                                    && !bakedItems[2].addVideoText,
+                                "PanePublishing suppresses publish-time quote overlay on baked brand_top/gaming_rpg/delayed_quote videos");
 
                 // 7. CreatorSearchKeywords model + optional checkable Seasons + Strategy / Rule + strict gating
                 CreatorSearchKeywords csk(r2Work);
@@ -7115,7 +7120,8 @@ void checkResearch(const QDir &callerWorkingDir)
 
         // Verify UpgradeOverlayComposer new placements render non-empty transparent RGBA overlays
         for (const QString &pl : {QStringLiteral("brand_top"), QStringLiteral("job_sub"),
-                                  QStringLiteral("gaming_tag"), QStringLiteral("quadrant_grid")})
+                                  QStringLiteral("gaming_tag"), QStringLiteral("quadrant_grid"),
+                                  QStringLiteral("elegance_quote")})
         {
             UpgradeOverlayComposer::TextCue cue{QStringLiteral("pradize.com"), 0.0, 2.0, pl};
             const QImage rendered = UpgradeOverlayComposer::renderTextCueLayer(cue, 720, 1280);
@@ -7249,6 +7255,10 @@ void checkResearch(const QDir &callerWorkingDir)
                 requireResearch(careerVidPrompt.contains(QStringLiteral("NO spoken voice"))
                                     && !careerVidPrompt.contains(QStringLiteral("speaks naturally")),
                                 "buildCareerTalkBeatVideoPrompt enforces heels-only audio with no spoken voice");
+                const QStringList delayedQuotes = StrategyEvolution::delayedRevealQuoteBank();
+                requireResearch(delayedQuotes.size() >= 6
+                                    && delayedQuotes.first() == QStringLiteral("This is how you dress to attract a great man."),
+                                "StrategyEvolution::delayedRevealQuoteBank provides rotating attract-a-great-man quotes");
             }
         }
         McpCatalogClient::setMockTransportForTests({}, {});
