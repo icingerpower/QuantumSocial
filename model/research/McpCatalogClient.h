@@ -29,7 +29,7 @@ public:
         // Minimum popularity tier preference: "bestseller" | "popular" | "any"
         QString minPopularityTier = QStringLiteral("popular");
         QString language = QStringLiteral("en");
-        int timeoutMs = 20000;
+        int timeoutMs = 35000;
     };
 
     struct QueryPlan

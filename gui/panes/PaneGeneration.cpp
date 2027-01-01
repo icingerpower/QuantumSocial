@@ -9720,10 +9720,23 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                     {
                         co_return true;
                     }
+                    QString effectivePrompt = framePrompt;
+                    const QString rasterMarker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER);
+                    if (!effectivePrompt.contains(rasterMarker))
+                    {
+                        effectivePrompt = rasterMarker + QLatin1Char('\n') + effectivePrompt;
+                    }
+                    if (!effectivePrompt.contains(fileName))
+                    {
+                        effectivePrompt += QStringLiteral(
+                            "\nSave the result in the current working directory as exactly '%1'.\n"
+                            "Do not modify the input files. Reply with just the output file name.")
+                            .arg(fileName);
+                    }
                     for (int tryIdx = 1; tryIdx <= 2 && !m_batchCancelled; ++tryIdx)
                     {
                         const QDateTime callStart = QDateTime::currentDateTime();
-                        CliRunResult res = co_await imgCli->runPrompt(framePrompt, slotStaging.absolutePath());
+                        CliRunResult res = co_await imgCli->runPrompt(effectivePrompt, slotStaging.absolutePath());
                         if ((!res.processStarted || res.exitCode != 0)
                             && imgCli->classifyError(res.errorOutput) != CliErrorKind::Other)
                         {

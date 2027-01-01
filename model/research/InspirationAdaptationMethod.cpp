@@ -2047,7 +2047,8 @@ QString InspirationAdaptationMethod::buildSingleImageEditorialPrompt(
 QString InspirationAdaptationMethod::buildDelayedManRevealBeat1FramePrompt(
     const PromptContext &ctx, bool twoCameraViews)
 {
-    QString out = QStringLiteral(
+    QString out = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n")
+        + QStringLiteral(
         "Create ONE crisp, cinematic %1 luxury fashion-editorial photograph showing ONLY ONE handsome, "
         "charismatic high-status man (early 30s, impeccably tailored charcoal wool overcoat over sharp suit, "
         "refined watch, effortless old-money composure) standing/walking in an upscale light-colored marble "
@@ -2067,6 +2068,13 @@ QString InspirationAdaptationMethod::buildDelayedManRevealBeat1FramePrompt(
     if (!ctx.seasonalGuidance.trimmed().isEmpty())
     {
         out += QStringLiteral("\n- Seasonal coherence: %1").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!ctx.outputImageFile.trimmed().isEmpty())
+    {
+        out += QStringLiteral(
+            "\nSave the result in the current working directory as exactly '%1'.\n"
+            "Do not modify the input files. Reply with just the output file name.")
+            .arg(ctx.outputImageFile);
     }
     return out.trimmed();
 }
@@ -2093,7 +2101,8 @@ QString InspirationAdaptationMethod::buildDelayedManRevealBeat1VideoPrompt(
 QString InspirationAdaptationMethod::buildDelayedManRevealBeat2FramePrompt(
     const PromptContext &ctx, const QString &manBeat1FrameFile)
 {
-    QString out = QStringLiteral(
+    QString out = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n")
+        + QStringLiteral(
         "Create ONE crisp, full-length %1 luxury couple editorial photograph anchored directly to '%2':\n"
         "- LOCKED CONTINUITY: Keep the EXACT SAME handsome high-status man, tailored coat, luxury setting, "
         "and lighting from '%2'.\n"
@@ -2112,6 +2121,13 @@ QString InspirationAdaptationMethod::buildDelayedManRevealBeat2FramePrompt(
         out += QStringLiteral("\n- Product-occasion & silhouette match: %1")
                    .arg(productStylingCoherenceInstruction(ctx.productSummary));
     }
+    if (!ctx.outputImageFile.trimmed().isEmpty())
+    {
+        out += QStringLiteral(
+            "\nSave the result in the current working directory as exactly '%1'.\n"
+            "Do not modify the input files. Reply with just the output file name.")
+            .arg(ctx.outputImageFile);
+    }
     return out.trimmed();
 }
 
@@ -2129,7 +2145,8 @@ QString InspirationAdaptationMethod::buildDelayedManRevealBeat2VideoPrompt(const
 QString InspirationAdaptationMethod::buildGamingGlowUpUnderdressedFramePrompt(
     const PromptContext &ctx, const QString &manBeat1FrameFile)
 {
-    return QStringLiteral(
+    QString out = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n")
+        + QStringLiteral(
         "Create ONE realistic, cinematic %1 story still anchored directly to '%2':\n"
         "- LOCKED SETTING & MAN: Keep the EXACT SAME handsome high-status man, tailored coat, and luxury "
         "marble hotel entrance from '%2'. He stops mid-step with a clear, polite surprised double-take.\n"
@@ -2141,6 +2158,14 @@ QString InspirationAdaptationMethod::buildGamingGlowUpUnderdressedFramePrompt(
         "casual outfit.\n"
         "- Zero embedded text, zero watermarks.")
         .arg(ctx.videoFormatLabel, manBeat1FrameFile);
+    if (!ctx.outputImageFile.trimmed().isEmpty())
+    {
+        out += QStringLiteral(
+            "\nSave the result in the current working directory as exactly '%1'.\n"
+            "Do not modify the input files. Reply with just the output file name.")
+            .arg(ctx.outputImageFile);
+    }
+    return out.trimmed();
 }
 
 QString InspirationAdaptationMethod::buildGamingGlowUpUnderdressedVideoPrompt(const PromptContext &ctx)
@@ -2172,7 +2197,8 @@ QString InspirationAdaptationMethod::buildGamingGlowUpTopModelFramePrompt(
         garmentClause = QStringLiteral(
             "wearing a breathtaking runway-ready quiet-luxury tailored coat & evening midi dress paired with ");
     }
-    QString out = QStringLiteral(
+    QString out = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n")
+        + QStringLiteral(
         "Create ONE jaw-dropping %1 luxury fashion transformation photograph anchored directly to '%2':\n"
         "- LOCKED IDENTITY & SETTING: Keep the EXACT SAME woman's face/identity, the EXACT SAME handsome "
         "high-status man, and the EXACT SAME luxury marble hotel lobby from '%2'.\n"
@@ -2192,6 +2218,13 @@ QString InspirationAdaptationMethod::buildGamingGlowUpTopModelFramePrompt(
     {
         out += QStringLiteral("\n- Product-occasion & silhouette match: %1")
                    .arg(productStylingCoherenceInstruction(ctx.productSummary));
+    }
+    if (!ctx.outputImageFile.trimmed().isEmpty())
+    {
+        out += QStringLiteral(
+            "\nSave the result in the current working directory as exactly '%1'.\n"
+            "Do not modify the input files. Reply with just the output file name.")
+            .arg(ctx.outputImageFile);
     }
     return out.trimmed();
 }
@@ -2220,7 +2253,8 @@ QString InspirationAdaptationMethod::buildTwoWomenSisterhoodFramePrompt(
                        ? QString{}
                        : QStringLiteral(" (%1)").arg(secondProductSummary.trimmed()));
 
-    QString out = QStringLiteral(
+    QString out = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n")
+        + QStringLiteral(
         "Create ONE warm, aspirational %1 female-gaze fashion-editorial photograph featuring TWO stylish "
         "women together (best friends / sisterhood energy, mid-20s to early 30s, natural confident smiles, "
         "walking side-by-side or hype-checking each other's outfits in a bright luxury marble hotel lobby "
@@ -2229,7 +2263,7 @@ QString InspirationAdaptationMethod::buildTwoWomenSisterhoodFramePrompt(
         "- Woman #2 wears a complementary quiet-luxury outfit %4\n"
         "- Full-length head-to-floor framing showing BOTH women's joyful sisterhood bond AND both pairs of "
         "heels crisply on the floor.\n"
-        "- Leave clean uncluttered architectural space in the top 22% of the frame for an editorial "
+        "- Leave clean uncluttered architectural space in the top 25% of the frame for an editorial "
         "sisterhood quote overlay.\n"
         "- Zero embedded text, zero watermarks, zero social UI.")
         .arg(ctx.videoFormatLabel,
@@ -2243,6 +2277,13 @@ QString InspirationAdaptationMethod::buildTwoWomenSisterhoodFramePrompt(
     if (!ctx.seasonalGuidance.trimmed().isEmpty())
     {
         out += QStringLiteral("\n- Seasonal coherence: %1").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!ctx.outputImageFile.trimmed().isEmpty())
+    {
+        out += QStringLiteral(
+            "\nSave the result in the current working directory as exactly '%1'.\n"
+            "Do not modify the input files. Reply with just the output file name.")
+            .arg(ctx.outputImageFile);
     }
     return out.trimmed();
 }
@@ -2288,13 +2329,14 @@ QString InspirationAdaptationMethod::buildCareerTalkBeatFramePrompt(
                        ? QString{}
                        : QStringLiteral(" (%1)").arg(garmentSummary.trimmed()));
 
-    QString out = QStringLiteral(
+    QString out = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n")
+        + QStringLiteral(
         "Beat %1/%2 of a high-status women's career outfit transformation video — Career Title: %3.\n"
         "- %4\n"
         "- THIS career's Pradize power outfit (NON-NEGOTIABLE): %5\n"
         "- Footwear (NON-NEGOTIABLE): prominently feature OUR EXACT REAL PRADIZE FOOTWEAR from '%6'%7 "
         "cleanly on her feet.\n"
-        "- Leave clean uncluttered upper 24% headroom above her head for pinned 'pradize.com' + '%3' title.\n"
+        "- Leave clean uncluttered upper 26% headroom above her head for pinned 'pradize.com' + '%3' title.\n"
         "- Zero embedded text, zero watermarks, zero logos.")
         .arg(beatNumber)
         .arg(totalBeats)
@@ -2306,6 +2348,13 @@ QString InspirationAdaptationMethod::buildCareerTalkBeatFramePrompt(
     if (!ctx.seasonalGuidance.trimmed().isEmpty())
     {
         out += QStringLiteral("\n- Seasonal coherence: %1").arg(ctx.seasonalGuidance.trimmed());
+    }
+    if (!ctx.outputImageFile.trimmed().isEmpty())
+    {
+        out += QStringLiteral(
+            "\nSave the result in the current working directory as exactly '%1'.\n"
+            "Do not modify the input files. Reply with just the output file name.")
+            .arg(ctx.outputImageFile);
     }
     return out.trimmed();
 }
