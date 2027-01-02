@@ -103,6 +103,7 @@ QCoro::Task<QList<QJsonObject>> resolveProductGroup(const StrategySlotExecutor::
         req.targetCategory = ctx.card.targetCategory;
         req.slotSeed = ctx.slotSeed;
         req.preferWornImage = preferWorn;
+        req.requireWornOnModelImage = preferWorn && sameTypeGroup;
         const QSet<int> used = McpCatalogClient::collectPreviouslyUsedMcpIds(ctx.workingDir);
         req.excludeMcpIds = used.values();
         const auto fetched = co_await McpCatalogClient::fetchProductsForSlot(ctx.mcpConfig, req);
@@ -117,6 +118,17 @@ QCoro::Task<QList<QJsonObject>> resolveProductGroup(const StrategySlotExecutor::
         }
     }
 
+    // Lock footwear silhouette family when sameTypeGroup is requested so topping up from
+    // primaryProduct / extraProducts NEVER mixes Pumps into an Ankle Boots showcase!
+    QString lockedFamily;
+    if (sameTypeGroup && !products.isEmpty())
+    {
+        const QJsonObject &first = products.first();
+        lockedFamily = McpCatalogClient::footwearGroupKey(
+            first.value(QStringLiteral("productType")).toString(first.value(QStringLiteral("category")).toString()),
+            first.value(QStringLiteral("title")).toString(first.value(QStringLiteral("name")).toString()));
+    }
+
     // Top up / fallback from primaryProduct + extraProducts
     auto addUnique = [&](const QJsonObject &p) {
         if (p.isEmpty()) return;
@@ -124,6 +136,16 @@ QCoro::Task<QList<QJsonObject>> resolveProductGroup(const StrategySlotExecutor::
         for (const auto &ex : products)
         {
             if (!id.isEmpty() && ex.value(QStringLiteral("id")).toString() == id) return;
+        }
+        if (sameTypeGroup && !lockedFamily.isEmpty() && lockedFamily != QLatin1String("other"))
+        {
+            const QString candFamily = McpCatalogClient::footwearGroupKey(
+                p.value(QStringLiteral("productType")).toString(p.value(QStringLiteral("category")).toString()),
+                p.value(QStringLiteral("title")).toString(p.value(QStringLiteral("name")).toString()));
+            if (candFamily != QLatin1String("other") && candFamily != lockedFamily)
+            {
+                return;
+            }
         }
         if (!productLocalImage(p).isEmpty())
         {

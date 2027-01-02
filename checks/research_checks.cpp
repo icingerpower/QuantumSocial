@@ -7400,6 +7400,172 @@ void checkResearch(const QDir &callerWorkingDir)
                 };
                 requireResearch(McpCatalogClient::pickBestImageUrl(fakeProd, true) == QLatin1String("https://example.com/07.jpg"),
                                 "pickBestImageUrl(preferWorn=true) skips Overhead Insole image 6 and picks On-Model image 7");
+                requireResearch(McpCatalogClient::hasCleanWornOnModelImage(fakeProd),
+                                "hasCleanWornOnModelImage accepts product with non-flatlay on-model image");
+
+                const QJsonObject flatlayOnlyProd{
+                    {QStringLiteral("images"), QJsonArray{
+                        QJsonObject{{QStringLiteral("display_order"), 1}, {QStringLiteral("shot_role"), QStringLiteral("hero")}, {QStringLiteral("is_worn"), false}, {QStringLiteral("url"), QStringLiteral("https://example.com/flat1.jpg")}, {QStringLiteral("alt_text"), QStringLiteral("Side Profile Studio View")}},
+                        QJsonObject{{QStringLiteral("display_order"), 6}, {QStringLiteral("shot_role"), QStringLiteral("lifestyle")}, {QStringLiteral("is_worn"), true}, {QStringLiteral("url"), QStringLiteral("https://example.com/flat6.jpg")}, {QStringLiteral("alt_text"), QStringLiteral("Ombeline (Overhead Insole Top-Down Flat Lay)")}}
+                    }}
+                };
+                requireResearch(!McpCatalogClient::hasCleanWornOnModelImage(flatlayOnlyProd),
+                                "hasCleanWornOnModelImage rejects flat-lay-only product (QS-009Y Ombeline regression)");
+                requireResearch(McpCatalogClient::footwearGroupKey(QStringLiteral("Ankle Boots"), QStringLiteral("Jana Booties")) == QLatin1String("ankle_boots")
+                                    && McpCatalogClient::footwearGroupKey(QStringLiteral("Knee-High Boots"), QStringLiteral("Frida Boots")) == QLatin1String("tall_boots")
+                                    && McpCatalogClient::footwearGroupKey(QStringLiteral("Heels"), QStringLiteral("Arlette Pumps")) == QLatin1String("pumps_heels"),
+                                "footwearGroupKey separates ankle_boots, tall_boots, and pumps_heels cleanly");
+            }
+            // QS-009Y regression: sameProductTypeGroup must NEVER mix Pumps into Ankle Boots when only 7 unused
+            // booties exist, and requireWornOnModelImage must skip flat-lay-only studio items!
+            {
+                McpCatalogClient::setMockTransportForTests(
+                    [](const QString &toolName, const QJsonObject &args) -> QJsonObject {
+                        if (toolName == QLatin1String("search_catalog"))
+                        {
+                            const QString ptype = args.value(QStringLiteral("product_type")).toString();
+                            QSet<int> excl;
+                            for (const QJsonValue &ev : args.value(QStringLiteral("exclude_product_ids")).toArray())
+                            {
+                                excl.insert(ev.toInt());
+                            }
+                            QJsonArray arr;
+                            if (ptype == QLatin1String("Ankle Boots"))
+                            {
+                                // 7 unused worn booties (20001..20007) + 1 flatlay-only bootie (20099) + 4 previously used worn booties (20008..20011)
+                                auto makeBootie = [](int id, bool flatlayOnly) {
+                                    QJsonArray imgs;
+                                    imgs.append(QJsonObject{{QStringLiteral("display_order"), 1}, {QStringLiteral("shot_role"), QStringLiteral("hero")}, {QStringLiteral("is_worn"), false}, {QStringLiteral("url"), QStringLiteral("https://example.com/b%1_01.jpg").arg(id)}, {QStringLiteral("alt_text"), QStringLiteral("Studio Side View")}});
+                                    if (flatlayOnly)
+                                    {
+                                        imgs.append(QJsonObject{{QStringLiteral("display_order"), 6}, {QStringLiteral("shot_role"), QStringLiteral("lifestyle")}, {QStringLiteral("is_worn"), true}, {QStringLiteral("url"), QStringLiteral("https://example.com/b%1_06.jpg").arg(id)}, {QStringLiteral("alt_text"), QStringLiteral("Overhead Insole Flat Lay")}});
+                                    }
+                                    else
+                                    {
+                                        imgs.append(QJsonObject{{QStringLiteral("display_order"), 7}, {QStringLiteral("shot_role"), QStringLiteral("lifestyle")}, {QStringLiteral("is_worn"), true}, {QStringLiteral("url"), QStringLiteral("https://example.com/b%1_07.jpg").arg(id)}, {QStringLiteral("alt_text"), QStringLiteral("On-Model Leg Stride Editorial")}});
+                                    }
+                                    return QJsonObject{
+                                        {QStringLiteral("id"), id},
+                                        {QStringLiteral("title"), QStringLiteral("Bootie%1 — Leather Ankle Booties").arg(id)},
+                                        {QStringLiteral("product_type"), QStringLiteral("Ankle Boots")},
+                                        {QStringLiteral("popularity_tier"), QStringLiteral("bestseller")},
+                                        {QStringLiteral("images"), imgs}
+                                    };
+                                };
+                                for (int id = 20001; id <= 20007; ++id) if (!excl.contains(id)) arr.append(makeBootie(id, false));
+                                if (!excl.contains(20099)) arr.append(makeBootie(20099, true));
+                                for (int id = 20008; id <= 20011; ++id) if (!excl.contains(id)) arr.append(makeBootie(id, false));
+                            }
+                            else
+                            {
+                                for (int id = 30001; id <= 30010; ++id)
+                                {
+                                    arr.append(QJsonObject{
+                                        {QStringLiteral("id"), id},
+                                        {QStringLiteral("title"), QStringLiteral("Pump%1 — Classic Pointed Pumps").arg(id)},
+                                        {QStringLiteral("product_type"), QStringLiteral("Pumps")},
+                                        {QStringLiteral("popularity_tier"), QStringLiteral("bestseller")},
+                                        {QStringLiteral("images"), QJsonArray{
+                                            QJsonObject{{QStringLiteral("display_order"), 7}, {QStringLiteral("shot_role"), QStringLiteral("lifestyle")}, {QStringLiteral("is_worn"), true}, {QStringLiteral("url"), QStringLiteral("https://example.com/p%1_07.jpg").arg(id)}, {QStringLiteral("alt_text"), QStringLiteral("On-Model Stride")}}
+                                        }}
+                                    });
+                                }
+                            }
+                            return QJsonObject{{QStringLiteral("results"), arr}, {QStringLiteral("total_matched"), arr.size()}};
+                        }
+                        return {};
+                    },
+                    [mockImgPath](int, const QString &, const QString &) -> QString { return mockImgPath; });
+
+                McpCatalogClient::SlotSelectionRequest strictReq;
+                strictReq.count = 10;
+                strictReq.sameProductTypeGroup = true;
+                strictReq.preferWornImage = true;
+                strictReq.requireWornOnModelImage = true;
+                strictReq.slotSeed = 6; // Rotates "heels" plans so plans[0] is Ankle Boots and plans[1] is Heels!
+                strictReq.excludeMcpIds = {20008, 20009, 20010, 20011};
+
+                QEventLoop strictLoop;
+                bool strictDone = false;
+                McpCatalogClient::FetchResult strictRes;
+                QCoro::connect(McpCatalogClient::fetchProductsForSlot(mockCfg, strictReq), &strictLoop,
+                               [&](McpCatalogClient::FetchResult r) {
+                                   strictRes = r;
+                                   strictDone = true;
+                                   strictLoop.quit();
+                               });
+                if (!strictDone)
+                {
+                    strictLoop.exec();
+                }
+                requireResearch(strictRes.products.size() == 10
+                                    && !strictRes.mcpIds.contains(20099),
+                                "sameProductTypeGroup + requireWornOnModelImage relaxes excludes within Ankle Boots to reach 10 clean worn items and skips flatlay-only item 20099");
+                bool allAnkleBoots = true;
+                for (const QJsonObject &p : strictRes.products)
+                {
+                    if (McpCatalogClient::footwearGroupKey(
+                            p.value(QStringLiteral("productType")).toString(),
+                            p.value(QStringLiteral("title")).toString()) != QLatin1String("ankle_boots"))
+                    {
+                        allAnkleBoots = false;
+                    }
+                }
+                requireResearch(allAnkleBoots,
+                                "sameProductTypeGroup keeps all 10 products strictly inside ankle_boots without mixing in Pumps");
+
+                // QS-00A2 regression: fetchOutfitsForSlot must prepend newly picked outfit IDs ahead
+                // of the 100-item exclude_product_ids cap so Beats 2 & 3 never repeat the same coat/boots!
+                int sawBeat1CoatExcludedOnBeat2 = 0;
+                McpCatalogClient::setMockTransportForTests(
+                    [&](const QString &toolName, const QJsonObject &args) -> QJsonObject {
+                        if (toolName == QLatin1String("recommend_outfit"))
+                        {
+                            QSet<int> excl;
+                            for (const QJsonValue &ev : args.value(QStringLiteral("exclude_product_ids")).toArray())
+                            {
+                                excl.insert(ev.toInt());
+                            }
+                            if (excl.contains(55001) && excl.contains(55002))
+                            {
+                                ++sawBeat1CoatExcludedOnBeat2;
+                            }
+                            const int coatId = excl.contains(55001) ? 55003 : 55001;
+                            const int bootId = excl.contains(55002) ? 55004 : 55002;
+                            return QJsonObject{
+                                {QStringLiteral("outfits"), QJsonArray{
+                                    QJsonObject{
+                                        {QStringLiteral("theme_summary"), QStringLiteral("Winter coat look")},
+                                        {QStringLiteral("items"), QJsonArray{
+                                            QJsonObject{{QStringLiteral("role"), QStringLiteral("primary")},
+                                                        {QStringLiteral("product"), QJsonObject{{QStringLiteral("id"), coatId}, {QStringLiteral("title"), QStringLiteral("Karina Coat")}, {QStringLiteral("product_type"), QStringLiteral("Long Wool Coat")}}}},
+                                            QJsonObject{{QStringLiteral("role"), QStringLiteral("footwear")},
+                                                        {QStringLiteral("product"), QJsonObject{{QStringLiteral("id"), bootId}, {QStringLiteral("title"), QStringLiteral("Placida Boots")}, {QStringLiteral("product_type"), QStringLiteral("Knee-High Boots")}}}}
+                                        }}
+                                    }
+                                }}
+                            };
+                        }
+                        return {};
+                    },
+                    [mockImgPath](int, const QString &, const QString &) -> QString { return mockImgPath; });
+                McpCatalogClient::OutfitSelectionRequest oreq;
+                oreq.outfitCount = 2;
+                oreq.primaryCategories = {QStringLiteral("coat"), QStringLiteral("coat")};
+                for (int eid = 1; eid <= 130; ++eid) oreq.excludeMcpIds.append(eid); // >100 prior IDs!
+                QEventLoop outLoop;
+                bool outDone = false;
+                McpCatalogClient::OutfitFetchResult outRes;
+                QCoro::connect(McpCatalogClient::fetchOutfitsForSlot(mockCfg, oreq), &outLoop,
+                               [&](McpCatalogClient::OutfitFetchResult r) {
+                                   outRes = r;
+                                   outDone = true;
+                                   outLoop.quit();
+                               });
+                if (!outDone) outLoop.exec();
+                requireResearch(outRes.outfits.size() == 2 && sawBeat1CoatExcludedOnBeat2 == 1
+                                    && outRes.allMcpIds.contains(55001) && outRes.allMcpIds.contains(55003),
+                                "fetchOutfitsForSlot prepends current-slot IDs ahead of 100-item exclude cap so consecutive beats never duplicate outfits (QS-00A2 regression)");
             }
             // Verify ALL 6 new v3 frame prompt builders emit RASTER_IMAGE_PROMPT_MARKER and outputImageFile
             {

@@ -5,6 +5,7 @@
 #include "InspirationAdaptationMethod.h"
 
 #include <QCoro/QCoroTimer>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
@@ -116,6 +117,35 @@ QString mapToBroadCategory(const QString &productType, const QString &title)
     return QStringLiteral("shoes");
 }
 
+bool isFlatlayOrOverheadText(const QString &text)
+{
+    const QString low = text.toLower();
+    return low.contains(QLatin1String("overhead"))
+        || low.contains(QLatin1String("insole"))
+        || low.contains(QLatin1String("top-down"))
+        || low.contains(QLatin1String("top down"))
+        || low.contains(QLatin1String("flatlay"))
+        || low.contains(QLatin1String("flat lay"))
+        || low.contains(QLatin1String("flat-lay"))
+        || low.contains(QLatin1String("birdseye"))
+        || low.contains(QLatin1String("bird's-eye"))
+        || low.contains(QLatin1String("strap layout"))
+        || low.contains(QLatin1String("sole view"));
+}
+
+bool isExplicitOnModelText(const QString &text)
+{
+    const QString low = text.toLower();
+    return low.contains(QLatin1String("on-model"))
+        || low.contains(QLatin1String("on model"))
+        || low.contains(QLatin1String("leg stride"))
+        || low.contains(QLatin1String("stride"))
+        || low.contains(QLatin1String("lifestyle"))
+        || low.contains(QLatin1String("editorial"))
+        || low.contains(QLatin1String("poised"))
+        || low.contains(QLatin1String("stance"));
+}
+
 } // namespace
 
 void McpCatalogClient::setMockTransportForTests(MockToolFn toolFn, MockImageFn imageFn)
@@ -213,29 +243,58 @@ QString McpCatalogClient::makeTwoWordProductTag(const QString &title, const QStr
     return QStringLiteral("%1 %2").arg(firstWord, noun);
 }
 
+QString McpCatalogClient::footwearGroupKey(const QString &productType, const QString &title)
+{
+    const QString combined = (productType + QLatin1Char(' ') + title).toLower();
+    if (combined.contains(QLatin1String("bootie")) || combined.contains(QLatin1String("ankle boot")))
+        return QStringLiteral("ankle_boots");
+    if (combined.contains(QLatin1String("knee-high")) || combined.contains(QLatin1String("thigh"))
+        || combined.contains(QLatin1String("over-the-knee")) || combined.contains(QLatin1String("boot")))
+        return QStringLiteral("tall_boots");
+    if (combined.contains(QLatin1String("sandal")))
+        return QStringLiteral("sandals");
+    if (combined.contains(QLatin1String("pump")) || combined.contains(QLatin1String("stiletto"))
+        || combined.contains(QLatin1String("heel")) || combined.contains(QLatin1String("mary jane"))
+        || combined.contains(QLatin1String("slingback")))
+        return QStringLiteral("pumps_heels");
+    if (combined.contains(QLatin1String("dress")) || combined.contains(QLatin1String("gown")))
+        return QStringLiteral("dresses");
+    if (combined.contains(QLatin1String("coat")) || combined.contains(QLatin1String("jacket")))
+        return QStringLiteral("coats");
+    if (combined.contains(QLatin1String("set")) || combined.contains(QLatin1String("suit")))
+        return QStringLiteral("sets");
+    if (combined.contains(QLatin1String("bag")) || combined.contains(QLatin1String("clutch")))
+        return QStringLiteral("bags");
+    return QStringLiteral("other");
+}
+
+bool McpCatalogClient::hasCleanWornOnModelImage(const QJsonObject &mcpItem)
+{
+    const QJsonArray images = mcpItem.value(QStringLiteral("images")).toArray();
+    if (images.isEmpty())
+    {
+        // Minimal summary / offline mock without an `images` metadata array
+        return true;
+    }
+    for (const QJsonValue &iv : images)
+    {
+        const QJsonObject img = iv.toObject();
+        const QString url = img.value(QStringLiteral("url")).toString().trimmed();
+        if (url.isEmpty()) continue;
+        const QString role = img.value(QStringLiteral("shot_role")).toString().toLower();
+        const QString alt = img.value(QStringLiteral("alt_text")).toString();
+        const bool worn = img.value(QStringLiteral("is_worn")).toBool(false);
+        const bool flatlay = isFlatlayOrOverheadText(alt) || isFlatlayOrOverheadText(url);
+        if ((worn || role == QLatin1String("lifestyle") || isExplicitOnModelText(alt)) && !flatlay)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 QString McpCatalogClient::pickBestImageUrl(const QJsonObject &mcpItem, bool preferWornImage)
 {
-    auto isFlatlayOrOverhead = [](const QString &alt) {
-        const QString low = alt.toLower();
-        return low.contains(QLatin1String("overhead"))
-            || low.contains(QLatin1String("insole"))
-            || low.contains(QLatin1String("top-down"))
-            || low.contains(QLatin1String("flatlay"))
-            || low.contains(QLatin1String("flat lay"))
-            || low.contains(QLatin1String("strap layout"))
-            || low.contains(QLatin1String("sole view"));
-    };
-    auto isExplicitOnModel = [](const QString &alt) {
-        const QString low = alt.toLower();
-        return low.contains(QLatin1String("on-model"))
-            || low.contains(QLatin1String("leg stride"))
-            || low.contains(QLatin1String("stride"))
-            || low.contains(QLatin1String("lifestyle"))
-            || low.contains(QLatin1String("editorial"))
-            || low.contains(QLatin1String("poised"))
-            || low.contains(QLatin1String("stance"));
-    };
-
     const QJsonArray images = mcpItem.value(QStringLiteral("images")).toArray();
     QString img7OnModelUrl;
     QString explicitOnModelUrl;
@@ -254,7 +313,7 @@ QString McpCatalogClient::pickBestImageUrl(const QJsonObject &mcpItem, bool pref
         const QString role = img.value(QStringLiteral("shot_role")).toString().toLower();
         const QString alt = img.value(QStringLiteral("alt_text")).toString();
         const bool worn = img.value(QStringLiteral("is_worn")).toBool(false);
-        const bool flatlay = isFlatlayOrOverhead(alt);
+        const bool flatlay = isFlatlayOrOverheadText(alt) || isFlatlayOrOverheadText(url);
 
         if (worn || role == QLatin1String("lifestyle"))
         {
@@ -265,7 +324,7 @@ QString McpCatalogClient::pickBestImageUrl(const QJsonObject &mcpItem, bool pref
                 {
                     img7OnModelUrl = url;
                 }
-                if (isExplicitOnModel(alt) && explicitOnModelUrl.isEmpty())
+                if (isExplicitOnModelText(alt) && explicitOnModelUrl.isEmpty())
                 {
                     explicitOnModelUrl = url;
                 }
@@ -743,7 +802,9 @@ QCoro::Task<QString> McpCatalogClient::ensureCachedImage(const Config &cfg,
     const QString prodDirPath = QDir(baseDir).filePath(
         QStringLiteral("products/%1").arg(mcpProductId > 0 ? mcpProductId : int(qHash(imageUrl) & 0x7FFFFFFF)));
     QDir().mkpath(prodDirPath);
-    const QString destPath = QDir(prodDirPath).filePath(QStringLiteral("%1.%2").arg(suffix, ext));
+    const QString urlHash = QString::fromLatin1(
+        QCryptographicHash::hash(imageUrl.trimmed().toUtf8(), QCryptographicHash::Sha1).toHex().left(8));
+    const QString destPath = QDir(prodDirPath).filePath(QStringLiteral("%1_%2.%3").arg(suffix, urlHash, ext));
     if (QFileInfo::exists(destPath) && QFileInfo(destPath).size() > 1024)
     {
         co_return destPath;
@@ -822,22 +883,41 @@ QCoro::Task<McpCatalogClient::FetchResult> McpCatalogClient::fetchProductsForSlo
     }
 
     const int minRank = minTierRequiredRank(cfg.minPopularityTier);
+    const int candidateGoal = req.requireWornOnModelImage ? qMin(wantCount + 8, 24) : wantCount;
     QList<QJsonObject> acceptedRaw;
     QList<QJsonObject> fallbackRaw;
     QSet<int> pickedIds;
+    QString lockedGroupFamily;
 
-    auto collectFromPlan = [&](const QueryPlan &plan, const QJsonArray &results) {
+    auto collectFromPlan = [&](const QueryPlan &plan, const QJsonArray &results, bool ignoreExcludes) {
         for (const QJsonValue &rv : results)
         {
             const QJsonObject item = rv.toObject();
             const int id = item.value(QStringLiteral("id")).toInt(0);
-            if (id <= 0 || excludedSet.contains(id) || pickedIds.contains(id))
+            if (id <= 0 || (!ignoreExcludes && excludedSet.contains(id)) || pickedIds.contains(id))
             {
                 continue;
             }
             if (req.avoidExtremeMaleSkew && isExtremeMaleSkewedProduct(item))
             {
                 continue;
+            }
+            if (req.sameProductTypeGroup)
+            {
+                const QString itemFamily = footwearGroupKey(
+                    item.value(QStringLiteral("product_type")).toString(),
+                    item.value(QStringLiteral("title")).toString());
+                if (lockedGroupFamily.isEmpty())
+                {
+                    const QString planFam = footwearGroupKey(plan.groupLabel);
+                    lockedGroupFamily = (planFam != QLatin1String("other")) ? planFam : itemFamily;
+                }
+                if (lockedGroupFamily != QLatin1String("other")
+                    && itemFamily != QLatin1String("other")
+                    && itemFamily != lockedGroupFamily)
+                {
+                    continue;
+                }
             }
             const int rank = popularityRank(item.value(QStringLiteral("popularity_tier")).toString());
             if (rank >= minRank)
@@ -853,7 +933,7 @@ QCoro::Task<McpCatalogClient::FetchResult> McpCatalogClient::fetchProductsForSlo
             {
                 fallbackRaw.append(item);
             }
-            if (acceptedRaw.size() >= wantCount)
+            if (acceptedRaw.size() >= candidateGoal)
             {
                 break;
             }
@@ -861,12 +941,21 @@ QCoro::Task<McpCatalogClient::FetchResult> McpCatalogClient::fetchProductsForSlo
     };
 
     QString lastErr;
-    const int plansToTry = req.sameProductTypeGroup ? qMin(plans.size(), 2) : qMin(plans.size(), 4);
-    for (int pi = 0; pi < plansToTry && acceptedRaw.size() < wantCount; ++pi)
+    QList<QueryPlan> triedSameFamilyPlans;
+    const int plansToTry = req.sameProductTypeGroup ? plans.size() : qMin(plans.size(), 4);
+    for (int pi = 0; pi < plansToTry && acceptedRaw.size() < candidateGoal; ++pi)
     {
         const QueryPlan &plan = plans.at(pi);
+        if (req.sameProductTypeGroup && !lockedGroupFamily.isEmpty() && lockedGroupFamily != QLatin1String("other"))
+        {
+            const QString planFamily = footwearGroupKey(plan.groupLabel);
+            if (planFamily != lockedGroupFamily)
+            {
+                continue;
+            }
+        }
         QJsonObject args = plan.arguments;
-        const int fetchLim = qBound(wantCount + 4, wantCount * 2, 20);
+        const int fetchLim = qBound(candidateGoal + 4, candidateGoal * 2, 24);
         args.insert(QStringLiteral("limit"), fetchLim);
         if (!cfg.language.trimmed().isEmpty())
         {
@@ -898,18 +987,63 @@ QCoro::Task<McpCatalogClient::FetchResult> McpCatalogClient::fetchProductsForSlo
             lastErr = err;
             continue;
         }
-        collectFromPlan(plan, payload.value(QStringLiteral("results")).toArray());
+        const int beforeCount = acceptedRaw.size();
+        collectFromPlan(plan, payload.value(QStringLiteral("results")).toArray(), false);
+        if (req.sameProductTypeGroup && (acceptedRaw.size() > beforeCount || !fallbackRaw.isEmpty()))
+        {
+            triedSameFamilyPlans.append(plan);
+        }
     }
 
-    // If strict tier filter didn't reach wantCount, top up cleanly from lower-tier fallback candidates
+    // If strict tier filter didn't reach candidateGoal, top up cleanly from lower-tier fallback candidates
     for (const QJsonObject &item : fallbackRaw)
     {
-        if (acceptedRaw.size() >= wantCount) break;
+        if (acceptedRaw.size() >= candidateGoal) break;
         const int id = item.value(QStringLiteral("id")).toInt(0);
         if (id > 0 && !pickedIds.contains(id) && !excludedSet.contains(id))
         {
             pickedIds.insert(id);
             acceptedRaw.append(item);
+        }
+    }
+
+    // In sameProductTypeGroup mode, if excluding previously used MCP IDs left fewer than wantCount
+    // items in this footwear family (e.g. only 7 unused Ankle Boots), re-query the SAME footwear
+    // family WITHOUT exclude_product_ids rather than mixing in a different silhouette (like Pumps!).
+    if (req.sameProductTypeGroup && acceptedRaw.size() < candidateGoal && !excludedSet.isEmpty()
+        && !triedSameFamilyPlans.isEmpty())
+    {
+        for (const QueryPlan &plan : triedSameFamilyPlans)
+        {
+            if (acceptedRaw.size() >= candidateGoal) break;
+            QJsonObject args = plan.arguments;
+            const int fetchLim = qBound(candidateGoal + 4, candidateGoal * 2, 24);
+            args.insert(QStringLiteral("limit"), fetchLim);
+            if (!cfg.language.trimmed().isEmpty())
+            {
+                args.insert(QStringLiteral("language"), cfg.language.trimmed());
+            }
+            if (plan.toolName == QLatin1String("search_catalog")
+                && !req.needHint.trimmed().isEmpty() && !args.contains(QStringLiteral("query")))
+            {
+                args.insert(QStringLiteral("query"), req.needHint.trimmed());
+            }
+            QString err;
+            const QJsonObject payload = co_await callTool(cfg, plan.toolName, args, &err);
+            if (err.isEmpty())
+            {
+                collectFromPlan(plan, payload.value(QStringLiteral("results")).toArray(), true);
+            }
+        }
+        for (const QJsonObject &item : fallbackRaw)
+        {
+            if (acceptedRaw.size() >= candidateGoal) break;
+            const int id = item.value(QStringLiteral("id")).toInt(0);
+            if (id > 0 && !pickedIds.contains(id))
+            {
+                pickedIds.insert(id);
+                acceptedRaw.append(item);
+            }
         }
     }
 
@@ -921,8 +1055,14 @@ QCoro::Task<McpCatalogClient::FetchResult> McpCatalogClient::fetchProductsForSlo
         co_return out;
     }
 
+    QList<QJsonObject> deferredFlatlayProducts;
+    QList<int> deferredFlatlayIds;
     for (const QJsonObject &rawItem : acceptedRaw)
     {
+        if (out.products.size() >= wantCount)
+        {
+            break;
+        }
         QJsonObject item = rawItem;
         const int id = item.value(QStringLiteral("id")).toInt(0);
 
@@ -956,6 +1096,7 @@ QCoro::Task<McpCatalogClient::FetchResult> McpCatalogClient::fetchProductsForSlo
             }
         }
 
+        const bool isCleanWorn = hasCleanWornOnModelImage(item);
         const QString imgUrl = pickBestImageUrl(item, req.preferWornImage);
         const QString altUrl = pickBestImageUrl(item, !req.preferWornImage);
         const QString primaryLocal = co_await ensureCachedImage(
@@ -968,8 +1109,25 @@ QCoro::Task<McpCatalogClient::FetchResult> McpCatalogClient::fetchProductsForSlo
                 cfg, id, altUrl, req.preferWornImage ? QStringLiteral("hero") : QStringLiteral("worn_onmodel"));
             if (!secondLocal.isEmpty()) locals.append(secondLocal);
         }
-        out.products.append(mcpItemToProductJson(item, primaryLocal, locals, cfg.brandName));
+        const QJsonObject prodJson = mcpItemToProductJson(item, primaryLocal, locals, cfg.brandName);
+        if (req.requireWornOnModelImage && !isCleanWorn)
+        {
+            deferredFlatlayProducts.append(prodJson);
+            deferredFlatlayIds.append(id);
+            continue;
+        }
+        out.products.append(prodJson);
         out.mcpIds.append(id);
+    }
+
+    // Only fall back to flat-lay items if the entire candidate pool had ZERO clean worn products.
+    if (out.products.isEmpty())
+    {
+        for (int i = 0; i < deferredFlatlayProducts.size() && out.products.size() < wantCount; ++i)
+        {
+            out.products.append(deferredFlatlayProducts.at(i));
+            out.mcpIds.append(deferredFlatlayIds.at(i));
+        }
     }
 
     co_return out;
@@ -1002,9 +1160,15 @@ QCoro::Task<McpCatalogClient::OutfitFetchResult> McpCatalogClient::fetchOutfitsF
                           : QStringLiteral("elegant evening dinner dress with classic pointed heels")));
 
         QJsonArray exArr;
-        for (int idx = 0; idx < runningExcludes.size() && idx < 100; ++idx)
+        QSet<int> seenEx;
+        for (int idx = 0; idx < runningExcludes.size() && exArr.size() < 100; ++idx)
         {
-            exArr.append(runningExcludes.at(idx));
+            const int eid = runningExcludes.at(idx);
+            if (eid > 0 && !seenEx.contains(eid))
+            {
+                seenEx.insert(eid);
+                exArr.append(eid);
+            }
         }
         QJsonObject args{
             {QStringLiteral("primary_category"), cat},
@@ -1047,7 +1211,9 @@ QCoro::Task<McpCatalogClient::OutfitFetchResult> McpCatalogClient::fetchOutfitsF
             const int pid = prodRaw.value(QStringLiteral("id")).toInt(0);
             if (pid > 0)
             {
-                runningExcludes.append(pid);
+                // Prepend newly picked items from THIS slot so they ALWAYS sit ahead of
+                // the 100-item exclude_product_ids cap and never repeat on Beat 2/3!
+                runningExcludes.prepend(pid);
                 out.allMcpIds.append(pid);
             }
             const QString role = itemObj.value(QStringLiteral("role")).toString().trimmed();

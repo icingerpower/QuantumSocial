@@ -50,6 +50,7 @@ public:
         int slotSeed = 0;                  // Deterministic rotation seed
         QList<int> excludeMcpIds;          // Already-used or excluded MCP IDs
         bool preferWornImage = false;      // Prefer is_worn=true photo when available
+        bool requireWornOnModelImage = false; // Skip products whose images are only studio/overhead flat-lays
         bool avoidExtremeMaleSkew = true;  // Skip extreme >=15cm fetish platform stilettos by default
     };
 
@@ -115,6 +116,15 @@ public:
 
     // Picks the best image URL from an MCP product object (respecting preferWornImage).
     static QString pickBestImageUrl(const QJsonObject &mcpItem, bool preferWornImage = false);
+
+    // Returns true when an MCP product has at least one non-flatlay on-model/worn lifestyle photo
+    // (or has no images metadata array yet, preserving minimal mock/summary compatibility).
+    static bool hasCleanWornOnModelImage(const QJsonObject &mcpItem);
+
+    // Classifies a product/plan into a strict silhouette family ("ankle_boots", "tall_boots",
+    // "sandals", "pumps_heels", "dresses", "coats", "sets", "bags", "other") so sameProductTypeGroup
+    // showcases never mix booties with pumps.
+    static QString footwearGroupKey(const QString &productType, const QString &title = {});
 
     // Collects MCP product IDs already used in recent generations inside workingDir
     // so new runs automatically pass exclude_product_ids for maximum product variety.
