@@ -187,6 +187,9 @@ PROGRESS_MARKERS = (
 
 # Match both English "42%" and French "42 %" (including "0 %" and "100 %").
 PERCENT_RE = re.compile(r"\b(?:100|\d{1,2})\s?%")
+# Real Flow tile progress badges appear on their own line ("42%", "42 %"),
+# never embedded inside a prose prompt sentence like "Clean top 18% margin".
+PERCENT_BADGE_RE = re.compile(r"(?m)^\s*(?:100|\d{1,2})\s?%\s*$")
 
 IMPERATIVE_PREFIX_RE = re.compile(
     r"^\s*(?:generate\s+(?:a\s+)?video\s*[:\-–—]\s*|create\s+(?:a\s+)?video\s*[:\-–—]\s*)",
@@ -396,11 +399,34 @@ def _rejection_in(text, prior_text=""):
     return None
 
 
-def _has_progress_indicator(text):
-    low = (text or "").lower()
+def _strip_prompt_echo(text, prompt=""):
+    """Remove lines in Flow's chat body that merely echo the user's submitted prompt."""
+    raw = text or ""
+    if not prompt:
+        return raw
+    norm_prompt = " ".join(prompt.split()).strip().lower()
+    if not norm_prompt:
+        return raw
+    prefix_probe = norm_prompt[:40] if len(norm_prompt) >= 40 else norm_prompt
+    kept_lines = []
+    for line in raw.splitlines():
+        norm_line = " ".join(line.split()).strip().lower()
+        if not norm_line:
+            continue
+        if norm_line == norm_prompt or (len(prefix_probe) >= 24 and norm_line.startswith(prefix_probe)):
+            continue
+        if len(norm_prompt) >= 24 and norm_prompt in norm_line:
+            continue
+        kept_lines.append(line)
+    return "\n".join(kept_lines)
+
+
+def _has_progress_indicator(text, prompt=""):
+    cleaned = _strip_prompt_echo(text, prompt)
+    low = cleaned.lower()
     if any(marker in low for marker in PROGRESS_MARKERS):
         return True
-    return PERCENT_RE.search(text or "") is not None
+    return PERCENT_BADGE_RE.search(cleaned) is not None
 
 
 def _is_valid_video_bytes(data):
@@ -1852,7 +1878,7 @@ def _run_attempt(context, page, prompt, image_paths, output_dir, settings,
                 "promptSubmitted": True,
             }
 
-        in_progress = _has_progress_indicator(body)
+        in_progress = _has_progress_indicator(body, prompt)
         cur_tile_count = _count_video_tiles(page)
         if cur_tile_count > prior_tile_count and not in_progress:
             _log(f"new video tile ready ({prior_tile_count} -> {cur_tile_count})")
