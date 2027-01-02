@@ -10,6 +10,8 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
+#include <QSet>
 
 #include "AbstractCli.h"
 
@@ -59,6 +61,110 @@ QJsonObject parseJsonReply(const QString &raw)
     return QJsonDocument::fromJson(raw.mid(first, last - first + 1).toUtf8()).object();
 }
 
+bool isFallbackQuotaOrAuthText(const AbstractCli *cli, const QString &text)
+{
+    if (cli)
+    {
+        const CliErrorKind kind = cli->classifyError(text);
+        if (kind == CliErrorKind::QuotaExceeded || kind == CliErrorKind::AuthRequired)
+        {
+            return true;
+        }
+    }
+    static const char *const kNeedles[] = {
+        "weekly limit", "usage limit", "plan limit", "rate limit",
+        "rate limited", "quota", "limit reached", "limit exceeded",
+        "too many requests", "RESOURCE_EXHAUSTED", "429"
+    };
+    for (const char *needle : kNeedles)
+    {
+        if (text.contains(QLatin1String(needle), Qt::CaseInsensitive))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool recoverGeneratedImage(const QString &imagePath,
+                           const QString &fileName,
+                           const AbstractCli *cli,
+                           const QDateTime &callStart,
+                           const QString &cliStdout,
+                           const QSet<QString> &excludedCanonPaths,
+                           QString *outRecoveredFrom)
+{
+    if (QFileInfo::exists(imagePath) && QFileInfo{imagePath}.size() > 0)
+    {
+        return true;
+    }
+
+    if (!cliStdout.isEmpty())
+    {
+        static const QRegularExpression reAbsImg(
+            QStringLiteral(R"((/[A-Za-z0-9_./+\-@% ]+?\.(?:png|jpg|jpeg|webp)))"),
+            QRegularExpression::CaseInsensitiveOption);
+        QRegularExpressionMatchIterator it = reAbsImg.globalMatch(cliStdout);
+        QFileInfo newestMentioned;
+        while (it.hasNext())
+        {
+            const QFileInfo fi(it.next().captured(1).trimmed());
+            if (!fi.exists() || !fi.isFile() || fi.size() <= 64)
+            {
+                continue;
+            }
+            if (excludedCanonPaths.contains(fi.canonicalFilePath()))
+            {
+                continue;
+            }
+            if (callStart.isValid() && fi.lastModified().addSecs(3) < callStart)
+            {
+                continue;
+            }
+            if (!newestMentioned.exists() || fi.lastModified() > newestMentioned.lastModified())
+            {
+                newestMentioned = fi;
+            }
+        }
+        if (newestMentioned.exists())
+        {
+            QFile::remove(imagePath);
+            if (QFile::copy(newestMentioned.absoluteFilePath(), imagePath))
+            {
+                if (outRecoveredFrom)
+                {
+                    *outRecoveredFrom = newestMentioned.absolutePath();
+                }
+                return true;
+            }
+        }
+    }
+
+    if (cli)
+    {
+        for (const QString &fallbackDir : cli->outputFallbackDirs())
+        {
+            const QString fallbackPath = QDir{fallbackDir}.absoluteFilePath(fileName);
+            const QFileInfo fallbackInfo{fallbackPath};
+            if (!fallbackInfo.exists() || fallbackInfo.lastModified() < callStart)
+            {
+                continue;
+            }
+            QFile::remove(imagePath);
+            if (QFile::rename(fallbackPath, imagePath)
+                || (QFile::copy(fallbackPath, imagePath) && QFile::remove(fallbackPath)))
+            {
+                if (outRecoveredFrom)
+                {
+                    *outRecoveredFrom = fallbackDir;
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 QString ImageGeneratorCli::getId() const
@@ -85,6 +191,22 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
     const bool enforceSlideDiversity = settings.value(
         QStringLiteral("enforceSlideDiversity"),
         imageCount > 1 && !chainFromFirstSlide).toBool();
+    AbstractCli *policyFallbackCli
+        = settings.value(QStringLiteral("policyFallbackCli")).value<AbstractCli *>();
+    if (!policyFallbackCli)
+    {
+        const QString fbName = settings.value(QStringLiteral("policyFallbackCliName")).toString().trimmed();
+        if (!fbName.isEmpty())
+        {
+            policyFallbackCli = AbstractCli::findByName(fbName);
+        }
+    }
+    if (policyFallbackCli && (policyFallbackCli == cli || !policyFallbackCli->canGenImages()))
+    {
+        policyFallbackCli = nullptr;
+    }
+    const int policyFallbackAfter = qBound(1, settings.value(QStringLiteral("policyFallbackAfter"), 3).toInt(), 10);
+    bool policyFallbackExhausted = false;
     Result result;
     if (!cli)
     {
@@ -252,20 +374,43 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
             }
             QString lastErrorMessage;
             bool produced = false;
-            for (int attempt = 1; attempt <= kMaxAttemptsPerImage && !produced; ++attempt)
+            QSet<QString> excludedCanonPaths;
+            for (const QString &rp : slideRefPaths)
+            {
+                const QFileInfo rfi{rp};
+                if (rfi.exists())
+                {
+                    excludedCanonPaths.insert(rfi.canonicalFilePath());
+                }
+            }
+            for (const QString &prevSlide : generatedSlideFileNames)
+            {
+                const QFileInfo pfi{dir.absoluteFilePath(prevSlide)};
+                if (pfi.exists())
+                {
+                    excludedCanonPaths.insert(pfi.canonicalFilePath());
+                }
+            }
+            const bool canUseFallback = (policyFallbackCli != nullptr && !policyFallbackExhausted);
+            const int maxAttempts = canUseFallback
+                ? qMax(kMaxAttemptsPerImage, policyFallbackAfter + 1)
+                : kMaxAttemptsPerImage;
+            int primaryFailures = 0;
+            bool triedFallbackThisRound = false;
+            for (int attempt = 1; attempt <= maxAttempts && !produced; ++attempt)
             {
                 // Attempts 1-2 use the identical prompt (a plain retry alone
                 // fixed this live, every time it was tried) — only the last
                 // attempt escalates to a stronger, more explicit instruction.
-                const QString attemptPrompt = attempt < kMaxAttemptsPerImage
+                const QString attemptPrompt = attempt < maxAttempts
                     ? currentPrompt : currentPrompt + escalatedSuffix(fileName);
 
                 if (attempt > 1)
                 {
                     log(QObject::tr("%1 — image %2/%3: retrying (attempt %4/%5)%6...")
                         .arg(cli->getName()).arg(i).arg(imageCount)
-                        .arg(attempt).arg(kMaxAttemptsPerImage)
-                        .arg(attempt == kMaxAttemptsPerImage
+                        .arg(attempt).arg(maxAttempts)
+                        .arg(attempt == maxAttempts
                             ? QObject::tr(" with a stronger instruction") : QString()));
                 }
 
@@ -276,40 +421,10 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
                 CliRunResult cliResult;
                 cliResult = co_await cli->runPrompt(attemptPrompt, outputDir);
 
-                produced = cliResult.processStarted && cliResult.exitCode == 0
-                    && QFileInfo::exists(imagePath);
-
-                // Confirmed live: Antigravity's file tool can silently write
-                // to a fixed internal location instead of outputDir (see
-                // CliAntigravity::outputFallbackDirs()) — check there before
-                // concluding nothing was produced. The mtime guard matters:
-                // that directory is a long-lived, shared dump used across
-                // many unrelated tasks/projects, so an old file that merely
-                // happens to share this generic name (image_01.png...) must
-                // not be mistaken for this call's output.
                 QString recoveredFrom;
-                if (!produced && cliResult.processStarted && cliResult.exitCode == 0)
-                {
-                    for (const QString &fallbackDir : cli->outputFallbackDirs())
-                    {
-                        const QString fallbackPath
-                            = QDir{fallbackDir}.absoluteFilePath(fileName);
-                        const QFileInfo fallbackInfo{fallbackPath};
-                        if (!fallbackInfo.exists() || fallbackInfo.lastModified() < callStart)
-                        {
-                            continue;
-                        }
-                        QFile::remove(imagePath);
-                        if (QFile::rename(fallbackPath, imagePath)
-                            || (QFile::copy(fallbackPath, imagePath)
-                                && QFile::remove(fallbackPath)))
-                        {
-                            produced = true;
-                            recoveredFrom = fallbackDir;
-                            break;
-                        }
-                    }
-                }
+                produced = cliResult.processStarted && cliResult.exitCode == 0
+                    && recoverGeneratedImage(imagePath, fileName, cli, callStart,
+                                             cliResult.output, excludedCanonPaths, &recoveredFrom);
                 if (produced)
                 {
                     if (!recoveredFrom.isEmpty())
@@ -331,15 +446,6 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
                 // text names exactly the file it was asked for but never
                 // actually created it — usually its own preamble or a policy
                 // refusal suppressed tool/file-write use for this call.
-                // Reproduced live: this is plain flakiness (an immediate,
-                // unmodified retry succeeded every time it was tried) rather
-                // than a deterministic reaction to the prompt, hence retrying
-                // before giving up. Distinguishing this from "crashed" /
-                // "produced nothing" also saves a debugging round-trip.
-                // imageCount > 1 reports which image in the set failed — the
-                // ones already in result.imagePaths are real, kept for
-                // reference even though the job as a whole may end up
-                // reported failed.
                 const bool describedButNotWritten = cliResult.processStarted
                     && cliResult.exitCode == 0 && cliResult.output.contains(fileName);
                 lastErrorMessage = describedButNotWritten
@@ -354,6 +460,43 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
                         .arg(cliResult.errorOutput.isEmpty()
                             ? cliResult.output.left(500) : cliResult.errorOutput.left(500));
                 log(lastErrorMessage);
+
+                ++primaryFailures;
+                if (canUseFallback && !policyFallbackExhausted && !triedFallbackThisRound
+                    && primaryFailures >= policyFallbackAfter)
+                {
+                    triedFallbackThisRound = true;
+                    log(QObject::tr("⚠ %1 failed image %2/%3 %4 time(s) — switching automatically to %5 fallback!")
+                        .arg(cli->getName()).arg(i).arg(imageCount)
+                        .arg(primaryFailures).arg(policyFallbackCli->getName()));
+                    const QDateTime fbStart = QDateTime::currentDateTime();
+                    CliRunResult fbResult;
+                    fbResult = co_await policyFallbackCli->runPrompt(currentPrompt, outputDir);
+                    QString fbRecoveredFrom;
+                    if (fbResult.processStarted && fbResult.exitCode == 0
+                        && recoverGeneratedImage(imagePath, fileName, policyFallbackCli, fbStart,
+                                                 fbResult.output, excludedCanonPaths, &fbRecoveredFrom))
+                    {
+                        produced = true;
+                        log(QObject::tr("%1 — image %2/%3: succeeded via %4 fallback!")
+                            .arg(cli->getName()).arg(i).arg(imageCount)
+                            .arg(policyFallbackCli->getName()));
+                        break;
+                    }
+                    const QString fbCombined = (fbResult.errorOutput + QLatin1Char('\n') + fbResult.output).trimmed();
+                    if (isFallbackQuotaOrAuthText(policyFallbackCli, fbCombined))
+                    {
+                        policyFallbackExhausted = true;
+                        log(QObject::tr("⚠ %1 fallback quota/limit reached — returning to %2.")
+                            .arg(policyFallbackCli->getName(), cli->getName()));
+                    }
+                    else
+                    {
+                        log(QObject::tr("%1 fallback failed on image %2/%3: %4")
+                            .arg(policyFallbackCli->getName()).arg(i).arg(imageCount)
+                            .arg(fbCombined.left(400)));
+                    }
+                }
             }
 
             if (!produced)
@@ -365,12 +508,12 @@ QCoro::Task<AbstractImageGenerator::Result> ImageGeneratorCli::generate(
                         "technically after %4 attempts — keeping the previous "
                         "round's image despite its content issue (%5).")
                         .arg(cli->getName()).arg(i).arg(imageCount)
-                        .arg(kMaxAttemptsPerImage).arg(lastContentIssue.left(300)));
+                        .arg(maxAttempts).arg(lastContentIssue.left(300)));
                     accepted = true;
                     break;
                 }
                 result.errorMessage = QObject::tr("%1 (gave up after %2 attempts)")
-                    .arg(lastErrorMessage).arg(kMaxAttemptsPerImage);
+                    .arg(lastErrorMessage).arg(maxAttempts);
                 co_return result;
             }
             // A fresh file exists now — the previous round's backup (if any)

@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -681,58 +682,112 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::createKenBurnsVide
     if (!temp.isValid()) co_return Result{{}, QObject::tr("Could not create a temporary Ken Burns directory.")};
     const QString output = temp.filePath(QStringLiteral("editorial_zoom.mp4"));
 
-    // Supersample 1.5x before zoompan to eliminate integer subpixel jitter on slow zooms
-    // while keeping CPU load low and render times snappy.
+    // Check source aspect ratio: when a square (1:1) or landscape product/lifestyle photo is
+    // rendered into a vertical 9:16 frame, center-cropping chops ~44% off the left & right edges
+    // and slices both heels out of frame! Instead, use luxury blurred-backdrop full-width framing
+    // so BOTH heels stay 100% visible from toe tip to heel with gentle editorial motion.
+    const QSize srcSize = QImageReader(imagePath).size();
+    const bool useFullWidthFramed = srcSize.isValid() && srcSize.width() > 0 && srcSize.height() > 0
+        && (double(srcSize.width()) / double(srcSize.height())) > (double(w) / double(h)) * 1.18;
+
     const int mode = qAbs(panVariant) % 3;
-    QString zoomExpr;
-    QString xExpr;
-    QString yExpr;
-    if (mode == 1)
-    {
-        // Gentle zoom-out reveal (1.08 -> 1.00)
-        zoomExpr = QStringLiteral("max(1.0,1.08-0.08*on/%1)").arg(totalFrames);
-        xExpr = QStringLiteral("iw/2-(iw/zoom/2)");
-        yExpr = QStringLiteral("ih/2-(ih/zoom/2)");
-    }
-    else if (mode == 2)
-    {
-        // Smooth zoom-in with slight downward editorial tilt toward the footwear
-        zoomExpr = QStringLiteral("min(1.09,1.0+0.09*on/%1)").arg(totalFrames);
-        xExpr = QStringLiteral("iw/2-(iw/zoom/2)");
-        yExpr = QStringLiteral("(ih-ih/zoom)*(0.45+0.15*on/%1)").arg(totalFrames);
-    }
-    else
-    {
-        // Smooth centered slow zoom-in (1.00 -> 1.08)
-        zoomExpr = QStringLiteral("min(1.08,1.0+0.08*on/%1)").arg(totalFrames);
-        xExpr = QStringLiteral("iw/2-(iw/zoom/2)");
-        yExpr = QStringLiteral("ih/2-(ih/zoom/2)");
-    }
-
-    const QString vf = QStringLiteral(
-        "scale=%1:%2:force_original_aspect_ratio=increase,crop=%1:%2,"
-        "zoompan=z='%3':x='%4':y='%5':d=%6:s=%7x%8:fps=%9,"
-        "setsar=1,format=yuv420p")
-        .arg(superW).arg(superH)
-        .arg(zoomExpr, xExpr, yExpr)
-        .arg(totalFrames).arg(w).arg(h).arg(fps);
-
     QStringList args{
         QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
         QStringLiteral("-threads"), QStringLiteral("2"),
         QStringLiteral("-loop"), QStringLiteral("1"),
         QStringLiteral("-i"), imagePath,
         QStringLiteral("-f"), QStringLiteral("lavfi"),
-        QStringLiteral("-i"), QStringLiteral("anullsrc=channel_layout=stereo:sample_rate=44100"),
-        QStringLiteral("-vf"), vf,
-        QStringLiteral("-t"), QString::number(dur, 'f', 3),
-        QStringLiteral("-c:v"), QStringLiteral("libx264"),
-        QStringLiteral("-preset"), QStringLiteral("veryfast"), QStringLiteral("-crf"), QStringLiteral("19"),
-        QStringLiteral("-c:a"), QStringLiteral("aac"), QStringLiteral("-b:a"), QStringLiteral("128k"),
-        QStringLiteral("-shortest"),
-        QStringLiteral("-movflags"), QStringLiteral("+faststart"),
-        output
+        QStringLiteral("-i"), QStringLiteral("anullsrc=channel_layout=stereo:sample_rate=44100")
     };
+
+    if (useFullWidthFramed)
+    {
+        const int fgW = w;
+        const int naturalFgH = qRound(double(w) * double(srcSize.height()) / double(srcSize.width()));
+        const int fgH = qMax(240, (qMin(qRound(h * 0.62), naturalFgH) / 2) * 2);
+        const int fgSuperW = ((fgW * 3) / 2 + 1) / 2 * 2;
+        const int fgSuperH = ((fgH * 3) / 2 + 1) / 2 * 2;
+        const int fgY = qBound(qRound(h * 0.185), qRound(h * 0.195), qMax(0, h - fgH - qRound(h * 0.18)));
+
+        // Subtle zoom (1.00 <-> 1.045) keeps 96%-100% of BOTH heels visible while still feeling alive.
+        QString zoomExpr;
+        if (mode == 1)
+        {
+            zoomExpr = QStringLiteral("max(1.0,1.045-0.045*on/%1)").arg(totalFrames);
+        }
+        else
+        {
+            zoomExpr = QStringLiteral("min(1.045,1.0+0.045*on/%1)").arg(totalFrames);
+        }
+        const QString xExpr = QStringLiteral("iw/2-(iw/zoom/2)");
+        const QString yExpr = QStringLiteral("ih/2-(ih/zoom/2)");
+
+        const QString fc = QStringLiteral(
+            "[0:v]scale=%1:%2:force_original_aspect_ratio=increase,crop=%1:%2,"
+            "gblur=sigma=28,eq=brightness=-0.10:saturation=0.88,fps=%9,setsar=1[bg];"
+            "[0:v]scale=%3:%4:force_original_aspect_ratio=increase,crop=%3:%4,"
+            "zoompan=z='%5':x='%6':y='%7':d=%8:s=%10x%11:fps=%9,"
+            "drawbox=y=0:h=2:color=#ebcd8c@0.78:t=fill,"
+            "drawbox=y=ih-2:h=2:color=#ebcd8c@0.78:t=fill,setsar=1[fg];"
+            "[bg][fg]overlay=0:%12:shortest=1,format=yuv420p[vout]")
+            .arg(w).arg(h)
+            .arg(fgSuperW).arg(fgSuperH)
+            .arg(zoomExpr, xExpr, yExpr)
+            .arg(totalFrames).arg(fps)
+            .arg(fgW).arg(fgH)
+            .arg(fgY);
+
+        args << QStringLiteral("-filter_complex") << fc
+             << QStringLiteral("-map") << QStringLiteral("[vout]")
+             << QStringLiteral("-map") << QStringLiteral("1:a:0");
+    }
+    else
+    {
+        // Supersample 1.5x before zoompan to eliminate integer subpixel jitter on slow zooms
+        // while keeping CPU load low and render times snappy.
+        QString zoomExpr;
+        QString xExpr;
+        QString yExpr;
+        if (mode == 1)
+        {
+            // Gentle zoom-out reveal (1.08 -> 1.00)
+            zoomExpr = QStringLiteral("max(1.0,1.08-0.08*on/%1)").arg(totalFrames);
+            xExpr = QStringLiteral("iw/2-(iw/zoom/2)");
+            yExpr = QStringLiteral("ih/2-(ih/zoom/2)");
+        }
+        else if (mode == 2)
+        {
+            // Smooth zoom-in with slight downward editorial tilt toward the footwear
+            zoomExpr = QStringLiteral("min(1.09,1.0+0.09*on/%1)").arg(totalFrames);
+            xExpr = QStringLiteral("iw/2-(iw/zoom/2)");
+            yExpr = QStringLiteral("(ih-ih/zoom)*(0.45+0.15*on/%1)").arg(totalFrames);
+        }
+        else
+        {
+            // Smooth centered slow zoom-in (1.00 -> 1.08)
+            zoomExpr = QStringLiteral("min(1.08,1.0+0.08*on/%1)").arg(totalFrames);
+            xExpr = QStringLiteral("iw/2-(iw/zoom/2)");
+            yExpr = QStringLiteral("ih/2-(ih/zoom/2)");
+        }
+
+        const QString vf = QStringLiteral(
+            "scale=%1:%2:force_original_aspect_ratio=increase,crop=%1:%2,"
+            "zoompan=z='%3':x='%4':y='%5':d=%6:s=%7x%8:fps=%9,"
+            "setsar=1,format=yuv420p")
+            .arg(superW).arg(superH)
+            .arg(zoomExpr, xExpr, yExpr)
+            .arg(totalFrames).arg(w).arg(h).arg(fps);
+
+        args << QStringLiteral("-vf") << vf;
+    }
+
+    args << QStringLiteral("-t") << QString::number(dur, 'f', 3)
+         << QStringLiteral("-c:v") << QStringLiteral("libx264")
+         << QStringLiteral("-preset") << QStringLiteral("veryfast") << QStringLiteral("-crf") << QStringLiteral("19")
+         << QStringLiteral("-c:a") << QStringLiteral("aac") << QStringLiteral("-b:a") << QStringLiteral("128k")
+         << QStringLiteral("-shortest")
+         << QStringLiteral("-movflags") << QStringLiteral("+faststart")
+         << output;
     const auto res = co_await run(QStringLiteral("ffmpeg"), args, 120000);
     if (!res.error.isEmpty()) co_return Result{{}, res.error};
     const QString err = publish(output, destination);

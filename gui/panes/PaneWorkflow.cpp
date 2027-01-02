@@ -719,6 +719,89 @@ PaneWorkflow::~PaneWorkflow()
     }
 }
 
+void PaneWorkflow::_populatePolicyFallbackCliCombo(const QString &previousSelection)
+{
+    if (!m_comboPolicyFallbackCli)
+    {
+        return;
+    }
+    const QSignalBlocker blocker(m_comboPolicyFallbackCli);
+    m_comboPolicyFallbackCli->clear();
+    m_comboPolicyFallbackCli->addItem(tr("Disabled (stay on primary)"), QString{});
+    for (AbstractCli *cli : m_clis)
+    {
+        if (!cli)
+        {
+            continue;
+        }
+        const bool isGrok = cli->getName().contains(QLatin1String("Grok"), Qt::CaseInsensitive)
+            || cli->getExecutable().compare(QLatin1String("grok"), Qt::CaseInsensitive) == 0;
+        if (cli->canGenImages() || cli->canGenVideoFromImages() || cli->canGenVideosFromText() || isGrok)
+        {
+            m_comboPolicyFallbackCli->addItem(cli->getName(), cli->getName());
+        }
+    }
+
+    int targetIdx = -1;
+    if (!previousSelection.isEmpty())
+    {
+        targetIdx = m_comboPolicyFallbackCli->findData(previousSelection);
+    }
+
+    if (targetIdx < 0)
+    {
+        QSettings appSettings;
+        QSettings uiSettings = m_store
+            ? QSettings(m_store->directory().filePath(QStringLiteral("ui.ini")), QSettings::IniFormat)
+            : QSettings();
+        bool hasSavedChoice = false;
+        QString savedName;
+        if (uiSettings.contains(QStringLiteral("autoBatch/policyFallbackCli")))
+        {
+            hasSavedChoice = true;
+            savedName = uiSettings.value(QStringLiteral("autoBatch/policyFallbackCli")).toString().trimmed();
+        }
+        else if (appSettings.contains(QStringLiteral("generation/policyFallbackCli")))
+        {
+            hasSavedChoice = true;
+            savedName = appSettings.value(QStringLiteral("generation/policyFallbackCli")).toString().trimmed();
+        }
+
+        if (hasSavedChoice)
+        {
+            targetIdx = savedName.isEmpty() ? 0 : m_comboPolicyFallbackCli->findData(savedName);
+        }
+    }
+
+    if (targetIdx < 0)
+    {
+        // First-run default: auto-pick Grok when available, otherwise stay Disabled.
+        targetIdx = m_comboPolicyFallbackCli->findData(QStringLiteral("Grok"));
+        if (targetIdx < 0)
+        {
+            for (int i = 1; i < m_comboPolicyFallbackCli->count(); ++i)
+            {
+                if (m_comboPolicyFallbackCli->itemData(i).toString().startsWith(
+                        QLatin1String("Grok"), Qt::CaseInsensitive))
+                {
+                    targetIdx = i;
+                    break;
+                }
+            }
+        }
+        if (targetIdx < 0)
+        {
+            targetIdx = 0;
+        }
+    }
+
+    m_comboPolicyFallbackCli->setCurrentIndex(targetIdx);
+    if (m_spinPolicyFallbackAfter)
+    {
+        m_spinPolicyFallbackAfter->setEnabled(!m_comboPolicyFallbackCli->currentData().toString().isEmpty());
+    }
+}
+
 void PaneWorkflow::setAvailableClis(const QList<AbstractCli *> &clis)
 {
     m_clis = clis;
@@ -792,6 +875,12 @@ void PaneWorkflow::setAvailableClis(const QList<AbstractCli *> &clis)
             }
             m_comboImageCli->setCurrentIndex(idx >= 0 ? idx : 0);
         }
+    }
+
+    if (m_comboPolicyFallbackCli)
+    {
+        const QString prevFallback = m_comboPolicyFallbackCli->currentData().toString().trimmed();
+        _populatePolicyFallbackCliCombo(prevFallback);
     }
 }
 
@@ -1101,6 +1190,34 @@ QWidget *PaneWorkflow::_buildStep1Page()
     videoRow->addWidget(m_chkFormatVideo);
     videoRow->addWidget(m_comboVideoGen, 1);
     form->addRow(tr("Formats:"), videoRow);
+
+    auto *fallbackRow = new QHBoxLayout;
+    fallbackRow->setContentsMargins(0, 0, 0, 0);
+    fallbackRow->setSpacing(6);
+    m_comboPolicyFallbackCli = new QComboBox(rightBox);
+    m_comboPolicyFallbackCli->setObjectName(QStringLiteral("comboWorkflowPolicyFallbackCli"));
+    m_comboPolicyFallbackCli->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_comboPolicyFallbackCli->setMinimumContentsLength(14);
+    m_comboPolicyFallbackCli->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_comboPolicyFallbackCli->setToolTip(tr(
+        "Fallback CLI (default: Grok) automatically used for BOTH video and image generation "
+        "after the primary backend hits the configured number of policy blocks or consecutive failures."));
+    auto *lblFallbackAfter = new QLabel(tr("after"), rightBox);
+    m_spinPolicyFallbackAfter = new QSpinBox(rightBox);
+    m_spinPolicyFallbackAfter->setObjectName(QStringLiteral("spinWorkflowPolicyFallbackAfter"));
+    m_spinPolicyFallbackAfter->setRange(1, 10);
+    m_spinPolicyFallbackAfter->setValue(qBound(1, uiSettings.value(
+        QStringLiteral("autoBatch/policyFallbackAfter"),
+        appSettings.value(QStringLiteral("generation/policyFallbackAfter"), 3)).toInt(), 10));
+    m_spinPolicyFallbackAfter->setSuffix(tr(" fail(s)"));
+    m_spinPolicyFallbackAfter->setToolTip(tr(
+        "Number of policy blocks or image/video generation failures on the primary backend before "
+        "switching automatically to the fallback CLI (default: 3). Applies to both video and image generation."));
+    _populatePolicyFallbackCliCombo();
+    fallbackRow->addWidget(m_comboPolicyFallbackCli, 1);
+    fallbackRow->addWidget(lblFallbackAfter);
+    fallbackRow->addWidget(m_spinPolicyFallbackAfter);
+    form->addRow(tr("Policy retry fallback (video + image):"), fallbackRow);
 
     m_chkFormatCarousel = new QCheckBox(tr("Photo Carousel / Slideshow (2–4 Slides, Multi-Product && Outfits)"), rightBox);
     m_chkFormatCarousel->setObjectName(QStringLiteral("checkWorkflowFormatCarousel"));
@@ -1544,6 +1661,25 @@ QWidget *PaneWorkflow::_buildStep1Page()
         _updateStep1SummaryAndButtons();
     });
     connect(m_chkFormatVideo, &QCheckBox::toggled, this, [this](bool) { _updateStep1SummaryAndButtons(); });
+    if (m_comboPolicyFallbackCli)
+    {
+        connect(m_comboPolicyFallbackCli, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+            const QString chosen = m_comboPolicyFallbackCli->currentData().toString().trimmed();
+            if (m_spinPolicyFallbackAfter)
+            {
+                m_spinPolicyFallbackAfter->setEnabled(!chosen.isEmpty());
+            }
+            QSettings().setValue(QStringLiteral("generation/policyFallbackCli"), chosen);
+            _saveStep1Settings();
+        });
+    }
+    if (m_spinPolicyFallbackAfter)
+    {
+        connect(m_spinPolicyFallbackAfter, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int val) {
+            QSettings().setValue(QStringLiteral("generation/policyFallbackAfter"), qBound(1, val, 10));
+            _saveStep1Settings();
+        });
+    }
     connect(m_chkFormatCarousel, &QCheckBox::toggled, this, [this](bool) { _updateStep1SummaryAndButtons(); });
     connect(m_chkFormatImage, &QCheckBox::toggled, this, [this](bool) { _updateStep1SummaryAndButtons(); });
     connect(m_chkFormatStoryVideo, &QCheckBox::toggled, this, [this](bool) {
@@ -2829,6 +2965,18 @@ void PaneWorkflow::_saveStep1Settings() const
     settings.setValue(QStringLiteral("autoBatch/videoFormat"), m_comboAspectFormat->currentText());
     settings.setValue(QStringLiteral("autoBatch/videoGeneratorId"), m_comboVideoGen->currentData().toString());
     settings.setValue(QStringLiteral("autoBatch/videoGeneratorRoutingInitialized"), true);
+    if (m_comboPolicyFallbackCli)
+    {
+        const QString fbCli = m_comboPolicyFallbackCli->currentData().toString().trimmed();
+        settings.setValue(QStringLiteral("autoBatch/policyFallbackCli"), fbCli);
+        QSettings().setValue(QStringLiteral("generation/policyFallbackCli"), fbCli);
+    }
+    if (m_spinPolicyFallbackAfter)
+    {
+        const int fbAfter = qBound(1, m_spinPolicyFallbackAfter->value(), 10);
+        settings.setValue(QStringLiteral("autoBatch/policyFallbackAfter"), fbAfter);
+        QSettings().setValue(QStringLiteral("generation/policyFallbackAfter"), fbAfter);
+    }
 }
 
 bool PaneWorkflow::needsStatsSyncBeforeGeneration() const
@@ -3799,6 +3947,16 @@ QJsonObject PaneWorkflow::_buildUnrolledDaemonSpec(const QStringList &chosenIds)
     {
         spec.insert(QStringLiteral("imageCli"), iCli->getName());
     }
+    if (m_comboPolicyFallbackCli)
+    {
+        spec.insert(QStringLiteral("policyFallbackCli"),
+                    m_comboPolicyFallbackCli->currentData().toString().trimmed());
+    }
+    if (m_spinPolicyFallbackAfter)
+    {
+        spec.insert(QStringLiteral("policyFallbackAfter"),
+                    qBound(1, m_spinPolicyFallbackAfter->value(), 10));
+    }
     spec.insert(QStringLiteral("includeStoryVideo"),
                 AbstractGenerationMethod::isAutoGenerationAvailable(QStringLiteral("story"))
                     && m_chkFormatStoryVideo && m_chkFormatStoryVideo->isChecked());
@@ -3916,6 +4074,17 @@ void PaneWorkflow::_launchStep1AutoBatchNow()
     if (spec.isEmpty())
     {
         return;
+    }
+
+    if (m_comboPolicyFallbackCli)
+    {
+        spec.insert(QStringLiteral("policyFallbackCli"),
+                    m_comboPolicyFallbackCli->currentData().toString().trimmed());
+    }
+    if (m_spinPolicyFallbackAfter)
+    {
+        spec.insert(QStringLiteral("policyFallbackAfter"),
+                    qBound(1, m_spinPolicyFallbackAfter->value(), 10));
     }
 
     if (m_genDaemonActive)

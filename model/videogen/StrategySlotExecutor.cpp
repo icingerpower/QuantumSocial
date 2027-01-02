@@ -217,10 +217,11 @@ QCoro::Task<StrategySlotExecutor::Result> execTenProducts10s(const StrategySlotE
             StrategySlotExecutor::ClipGenRequest creq;
             creq.prompt = QStringLiteral(
                 "Crisp 1-second 9:16 luxury editorial fashion showcase beat featuring OUR EXACT REAL "
-                "PRADIZE PRODUCT (%1): smooth dynamic glide and subtle movement highlighting the shoes "
-                "prominently from frame 0 (zero static freeze frames). Clean top 18% margin for "
-                "'pradize.com' title. Zero baked text or watermarks. Audio: crisp high-heel footsteps "
-                "and subtle ambience ONLY — strictly NO spoken voice, NO dialogue, NO music.").arg(sum);
+                "PRADIZE PRODUCT (%1): full-frame view showing BOTH heels completely from pointed toe "
+                "to heel without cropping either shoe, smooth dynamic glide and subtle movement from "
+                "frame 0 (zero static freeze frames). Clean upper margin for 'pradize.com' title. "
+                "Zero baked text or watermarks. Audio: crisp high-heel footsteps and subtle ambience "
+                "ONLY — strictly NO spoken voice, NO dialogue, NO music.").arg(sum);
             creq.imagePath = stagedImages.at(i);
             creq.outputDir = beatDir;
             creq.stepLabel = QStringLiteral("10-product AI beat %1/%2 (%3)").arg(i + 1).arg(stagedImages.size()).arg(tag);
@@ -276,6 +277,9 @@ QCoro::Task<StrategySlotExecutor::Result> execTenProducts10s(const StrategySlotE
     comp.textCues.append(UpgradeOverlayComposer::TextCue{
         QStringLiteral("pradize.com"), 0.0, totalDur, QStringLiteral("brand_top")
     });
+    const QString tagPlacement = (!aiAnimated || !ctx.generateVideoClip)
+        ? QStringLiteral("gaming_tag_lower")
+        : QStringLiteral("gaming_tag");
     for (int i = 0; i < tags.size(); ++i)
     {
         const double st = i * syncedBeatSec;
@@ -283,7 +287,7 @@ QCoro::Task<StrategySlotExecutor::Result> execTenProducts10s(const StrategySlotE
         if (en > st + 0.15)
         {
             comp.textCues.append(UpgradeOverlayComposer::TextCue{
-                QStringLiteral("%1. %2").arg(i + 1).arg(tags.at(i)), st, en, QStringLiteral("gaming_tag")
+                QStringLiteral("%1. %2").arg(i + 1).arg(tags.at(i)), st, en, tagPlacement
             });
         }
     }
@@ -542,19 +546,19 @@ QCoro::Task<StrategySlotExecutor::Result> execGamingGlowUp(const StrategySlotExe
     QList<EquippedEntry> equipped;
     if (!outfitProduct.isEmpty())
     {
-        equipped.append({outfitProduct, QStringLiteral("OUTFIT UNLOCKED"), QStringLiteral("Epic"),
+        equipped.append({outfitProduct, QStringLiteral("OUTFIT"), QStringLiteral("Epic"),
                          QStringLiteral("rpg_levelup_01"),
                          outfitFileName.isEmpty() ? QString{} : QDir(ctx.slotStagingDir).filePath(outfitFileName)});
     }
     if (!heelsProduct.isEmpty())
     {
-        equipped.append({heelsProduct, QStringLiteral("HEELS UNLOCKED"), QStringLiteral("Legendary"),
+        equipped.append({heelsProduct, QStringLiteral("HEELS"), QStringLiteral("Legendary"),
                          equipped.isEmpty() ? QStringLiteral("rpg_levelup_01") : QStringLiteral("pradize_unlock_01"),
                          ctx.stagedProdPath});
     }
     if (!bagProduct.isEmpty())
     {
-        equipped.append({bagProduct, QStringLiteral("ACCESSORY UNLOCKED"), QStringLiteral("Rare"),
+        equipped.append({bagProduct, QStringLiteral("BAG"), QStringLiteral("Rare"),
                          QStringLiteral("luxury_chime_01"),
                          bagFileName.isEmpty() ? QString{} : QDir(ctx.slotStagingDir).filePath(bagFileName)});
     }
@@ -574,13 +578,13 @@ QCoro::Task<StrategySlotExecutor::Result> execGamingGlowUp(const StrategySlotExe
         UpgradeOverlayComposer::UpgradeOverlaySpec card = UpgradeOverlayComposer::UpgradeOverlaySpec::fromProduct(
             eq.prod, QStringLiteral("gaming_rpg"), false);
         card.enabled = true;
-        card.eyebrow = QStringLiteral("%1 • %2/%3").arg(eq.eyebrowLabel).arg(i + 1).arg(nCards);
+        card.eyebrow = QStringLiteral("%1/%2 • %3").arg(i + 1).arg(nCards).arg(eq.eyebrowLabel);
         card.brandName = QStringLiteral("PRADIZE");
         card.productName = tag2;
         card.productType.clear(); // tag2 already includes concise type (e.g. "Élianne Coat", "Émeraude Pumps")
         card.websiteDomain = QStringLiteral("pradize.com");
         card.classification = eq.rarity;
-        card.statusLabel = (i + 1 == nCards) ? QStringLiteral("TOP MODEL EQUIPPED") : QStringLiteral("EQUIPPED");
+        card.statusLabel = (i + 1 == nCards) ? QStringLiteral("TOP MODEL") : QStringLiteral("EQUIPPED");
         QString thumb = productLocalImage(eq.prod);
         if (thumb.isEmpty() && !eq.fallbackThumb.isEmpty() && QFileInfo::exists(eq.fallbackThumb))
         {
@@ -594,9 +598,8 @@ QCoro::Task<StrategySlotExecutor::Result> execGamingGlowUp(const StrategySlotExe
         comp.upgradeOverlays.append(card);
     }
 
-    comp.textCues.append(UpgradeOverlayComposer::TextCue{
-        QStringLiteral("pradize.com"), beat3Start, beat3End, QStringLiteral("brand_top")
-    });
+    // PRADIZE + PRADIZE.COM are already displayed cleanly inside every RPG card below —
+    // omit the top brand_top pill so both of their smiling faces stay 100% unobstructed.
     const auto compRes = co_await UpgradeOverlayComposer::compose(comp);
     res.outputVideoPath = (compRes.error.isEmpty() && !compRes.outputPath.isEmpty()) ? compRes.outputPath : merged;
     res.hook = QStringLiteral("Wait for the pradize.com glow-up…");
@@ -1155,10 +1158,15 @@ QCoro::Task<StrategySlotExecutor::Result> execWinnerHybridRemix(const StrategySl
         co_return res;
     }
 
+    const QStringList quotes = StrategyEvolution::womenQuoteBank();
+    const quint32 mix = qHash(sel.primary.shortCode + QLatin1Char('|') + ctx.productSummary);
+    const QString quote = quotes.isEmpty()
+        ? QStringLiteral("Quiet luxury is walking in like you already belong in the room.")
+        : quotes.at(int((quint32(qAbs(ctx.slotSeed)) + mix) % quint32(quotes.size())));
     res.outputVideoPath = mRes.path;
-    res.hook = keepOpening ? QStringLiteral("Wait for the upgraded ending…")
-                           : QStringLiteral("Same viral heels — brand new entrance");
-    res.description = QStringLiteral("Remixed from our women-favorite look (%1) — pradize.com.").arg(sel.primary.shortCode);
+    res.hook = quote;
+    res.description = QStringLiteral("%1 Inspired by our women-favorite look (%2) — pradize.com.")
+                          .arg(quote, sel.primary.shortCode);
     co_return res;
 }
 

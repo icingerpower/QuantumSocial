@@ -570,6 +570,13 @@ QImage UpgradeOverlayComposer::renderCardLayer(const UpgradeOverlaySpec &spec, i
         eyebrowMaxW = qMax(48.0, textW - bw - 10.0);
     }
     QString fittedEyebrow = eyebrowText;
+    int eyePx = eyebrowFont.pixelSize();
+    while (eyePx > 9 && QFontMetrics(eyebrowFont).horizontalAdvance(fittedEyebrow) > eyebrowMaxW)
+    {
+        --eyePx;
+        eyebrowFont.setPixelSize(eyePx);
+    }
+    p.setFont(eyebrowFont);
     const QFontMetrics efm(eyebrowFont);
     if (efm.horizontalAdvance(fittedEyebrow) > eyebrowMaxW && fittedEyebrow.contains(QLatin1String(" / ")))
     {
@@ -660,11 +667,11 @@ QImage UpgradeOverlayComposer::renderCardLayer(const UpgradeOverlaySpec &spec, i
         }
     }
 
-    // Row 4 (bottom of card): Status ("EQUIPPED") on left, optional Price pill on right
+    // Row 4 (bottom of card): Status ("★ EQUIPPED") on left, Price OR PRADIZE.COM pill on right (zero overlap!)
     QFont statusFont = p.font();
     statusFont.setBold(true);
-    statusFont.setPixelSize(qMax(12, qRound(cardH * 0.10)));
-    statusFont.setLetterSpacing(QFont::PercentageSpacing, 112.0);
+    statusFont.setPixelSize(qMax(11, qRound(cardH * 0.095)));
+    statusFont.setLetterSpacing(QFont::PercentageSpacing, 108.0);
     p.setFont(statusFont);
     const qreal bottomH = statusFont.pixelSize() + 10.0;
     const qreal bottomY = cardRect.bottom() - padY - bottomH;
@@ -672,14 +679,8 @@ QImage UpgradeOverlayComposer::renderCardLayer(const UpgradeOverlaySpec &spec, i
         ? QStringLiteral("EQUIPPED")
         : spec.statusLabel.trimmed().toUpper();
     const QString domainTxt = spec.websiteDomain.trimmed().toUpper();
-    const QString leftFooterTxt = domainTxt.isEmpty()
-        ? (isRpg ? (QStringLiteral("★ ") + statusTxt) : statusTxt)
-        : QStringLiteral("%1 • %2").arg(isRpg ? (QStringLiteral("★ ") + statusTxt) : statusTxt, domainTxt);
-    p.setPen(isLuxury ? QColor(235, 205, 140) : QColor(248, 250, 252));
-    p.drawText(QRectF(contentLeft, bottomY, domainTxt.isEmpty() ? textW * 0.6 : textW * 0.72, bottomH),
-               Qt::AlignLeft | Qt::AlignVCenter,
-               leftFooterTxt);
 
+    qreal rightPillW = 0.0;
     if (spec.showPrice && !spec.priceText.trimmed().isEmpty())
     {
         const QString pTxt = spec.priceText.trimmed();
@@ -693,21 +694,41 @@ QImage UpgradeOverlayComposer::renderCardLayer(const UpgradeOverlaySpec &spec, i
         p.setPen(QColor(255, 255, 255));
         p.drawText(pRect, Qt::AlignCenter, pTxt);
         p.restore();
+        rightPillW = pw + 10.0;
     }
     else if (!domainTxt.isEmpty())
     {
-        const QString webPill = QStringLiteral("🌐 ") + domainTxt;
         const QFontMetrics wfm(statusFont);
-        const qreal ww = wfm.horizontalAdvance(webPill) + 18.0;
+        const qreal ww = wfm.horizontalAdvance(domainTxt) + 20.0;
         const QRectF wRect(contentRight - ww, bottomY, ww, bottomH);
         p.save();
         p.setPen(QPen(accent, 1.4));
         p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 68));
         p.drawRoundedRect(wRect, bottomH / 2.0, bottomH / 2.0);
         p.setPen(QColor(255, 255, 255));
-        p.drawText(wRect, Qt::AlignCenter, webPill);
+        p.drawText(wRect, Qt::AlignCenter, domainTxt);
         p.restore();
+        rightPillW = ww + 10.0;
     }
+
+    const qreal leftFooterW = qMax(48.0, textW - rightPillW);
+    const bool showDomainInLeft = (spec.showPrice && !spec.priceText.trimmed().isEmpty() && !domainTxt.isEmpty());
+    const QString baseStatus = isRpg ? (QStringLiteral("★ ") + statusTxt) : statusTxt;
+    const QString leftFooterTxt = showDomainInLeft
+        ? QStringLiteral("%1 • %2").arg(baseStatus, domainTxt)
+        : baseStatus;
+    QFont leftStatusFont = statusFont;
+    int lsPx = leftStatusFont.pixelSize();
+    while (lsPx > 9 && QFontMetrics(leftStatusFont).horizontalAdvance(leftFooterTxt) > leftFooterW)
+    {
+        --lsPx;
+        leftStatusFont.setPixelSize(lsPx);
+    }
+    p.setFont(leftStatusFont);
+    p.setPen(isLuxury ? QColor(235, 205, 140) : QColor(248, 250, 252));
+    p.drawText(QRectF(contentLeft, bottomY, leftFooterW, bottomH),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QFontMetrics(leftStatusFont).elidedText(leftFooterTxt, Qt::ElideRight, qRound(leftFooterW)));
 
     p.end();
     return img;
@@ -735,7 +756,9 @@ QImage UpgradeOverlayComposer::renderTextCueLayer(const TextCue &cue, int canvas
     const bool isEleganceQuote = (cue.placement == QLatin1String("elegance_quote"));
     const bool isBrandTop = (cue.placement == QLatin1String("brand_top"));
     const bool isJobSub = (cue.placement == QLatin1String("job_sub"));
-    const bool isGamingTag = (cue.placement == QLatin1String("gaming_tag"));
+    const bool isGamingTag = (cue.placement == QLatin1String("gaming_tag")
+                              || cue.placement == QLatin1String("gaming_tag_lower"));
+    const bool isGamingTagLower = (cue.placement == QLatin1String("gaming_tag_lower"));
     const bool isQuadrantGrid = (cue.placement == QLatin1String("quadrant_grid"));
 
     if (isEleganceQuote)
@@ -865,20 +888,27 @@ QImage UpgradeOverlayComposer::renderTextCueLayer(const TextCue &cue, int canvas
         const QString eyebrow = QStringLiteral("EQUIPPED  •  PRADIZE.COM");
         const int padX = qMax(22, w / 24);
         const int padY = qMax(12, h / 95);
-        const int maxBoxW = qRound(w * 0.80);
+        const int maxBoxW = qRound(w * 0.86);
         const int maxInnerW = qMax(120, maxBoxW - 2 * padX);
         int mainPx = qMax(20, qRound(w * 0.052));
         mainf.setPixelSize(mainPx);
-        while (mainPx > 16 && QFontMetrics(mainf).horizontalAdvance(upper) > maxInnerW)
+        while (mainPx > 14
+               && qMax(QFontMetrics(mainf).horizontalAdvance(upper),
+                       QFontMetrics(mainf).boundingRect(upper).width()) > maxInnerW - 8)
         {
             --mainPx;
             mainf.setPixelSize(mainPx);
         }
-        const int textW = qMax(QFontMetrics(mainf).horizontalAdvance(upper),
-                               QFontMetrics(eyef).horizontalAdvance(eyebrow));
+        const int mainW = qMax(QFontMetrics(mainf).horizontalAdvance(upper),
+                               QFontMetrics(mainf).boundingRect(upper).width());
+        const int textW = qMax(mainW + 12,
+                               QFontMetrics(eyef).horizontalAdvance(eyebrow) + 8);
         const int boxW = qMin(maxBoxW, textW + 2 * padX);
         const int boxH = QFontMetrics(eyef).height() + QFontMetrics(mainf).height() + 2 * padY + 6;
-        const QRectF cardRect(qRound(w * 0.07), qRound(h * 0.67), boxW, boxH);
+        const QRectF cardRect(
+            isGamingTagLower ? ((w - boxW) / 2.0) : qRound(w * 0.07),
+            isGamingTagLower ? qRound(h * 0.770) : qRound(h * 0.67),
+            boxW, boxH);
         const QColor accent(196, 152, 244);
 
         // Glow + dark RPG backdrop

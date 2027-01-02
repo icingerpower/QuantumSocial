@@ -68,6 +68,7 @@
 #include "model/TableProjects.h"
 #include "model/TableAccounts.h"
 #include "model/accounts/AbstractSocialAccount.h"
+#include "model/imagegen/ImageGeneratorCli.h"
 #include "model/videogen/VideoGenerationWorkflow.h"
 #include "model/properties/TreeProperties.h"
 #include "model/videos/SocialStatistics.h"
@@ -2587,6 +2588,289 @@ static void checkStartFrameContinuityAndCardSuppression(const QDir &root)
                     && prompts.first().contains(QStringLiteral("PIXEL-LOCKED FIRST FRAME"))
                     && !prompts.first().contains(QStringLiteral("CRITICAL CONTINUITY REQUIREMENT")),
                 "pixel-locked backend uses PIXEL-LOCKED FIRST FRAME with generation_source.png");
+    }
+
+    // 2b. VideoGenerationWorkflow automatic Grok policy-block takeover after 3 rejections
+    //     (plus graceful return to primary backend if Grok takeover hits weekly quota)
+    {
+        class PolicyBlockingFakeGen final : public AbstractVideoGenerator
+        {
+        public:
+            PolicyBlockingFakeGen(QString id, QString name, int rejectCount)
+                : m_id(std::move(id)), m_name(std::move(name)), m_rejectCount(rejectCount) {}
+            QString getId() const override { return m_id; }
+            QString getName() const override { return m_name; }
+            mutable int calls = 0;
+            QCoro::Task<Result> generate(const QString &, const QStringList &,
+                                         const QString &outputDir, const QVariantMap &) const override
+            {
+                ++calls;
+                co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+                Result res;
+                res.promptSubmitted = true;
+                if (calls <= m_rejectCount)
+                {
+                    res.rejected = true;
+                    res.retryable = true;
+                    res.errorMessage = QStringLiteral("Google Flow refused the prompt (prominent person).");
+                    co_return res;
+                }
+                QDir{}.mkpath(outputDir);
+                const QString outPath = QDir(outputDir).filePath(QStringLiteral("primary_ok_%1.mp4").arg(calls));
+                const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+                if (!ffmpeg.isEmpty())
+                {
+                    QProcess proc;
+                    proc.start(ffmpeg, {
+                        QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("lavfi"),
+                        QStringLiteral("-i"), QStringLiteral("color=c=blue:s=160x288:d=2.0:r=15"),
+                        QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                        outPath
+                    });
+                    proc.waitForFinished(10000);
+                }
+                res.videoPath = outPath;
+                co_return res;
+            }
+        private:
+            QString m_id;
+            QString m_name;
+            int m_rejectCount = 0;
+        };
+
+        class QuotaMockGrokGen final : public AbstractVideoGenerator
+        {
+        public:
+            QString getId() const override { return QStringLiteral("test-mock-grok-quota"); }
+            QString getName() const override { return QStringLiteral("Mock Grok Quota"); }
+            mutable int calls = 0;
+            QCoro::Task<Result> generate(const QString &, const QStringList &,
+                                         const QString &, const QVariantMap &) const override
+            {
+                ++calls;
+                co_await QCoro::sleepFor(std::chrono::milliseconds(5));
+                Result res;
+                res.quotaExceeded = true;
+                res.retryable = false;
+                res.errorMessage = QStringLiteral("Grok weekly quota reached.");
+                co_return res;
+            }
+        };
+
+        PolicyBlockingFakeGen blockedPrimary(QStringLiteral("test-blocked-flow"), QStringLiteral("Blocked Flow"), 99);
+        CapFakeGen mockGrokOk(QStringLiteral("test-mock-grok-ok"), QStringLiteral("Mock Grok OK"), false);
+        AbstractVideoGenerator::Recorder recBlk(&blockedPrimary);
+        AbstractVideoGenerator::Recorder recGrokOk(&mockGrokOk);
+
+        const QString tkDir = root.filePath(QStringLiteral("wf_grok_takeover_ok"));
+        QDir{}.mkpath(tkDir);
+        const QString tkImg = QDir(tkDir).filePath(QStringLiteral("generation_source.png"));
+        QImage(160, 288, QImage::Format_RGB32).save(tkImg, "PNG");
+
+        VideoGenerationWorkflow::Request tkReq;
+        tkReq.generatorId = blockedPrimary.getId();
+        tkReq.policyFallbackGeneratorId = mockGrokOk.getId();
+        tkReq.policyFallbackAfterRejections = 3;
+        tkReq.prompt = QStringLiteral("Generate a video: Woman walks confidently forward in heels.");
+        tkReq.imagePath = tkImg;
+        tkReq.outputDir = tkDir;
+        tkReq.contextSummary = QStringLiteral("Heels walk");
+        tkReq.videoFormatLabel = QStringLiteral("vertical (9:16)");
+        tkReq.decisionCli = &spyCli;
+        tkReq.imageCli = &spyCli;
+
+        VideoGenerationWorkflow tkWf;
+        bool tkDone = false;
+        QString tkVideo;
+        QObject::connect(&tkWf, &VideoGenerationWorkflow::finished, [&](const QString &vp, const QString &) {
+            tkVideo = vp;
+            tkDone = true;
+        });
+        tkWf.start(tkReq);
+        QElapsedTimer tkTimer;
+        tkTimer.start();
+        while (!tkDone && tkTimer.elapsed() < 30000)
+        {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        require(tkDone && !tkVideo.isEmpty() && blockedPrimary.calls == 3
+                    && mockGrokOk.seenPrompts.size() == 1
+                    && tkWf.usedGeneratorId() == mockGrokOk.getId(),
+                "VideoGenerationWorkflow triggers automatic Grok takeover after exactly 3 policy blocks and succeeds");
+
+        // Now verify: if Grok takeover hits Grok's weekly quota, workflow does NOT falsely abort primary backend
+        PolicyBlockingFakeGen recoverPrimary(QStringLiteral("test-recover-flow"), QStringLiteral("Recover Flow"), 3);
+        QuotaMockGrokGen mockGrokQuota;
+        AbstractVideoGenerator::Recorder recRec(&recoverPrimary);
+        AbstractVideoGenerator::Recorder recGrokQ(&mockGrokQuota);
+
+        const QString tkQDir = root.filePath(QStringLiteral("wf_grok_takeover_quota"));
+        QDir{}.mkpath(tkQDir);
+        VideoGenerationWorkflow::Request tkQReq = tkReq;
+        tkQReq.generatorId = recoverPrimary.getId();
+        tkQReq.policyFallbackGeneratorId = mockGrokQuota.getId();
+        tkQReq.outputDir = tkQDir;
+
+        VideoGenerationWorkflow tkQWf;
+        bool tkQDone = false;
+        QString tkQVideo;
+        QObject::connect(&tkQWf, &VideoGenerationWorkflow::finished, [&](const QString &vp, const QString &) {
+            tkQVideo = vp;
+            tkQDone = true;
+        });
+        tkQWf.start(tkQReq);
+        tkTimer.restart();
+        while (!tkQDone && tkTimer.elapsed() < 30000)
+        {
+            QApplication::processEvents();
+            QThread::msleep(20);
+        }
+        require(tkQDone && !tkQVideo.isEmpty() && mockGrokQuota.calls == 1
+                    && !tkQWf.quotaExceeded() && recoverPrimary.calls >= 4
+                    && tkQWf.usedGeneratorId() == recoverPrimary.getId(),
+                "When Grok takeover hits weekly quota, workflow returns cleanly to primary backend without false quota abort");
+
+        // 2c. ImageGeneratorCli policy-retry fallback after N failures (default 3) + Grok stdout path recovery
+        {
+            const QString imgFbDir = root.filePath(QStringLiteral("img_policy_fallback_ok"));
+            QDir{}.mkpath(imgFbDir);
+            const QString extOutDir = root.filePath(QStringLiteral("img_policy_fallback_ext"));
+            QDir{}.mkpath(extOutDir);
+            const QString primaryCallsLog = QDir(imgFbDir).filePath(QStringLiteral("primary_calls.txt"));
+            const QString fallbackCallsLog = QDir(imgFbDir).filePath(QStringLiteral("fallback_calls.txt"));
+            const QString stubScript = root.filePath(QStringLiteral("img_policy_fallback_stub.py"));
+            writeFile(stubScript, QByteArray(R"PY(
+import base64, json, os, sys
+from pathlib import Path
+
+role = sys.argv[1]
+log_path = Path(sys.argv[2])
+ext_dir = Path(sys.argv[3])
+fail_limit = int(sys.argv[4])
+prompt = sys.stdin.read()
+
+if '"ok": true|false' in prompt or 'Reply with STRICT JSON only' in prompt:
+    print(json.dumps({"ok": True, "reason": "looks great", "fix": ""}))
+    sys.exit(0)
+
+count = len(log_path.read_text().splitlines()) if log_path.exists() else 0
+count += 1
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(f"call {count}\n")
+
+# Tiny valid 1x1 PNG (>64 bytes padded with tEXt chunk)
+png_bytes = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+) + (b"\x00" * 128)
+
+if role == "primary":
+    if count <= fail_limit:
+        print("Content safety policy blocked this image request.", file=sys.stderr)
+        sys.exit(1)
+    Path("image.png").write_bytes(png_bytes)
+    print("image.png")
+    sys.exit(0)
+elif role == "fallback_ok":
+    out_file = ext_dir / f"grok_generated_{count}.png"
+    out_file.write_bytes(png_bytes)
+    print(f"Generated image saved at {out_file}")
+    sys.exit(0)
+elif role == "fallback_quota":
+    print("Grok weekly limit reached. Try again later.", file=sys.stderr)
+    sys.exit(1)
+)PY"));
+
+            class StubImageCli final : public AbstractCli
+            {
+            public:
+                QString name;
+                QString script;
+                QString role;
+                QString logPath;
+                QString extDir;
+                int failLimit = 99;
+                QString getName() const override { return name; }
+                QString getDescription() const override { return QStringLiteral("Offline image policy fallback stub"); }
+                bool canGenSvg() const override { return false; }
+                bool canGenImages() const override { return true; }
+                bool canGenVideosFromText() const override { return false; }
+                bool canGenVideoFromImages() const override { return false; }
+                QString getExecutable() const override { return QStandardPaths::findExecutable(QStringLiteral("python3")); }
+                QStringList promptArgs() const override
+                {
+                    return {script, role, logPath, extDir, QString::number(failLimit)};
+                }
+                bool promptViaStdin() const override { return true; }
+            };
+
+            StubImageCli primaryRefuse;
+            primaryRefuse.name = QStringLiteral("StubPrimaryImg");
+            primaryRefuse.script = stubScript;
+            primaryRefuse.role = QStringLiteral("primary");
+            primaryRefuse.logPath = primaryCallsLog;
+            primaryRefuse.extDir = extOutDir;
+            primaryRefuse.failLimit = 99;
+
+            StubImageCli fallbackOk;
+            fallbackOk.name = QStringLiteral("StubGrokImg");
+            fallbackOk.script = stubScript;
+            fallbackOk.role = QStringLiteral("fallback_ok");
+            fallbackOk.logPath = fallbackCallsLog;
+            fallbackOk.extDir = extOutDir;
+
+            QVariantMap imgSettings;
+            imgSettings.insert(QStringLiteral("formatLabel"), QStringLiteral("vertical (9:16)"));
+            imgSettings.insert(QStringLiteral("policyFallbackCli"), QVariant::fromValue<AbstractCli *>(&fallbackOk));
+            imgSettings.insert(QStringLiteral("policyFallbackAfter"), 3);
+
+            ImageGeneratorCli imgGen;
+            AbstractImageGenerator::Result imgRes = awaitMedia(imgGen.generate(
+                QStringLiteral("Editorial photo of woman in black pumps"),
+                {}, 1, imgFbDir, imgSettings, &primaryRefuse));
+
+            const int pCalls = QString::fromUtf8(readFile(primaryCallsLog)).trimmed().split(QLatin1Char('\n'), Qt::SkipEmptyParts).size();
+            const int fCalls = QString::fromUtf8(readFile(fallbackCallsLog)).trimmed().split(QLatin1Char('\n'), Qt::SkipEmptyParts).size();
+            require(imgRes.errorMessage.isEmpty() && imgRes.imagePaths.size() == 1
+                        && QFileInfo::exists(QDir(imgFbDir).filePath(QStringLiteral("image.png")))
+                        && pCalls == 3 && fCalls == 1,
+                    "ImageGeneratorCli switches to policy fallback CLI after exactly 3 primary failures and recovers stdout image path");
+
+            // Fallback quota graceful return: primary fails 3 times -> fallback hits quota -> primary recovers on try 4
+            const QString imgFbQuotaDir = root.filePath(QStringLiteral("img_policy_fallback_quota"));
+            QDir{}.mkpath(imgFbQuotaDir);
+            const QString pqLog = QDir(imgFbQuotaDir).filePath(QStringLiteral("primary_q.txt"));
+            const QString fqLog = QDir(imgFbQuotaDir).filePath(QStringLiteral("fallback_q.txt"));
+
+            StubImageCli primaryRec;
+            primaryRec.name = QStringLiteral("StubPrimaryRecImg");
+            primaryRec.script = stubScript;
+            primaryRec.role = QStringLiteral("primary");
+            primaryRec.logPath = pqLog;
+            primaryRec.extDir = extOutDir;
+            primaryRec.failLimit = 3;
+
+            StubImageCli fallbackQuota;
+            fallbackQuota.name = QStringLiteral("StubGrokQuotaImg");
+            fallbackQuota.script = stubScript;
+            fallbackQuota.role = QStringLiteral("fallback_quota");
+            fallbackQuota.logPath = fqLog;
+            fallbackQuota.extDir = extOutDir;
+
+            QVariantMap imgQSettings;
+            imgQSettings.insert(QStringLiteral("formatLabel"), QStringLiteral("vertical (9:16)"));
+            imgQSettings.insert(QStringLiteral("policyFallbackCli"), QVariant::fromValue<AbstractCli *>(&fallbackQuota));
+            imgQSettings.insert(QStringLiteral("policyFallbackAfter"), 3);
+
+            AbstractImageGenerator::Result imgQRes = awaitMedia(imgGen.generate(
+                QStringLiteral("Editorial photo of woman in red boots"),
+                {}, 1, imgFbQuotaDir, imgQSettings, &primaryRec));
+            const int pqCalls = QString::fromUtf8(readFile(pqLog)).trimmed().split(QLatin1Char('\n'), Qt::SkipEmptyParts).size();
+            const int fqCalls = QString::fromUtf8(readFile(fqLog)).trimmed().split(QLatin1Char('\n'), Qt::SkipEmptyParts).size();
+            require(imgQRes.errorMessage.isEmpty() && imgQRes.imagePaths.size() == 1
+                        && pqCalls == 4 && fqCalls == 1,
+                    "When image policy fallback hits weekly quota, ImageGeneratorCli returns cleanly to primary CLI");
+        }
     }
 
     // 3. End-to-end PaneGeneration::startAutoBatch regression test for outfit_upgrade_steps (QS-005N)

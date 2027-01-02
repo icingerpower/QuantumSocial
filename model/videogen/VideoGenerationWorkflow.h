@@ -98,6 +98,17 @@ public:
         bool strictStartFrameContinuity = false;
         int durationSec = 0; // 0 = use backend setting/default
         QList<AbstractVideoGenerator::TimelineSegment> timelineSegments;
+        // Optional permissive fallback backend (e.g., "grok-cli") that takes over
+        // automatically after `policyFallbackAfterRejections` explicit policy blocks
+        // on the primary backend (empty = disabled).
+        QString policyFallbackGeneratorId;
+        // Optional CLI registry name passed to the fallback video backend (e.g. "Grok"
+        // or "Grok - Grok 4.7 (High)" -> settings["cliName"] for grok-cli).
+        QString policyFallbackCliName;
+        // Optional permissive fallback CLI for mid-workflow source-image regeneration
+        // (`_regenerateImage`) if `imageCli` fails `policyFallbackAfterRejections` times.
+        AbstractCli *policyFallbackImageCli = nullptr;
+        int policyFallbackAfterRejections = 3;
     };
 
     explicit VideoGenerationWorkflow(QObject *parent = nullptr);
@@ -110,6 +121,7 @@ public:
 
     QString lastConversationUrl() const { return m_lastConversationUrl; }
     QString nativeMergedVideoPath() const { return m_nativeMergedVideoPath; }
+    QString usedGeneratorId() const { return m_usedGeneratorId; }
     bool promptSubmitted() const { return m_promptSubmitted; }
     bool quotaExceeded() const { return m_quotaExceeded; }
 
@@ -123,6 +135,7 @@ private:
     bool m_cancelled = false;
     QString m_lastConversationUrl;
     QString m_nativeMergedVideoPath;
+    QString m_usedGeneratorId;
     bool m_promptSubmitted = false;
     bool m_quotaExceeded = false;
     QCoro::Task<void> m_task;
@@ -139,7 +152,9 @@ private:
     // Returns the new image's path, or empty if the CLI produced no file.
     QCoro::Task<QString> _regenerateImage(QString currentImage, QString outputDir,
                                           QString videoFormatLabel, QString instruction,
-                                          AbstractCli *imageCli);
+                                          AbstractCli *imageCli,
+                                          AbstractCli *policyFallbackImageCli = nullptr,
+                                          int policyFallbackAfter = 3);
     void _finish(const QString &videoPath, const QString &errorMessage);
 };
 

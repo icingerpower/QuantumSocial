@@ -8,6 +8,7 @@
 #include <chrono>
 
 #include <QCoro/QCoroTimer>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -72,6 +73,93 @@ QJsonObject parseJsonReply(const QString &raw)
 QString fileReference(const QString &path, const QString &workingDir)
 {
     return path.startsWith(workingDir) ? QFileInfo{path}.fileName() : path;
+}
+
+QString aspectRatioFromFormatLabel(const QString &videoFormatLabel)
+{
+    const int openParen = videoFormatLabel.indexOf(QLatin1Char('('));
+    const int closeParen = videoFormatLabel.indexOf(QLatin1Char(')'), openParen + 1);
+    if (openParen >= 0 && closeParen > openParen)
+    {
+        return videoFormatLabel.mid(openParen + 1, closeParen - openParen - 1).trimmed();
+    }
+    if (videoFormatLabel.contains(QLatin1String("1:1"))) return QStringLiteral("1:1");
+    if (videoFormatLabel.contains(QLatin1String("16:9"))) return QStringLiteral("16:9");
+    if (videoFormatLabel.contains(QLatin1String("9:16"))) return QStringLiteral("9:16");
+    return {};
+}
+
+bool recoverImageOutputFile(const QString &outputDir,
+                            const QString &fileName,
+                            const AbstractCli *cli,
+                            const QDateTime &callStart,
+                            const QString &cliStdout,
+                            const QString &excludedCanonicalPath = {})
+{
+    const QString targetPath = QDir(outputDir).absoluteFilePath(fileName);
+    if (QFileInfo::exists(targetPath) && QFileInfo{targetPath}.size() > 0)
+    {
+        return true;
+    }
+
+    if (!cliStdout.isEmpty())
+    {
+        static const QRegularExpression reAbsImg(
+            QStringLiteral(R"((/[A-Za-z0-9_./+\-@% ]+?\.(?:png|jpg|jpeg|webp)))"),
+            QRegularExpression::CaseInsensitiveOption);
+        QRegularExpressionMatchIterator it = reAbsImg.globalMatch(cliStdout);
+        QFileInfo newestMentioned;
+        while (it.hasNext())
+        {
+            const QFileInfo fi(it.next().captured(1).trimmed());
+            if (!fi.exists() || !fi.isFile() || fi.size() <= 64)
+            {
+                continue;
+            }
+            if (!excludedCanonicalPath.isEmpty() && fi.canonicalFilePath() == excludedCanonicalPath)
+            {
+                continue;
+            }
+            if (callStart.isValid() && fi.lastModified().addSecs(3) < callStart)
+            {
+                continue;
+            }
+            if (!newestMentioned.exists() || fi.lastModified() > newestMentioned.lastModified())
+            {
+                newestMentioned = fi;
+            }
+        }
+        if (newestMentioned.exists())
+        {
+            QFile::remove(targetPath);
+            if (QFile::copy(newestMentioned.absoluteFilePath(), targetPath))
+            {
+                return true;
+            }
+        }
+    }
+
+    if (cli)
+    {
+        for (const QString &fallbackDir : cli->outputFallbackDirs())
+        {
+            const QString fallbackPath = QDir{fallbackDir}.absoluteFilePath(fileName);
+            const QFileInfo fallbackInfo{fallbackPath};
+            if (!fallbackInfo.exists() || fallbackInfo.size() <= 0
+                || (callStart.isValid() && fallbackInfo.lastModified().addSecs(2) < callStart))
+            {
+                continue;
+            }
+            QFile::remove(targetPath);
+            if (QFile::rename(fallbackPath, targetPath)
+                || (QFile::copy(fallbackPath, targetPath) && QFile::remove(fallbackPath)))
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 } // namespace
@@ -245,6 +333,8 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
         _finish({}, tr("Unknown video backend \"%1\".").arg(request.generatorId));
         co_return;
     }
+    AbstractVideoGenerator *const primaryGenerator = generator;
+    m_usedGeneratorId = generator->getId();
     if (request.repeatUnchanged)
     {
         QStringList images = request.extraImagePaths;
@@ -337,6 +427,27 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
                     .arg(generator->getName()).arg(rejectionRetries).arg(maxRejectionRetries));
                 continue;
             }
+            if (result.rejected && !request.policyFallbackGeneratorId.isEmpty()
+                && generator->getId() != request.policyFallbackGeneratorId)
+            {
+                AbstractVideoGenerator *fallbackGen
+                    = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(request.policyFallbackGeneratorId, nullptr);
+                if (fallbackGen)
+                {
+                    emit progress(tr("⚠ %1 blocked by policy %2 times — attempting %3 takeover...")
+                        .arg(generator->getName()).arg(rejectionRetries + 1).arg(fallbackGen->getName()));
+                    QVariantMap fbSettings = settings;
+                    fbSettings.remove(QStringLiteral("conversationUrl"));
+                    const auto fbRes = co_await fallbackGen->generate(
+                        ensureVideoPrompt(request.prompt, request.videoFormatLabel),
+                        images, request.outputDir, fbSettings);
+                    if (!fbRes.videoPath.isEmpty())
+                    {
+                        m_usedGeneratorId = fallbackGen->getId();
+                        result = fbRes;
+                    }
+                }
+            }
             break;
         }
         // Preserve a completed take even if Cancel was clicked while it ran;
@@ -359,6 +470,10 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
     QString currentImage = request.imagePath;
     int round = 0;
     int contentCheckFailures = 0;
+    bool didImageFix = false;
+    int consecutivePolicyRejections = 0;
+    bool switchedToPolicyFallback = false;
+    bool policyFallbackExhausted = false;
     // Re-prepended at every use rather than folded once into currentPrompt:
     // the decision CLI can wholesale-replace currentPrompt with a rewritten
     // one later (see "action": "prompt" below), which would otherwise lose
@@ -408,6 +523,21 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
             if (!request.videoFormatLabel.isEmpty())
             {
                 settingsLocal.insert(QStringLiteral("videoFormatLabel"), request.videoFormatLabel);
+            }
+            if (switchedToPolicyFallback)
+            {
+                if (!request.policyFallbackCliName.isEmpty())
+                {
+                    settingsLocal.insert(QStringLiteral("cliName"), request.policyFallbackCliName);
+                }
+                if (!settingsLocal.contains(QStringLiteral("aspectRatio")))
+                {
+                    const QString ratio = aspectRatioFromFormatLabel(request.videoFormatLabel);
+                    if (!ratio.isEmpty())
+                    {
+                        settingsLocal.insert(QStringLiteral("aspectRatio"), ratio);
+                    }
+                }
             }
             if (request.imageInputMode != AbstractVideoGenerator::ImageInputMode::Auto
                 && settingsLocal.value(QStringLiteral("imageInputMode"), QStringLiteral("auto")).toString().trimmed().toLower() == QLatin1String("auto"))
@@ -463,6 +593,7 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
             if (!result.videoPath.isEmpty())
             {
                 videoPath = result.videoPath;
+                m_usedGeneratorId = generator->getId();
                 // Without the pitfalls prefix — it is re-added from
                 // pitfallsPrefix on every future use, never folded in here,
                 // so it can never end up duplicated across rounds.
@@ -471,6 +602,18 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
             }
             if (result.quotaExceeded)
             {
+                if (switchedToPolicyFallback)
+                {
+                    emit progress(tr("⚠ %1 takeover quota reached (%2) — returning to %3.")
+                        .arg(generator->getName(), result.errorMessage, primaryGenerator->getName()));
+                    policyFallbackExhausted = true;
+                    switchedToPolicyFallback = false;
+                    generator = primaryGenerator;
+                    m_usedGeneratorId = generator->getId();
+                    sameTechnicalErrors = 0;
+                    lastError = result.errorMessage;
+                    break;
+                }
                 m_quotaExceeded = true;
                 _finish({}, result.errorMessage);
                 co_return;
@@ -517,9 +660,54 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
             }
             if (!result.retryable)
             {
+                if (switchedToPolicyFallback)
+                {
+                    emit progress(tr("⚠ %1 takeover unavailable (%2) — returning to %3.")
+                        .arg(generator->getName(), result.errorMessage, primaryGenerator->getName()));
+                    policyFallbackExhausted = true;
+                    switchedToPolicyFallback = false;
+                    generator = primaryGenerator;
+                    m_usedGeneratorId = generator->getId();
+                    sameTechnicalErrors = 0;
+                    lastError = result.errorMessage;
+                    break;
+                }
                 _finish({}, tr("Video generator setup error: %1")
                     .arg(result.errorMessage));
                 co_return;
+            }
+            if (result.rejected)
+            {
+                ++consecutivePolicyRejections;
+                if (!switchedToPolicyFallback && !policyFallbackExhausted
+                    && !request.policyFallbackGeneratorId.isEmpty()
+                    && request.policyFallbackAfterRejections > 0
+                    && consecutivePolicyRejections >= request.policyFallbackAfterRejections
+                    && generator->getId() != request.policyFallbackGeneratorId)
+                {
+                    AbstractVideoGenerator *fallbackGen
+                        = AbstractVideoGenerator::ALL_VIDEO_GENERATORS().value(request.policyFallbackGeneratorId, nullptr);
+                    if (fallbackGen)
+                    {
+                        emit progress(tr("⚠ %1 blocked by policy %2 time(s) (%3) — switching automatically to %4 takeover!")
+                            .arg(generator->getName())
+                            .arg(consecutivePolicyRejections)
+                            .arg(result.errorMessage, fallbackGen->getName()));
+                        generator = fallbackGen;
+                        m_usedGeneratorId = generator->getId();
+                        switchedToPolicyFallback = true;
+                        sameTechnicalErrors = 0;
+                        lastError.clear();
+                        request.conversationUrl.clear();
+                        promptPostedInChat = false;
+                        attempt = -1; // Start immediately at Try 1 on the takeover backend with the clean prompt & image!
+                        continue;
+                    }
+                }
+            }
+            else if (!result.rejected)
+            {
+                consecutivePolicyRejections = 0;
             }
             // A technical failure repeating identically is deterministic
             // (broken selector, missing dependency...) — retrying or asking
@@ -614,10 +802,12 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
                 // co_await call.
                 QString newImage;
                 newImage = co_await _regenerateImage(currentImage, outputDirLocal,
-                    request.videoFormatLabel, instruction, request.imageCli);
+                    request.videoFormatLabel, instruction, request.imageCli,
+                    request.policyFallbackImageCli, request.policyFallbackAfterRejections);
                 if (!newImage.isEmpty())
                 {
                     currentImage = newImage;
+                    didImageFix = true;
                 }
                 else
                 {
@@ -828,6 +1018,12 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
             "and technically sound (no failed render, no blank or garbled "
             "frames, no unwanted text or watermarks, and any specific "
             "product mentioned in the brief kept its real design)?\n"
+            "CRITICAL PROP, ACCESSORY & ANATOMY CONTINUITY CHECK across ALL frames:\n"
+            "- Carefully inspect both hands, arms, legs, footwear, and any carried handbag/bag/accessory in EVERY frame.\n"
+            "- You MUST reply ok=false (cause=\"randomness\" if the source image was clean, or cause=\"image\" if already broken in the source image) if:\n"
+            "  * A handbag/clutch/prop duplicates into BOTH hands (double bag / second ghost bag appearing in the opposite hand),\n"
+            "  * A handbag/accessory teleports or switches from one hand to the other mid-clip, or disappears/spawns out of thin air,\n"
+            "  * Shoes change color/design mid-clip, or hands/feet/legs deform or duplicate.\n"
             "Reply with STRICT JSON only:\n"
             "{\"ok\": true|false, \"reason\": \"...\", \"cause\": "
             "\"image\"|\"prompt\"|\"randomness\", \"imageFix\": \"...\", "
@@ -900,9 +1096,10 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
             request.recordLesson(reason);
         }
         ++contentCheckFailures;
-        if (contentCheckFailures >= kMaxContentCheckFailures)
+        const int effectiveMaxFailures = kMaxContentCheckFailures + (didImageFix ? 1 : 0);
+        if (contentCheckFailures >= effectiveMaxFailures)
         {
-            // Two failures against the same brief is treated as evidence
+            // Repeated failures against the same brief is treated as evidence
             // the prompt/image are about as good as they will get, not a
             // signal to keep spending browser-automation rounds chasing
             // perfection that may never converge — accept this clip as
@@ -941,10 +1138,12 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
                 // co_await call.
                 QString newImage;
                 newImage = co_await _regenerateImage(currentImage, request.outputDir,
-                    request.videoFormatLabel, instruction, request.imageCli);
+                    request.videoFormatLabel, instruction, request.imageCli,
+                    request.policyFallbackImageCli, request.policyFallbackAfterRejections);
                 if (!newImage.isEmpty())
                 {
                     currentImage = newImage;
+                    didImageFix = true;
                 }
                 else
                 {
@@ -984,23 +1183,94 @@ QCoro::Task<void> VideoGenerationWorkflow::_run(Request request)
 
 QCoro::Task<QString> VideoGenerationWorkflow::_regenerateImage(
     QString currentImage, QString outputDir, QString videoFormatLabel,
-    QString instruction, AbstractCli *imageCli)
+    QString instruction, AbstractCli *imageCli,
+    AbstractCli *policyFallbackImageCli, int policyFallbackAfter)
 {
+    const QString targetName = QStringLiteral("generation_source.png");
+    const QString newImage = QDir(outputDir).absoluteFilePath(targetName);
+    const bool hasFallback = policyFallbackImageCli
+        && policyFallbackImageCli != imageCli
+        && policyFallbackImageCli->canGenImages();
+
+    QString inputRefPath = currentImage;
+    QString backupPath;
+    if (hasFallback && QFileInfo::exists(newImage)
+        && QFileInfo{currentImage}.canonicalFilePath() == QFileInfo{newImage}.canonicalFilePath())
+    {
+        backupPath = QDir(outputDir).absoluteFilePath(QStringLiteral("regen_input_source.png"));
+        QFile::remove(backupPath);
+        if (QFile::copy(newImage, backupPath))
+        {
+            QFile::remove(newImage);
+            inputRefPath = backupPath;
+        }
+    }
+    const QString excludedInputCanon = QFileInfo::exists(inputRefPath)
+        ? QFileInfo{inputRefPath}.canonicalFilePath()
+        : QString{};
+
     const QString imagePrompt = tr(
         "You are given the image file '%1' in the current working directory "
         "as inspiration.\n%2\nUse a %3 format. Save the result in the current "
         "working directory as exactly 'generation_source.png'. Reply with "
         "just the file name.")
-        .arg(fileReference(currentImage, outputDir), instruction,
+        .arg(fileReference(inputRefPath, outputDir), instruction,
              videoFormatLabel.isEmpty() ? tr("vertical (9:16)") : videoFormatLabel);
-    // Named local, assigned (not copy-initialized) from the co_await
-    // expression: GCC 13 ICEs on temporaries owned by a co_await call.
-    CliRunResult imageResult;
-    imageResult = co_await imageCli->runPrompt(imagePrompt, outputDir);
-    Q_UNUSED(imageResult);
-    const QString newImage = QDir(outputDir).absoluteFilePath(
-        QStringLiteral("generation_source.png"));
-    co_return QFileInfo::exists(newImage) ? newImage : QString{};
+
+    const int primaryAttempts = hasFallback ? qBound(1, policyFallbackAfter, 10) : 1;
+    bool produced = false;
+    for (int attempt = 1; attempt <= primaryAttempts && !m_cancelled; ++attempt)
+    {
+        const QDateTime callStart = QDateTime::currentDateTime();
+        // Named local, assigned (not copy-initialized) from the co_await
+        // expression: GCC 13 ICEs on temporaries owned by a co_await call.
+        CliRunResult imageResult;
+        imageResult = co_await imageCli->runPrompt(imagePrompt, outputDir);
+        if (!hasFallback)
+        {
+            produced = QFileInfo::exists(newImage);
+            break;
+        }
+        if (imageResult.processStarted && imageResult.exitCode == 0
+            && recoverImageOutputFile(outputDir, targetName, imageCli, callStart,
+                                      imageResult.output, excludedInputCanon))
+        {
+            produced = true;
+            break;
+        }
+    }
+
+    if (!produced && hasFallback && !m_cancelled)
+    {
+        emit progress(tr("⚠ %1 failed image regeneration %2 time(s) — switching automatically to %3 fallback!")
+            .arg(imageCli->getName()).arg(primaryAttempts).arg(policyFallbackImageCli->getName()));
+        const QString fbPrompt = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER)
+            + QLatin1Char('\n') + imagePrompt;
+        const QDateTime fbStart = QDateTime::currentDateTime();
+        CliRunResult fbRes;
+        fbRes = co_await policyFallbackImageCli->runPrompt(fbPrompt, outputDir);
+        if (fbRes.processStarted && fbRes.exitCode == 0
+            && recoverImageOutputFile(outputDir, targetName, policyFallbackImageCli, fbStart,
+                                      fbRes.output, excludedInputCanon))
+        {
+            produced = true;
+            emit progress(tr("Image regeneration succeeded via %1 fallback.")
+                .arg(policyFallbackImageCli->getName()));
+        }
+    }
+
+    if (!backupPath.isEmpty())
+    {
+        if (!produced && !QFileInfo::exists(newImage) && QFileInfo::exists(backupPath))
+        {
+            QFile::rename(backupPath, newImage);
+        }
+        else
+        {
+            QFile::remove(backupPath);
+        }
+    }
+    co_return produced && QFileInfo::exists(newImage) ? newImage : QString{};
 }
 
 QCoro::Task<QStringList> VideoGenerationWorkflow::_extractKeyFrames(

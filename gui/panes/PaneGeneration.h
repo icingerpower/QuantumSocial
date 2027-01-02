@@ -23,6 +23,7 @@
 
 #include "../DialogGenerationOptions.h"
 #include "../generation/GenerationPaneHost.h"
+#include "model/videogen/VideoGenerationWorkflow.h"
 #include "model/videos/TableVideos.h"
 
 QT_BEGIN_NAMESPACE
@@ -468,6 +469,15 @@ private:
     // first available one) — reused when the workflow's decision CLI asks
     // for a new source image mid-generation.
     AbstractCli *_imageCli() const;
+    // Optional policy-retry fallback CLI (default: Grok) & failure threshold
+    // (default: 3), used for both video and image generation.
+    QString _policyFallbackCliName(const QJsonObject &batchSpec = {}) const;
+    int _policyFallbackAfter(const QJsonObject &batchSpec = {}) const;
+    AbstractCli *_policyFallbackImageCli(const QString &fallbackCliName) const;
+    void _configurePolicyFallback(VideoGenerationWorkflow::Request &req,
+                                  const QString &fallbackCliName,
+                                  int fallbackAfter,
+                                  AbstractCli *fallbackImageCli) const;
     // Runs the full generate-until-validated workflow for one video backend,
     // following it with a cancellable progress dialog. jobStaging is this
     // job's own isolated working folder (see _prepareJobStaging).

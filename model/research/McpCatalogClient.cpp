@@ -1050,10 +1050,15 @@ QCoro::Task<McpCatalogClient::OutfitFetchResult> McpCatalogClient::fetchOutfitsF
                 runningExcludes.append(pid);
                 out.allMcpIds.append(pid);
             }
-            const QString imgUrl = pickBestImageUrl(prodRaw, true);
-            const QString localPath = co_await ensureCachedImage(cfg, pid, imgUrl, QStringLiteral("outfit"));
+            const QString role = itemObj.value(QStringLiteral("role")).toString().trimmed();
+            // For bags/accessories, prefer the clean studio close-up (not an on-model shot where
+            // another model's dress dominates 85% of the thumbnail and crops the bag out of the RPG card!).
+            const bool isBagRole = (role.compare(QLatin1String("bag"), Qt::CaseInsensitive) == 0);
+            const QString imgUrl = pickBestImageUrl(prodRaw, !isBagRole);
+            const QString localPath = co_await ensureCachedImage(
+                cfg, pid, imgUrl, isBagRole ? QStringLiteral("bag_studio") : QStringLiteral("outfit"));
             OutfitItem oi;
-            oi.role = itemObj.value(QStringLiteral("role")).toString();
+            oi.role = role;
             oi.why = itemObj.value(QStringLiteral("why")).toString();
             oi.shortTag = makeTwoWordProductTag(
                 prodRaw.value(QStringLiteral("title")).toString(),

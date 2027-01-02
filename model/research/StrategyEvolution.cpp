@@ -789,7 +789,7 @@ QList<StrategyEvolution::StrategyCard> StrategyEvolution::advancedTrialCards()
             QStringLiteral("winner_hybrid_remix"),
             {},
             QStringLiteral("Slices the highest-impact segment from a proven winning video (>=55% women, >=650 views) and seamlessly merges it with a freshly regenerated opening hook or fresh Pradize payoff segment."),
-            QStringLiteral("Wait for the upgraded ending…"),
+            QStringLiteral("Quiet luxury is walking in like you already belong in the room."),
             QStringLiteral("classic_black_pill"),
             false,
             QStringLiteral("winner_reuse"),

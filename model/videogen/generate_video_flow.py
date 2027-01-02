@@ -154,6 +154,8 @@ REJECTION_MARKERS = AUDIO_FAILURE_MARKERS + (
     "can't generate",
     "cannot generate",
     "blocked by safety",
+    "result was blocked",
+    "prominent person",
     "prominent people",
     "real people",
     "public figures",

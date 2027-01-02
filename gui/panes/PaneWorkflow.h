@@ -118,6 +118,7 @@ private:
 
     QString _selectedAccountId() const;
     void _syncResearchAccountSelection();
+    void _populatePolicyFallbackCliCombo(const QString &previousSelection = {});
     QStringList _checkedStep1ProductIds() const;
     void _updateStep1SummaryAndButtons();
     void _updateStep1ProductPreview();
@@ -190,6 +191,8 @@ private:
     QComboBox *m_comboImageCli = nullptr;
     QCheckBox *m_chkFormatVideo = nullptr;
     QComboBox *m_comboVideoGen = nullptr;
+    QComboBox *m_comboPolicyFallbackCli = nullptr;
+    QSpinBox *m_spinPolicyFallbackAfter = nullptr;
     QCheckBox *m_chkFormatCarousel = nullptr;
     QCheckBox *m_chkCarouselOverlay = nullptr;
     QCheckBox *m_chkFormatImage = nullptr;

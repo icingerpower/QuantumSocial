@@ -2830,6 +2830,46 @@ void checkResearch(const QDir &callerWorkingDir)
                             "PaneWorkflow Step 1 displays eligible products, Content/Image CLI selectors, and batch controls");
 
             auto *wfComboVideoGen = wfPane.findChild<QComboBox *>("comboWorkflowVideoGenerator");
+            auto *wfComboPolicyFallback = wfPane.findChild<QComboBox *>("comboWorkflowPolicyFallbackCli");
+            auto *wfSpinPolicyFallbackAfter = wfPane.findChild<QSpinBox *>("spinWorkflowPolicyFallbackAfter");
+            requireResearch(wfComboPolicyFallback && wfSpinPolicyFallbackAfter,
+                            "PaneWorkflow Step 1 exposes Policy retry fallback CLI combo and failure-count spinbox right below Short-form Video");
+            {
+                // Verify default = 3, Disabled toggles spinbox off, and changes persist to workspace ui.ini
+                // (save/restore host QSettings keys so offline tests never mutate the user's preferences).
+                QSettings hostSettings;
+                const bool hadHostFbCli = hostSettings.contains(QStringLiteral("generation/policyFallbackCli"));
+                const QVariant prevHostFbCli = hostSettings.value(QStringLiteral("generation/policyFallbackCli"));
+                const bool hadHostFbAfter = hostSettings.contains(QStringLiteral("generation/policyFallbackAfter"));
+                const QVariant prevHostFbAfter = hostSettings.value(QStringLiteral("generation/policyFallbackAfter"));
+
+                requireResearch(wfComboPolicyFallback->itemData(0).toString().isEmpty()
+                                    && wfComboPolicyFallback->findData(swapCli.getName()) >= 1,
+                                "Policy retry fallback combo includes Disabled option and image-capable CLIs");
+                wfComboPolicyFallback->setCurrentIndex(0);
+                QApplication::processEvents();
+                requireResearch(!wfSpinPolicyFallbackAfter->isEnabled(),
+                                "Selecting Disabled turns off the policy fallback failure-count spinbox");
+                const int stubFbIdx = wfComboPolicyFallback->findData(swapCli.getName());
+                wfComboPolicyFallback->setCurrentIndex(stubFbIdx);
+                wfSpinPolicyFallbackAfter->setValue(4);
+                QApplication::processEvents();
+                requireResearch(wfSpinPolicyFallbackAfter->isEnabled(),
+                                "Selecting a fallback CLI enables the policy fallback failure-count spinbox");
+                const QSettings savedUi(wfStore.directory().filePath(QStringLiteral("ui.ini")), QSettings::IniFormat);
+                requireResearch(savedUi.value(QStringLiteral("autoBatch/policyFallbackCli")).toString() == swapCli.getName()
+                                    && savedUi.value(QStringLiteral("autoBatch/policyFallbackAfter")).toInt() == 4,
+                                "Policy retry fallback CLI and threshold persist to workspace ui.ini");
+                // Reset back to Disabled for the remainder of this workflow check so test stub stays isolated
+                wfSpinPolicyFallbackAfter->setValue(3);
+                wfComboPolicyFallback->setCurrentIndex(0);
+                QApplication::processEvents();
+
+                if (hadHostFbCli) hostSettings.setValue(QStringLiteral("generation/policyFallbackCli"), prevHostFbCli);
+                else hostSettings.remove(QStringLiteral("generation/policyFallbackCli"));
+                if (hadHostFbAfter) hostSettings.setValue(QStringLiteral("generation/policyFallbackAfter"), prevHostFbAfter);
+                else hostSettings.remove(QStringLiteral("generation/policyFallbackAfter"));
+            }
             wfCheckAll->click();
             // Verify per-format multiplication: 2 products × 2 per format × 2 checked formats = 8 creatives,
             // and 2 products × 2 per format × 3 checked formats = 12 creatives!
@@ -7261,8 +7301,8 @@ void checkResearch(const QDir &callerWorkingDir)
 
         // Verify UpgradeOverlayComposer new placements render non-empty transparent RGBA overlays
         for (const QString &pl : {QStringLiteral("brand_top"), QStringLiteral("job_sub"),
-                                  QStringLiteral("gaming_tag"), QStringLiteral("quadrant_grid"),
-                                  QStringLiteral("elegance_quote")})
+                                  QStringLiteral("gaming_tag"), QStringLiteral("gaming_tag_lower"),
+                                  QStringLiteral("quadrant_grid"), QStringLiteral("elegance_quote")})
         {
             UpgradeOverlayComposer::TextCue cue{QStringLiteral("pradize.com"), 0.0, 2.0, pl};
             const QImage rendered = UpgradeOverlayComposer::renderTextCueLayer(cue, 720, 1280);
@@ -7400,6 +7440,10 @@ void checkResearch(const QDir &callerWorkingDir)
                 requireResearch(delayedQuotes.size() >= 6
                                     && delayedQuotes.first() == QStringLiteral("This is how you dress to attract a great man."),
                                 "StrategyEvolution::delayedRevealQuoteBank provides rotating attract-a-great-man quotes");
+                const QString walkVidPrompt = InspirationAdaptationMethod::buildWalkingOutfitUpgradeVideoPrompt(
+                    pc, 2, 4, QStringLiteral("Ivory bouclé jacket + mini skirt"));
+                requireResearch(walkVidPrompt.contains(QStringLiteral("never duplicate a second bag")),
+                                "buildWalkingOutfitUpgradeVideoPrompt locks single-hand bag continuity");
             }
         }
         McpCatalogClient::setMockTransportForTests({}, {});

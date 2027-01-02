@@ -56,6 +56,7 @@ public:
         // | "elegance_quote" (clean Georgia serif quote with soft shadow, lower-center, no box — clear of faces & heels)
         // | "brand_top" (pinned pradize.com luxury header) | "job_sub" (career title directly below brand_top)
         // | "gaming_tag" (compact 2-word gaming HUD tag with RPG brackets & pradize.com micro-badge)
+        // | "gaming_tag_lower" (same compact gaming HUD tag centered below full-width 1:1 showcase frames)
         // | "quadrant_grid" (subtle 1/2/3/4 numbered badges for a 2x2 winner video grid)
         QString placement = QStringLiteral("subtitle");
 

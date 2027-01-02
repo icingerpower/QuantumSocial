@@ -107,6 +107,7 @@
 #include "model/videogen/AbstractGenerationMethod.h"
 #include "model/videogen/AbstractVideoGenerator.h"
 #include "model/videogen/TableGenerationSettings.h"
+#include "model/videogen/VideoGeneratorGrok.h"
 #include "model/videogen/VideoGeneratorRouter.h"
 #include "model/videogen/VideoGenerationWorkflow.h"
 #include "model/videogen/VideoGenerationRecipe.h"
@@ -114,6 +115,31 @@
 #include "model/videos/TableVideos.h"
 
 namespace {
+
+bool isFallbackQuotaErrorText(const AbstractCli *cli, const QString &text)
+{
+    if (cli)
+    {
+        const CliErrorKind kind = cli->classifyError(text);
+        if (kind == CliErrorKind::QuotaExceeded || kind == CliErrorKind::AuthRequired)
+        {
+            return true;
+        }
+    }
+    static const char *const kNeedles[] = {
+        "weekly limit", "usage limit", "plan limit", "rate limit",
+        "rate limited", "quota", "limit reached", "limit exceeded",
+        "too many requests", "RESOURCE_EXHAUSTED", "429"
+    };
+    for (const char *needle : kNeedles)
+    {
+        if (text.contains(QLatin1String(needle), Qt::CaseInsensitive))
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 const QString SETTING_PROMPT_CLI = QStringLiteral("generation/promptCli");
 // Copied once, at first-run working-directory setup (see main.cpp), from a
@@ -2333,14 +2359,25 @@ void PaneGeneration::_runImageStep(const QUuid &projectId,
     }
 
     setEnabled(false);
+    const int policyFallbackAfter = _policyFallbackAfter();
+    const QString policyFallbackCliName = _policyFallbackCliName();
+    AbstractCli *policyFallbackCli = _policyFallbackImageCli(policyFallbackCliName);
+    const bool useFallbackThisAttempt = (attempt == policyFallbackAfter + 1)
+        && policyFallbackCli && policyFallbackCli != imageCli && policyFallbackCli->canGenImages();
+    AbstractCli *activeCli = useFallbackThisAttempt ? policyFallbackCli : imageCli;
+    if (useFallbackThisAttempt)
+    {
+        _logProgress(tr("⚠ %1 failed image step %2 time(s) — switching automatically to %3 fallback!")
+            .arg(imageCli->getName()).arg(policyFallbackAfter).arg(activeCli->getName()));
+    }
     const QDateTime callStart = QDateTime::currentDateTime();
-    imageCli->runPromptAsync(
+    activeCli->runPromptAsync(
         imageStepPrompt(mode, imageRef, videoFormatLabel, whiteBackgroundProduct,
                         outputFileName, m_runReferenceSceneFile, productSummary,
                         adaptationNotes, m_runSwapInstruction),
         staging.absolutePath(),
         this,
-        [this, projectId, mode, imageCli, imageRef, videoFormatLabel,
+        [this, projectId, mode, imageCli, activeCli, imageRef, videoFormatLabel,
          whiteBackgroundProduct, outputFileName, nextImageRef, attempt, callStart](CliRunResult result) {
         setEnabled(true);
         const int row = m_projects->rowOfId(projectId);
@@ -2354,18 +2391,42 @@ void PaneGeneration::_runImageStep(const QUuid &projectId,
         bool producedFile = result.processStarted && result.exitCode == 0
             && QFileInfo::exists(targetPath);
 
-        // Same Antigravity quirk already worked around in
-        // ImageGeneratorCli::generate(): its file tool can silently write to
-        // a fixed internal scratch dir instead of the requested working
-        // directory — check there before concluding nothing was produced.
-        // The mtime guard matters: that directory is a long-lived, shared
-        // dump used across many unrelated tasks, so an old file that merely
-        // happens to share this generic name must not be mistaken for this
-        // call's output.
+        // Same Antigravity/Grok quirk already worked around in
+        // ImageGeneratorCli::generate(): check explicit stdout image path or
+        // CLI fallback scratch dirs before concluding nothing was produced.
         QString recoveredFrom;
+        if (!producedFile && result.processStarted && result.exitCode == 0 && !result.output.isEmpty())
+        {
+            static const QRegularExpression reAbsImg(
+                QStringLiteral(R"((/[A-Za-z0-9_./+\-@% ]+?\.(?:png|jpg|jpeg|webp)))"),
+                QRegularExpression::CaseInsensitiveOption);
+            QRegularExpressionMatchIterator it = reAbsImg.globalMatch(result.output);
+            QFileInfo newestMentioned;
+            while (it.hasNext())
+            {
+                const QFileInfo fi(it.next().captured(1).trimmed());
+                if (fi.exists() && fi.isFile() && fi.size() > 64
+                    && fi.lastModified().addSecs(3) >= callStart)
+                {
+                    if (!newestMentioned.exists() || fi.lastModified() > newestMentioned.lastModified())
+                    {
+                        newestMentioned = fi;
+                    }
+                }
+            }
+            if (newestMentioned.exists())
+            {
+                QFile::remove(targetPath);
+                if (QFile::copy(newestMentioned.absoluteFilePath(), targetPath))
+                {
+                    producedFile = true;
+                    recoveredFrom = newestMentioned.absolutePath();
+                }
+            }
+        }
         if (!producedFile && result.processStarted && result.exitCode == 0)
         {
-            for (const QString &fallbackDir : imageCli->outputFallbackDirs())
+            for (const QString &fallbackDir : activeCli->outputFallbackDirs())
             {
                 const QString fallbackPath
                     = QDir{fallbackDir}.absoluteFilePath(outputFileName);
@@ -2452,13 +2513,14 @@ void PaneGeneration::_runImageStep(const QUuid &projectId,
         }
 
         const QString reason = !result.processStarted || result.exitCode != 0
-            ? friendlyCliError(imageCli, result)
+            ? friendlyCliError(activeCli, result)
             : tr("the CLI finished but did not produce %1. CLI output: %2")
                 .arg(outputFileName, result.output.left(500));
 
-        // Login/quota problems will not fix themselves — pause here with the
-        // real reason instead of burning attempts.
-        if (result.processStarted
+        // Login/quota problems on the primary CLI will not fix themselves — pause here
+        // (if it was the fallback CLI hitting its own quota, return cleanly to primary).
+        if (activeCli == imageCli
+            && result.processStarted
             && imageCli->classifyError(result.errorOutput) != CliErrorKind::Other)
         {
             _finishProgress(tr("Image step paused: %1").arg(reason));
@@ -3215,6 +3277,13 @@ QCoro::Task<void> PaneGeneration::_runImageGenerationJob(int row, QUuid projectI
     {
         settings.insert(QStringLiteral("knownPitfalls"), lessonsSection);
     }
+    const QString fbCliName = _policyFallbackCliName();
+    AbstractCli *fbImgCli = _policyFallbackImageCli(fbCliName);
+    if (fbImgCli && fbImgCli != job.cli && fbImgCli->canGenImages())
+    {
+        settings.insert(QStringLiteral("policyFallbackCli"), QVariant::fromValue(fbImgCli));
+        settings.insert(QStringLiteral("policyFallbackAfter"), _policyFallbackAfter());
+    }
 
     _logProgress(tr("[%1] Generating...").arg(label));
     // Named local, assigned (not copy-initialized) from the co_await
@@ -3289,6 +3358,134 @@ AbstractCli *PaneGeneration::_imageCli() const
     return fallback;
 }
 
+QString PaneGeneration::_policyFallbackCliName(const QJsonObject &batchSpec) const
+{
+    if (batchSpec.contains(QStringLiteral("policyFallbackCli")))
+    {
+        return batchSpec.value(QStringLiteral("policyFallbackCli")).toString().trimmed();
+    }
+    if (m_researchStore)
+    {
+        const QSettings uiSettings(
+            m_researchStore->directory().filePath(QStringLiteral("ui.ini")), QSettings::IniFormat);
+        if (uiSettings.contains(QStringLiteral("autoBatch/policyFallbackCli")))
+        {
+            return uiSettings.value(QStringLiteral("autoBatch/policyFallbackCli")).toString().trimmed();
+        }
+    }
+    const QSettings appSettings;
+    if (appSettings.contains(QStringLiteral("generation/policyFallbackCli")))
+    {
+        return appSettings.value(QStringLiteral("generation/policyFallbackCli")).toString().trimmed();
+    }
+    return QStringLiteral("Grok");
+}
+
+int PaneGeneration::_policyFallbackAfter(const QJsonObject &batchSpec) const
+{
+    if (batchSpec.contains(QStringLiteral("policyFallbackAfter")))
+    {
+        return qBound(1, batchSpec.value(QStringLiteral("policyFallbackAfter")).toInt(3), 10);
+    }
+    if (m_researchStore)
+    {
+        const QSettings uiSettings(
+            m_researchStore->directory().filePath(QStringLiteral("ui.ini")), QSettings::IniFormat);
+        if (uiSettings.contains(QStringLiteral("autoBatch/policyFallbackAfter")))
+        {
+            return qBound(1, uiSettings.value(QStringLiteral("autoBatch/policyFallbackAfter"), 3).toInt(), 10);
+        }
+    }
+    return qBound(1, QSettings().value(QStringLiteral("generation/policyFallbackAfter"), 3).toInt(), 10);
+}
+
+AbstractCli *PaneGeneration::_policyFallbackImageCli(const QString &fallbackCliName) const
+{
+    const QString trimmed = fallbackCliName.trimmed();
+    if (trimmed.isEmpty())
+    {
+        return nullptr;
+    }
+    // Search m_availableClis first so offline tests with injected stub CLIs stay
+    // 100% isolated from real installed CLIs on the host machine.
+    for (AbstractCli *cli : m_availableClis)
+    {
+        if (cli && cli->canGenImages() && cli->getName() == trimmed)
+        {
+            return cli;
+        }
+    }
+    if (trimmed.compare(QLatin1String("Grok"), Qt::CaseInsensitive) == 0)
+    {
+        for (AbstractCli *cli : m_availableClis)
+        {
+            if (cli && cli->canGenImages()
+                && (cli->getName().startsWith(QLatin1String("Grok"), Qt::CaseInsensitive)
+                    || cli->getExecutable().compare(QLatin1String("grok"), Qt::CaseInsensitive) == 0))
+            {
+                return cli;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void PaneGeneration::_configurePolicyFallback(VideoGenerationWorkflow::Request &req,
+                                              const QString &fallbackCliName,
+                                              int fallbackAfter,
+                                              AbstractCli *fallbackImageCli) const
+{
+    const QString trimmedName = fallbackCliName.trimmed();
+    const int threshold = qBound(1, fallbackAfter, 10);
+    req.policyFallbackAfterRejections = threshold;
+    req.policyFallbackCliName.clear();
+    req.policyFallbackGeneratorId.clear();
+    req.policyFallbackImageCli = nullptr;
+
+    if (trimmedName.isEmpty())
+    {
+        return;
+    }
+
+    if (fallbackImageCli && req.imageCli && fallbackImageCli != req.imageCli
+        && fallbackImageCli->canGenImages())
+    {
+        req.policyFallbackImageCli = fallbackImageCli;
+    }
+
+    if (req.generatorId != QLatin1String("google-flow-browser")
+        && req.generatorId != QLatin1String("gemini-browser"))
+    {
+        return;
+    }
+
+    AbstractCli *resolvedCli = fallbackImageCli;
+    if (!resolvedCli)
+    {
+        for (AbstractCli *cli : m_availableClis)
+        {
+            if (cli && cli->getName() == trimmedName)
+            {
+                resolvedCli = cli;
+                break;
+            }
+        }
+    }
+    if (!resolvedCli && m_availableClis.isEmpty())
+    {
+        resolvedCli = AbstractCli::findByName(trimmedName);
+    }
+    const bool isGrokSelection = trimmedName.startsWith(QLatin1String("Grok"), Qt::CaseInsensitive)
+        || (resolvedCli && resolvedCli->getExecutable().compare(QLatin1String("grok"), Qt::CaseInsensitive) == 0);
+    if (isGrokSelection && resolvedCli && resolvedCli->isInstalled()
+        && AbstractVideoGenerator::ALL_VIDEO_GENERATORS().contains(VideoGeneratorGrok::GENERATOR_ID))
+    {
+        req.policyFallbackGeneratorId = VideoGeneratorGrok::GENERATOR_ID;
+        req.policyFallbackCliName = resolvedCli->getName();
+        req.policyFallbackAfterRejections = threshold;
+    }
+}
+
 void PaneGeneration::_startVideoGeneration(int row, const QUuid &projectId,
                                            const QString &groupKey,
                                            const GenerationJob &job,
@@ -3337,6 +3534,8 @@ void PaneGeneration::_startVideoGeneration(int row, const QUuid &projectId,
     request.settings = job.settings;
     request.decisionCli = _promptCli();
     request.imageCli = _imageCli();
+    const QString fbName = _policyFallbackCliName();
+    _configurePolicyFallback(request, fbName, _policyFallbackAfter(), _policyFallbackImageCli(fbName));
     request.knownPitfalls = m_promptLessons->asPromptSection();
     request.recordLesson = [this](const QString &lesson) {
         m_promptLessons->addLesson(lesson);
@@ -5571,11 +5770,51 @@ QStringList extractMediaFramesIntoDir(const QString &mediaPath,
 bool recoverCliOutputFile(AbstractCli *cli,
                           const QDateTime &callStart,
                           const QString &outputFileName,
-                          const QString &targetPath)
+                          const QString &targetPath,
+                          const QString &cliStdout = {})
 {
-    if (QFileInfo::exists(targetPath))
+    if (QFileInfo::exists(targetPath) && QFileInfo{targetPath}.size() > 0)
     {
         return true;
+    }
+    if (!cliStdout.isEmpty())
+    {
+        static const QRegularExpression reAbsImg(
+            QStringLiteral(R"((/[A-Za-z0-9_./+\-@% ]+?\.(?:png|jpg|jpeg|webp)))"),
+            QRegularExpression::CaseInsensitiveOption);
+        QRegularExpressionMatchIterator it = reAbsImg.globalMatch(cliStdout);
+        QFileInfo newestMentioned;
+        const QString targetCanon = QFileInfo::exists(targetPath)
+            ? QFileInfo{targetPath}.canonicalFilePath()
+            : QString{};
+        while (it.hasNext())
+        {
+            const QFileInfo fi(it.next().captured(1).trimmed());
+            if (!fi.exists() || !fi.isFile() || fi.size() <= 64)
+            {
+                continue;
+            }
+            if (!targetCanon.isEmpty() && fi.canonicalFilePath() == targetCanon)
+            {
+                continue;
+            }
+            if (callStart.isValid() && fi.lastModified().addSecs(3) < callStart)
+            {
+                continue;
+            }
+            if (!newestMentioned.exists() || fi.lastModified() > newestMentioned.lastModified())
+            {
+                newestMentioned = fi;
+            }
+        }
+        if (newestMentioned.exists())
+        {
+            QFile::remove(targetPath);
+            if (QFile::copy(newestMentioned.absoluteFilePath(), targetPath))
+            {
+                return true;
+            }
+        }
     }
     if (!cli)
     {
@@ -5958,6 +6197,11 @@ bool PaneGeneration::resumePausedAutoBatch(const QString &promptCliOverride,
         {
             QSettings().setValue(QStringLiteral("generation/imageCli"), savedImageCli);
         }
+    }
+    if (!promptCliOverride.trimmed().isEmpty() || !imageCliOverride.trimmed().isEmpty())
+    {
+        spec.insert(QStringLiteral("policyFallbackCli"), _policyFallbackCliName());
+        spec.insert(QStringLiteral("policyFallbackAfter"), _policyFallbackAfter());
     }
     if (!_promptCli() || !_imageCli())
     {
@@ -6773,6 +7017,10 @@ QCoro::Task<PaneGeneration::VideoRegenStepResult> PaneGeneration::_runVideoRegen
     req.previousStepVideoPath = args.prevStepVideoPath;
     req.decisionCli = args.decisionCli;
     req.imageCli = nullptr; // Keep the approved starting frame; re-animate and Vision-QA check
+    {
+        const QString fbName = _policyFallbackCliName();
+        _configurePolicyFallback(req, fbName, _policyFallbackAfter(), _policyFallbackImageCli(fbName));
+    }
     req.knownPitfalls = m_promptLessons ? m_promptLessons->asPromptSection() : QString{};
     req.recordLesson = [this](const QString &lesson) {
         if (m_promptLessons)
@@ -7537,6 +7785,15 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
     const bool carouselHookOverlay = batchSpec.value(QStringLiteral("carouselHookOverlay")).toBool(false);
     const QString videoFormatLabel = batchSpec.value(QStringLiteral("videoFormat"))
         .toString(QStringLiteral("vertical (9:16)"));
+    const QString policyFallbackCliName = _policyFallbackCliName(batchSpec);
+    const int policyFallbackAfter = _policyFallbackAfter(batchSpec);
+    AbstractCli *policyFallbackImgCli = _policyFallbackImageCli(policyFallbackCliName);
+    bool imagePolicyFallbackExhausted = false;
+    if (!policyFallbackCliName.isEmpty())
+    {
+        _logProgress(tr("🛡️ Policy retry fallback (video + image): %1 after %2 failure(s)")
+            .arg(policyFallbackCliName).arg(policyFallbackAfter));
+    }
     const QString requestedVideoGeneratorId = batchSpec.value(QStringLiteral("videoGeneratorId")).toString().trimmed();
     QStringList allowedVideoGenerators;
     for (const QJsonValue &v : batchSpec.value(QStringLiteral("allowedVideoGenerators")).toArray())
@@ -9396,6 +9653,72 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
             QString slotWinnerCombinationKey;
             QString slotRemixMode;
             QList<int> slotUsedMcpIds;
+
+            auto runFrameWithPolicyFallback = [&](QString fileName,
+                                                  QString rawPrompt,
+                                                  int basePrimaryTries) -> QCoro::Task<bool> {
+                const QString targetPath = slotStaging.absoluteFilePath(fileName);
+                if (QFileInfo::exists(targetPath) && QFileInfo{targetPath}.size() > 0)
+                {
+                    co_return true;
+                }
+                const bool canFallback = policyFallbackImgCli
+                    && policyFallbackImgCli != imgCli
+                    && policyFallbackImgCli->canGenImages()
+                    && !imagePolicyFallbackExhausted;
+                const int primaryTries = canFallback ? policyFallbackAfter : basePrimaryTries;
+                for (int tryIdx = 1; tryIdx <= primaryTries && !m_batchCancelled; ++tryIdx)
+                {
+                    const QDateTime callStart = QDateTime::currentDateTime();
+                    CliRunResult res;
+                    res = co_await imgCli->runPrompt(rawPrompt, slotStaging.absolutePath());
+                    if ((!res.processStarted || res.exitCode != 0)
+                        && imgCli->classifyError(res.errorOutput) != CliErrorKind::Other)
+                    {
+                        hitHardStopError = true;
+                        hardStopReason = friendlyCliError(imgCli, res);
+                        pausedProductIdx = pIdx;
+                        pausedSlotIdx = s;
+                        co_return false;
+                    }
+                    if (res.processStarted && res.exitCode == 0
+                        && recoverCliOutputFile(imgCli, callStart, fileName, targetPath, res.output))
+                    {
+                        co_return true;
+                    }
+                }
+                if (!hitHardStopError && !m_batchCancelled && canFallback)
+                {
+                    _logProgress(tr("[%1] ⚠ %2 failed image '%3' %4 time(s) — switching automatically to %5 fallback!")
+                        .arg(slotTag, imgCli->getName(), fileName)
+                        .arg(primaryTries)
+                        .arg(policyFallbackImgCli->getName()));
+                    QString fbPrompt = rawPrompt;
+                    const QString rasterMarker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER);
+                    if (!fbPrompt.contains(rasterMarker))
+                    {
+                        fbPrompt = rasterMarker + QLatin1Char('\n') + fbPrompt;
+                    }
+                    const QDateTime fbStart = QDateTime::currentDateTime();
+                    CliRunResult fbRes;
+                    fbRes = co_await policyFallbackImgCli->runPrompt(fbPrompt, slotStaging.absolutePath());
+                    if (fbRes.processStarted && fbRes.exitCode == 0
+                        && recoverCliOutputFile(policyFallbackImgCli, fbStart, fileName, targetPath, fbRes.output))
+                    {
+                        _logProgress(tr("[%1] Image '%2' succeeded via %3 fallback!")
+                            .arg(slotTag, fileName, policyFallbackImgCli->getName()));
+                        co_return true;
+                    }
+                    const QString fbCombined = (fbRes.errorOutput + QLatin1Char('\n') + fbRes.output).trimmed();
+                    if (isFallbackQuotaErrorText(policyFallbackImgCli, fbCombined))
+                    {
+                        imagePolicyFallbackExhausted = true;
+                        _logProgress(tr("[%1] ⚠ %2 fallback quota/limit reached — disabling image fallback for remaining slots.")
+                            .arg(slotTag, policyFallbackImgCli->getName()));
+                    }
+                }
+                co_return false;
+            };
             QStringList slotTwoWordProductTags;
             if (const int pidMcp = product.value(QStringLiteral("mcpProductId")).toInt(0); pidMcp > 0)
             {
@@ -9778,11 +10101,6 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 execCtx.isCancelled = [this]() { return m_batchCancelled; };
 
                 execCtx.generateImageFrame = [&](const QString &fileName, const QString &framePrompt) -> QCoro::Task<bool> {
-                    const QString targetPath = slotStaging.absoluteFilePath(fileName);
-                    if (QFileInfo::exists(targetPath) && QFileInfo{targetPath}.size() > 0)
-                    {
-                        co_return true;
-                    }
                     QString effectivePrompt = framePrompt;
                     const QString rasterMarker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER);
                     if (!effectivePrompt.contains(rasterMarker))
@@ -9796,26 +10114,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                             "Do not modify the input files. Reply with just the output file name.")
                             .arg(fileName);
                     }
-                    for (int tryIdx = 1; tryIdx <= 2 && !m_batchCancelled; ++tryIdx)
-                    {
-                        const QDateTime callStart = QDateTime::currentDateTime();
-                        CliRunResult res = co_await imgCli->runPrompt(effectivePrompt, slotStaging.absolutePath());
-                        if ((!res.processStarted || res.exitCode != 0)
-                            && imgCli->classifyError(res.errorOutput) != CliErrorKind::Other)
-                        {
-                            hitHardStopError = true;
-                            hardStopReason = friendlyCliError(imgCli, res);
-                            pausedProductIdx = pIdx;
-                            pausedSlotIdx = s;
-                            co_return false;
-                        }
-                        if (res.processStarted && res.exitCode == 0
-                            && recoverCliOutputFile(imgCli, callStart, fileName, targetPath))
-                        {
-                            co_return true;
-                        }
-                    }
-                    co_return false;
+                    co_return co_await runFrameWithPolicyFallback(fileName, effectivePrompt, 2);
                 };
 
                 execCtx.generateVideoClip = [&](const StrategySlotExecutor::ClipGenRequest &creq)
@@ -9860,6 +10159,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         req.settings = m_generationSettings->settingsFor(currentGenId);
                         req.decisionCli = promptCli;
                         req.imageCli = imgCli;
+                        _configurePolicyFallback(req, policyFallbackCliName, policyFallbackAfter,
+                                                 imagePolicyFallbackExhausted ? nullptr : policyFallbackImgCli);
                         req.knownPitfalls = m_promptLessons->asPromptSection();
                         req.recordLesson = [this](const QString &lesson) {
                             m_promptLessons->addLesson(lesson);
@@ -10066,32 +10367,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 }
 
                 auto generateChainedFrame = [&](const QString &fileName, const QString &framePrompt) -> QCoro::Task<bool> {
-                    const QString targetPath = slotStaging.absoluteFilePath(fileName);
-                    if (QFileInfo::exists(targetPath) && QFileInfo{targetPath}.size() > 0)
-                    {
-                        co_return true;
-                    }
-                    for (int tryIdx = 1; tryIdx <= 2 && !m_batchCancelled; ++tryIdx)
-                    {
-                        const QDateTime callStart = QDateTime::currentDateTime();
-                        CliRunResult res;
-                        res = co_await imgCli->runPrompt(framePrompt, slotStaging.absolutePath());
-                        if ((!res.processStarted || res.exitCode != 0)
-                            && imgCli->classifyError(res.errorOutput) != CliErrorKind::Other)
-                        {
-                            hitHardStopError = true;
-                            hardStopReason = friendlyCliError(imgCli, res);
-                            pausedProductIdx = pIdx;
-                            pausedSlotIdx = s;
-                            co_return false;
-                        }
-                        if (res.processStarted && res.exitCode == 0
-                            && recoverCliOutputFile(imgCli, callStart, fileName, targetPath))
-                        {
-                            co_return true;
-                        }
-                    }
-                    co_return false;
+                    co_return co_await runFrameWithPolicyFallback(fileName, framePrompt, 2);
                 };
 
                 if (!haveStartingFrame && !m_batchCancelled && isBeliefOpposition)
@@ -10250,28 +10526,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                                               GENERATED_IMAGE_NAME);
                     }
 
-                    bool wroteFrame = false;
-                    for (int tryIdx = 1; tryIdx <= 3 && !m_batchCancelled; ++tryIdx)
-                    {
-                        const QDateTime callStart = QDateTime::currentDateTime();
-                        CliRunResult imgRes;
-                        imgRes = co_await imgCli->runPrompt(stepPrompt, slotStaging.absolutePath());
-                        if ((!imgRes.processStarted || imgRes.exitCode != 0)
-                            && imgCli->classifyError(imgRes.errorOutput) != CliErrorKind::Other)
-                        {
-                            hitHardStopError = true;
-                            hardStopReason = friendlyCliError(imgCli, imgRes);
-                            pausedProductIdx = pIdx;
-                            pausedSlotIdx = s;
-                            break;
-                        }
-                        if (imgRes.processStarted && imgRes.exitCode == 0
-                            && recoverCliOutputFile(imgCli, callStart, GENERATED_IMAGE_NAME, swappedTarget))
-                        {
-                            wroteFrame = true;
-                            break;
-                        }
-                    }
+                    const bool wroteFrame = co_await runFrameWithPolicyFallback(
+                        GENERATED_IMAGE_NAME, stepPrompt, 3);
                     if (hitHardStopError || m_batchCancelled)
                     {
                         break;
@@ -10447,6 +10703,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                             req1.messageAction = QStringLiteral("new");
                             req1.decisionCli = promptCli;
                             req1.imageCli = imgCli;
+                            _configurePolicyFallback(req1, policyFallbackCliName, policyFallbackAfter,
+                                                     imagePolicyFallbackExhausted ? nullptr : policyFallbackImgCli);
                             req1.knownPitfalls = m_promptLessons->asPromptSection();
                             req1.recordLesson = [this](const QString &lesson) {
                                 m_promptLessons->addLesson(lesson);
@@ -10566,6 +10824,7 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                             req2.settings = m_generationSettings->settingsFor(step2GenId);
                             req2.decisionCli = promptCli;
                             req2.imageCli = nullptr;
+                            _configurePolicyFallback(req2, policyFallbackCliName, policyFallbackAfter, nullptr);
                             req2.knownPitfalls = m_promptLessons->asPromptSection();
                             req2.recordLesson = [this](const QString &lesson) {
                                 m_promptLessons->addLesson(lesson);
@@ -10770,6 +11029,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                             beatReq.settings = m_generationSettings->settingsFor(beatGenId);
                             beatReq.decisionCli = promptCli;
                             beatReq.imageCli = imgCli;
+                            _configurePolicyFallback(beatReq, policyFallbackCliName, policyFallbackAfter,
+                                                     imagePolicyFallbackExhausted ? nullptr : policyFallbackImgCli);
                             beatReq.knownPitfalls = m_promptLessons->asPromptSection();
                             beatReq.recordLesson = [this](const QString &lesson) {
                                 m_promptLessons->addLesson(lesson);
@@ -10930,6 +11191,8 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                         req.settings = m_generationSettings->settingsFor(currentGenId);
                         req.decisionCli = promptCli;
                         req.imageCli = imgCli;
+                        _configurePolicyFallback(req, policyFallbackCliName, policyFallbackAfter,
+                                                 imagePolicyFallbackExhausted ? nullptr : policyFallbackImgCli);
                         req.knownPitfalls = m_promptLessons->asPromptSection();
                         req.recordLesson = [this](const QString &lesson) {
                             m_promptLessons->addLesson(lesson);
@@ -11092,6 +11355,12 @@ QCoro::Task<void> PaneGeneration::_runAutoBatch(QJsonObject batchSpec,
                 if (!pitfalls.isEmpty())
                 {
                     imgSettings.insert(QStringLiteral("knownPitfalls"), pitfalls);
+                }
+                if (policyFallbackImgCli && policyFallbackImgCli != imgCli
+                    && policyFallbackImgCli->canGenImages() && !imagePolicyFallbackExhausted)
+                {
+                    imgSettings.insert(QStringLiteral("policyFallbackCli"), QVariant::fromValue(policyFallbackImgCli));
+                    imgSettings.insert(QStringLiteral("policyFallbackAfter"), policyFallbackAfter);
                 }
 
                 int slideCount = (sl.kind == GenerationJob::Slideshow) ? 4 : 1;

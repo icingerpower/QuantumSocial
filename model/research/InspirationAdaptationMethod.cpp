@@ -1744,7 +1744,9 @@ QString InspirationAdaptationMethod::buildWalkingOutfitUpgradeVideoPrompt(
         "continues walking briskly and confidently forward in her Beat %1/%2 outfit (%3) while wearing "
         "the exact catalog footwear%4 cleanly in full-length frame. Maintain a steady, smooth forward-tracking "
         "editorial camera at the exact same angle and distance with zero camera cuts, zero pauses, zero morphing, "
-        "and crisp focus on both the flowing garment and the footwear as she strides.")
+        "and crisp focus on both the flowing garment and the footwear as she strides. Keep any handheld bag "
+        "strictly in the exact same single hand with the opposite hand empty (never duplicate a second bag or "
+        "switch hands).")
         .arg(beatNumber)
         .arg(totalBeats)
         .arg(adaptedAction.isEmpty()
