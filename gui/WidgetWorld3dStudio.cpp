@@ -1734,7 +1734,12 @@ bool WidgetWorld3dStudio::applyStoryTemplateById(const QString &templateId)
     cfg.silentEmotionPct = props.silentEmotionPct;
     cfg.environmentDetailPct = props.environmentDetailPct;
     cfg.otherActionPct = props.otherActionPct;
-    cfg.storyTemplateDnaBrief = tpl.buildWorld3dStoryDnaBrief(cfg.totalParts);
+    if (!cfg.hasCustomOpeningIdea())
+    {
+        // Let Story DNA's own hook/escalation pattern drive the script instead of the default ultimatum template.
+        cfg.openingIdea.clear();
+    }
+    cfg.storyTemplateDnaBrief = tpl.buildWorld3dStoryDnaBrief(cfg.totalParts, cfg.targetDurationSec);
     cfg.humanValidate3dFirst = true;
     if (tpl.hasColdOpenPreview)
     {
@@ -1933,6 +1938,8 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
     cfg.openingIdea = m_editOpeningIdea->toPlainText().trimmed();
     cfg.socialNeedId = m_comboSocialNeed->currentData().toString();
     cfg.narrativeMechanismId = m_comboMechanism->currentData().toString();
+    const int prevTargetSec = cfg.targetDurationSec;
+    const int prevTotalParts = cfg.totalParts;
     const int spinSec = int(std::lround(m_spinTargetMinutes->value() * 60.0));
     if (cfg.hasStoryTemplate() && cfg.sourceTemplateDurationSec >= 15
         && std::abs(spinSec - cfg.sourceTemplateDurationSec) <= 1)
@@ -1944,6 +1951,15 @@ void WidgetWorld3dStudio::_syncConfigFromUi()
         cfg.targetDurationSec = qMax(cfg.minTargetDurationSec(), spinSec);
     }
     cfg.totalParts = m_spinTotalParts->value();
+    if (cfg.hasStoryTemplate() && m_storyTemplateStore
+        && (cfg.targetDurationSec != prevTargetSec || cfg.totalParts != prevTotalParts))
+    {
+        StoryTemplates::VideoStoryTemplate tpl;
+        if (m_storyTemplateStore->loadTemplate(cfg.sourceStoryTemplateId, &tpl))
+        {
+            cfg.storyTemplateDnaBrief = tpl.buildWorld3dStoryDnaBrief(cfg.totalParts, cfg.targetDurationSec);
+        }
+    }
     cfg.numberOfBegins = m_spinNumberOfBegins->value();
     cfg.minSecBegin = m_spinMinSecBegin->value();
     if (m_chkFlashForwardBegins) cfg.enableFlashForwardBegins = m_chkFlashForwardBegins->isChecked();

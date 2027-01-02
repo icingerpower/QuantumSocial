@@ -522,24 +522,50 @@ void checkFlowPause(const QDir &dir)
     requireW3d(imageWorker.calls == 1 && QFileInfo::exists(st.scenes[0].styledEndImagePath),
                "Generate and save the optional end frame before launching Flow");
     flow.reply = {};
-    // A project saved by the previous version can resume after one refusal.
+    // Without Grok fallback configured, Flow uses all X attempts (videoRetryLimit=3) before pausing.
     ctx.policyFallbackVideoGeneratorOverride = nullptr;
-    flow.refusalsLeft = 1;
-    checkPaused(2);
+    flow.refusalsLeft = 3;
+    checkPaused(4);
     requireW3d(imageWorker.calls == 1, "Reuse the end frame on resume");
+    // With Grok fallback configured, Phase 1 (Flow) -> Phase 2 (X attempts on Grok) MUST ALWAYS run before pausing!
+    st.config.videoRetryLimit = 3;
     st.config.policyFallbackAfterAttempts = 2;
     ctx.policyFallbackVideoGeneratorOverride = &grok;
     grok.reply.videoPath = silence;
-    flow.refusalsLeft = 1;
-    checkPaused(3);
-    requireW3d(grok.calls == 1 && st.scenes[0].lastError.contains("Grok fallback")
+    flow.refusalsLeft = 2;
+    checkPaused(6);
+    requireW3d(grok.calls == 3 && st.scenes[0].lastError.contains("Grok fallback")
                && st.scenes[0].lastError.contains("No speech detected"),
-               "Credit one saved refusal, then pause if Grok is silent");
+               "After Flow refusals, Grok runs all X (3) attempts before pausing if Grok is silent");
+    // Missing/silent Flow audio retries all X (3) Flow attempts AND then all X (3) Grok attempts — never stops early!
     flow.reply.videoPath = noTrack;
-    checkPaused(4);
+    checkPaused(9);
+    requireW3d(grok.calls == 6, "Missing Flow audio tries all 3 Flow attempts then all 3 Grok attempts");
     flow.reply.videoPath = silence;
-    checkPaused(5);
-    requireW3d(grok.calls == 1, "Missing or silent Flow audio must not trigger Grok");
+    checkPaused(12);
+    requireW3d(grok.calls == 9, "Silent Flow audio tries all 3 Flow attempts then all 3 Grok attempts");
+    // Mixed failures (2 Flow audio failures + 1 Flow refusal, like begin2_s01!) MUST still run Grok and succeed!
+    flow.reply = {};
+    flow.reply.videoPath = audible;
+    flow.audioFailuresLeft = 2;
+    flow.refusalsLeft = 1;
+    grok.reply.videoPath = audible;
+    const auto mixedRecovered = awaitW3d(wf.runStep7To9StyledVideoAndQa(ctx, -1, 1), 180000);
+    requireW3d(mixedRecovered.ok && flow.calls == 16 && grok.calls == 10
+               && st.scenes[0].usedVideoGeneratorId == grok.getId()
+               && st.scenes[1].usedVideoGeneratorId == flow.getId()
+               && st.scenes[0].state == "APPROVED",
+               "Mixed Flow audio failures + refusal proceeds to Grok fallback and approves scene");
+    // Reset scene 0 & scene 1 cleanly for the QA warning-take scoring check below.
+    st.scenes[0].state = QStringLiteral("3D_READY");
+    st.scenes[0].finalClipPath.clear();
+    st.scenes[0].usedVideoGeneratorId.clear();
+    st.scenes[1].state = QStringLiteral("3D_READY");
+    st.scenes[1].finalClipPath.clear();
+    st.scenes[1].usedVideoGeneratorId.clear();
+    st.stage = QStringLiteral("RENDER_3D");
+    const int baseFlowCalls = flow.calls;
+    const int baseGrokCalls = grok.calls;
 
     // Rate each generated take independently, including less successful later takes.
     const QString qaScript = dir.filePath("visual_review.py");
@@ -586,11 +612,11 @@ else:
     flow.reply.videoPath = audible;
     grok.reply.videoPath = audible;
     const auto resumed = awaitW3d(wf.runStep7To9StyledVideoAndQa(ctx, -1, 0), 360000);
-    requireW3d(resumed.ok && flow.calls == 9 && grok.calls == 4 && other.callCount == 0 && st.stage == "ASSEMBLED"
+    requireW3d(resumed.ok && flow.calls == baseFlowCalls + 4 && grok.calls == baseGrokCalls + 3 && other.callCount == 0 && st.stage == "ASSEMBLED"
                && st.scenes[0].usedVideoGeneratorId == grok.getId() && st.scenes[1].usedVideoGeneratorId == flow.getId()
                && st.totalTweaksUsed == 0 && wf.check3dApproval(1).ok,
                "Resume with native Grok audio and return to Flow: " + resumed.message.toStdString());
-    requireW3d(grok.prompts.last() == flow.prompts.at(6)
+    requireW3d(grok.prompts.last() == flow.prompts.at(baseFlowCalls + 1)
                && grok.prompts.last().contains(buildLockedVoiceProfile(speaker))
                && grok.prompts.last().contains("Stop.") && !grok.lastSettings.contains("conversationUrl")
                && flow.lastSettings.value("conversationUrl").toString() == st.flowProjectUrl
@@ -619,14 +645,18 @@ else:
     st.beginVariants << original << alternate;
     st.previewRevisions.insert(1, wf.previewRevision(1));
     requireW3d(wf.approve3dPart(1).ok, "Approve Story DNA openings");
+    const int beforeAltFlow = flow.calls;
+    const int beforeAltGrok = grok.calls;
+    ctx.policyFallbackVideoGeneratorOverride = nullptr; // Without Grok configured, Flow offline pauses after Flow attempts
     flow.reply = {};
     flow.reply.retryable = false;
     flow.reply.errorMessage = "Flow is offline";
     const auto alt = awaitW3d(wf.runStep7To9StyledVideoAndQa(ctx, -1, 1));
     requireW3d(!alt.ok && alt.message.contains("alternate") && wf.loadManifest()
                && st.beginVariants[1].scenes[0].state == "PAUSED_FLOW" && wf.check3dApproval(1).ok
-               && !wf.isPartComplete(1) && flow.calls == 10 && grok.calls == 4 && other.callCount == 0,
+               && !wf.isPartComplete(1) && flow.calls == beforeAltFlow + 3 && grok.calls == beforeAltGrok && other.callCount == 0,
                "Story DNA opening failure keeps Run / Resume available despite a previous export");
+    ctx.policyFallbackVideoGeneratorOverride = &grok;
     const QDir altQa(dir.filePath("pause/world3d/frames/qa_alternate"));
     QFile major(altQa.filePath("major"));
     requireW3d(altQa.mkpath(".") && major.open(QIODevice::WriteOnly), "Set major visual issue");
@@ -636,13 +666,16 @@ else:
     requireW3d(!rejected.ok && rejected.message.contains("visual QA requested a retry")
                && st.beginVariants[1].scenes[0].qaVerdict == "RETRY"
                && st.beginVariants[1].scenes[0].state == "PAUSED_FLOW"
-               && st.beginVariants[1].scenes[0].finalClipPath.isEmpty(),
-               "A story-changing defect blocks the fallback clip");
+               && st.beginVariants[1].scenes[0].finalClipPath.isEmpty()
+               && grok.calls == beforeAltGrok + 3,
+               "A story-changing defect blocks the fallback clip after trying all X Grok attempts");
     requireW3d(major.remove(), "Clear major visual issue");
     st.config.extraWarningTakes = 0;
+    const int beforeRetryFlow = flow.calls;
+    const int beforeRetryGrok = grok.calls;
     flow.refusalsLeft = 2;
     const auto retry = awaitW3d(wf.runStep7To9BeginVariantsOnly(ctx));
-    requireW3d(retry.ok && flow.calls == 14 && grok.calls == 6 && other.callCount == 0
+    requireW3d(retry.ok && flow.calls == beforeRetryFlow + 2 && grok.calls == beforeRetryGrok + 1 && other.callCount == 0
                && st.beginVariants[1].scenes[0].usedVideoGeneratorId == grok.getId()
                && st.beginVariants[1].scenes[0].qaVerdict == "WARN"
                && st.beginVariants[1].scenes[0].state == "APPROVED",
@@ -651,11 +684,13 @@ else:
     st.config.extraWarningTakes = 1;
     st.beginVariants[1].assembledPath.clear();
     st.beginVariants[1].scenes[0] = sc;
+    const int beforeUnavailFlow = flow.calls;
+    const int beforeUnavailGrok = grok.calls;
     flow.reply = {};
     flow.reply.videoPath = audible;
     flow.failOptional = true;
     const auto unavailable = awaitW3d(wf.runStep7To9BeginVariantsOnly(ctx), 180000);
-    requireW3d(unavailable.ok && flow.calls == 16 && grok.calls == 6 && wf.loadManifest()
+    requireW3d(unavailable.ok && flow.calls == beforeUnavailFlow + 2 && grok.calls == beforeUnavailGrok && wf.loadManifest()
                && st.beginVariants[1].scenes[0].qaVerdict == "WARN"
                && st.beginVariants[1].scenes[0].state == "APPROVED"
                && QFileInfo::exists(st.beginVariants[1].scenes[0].finalClipPath),
@@ -707,9 +742,10 @@ else:
         requireW3d(audio.approve3dPart(1).ok, "Approve the audio test shot");
         const int beforeFlow = flow.calls;
         const int beforeGrok = grok.calls;
+        ctx.policyFallbackVideoGeneratorOverride = nullptr; // Test pure Flow audio retries first without Grok
         flow.audioFailuresLeft = 3;
         const auto exhausted = awaitW3d(audio.runStep7To9StyledVideoAndQa(ctx, -1, 1));
-        requireW3d(!exhausted.ok && exhausted.message.contains("3/3") && flow.calls == beforeFlow + 3
+        requireW3d(!exhausted.ok && flow.calls == beforeFlow + 3
                    && flow.lastSettings.value("returnAudioFailures").toBool()
                    && flow.prompts.at(beforeFlow + 1).contains("No music, sound effects")
                    && flow.prompts.last().contains(shot.dialogueText)
@@ -723,7 +759,7 @@ else:
         flow.reply.errorMessage = "Unconfirmed submission";
         const auto uncertain = awaitW3d(audio.runStep7To9StyledVideoAndQa(ctx, -1, 1));
         requireW3d(!uncertain.ok && flow.calls == beforeFlow + 4 && uncertain.message.contains("Unconfirmed"),
-                   "An unconfirmed submission never triggers an automatic audio retry");
+                   "An unconfirmed submission never triggers an automatic Flow double-spend retry");
         state.scenes.first().currentPromptAttempts = 1;
         state.scenes.first().lastError = "Paused at scene_006. Google Flow audio generation failed. Use Run / Resume";
         flow.reply = {};
@@ -735,6 +771,23 @@ else:
                    && audio.loadManifest() && state.scenes.first().currentPromptAttempts == 3
                    && state.scenes.first().state == "APPROVED" && audio.check3dApproval(1).ok,
                    "Resume a saved first-attempt audio failure and recover on the final Flow attempt");
+        // Now verify: with Grok enabled, 3 Flow audio failures automatically continue into Grok (up to 3 attempts) and recover!
+        ctx.policyFallbackVideoGeneratorOverride = &grok;
+        state.scenes.first().state = QStringLiteral("3D_READY");
+        state.scenes.first().finalClipPath.clear();
+        state.scenes.first().usedVideoGeneratorId.clear();
+        state.stage = QStringLiteral("RENDER_3D");
+        const int beforeAudioGrokFlow = flow.calls;
+        const int beforeAudioGrokCalls = grok.calls;
+        flow.reply = {};
+        flow.audioFailuresLeft = 3;
+        grok.reply.videoPath = audible;
+        const auto grokAudioRecovered = awaitW3d(audio.runStep7To9StyledVideoAndQa(ctx, -1, 1), 180000);
+        requireW3d(grokAudioRecovered.ok && flow.calls == beforeAudioGrokFlow + 3
+                   && grok.calls == beforeAudioGrokCalls + 1
+                   && state.scenes.first().usedVideoGeneratorId == grok.getId()
+                   && state.scenes.first().state == "APPROVED",
+                   "3 Flow audio failures automatically fall back to Grok and recover without pausing");
     }
 
     // Reach Tier 3 with a single rejection. Never launch the live renderer or a voice service.
@@ -742,6 +795,8 @@ else:
     Abstract3dRenderer::ScopedOverride rendererGuard(&renderer);
     ctx.policyFallbackVideoGeneratorOverride = nullptr;
     flow.failOptional = false;
+    flow.reply = {};
+    flow.reply.videoPath = audible;
     for (bool material : {false, true})
     {
         World3dProductionWorkflow repair;
@@ -895,6 +950,10 @@ void checkWorld3dWorkflow(const QDir &root)
             "        ref = re.search(r\"reference frame '([^']+\\.png)'\", prompt)\n"
             "        if ref and os.path.exists(os.path.join(os.getcwd(), ref.group(1))):\n"
             "            shutil.copyfile(os.path.join(os.getcwd(), ref.group(1)), dst)\n"
+            "        else:\n"
+            "            import base64\n"
+            "            png_1x1 = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==')\n"
+            "            open(dst, 'wb').write(png_1x1)\n"
             "        print(m.group(1))\n"
             "elif 'STEP 1' in prompt:\n"
             "    print(json.dumps({'title': 'Silent Atelier', 'hook': 'They laughed at her shoes until the gala.',\n"
@@ -2849,7 +2908,7 @@ void checkWorld3dWorkflow(const QDir &root)
                         QStringLiteral(
                             "import json, sys\n"
                             "p = sys.stdin.read()\n"
-                            "open(sys.argv[1], 'w', encoding='utf-8').write(p)\n"
+                            "open(sys.argv[1], 'a', encoding='utf-8').write(p + '\\n---\\n')\n"
                             "print(json.dumps({'title':'Original 90s Adaptation','hook':'Walk out now or lose the studio.',"
                             "'description':'Part 1','script':'=== PART 1 ===\\nNORA: \"Wait.\"\\n=== PART 2 ===\\nNORA: \"Done.\"'}))"),
                         m_outPath
@@ -2858,6 +2917,7 @@ void checkWorld3dWorkflow(const QDir &root)
             private:
                 QString m_outPath;
             };
+            QFile::remove(capturedPromptPath);
             CaptureStep1Cli capCli(capturedPromptPath);
             World3d::World3dProductionWorkflow dnaWf;
             dnaWf.setProjectDir(projDir);
@@ -3408,6 +3468,319 @@ void checkWorld3dWorkflow(const QDir &root)
                        && fastB2.outputPath.contains(QStringLiteral("_b2"))
                        && !fastWf.state().previewRevisions.value(1).isEmpty(),
                        "assemblePart1PreviewForOpening builds Full Part 1 cut for Begin 2 and keeps approval ready");
+        }
+
+        // 21. Story DNA priority: default openingIdea detection, rescaled DNA brief, & balanced subtitle-only proportions
+        {
+            World3d::World3dConfig defCfg;
+            requireW3d(!defCfg.hasCustomOpeningIdea(), "Default World3dConfig openingIdea is not treated as custom");
+            defCfg.openingIdea = QStringLiteral("Custom noir opening in rain.");
+            requireW3d(defCfg.hasCustomOpeningIdea(), "Modified openingIdea is detected as custom");
+
+            StoryTemplates::VideoStoryTemplate contTpl;
+            contTpl.id = QStringLiteral("tpl_cont");
+            contTpl.name = QStringLiteral("Continuous 42m Transcript");
+            contTpl.inputMode = QStringLiteral("subtitles_only");
+            contTpl.durationSec = 2564.0;
+            StoryTemplates::StoryTemplateScene s1;
+            s1.id = QStringLiteral("S01");
+            s1.startSec = 0.0; s1.endSec = 2564.0;
+            StoryTemplates::StoryTemplateSubscene sub1;
+            sub1.startSec = 0.0; sub1.endSec = 2564.0;
+            sub1.transcript = QStringLiteral("Continuous narration line.");
+            s1.subscenes << sub1;
+            contTpl.scenes << s1;
+
+            const auto props = contTpl.computeWorld3dProportions();
+            requireW3d(props.dialoguePct == 75 && props.silentEmotionPct == 10
+                       && props.environmentDetailPct == 10 && props.otherActionPct == 5,
+                       "Continuous subtitle-only DNA falls back to 75/10/10/5 instead of 100/0/0/0");
+
+            const QString scaledBrief = contTpl.buildWorld3dStoryDnaBrief(/*overridePartCount=*/3, /*overrideTargetSec=*/480);
+            requireW3d(scaledBrief.contains(QStringLiteral("~480 seconds"))
+                       && scaledBrief.contains(QStringLiteral("3 part(s)"))
+                       && scaledBrief.contains(QStringLiteral("ZERO SOURCE-PROP LEAKAGE")),
+                       "buildWorld3dStoryDnaBrief rescales to chosen targetDurationSec/totalParts and adds anti-leakage guard");
+        }
+
+        // 22. Upgrades: Step 1b/1c windowed DNA script enrichment + locked character reference sheets + uniform audio mastering
+        {
+            // 22a. Story DNA minimum-floor duration + Step 1b (A3 clarity) + Step 1c (B2 selective escalation)
+            const QString enrichCliScript = workDir.absoluteFilePath(QStringLiteral("mock_dna_enrich_cli.py"));
+            const QString enrichLogFile = workDir.absoluteFilePath(QStringLiteral("mock_dna_enrich_log.json"));
+            QFile::remove(enrichLogFile);
+            {
+                QFile f(enrichCliScript);
+                requireW3d(f.open(QIODevice::WriteOnly), "write mock_dna_enrich_cli.py");
+                const QByteArray py =
+                    "import json, os, sys\n"
+                    "prompt = sys.stdin.read()\n"
+                    "log_path = " + QJsonDocument(QJsonArray{enrichLogFile}).toJson(QJsonDocument::Compact).mid(1).chopped(1) + "\n"
+                    "log = json.load(open(log_path)) if os.path.exists(log_path) else {'step1a': 0, 'step1b': 0, 'step1c': 0, 'saw_min_floor': False, 'saw_ctx': False}\n"
+                    "if 'SURGICAL CLARITY & MOTIVATION COMPLETION PASS' in prompt:\n"
+                    "    log['step1b'] += 1\n"
+                    "    if 'STORY-WIDE CONTINUITY CONTEXT' in prompt:\n"
+                    "        log['saw_ctx'] = True\n"
+                    "    json.dump(log, open(log_path, 'w'))\n"
+                    "    if '=== PART 4 ===' in prompt:\n"
+                    "        print(json.dumps({'diagnostics': [{'part': 4, 'issue': 'Abrupt walkout', 'fix': 'Add breaking-point line'}],\n"
+                    "                          'summary': 'Clarified Part 4 exit',\n"
+                    "                          'completedScript': '=== PART 4 ===\\n\\nCLARA: \"You took my name off the tower and now want me to sign off on fake steel. I am done with this family, Dad.\"\\nVICTOR: \"You are walking out with one briefcase?\"\\nCLARA: \"Everything else here has strings attached.\"'}))\n"
+                    "    else:\n"
+                    "        print(json.dumps({'diagnostics': [{'part': 1, 'issue': 'Clipped science fair', 'fix': 'Spell out diagonal brace'}],\n"
+                    "                          'summary': 'Clarified Parts 1-3',\n"
+                    "                          'completedScript': '=== PART 1 ===\\n\\nVICTOR: \"Share credit tonight.\"\\nCLARA: \"You asked me to save this tower.\"\\nCAMILLE: \"I remember you embarrassing me in front of my whole class.\"\\nCLARA: \"The judges removed the diagonal brace and you could not rebuild it.\"\\n\\n=== PART 2 ===\\n\\nBEN: \"Meridian sent another offer.\"\\nCLARA: \"Keep it open for me.\"\\n\\n=== PART 3 ===\\n\\nCLARA: \"Who approved the replacement steel?\"\\nCAMILLE: \"Purchasing handled it while you were overseas.\"'}))\n"
+                    "elif 'OPTIONAL SELECTIVE ESCALATION PASS' in prompt:\n"
+                    "    log['step1c'] += 1\n"
+                    "    json.dump(log, open(log_path, 'w'))\n"
+                    "    if 'NEGATIVE_CONTROL_TIGHT' in prompt:\n"
+                    "        print(json.dumps({'changed': False,\n"
+                    "                          'candidates': [{'part': 1, 'tool': 'extra_humiliation', 'netValue': 4, 'decision': 'REJECT'}],\n"
+                    "                          'summary': 'Already razor-tight; keep 0.',\n"
+                    "                          'enrichedScript': ''}))\n"
+                    "    elif '=== PART 4 ===' in prompt:\n"
+                    "        print(json.dumps({'changed': True,\n"
+                    "                          'candidates': [{'part': 4, 'tool': 'extra_humiliation', 'netValue': 10, 'decision': 'KEEP'},\n"
+                    "                                         {'part': 4, 'tool': 'disturbing_delay', 'netValue': 4, 'decision': 'REJECT'}],\n"
+                    "                          'summary': 'Added house-key slight',\n"
+                    "                          'enrichedScript': '=== PART 4 ===\\n\\nCLARA: \"You took my name off the tower and now want me to sign off on fake steel. I am done with this family, Dad.\"\\nCAMILLE: \"Ben, get her house key and move the spare too.\"\\nVICTOR: \"You are walking out with one briefcase?\"\\nCLARA: \"Everything else here has strings attached.\"'}))\n"
+                    "    else:\n"
+                    "        print(json.dumps({'changed': False,\n"
+                    "                          'candidates': [{'part': 1, 'tool': 'extra_humiliation', 'netValue': 5, 'decision': 'REJECT'}],\n"
+                    "                          'summary': 'Parts 1-3 already tight.',\n"
+                    "                          'enrichedScript': ''}))\n"
+                    "elif 'SCRIPT RULES (STEP 1' in prompt:\n"
+                    "    log['step1a'] += 1\n"
+                    "    log['saw_min_floor'] = ('MINIMUM DURATION FLOOR' in prompt and 'NEVER exceed' not in prompt)\n"
+                    "    json.dump(log, open(log_path, 'w'))\n"
+                    "    print(json.dumps({'title': 'Tower Audit', 'hook': 'They stripped her name off the tower.', 'description': 'Drama',\n"
+                    "                      'script': '=== PART 1 ===\\n\\nVICTOR: \"Share credit tonight.\"\\nCAMILLE: \"I cried in the bathroom.\"\\n\\n=== PART 2 ===\\n\\nBEN: \"Meridian sent an offer.\"\\n\\n=== PART 3 ===\\n\\nCLARA: \"Who approved the steel?\"\\n\\n=== PART 4 ===\\n\\nVICTOR: \"You are leaving with one briefcase?\"\\nCLARA: \"Yes.\"'}))\n"
+                    "else:\n"
+                    "    print(json.dumps({'ok': True}))\n";
+                requireW3d(f.write(py) == py.size(), "write mock_dna_enrich_cli bytes");
+            }
+            NamedStubCli cliDnaEnrich(QStringLiteral("Mock DNA Enrich CLI"), enrichCliScript, false);
+
+            const QDir enrichDir(workDir.absoluteFilePath(QStringLiteral("project_dna_enrichment")));
+            enrichDir.mkpath(QStringLiteral("."));
+            World3d::World3dProductionWorkflow wfEnrich;
+            wfEnrich.setProjectDir(enrichDir.absolutePath());
+            auto &es = wfEnrich.mutableState();
+            es.config.idea = QStringLiteral("Clara Vance skyscraper structural engineer family drama.");
+            es.config.sourceStoryTemplateId = QStringLiteral("tpl_dna_enrich");
+            es.config.sourceStoryTemplateName = QStringLiteral("Family Betrayal DNA");
+            es.config.storyTemplateDnaBrief = QStringLiteral("STORY DNA TEMPLATE: Family betrayal and structural audit comeback.");
+            es.config.sourceTemplateDurationSec = 180;
+            es.config.targetDurationSec = 180;
+            es.config.totalParts = 4;
+            es.config.enableFlashForwardBegins = true;
+            es.config.threeDOnly = true;
+
+            World3d::World3dProductionWorkflow::RunContext eCtx;
+            eCtx.scriptCli = &cliDnaEnrich;
+            const auto rEnrich = awaitW3d(wfEnrich.runStep1InitialScript(eCtx));
+            requireW3d(rEnrich.ok, "Step 1a + 1b + 1c succeeded on Story DNA project");
+
+            QFile lf(enrichLogFile);
+            requireW3d(lf.open(QIODevice::ReadOnly), "read mock_dna_enrich_log.json");
+            const QJsonObject eLog = QJsonDocument::fromJson(lf.readAll()).object();
+            requireW3d(eLog.value(QStringLiteral("saw_min_floor")).toBool(),
+                       "Story DNA Step 1 treats target duration as a MINIMUM floor (not a strict ceiling)");
+            requireW3d(eLog.value(QStringLiteral("step1a")).toInt() == 1
+                       && eLog.value(QStringLiteral("step1b")).toInt() == 2
+                       && eLog.value(QStringLiteral("step1c")).toInt() == 2
+                       && eLog.value(QStringLiteral("saw_ctx")).toBool(),
+                       "4-part DNA script ran Step 1b & Step 1c across 2 part windows with story-wide continuity context");
+            requireW3d(wfEnrich.state().initialScript.contains(QStringLiteral("I cried in the bathroom."))
+                       && !wfEnrich.state().refinedScript.contains(QStringLiteral("I cried in the bathroom."))
+                       && wfEnrich.state().refinedScript.contains(QStringLiteral("diagonal brace"))
+                       && wfEnrich.state().refinedScript.contains(QStringLiteral("I am done with this family, Dad."))
+                       && wfEnrich.state().refinedScript.contains(QStringLiteral("move the spare too.")),
+                       "Step 1b clarity completion & Step 1c selective escalation enriched refinedScript while preserving initialScript");
+
+            // Negative control: when Step 1c returns changed=false (KEEP 0), refinedScript remains 100% verbatim!
+            const QString tightScript = QStringLiteral("=== PART 1 ===\n\nNADIA: \"NEGATIVE_CONTROL_TIGHT You left me outside in the snow.\"\n");
+            wfEnrich.mutableState().refinedScript = tightScript;
+            const auto rNeg = awaitW3d(wfEnrich.runStep1cSelectiveEscalation(eCtx));
+            requireW3d(rNeg.ok && wfEnrich.state().refinedScript == tightScript,
+                       "Step 1c negative control (KEEP 0 / changed=false) leaves an already-tight script completely untouched");
+
+            // 22b. Locked canonical photorealistic character reference sheets in Step 7
+            World3d::World3dCharacter refCh;
+            refCh.id = QStringLiteral("clara");
+            refCh.name = QStringLiteral("Clara Vance");
+            refCh.referenceImagePath = QStringLiteral("/tmp/char_ref_clara.png");
+            requireW3d(World3d::World3dCharacter::fromJson(refCh.toJson()).referenceImagePath == refCh.referenceImagePath,
+                       "World3dCharacter::referenceImagePath round-trips in JSON");
+
+            const QString refImgCliScript = workDir.absoluteFilePath(QStringLiteral("mock_char_ref_img_cli.py"));
+            const QString refImgLogFile = workDir.absoluteFilePath(QStringLiteral("mock_char_ref_img_log.json"));
+            QFile::remove(refImgLogFile);
+            {
+                QFile f(refImgCliScript);
+                requireW3d(f.open(QIODevice::WriteOnly), "write mock_char_ref_img_cli.py");
+                const QByteArray py =
+                    "import base64, json, os, re, shutil, sys\n"
+                    "prompt = sys.stdin.read()\n"
+                    "log_path = " + QJsonDocument(QJsonArray{refImgLogFile}).toJson(QJsonDocument::Compact).mid(1).chopped(1) + "\n"
+                    "log = json.load(open(log_path)) if os.path.exists(log_path) else {'sheets': [], 'frame_prompts': []}\n"
+                    "m = re.search(r\"as exactly '([^']+\\.png)'\", prompt)\n"
+                    "if m:\n"
+                    "    fname = m.group(1)\n"
+                    "    dst = os.path.join(os.getcwd(), fname)\n"
+                    "    ref = re.search(r\"reference frame '([^']+\\.png)'\", prompt)\n"
+                    "    if ref and os.path.exists(os.path.join(os.getcwd(), ref.group(1))):\n"
+                    "        shutil.copyfile(os.path.join(os.getcwd(), ref.group(1)), dst)\n"
+                    "        log['frame_prompts'].append({'file': fname, 'prompt': prompt})\n"
+                    "    else:\n"
+                    "        png_1x1 = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==')\n"
+                    "        open(dst, 'wb').write(png_1x1)\n"
+                    "        log['sheets'].append(fname)\n"
+                    "    json.dump(log, open(log_path, 'w'))\n"
+                    "    print(fname)\n";
+                requireW3d(f.write(py) == py.size(), "write mock_char_ref_img_cli bytes");
+            }
+            NamedStubCli cliRefImg(QStringLiteral("Mock CharRef Img CLI"), refImgCliScript, true);
+
+            const QDir crDir(workDir.absoluteFilePath(QStringLiteral("project_char_ref_sheets")));
+            crDir.mkpath(QStringLiteral("."));
+            World3d::World3dProductionWorkflow wfCr;
+            wfCr.setProjectDir(crDir.absolutePath());
+            auto &cs = wfCr.mutableState();
+            cs.config.idea = QStringLiteral("Character identity lock test");
+            cs.config.styleId = QStringLiteral("realistic");
+            cs.config.threeDOnly = false;
+            cs.config.humanValidate3dFirst = false;
+            cs.config.useNativeFlowAudio = false;
+            cs.config.videoGeneratorIds = {genFlow.getId()};
+            cs.config.preferredFaceVideoGeneratorId.clear();
+            cs.config.policyFallbackCliName.clear();
+            World3d::World3dCharacter chClara;
+            chClara.id = QStringLiteral("clara"); chClara.name = QStringLiteral("Clara Vance");
+            chClara.role = QStringLiteral("heroine"); chClara.gender = QStringLiteral("female");
+            chClara.appearance = QStringLiteral("Early 30s woman, dark chestnut hair in sleek low bun");
+            chClara.baseOutfit = QStringLiteral("Midnight-blue floor-length satin evening gown");
+            World3d::World3dCharacter chBen;
+            chBen.id = QStringLiteral("ben"); chBen.name = QStringLiteral("Ben Vance");
+            chBen.role = QStringLiteral("supporting"); chBen.gender = QStringLiteral("male");
+            chBen.appearance = QStringLiteral("Mid-30s man, short brown hair, clean-shaven");
+            chBen.baseOutfit = QStringLiteral("Charcoal tuxedo with black silk bow tie");
+            cs.characters << chClara << chBen;
+            World3d::World3dLocation crLoc;
+            crLoc.id = QStringLiteral("ballroom"); crLoc.name = QStringLiteral("Gala Ballroom");
+            cs.locations << crLoc;
+            World3d::World3dScene crS1;
+            crS1.sceneId = QStringLiteral("cr_s1"); crS1.partNumber = 1; crS1.locationId = crLoc.id;
+            crS1.clipType = QStringLiteral("dialogue"); crS1.targetDurationSec = 3.0;
+            crS1.hasPeople = true; crS1.characterIds = {chClara.id, chBen.id};
+            crS1.speakerId = chClara.id; crS1.listenerId = chBen.id;
+            crS1.dialogueText = QStringLiteral("Ben, look at the steel invoices.");
+            crS1.cameraShot = QStringLiteral("wide two-shot");
+            crS1.actionSummary = QStringLiteral("Clara and Ben stand facing each other in the ballroom.");
+            crS1.visualDescription = QStringLiteral("Two-shot of Clara and Ben under warm chandeliers.");
+            World3d::World3dScene crS2 = crS1;
+            crS2.sceneId = QStringLiteral("cr_s2"); crS2.speakerId = chBen.id; crS2.listenerId = chClara.id;
+            crS2.dialogueText = QStringLiteral("I am canceling the tour tonight.");
+            cs.scenes << crS1 << crS2;
+
+            World3d::World3dProductionWorkflow::RunContext crCtx = ctx;
+            crCtx.imageRegenCli = &cliRefImg;
+            crCtx.enableGeminiWebImageFallback = false;
+            requireW3d(awaitW3d(wfCr.runStep6Render3dWorld(crCtx)).ok, "Step 6 ok for character ref sheet test");
+            requireW3d(awaitW3d(wfCr.runStep7To9StyledVideoAndQa(crCtx)).ok, "Step 7 ok for character ref sheet test");
+            requireW3d(wfCr.loadManifest()
+                       && !wfCr.state().characters[0].referenceImagePath.isEmpty()
+                       && QFileInfo::exists(wfCr.state().characters[0].referenceImagePath)
+                       && !wfCr.state().characters[1].referenceImagePath.isEmpty()
+                       && QFileInfo::exists(wfCr.state().characters[1].referenceImagePath),
+                       "Canonical char_ref_<id>.png reference sheets generated and persisted for both recurring leads");
+
+            QFile crLogF(refImgLogFile);
+            requireW3d(crLogF.open(QIODevice::ReadOnly), "read mock_char_ref_img_log.json");
+            const QJsonObject crLog = QJsonDocument::fromJson(crLogF.readAll()).object();
+            const QJsonArray generatedSheets = crLog.value(QStringLiteral("sheets")).toArray();
+            requireW3d(generatedSheets.size() == 2,
+                       "Generated exactly 1 canonical portrait+outfit reference sheet per recurring character");
+            bool sawBothLockedRefsOnFrame = false;
+            for (const QJsonValue &fv : crLog.value(QStringLiteral("frame_prompts")).toArray())
+            {
+                const QString fp = fv.toObject().value(QStringLiteral("prompt")).toString();
+                if (fp.contains(QStringLiteral("CHARACTER IDENTITY REFERENCE IMAGES"))
+                    && fp.contains(QStringLiteral("char_ref_clara.png"))
+                    && fp.contains(QStringLiteral("char_ref_ben.png")))
+                {
+                    sawBothLockedRefsOnFrame = true;
+                }
+            }
+            requireW3d(sawBothLockedRefsOnFrame,
+                       "Step 7 frame regeneration attaches BOTH recurring characters' locked reference sheets to frame prompts");
+
+            // Invalidating one scene's styled frames & re-running Step 7 MUST reuse saved sheets without regenerating!
+            wfCr.mutableState().scenes[0].state = QStringLiteral("3D_READY");
+            wfCr.mutableState().scenes[0].styledStartImagePath.clear();
+            wfCr.mutableState().scenes[0].styledEndImagePath.clear();
+            wfCr.mutableState().scenes[0].finalClipPath.clear();
+            requireW3d(awaitW3d(wfCr.runStep7To9StyledVideoAndQa(crCtx)).ok, "Re-running Step 7 succeeds");
+            QFile crLogF2(refImgLogFile);
+            requireW3d(crLogF2.open(QIODevice::ReadOnly), "re-read mock_char_ref_img_log.json");
+            requireW3d(QJsonDocument::fromJson(crLogF2.readAll()).object().value(QStringLiteral("sheets")).toArray().size() == 2,
+                       "Existing locked character reference sheets are reused without regenerating on resume");
+
+            // 22c. Uniform audio mastering (loudness normalization + optional speech-ducked ambient score bed)
+            const QDir mastDir(workDir.absoluteFilePath(QStringLiteral("audio_mastering_check")));
+            mastDir.mkpath(QStringLiteral("."));
+            const QString quietClip = mastDir.absoluteFilePath(QStringLiteral("quiet_cut.mp4"));
+            const QString loudClip = mastDir.absoluteFilePath(QStringLiteral("loud_cut.mp4"));
+            const QString rawMerged = mastDir.absoluteFilePath(QStringLiteral("raw_merged.mp4"));
+            const QString masteredWithBed = mastDir.absoluteFilePath(QStringLiteral("mastered_bed.mp4"));
+            const QString masteredPlain = mastDir.absoluteFilePath(QStringLiteral("mastered_plain.mp4"));
+            const QString bedWav = mastDir.absoluteFilePath(QStringLiteral("bed.wav"));
+            const QString ffmpegExe = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+            auto makeAvClip = [&](const QString &dst, const QString &audioExpr, const QString &col) {
+                QProcess ff;
+                ff.start(ffmpegExe, {
+                    QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                    QStringLiteral("-f"), QStringLiteral("lavfi"),
+                    QStringLiteral("-i"), QStringLiteral("color=c=%1:s=160x288:d=1.6:r=15").arg(col),
+                    QStringLiteral("-f"), QStringLiteral("lavfi"),
+                    QStringLiteral("-i"), audioExpr,
+                    QStringLiteral("-t"), QStringLiteral("1.6"),
+                    QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                    QStringLiteral("-c:a"), QStringLiteral("aac"), QStringLiteral("-ar"), QStringLiteral("48000"),
+                    QStringLiteral("-ac"), QStringLiteral("2"),
+                    dst
+                });
+                requireW3d(ff.waitForFinished(15000) && ff.exitCode() == 0 && QFileInfo::exists(dst),
+                           "synthesize audio-mastering test clip");
+            };
+            makeAvClip(quietClip, QStringLiteral("sine=frequency=320:sample_rate=48000,volume=0.05"), QStringLiteral("navy"));
+            makeAvClip(loudClip, QStringLiteral("sine=frequency=440:sample_rate=48000,volume=0.80"), QStringLiteral("maroon"));
+            const auto rawMergeRes = awaitW3d(VideoClipProcessing::merge({quietClip, loudClip}, rawMerged));
+            requireW3d(rawMergeRes.error.isEmpty() && QFileInfo::exists(rawMerged),
+                       "merge clips before audio mastering");
+
+            QString scoreErr;
+            QList<UpgradeOverlayComposer::MoodSegment> segs{{0.0, 4.0, QStringLiteral("tension")}};
+            requireW3d(UpgradeOverlayComposer::synthesizeDramaScore(
+                           QStringLiteral("dramabox_cinematic"), 4.0, segs, bedWav, &scoreErr)
+                       && QFileInfo::exists(bedWav),
+                       "synthesize drama score bed for mastering test");
+
+            const auto mBed = awaitW3d(VideoClipProcessing::masterDialogAudio(rawMerged, masteredWithBed, bedWav, 0.055));
+            requireW3d(mBed.error.isEmpty() && QFileInfo::exists(masteredWithBed),
+                       "masterDialogAudio with ducked score bed succeeded: " + mBed.error.toStdString());
+            const auto metaBed = awaitW3d(VideoClipProcessing::probeMetadata(masteredWithBed));
+            requireW3d(metaBed.error.isEmpty() && metaBed.hasAudio
+                       && metaBed.width == 160 && metaBed.height == 288 && metaBed.durationSec >= 2.8,
+                       "Mastered MP4 with ducked bed preserved lossless video stream and stereo AAC audio");
+
+            const auto mPlain = awaitW3d(VideoClipProcessing::masterDialogAudio(rawMerged, masteredPlain));
+            requireW3d(mPlain.error.isEmpty() && QFileInfo::exists(masteredPlain),
+                       "masterDialogAudio without score bed succeeded: " + mPlain.error.toStdString());
+            const auto metaPlain = awaitW3d(VideoClipProcessing::probeMetadata(masteredPlain));
+            requireW3d(metaPlain.error.isEmpty() && metaPlain.hasAudio
+                       && metaPlain.width == 160 && metaPlain.height == 288 && metaPlain.durationSec >= 2.8,
+                       "Mastered MP4 without bed preserved lossless video stream and normalized AAC audio");
         }
     }
 

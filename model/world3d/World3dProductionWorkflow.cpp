@@ -567,6 +567,184 @@ QList<ScriptBlock> splitScriptIntoBlocks(const QString &script, int totalParts)
     return rawBlocks;
 }
 
+int countSpokenWords(const QString &script)
+{
+    static const QRegularExpression kWordRe(QStringLiteral("\\b[\\p{L}\\p{N}']+\\b"));
+    int count = 0;
+    auto it = kWordRe.globalMatch(script);
+    while (it.hasNext())
+    {
+        it.next();
+        ++count;
+    }
+    return count;
+}
+
+struct ScriptPartSection
+{
+    int partNumber = 0; // 0 when script has no explicit === PART N === markers
+    QString header;
+    QString body;
+};
+
+struct ScriptPartWindow
+{
+    QList<int> partNumbers;
+    QString text;
+    QString surroundingContext;
+};
+
+QString summarizePartSection(const ScriptPartSection &sec)
+{
+    QString firstLine;
+    QString lastLine;
+    const QStringList lines = sec.body.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &raw : lines)
+    {
+        const QString t = raw.trimmed();
+        if (t.isEmpty() || (t.startsWith(QLatin1Char('[')) && t.endsWith(QLatin1Char(']'))))
+        {
+            continue;
+        }
+        if (firstLine.isEmpty()) firstLine = t;
+        lastLine = t;
+    }
+    if (firstLine.isEmpty())
+    {
+        firstLine = sec.body.simplified().left(110);
+    }
+    QString out = sec.partNumber > 0
+        ? QStringLiteral("Part %1: %2").arg(sec.partNumber).arg(firstLine.left(110))
+        : firstLine.left(110);
+    if (!lastLine.isEmpty() && lastLine != firstLine)
+    {
+        out += QStringLiteral(" … -> %1").arg(lastLine.left(110));
+    }
+    return out;
+}
+
+QList<ScriptPartWindow> splitScriptIntoPartWindows(const QString &script, int maxPartsPerWindow = 3, int maxWordsPerWindow = 1100)
+{
+    const QString trimmed = script.trimmed();
+    if (trimmed.isEmpty())
+    {
+        return {};
+    }
+
+    static const QRegularExpression kPartLineRe(
+        QStringLiteral("^===\\s*PART\\s+(\\d+)\\s*===$"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    QList<ScriptPartSection> sections;
+    QString preamble;
+    ScriptPartSection current;
+    bool sawPartHeader = false;
+
+    const QStringList lines = trimmed.split(QLatin1Char('\n'));
+    for (const QString &line : lines)
+    {
+        const QString t = line.trimmed();
+        const QRegularExpressionMatch m = kPartLineRe.match(t);
+        if (m.hasMatch())
+        {
+            if (sawPartHeader)
+            {
+                current.body = current.body.trimmed();
+                sections << current;
+            }
+            sawPartHeader = true;
+            current = ScriptPartSection{};
+            current.partNumber = m.captured(1).toInt();
+            current.header = t;
+            continue;
+        }
+        if (!sawPartHeader)
+        {
+            if (!preamble.isEmpty()) preamble += QLatin1Char('\n');
+            preamble += line;
+        }
+        else
+        {
+            if (!current.body.isEmpty()) current.body += QLatin1Char('\n');
+            current.body += line;
+        }
+    }
+    if (sawPartHeader)
+    {
+        current.body = current.body.trimmed();
+        sections << current;
+    }
+
+    if (!sawPartHeader || sections.size() <= 1)
+    {
+        return {ScriptPartWindow{sawPartHeader ? QList<int>{sections.first().partNumber} : QList<int>{}, trimmed, {}}};
+    }
+
+    // Group sections into 2-3 part windows capped near maxWordsPerWindow so high-effort
+    // reasoning models stay fast (45-85s) and sharp on every window.
+    QList<QList<int>> groups;
+    QList<int> curGroup;
+    int curWords = 0;
+    for (int i = 0; i < sections.size(); ++i)
+    {
+        const int secWords = countSpokenWords(sections[i].body);
+        if (!curGroup.isEmpty()
+            && (curGroup.size() >= qMax(1, maxPartsPerWindow) || (curWords + secWords) > maxWordsPerWindow))
+        {
+            groups << curGroup;
+            curGroup.clear();
+            curWords = 0;
+        }
+        curGroup << i;
+        curWords += secWords;
+    }
+    if (!curGroup.isEmpty())
+    {
+        groups << curGroup;
+    }
+
+    QList<ScriptPartWindow> windows;
+    for (int g = 0; g < groups.size(); ++g)
+    {
+        const QList<int> &idxs = groups[g];
+        ScriptPartWindow win;
+        QStringList chunkParts;
+        if (g == 0 && !preamble.trimmed().isEmpty())
+        {
+            chunkParts << preamble.trimmed();
+        }
+        for (int idx : idxs)
+        {
+            win.partNumbers << sections[idx].partNumber;
+            chunkParts << QStringLiteral("%1\n\n%2").arg(sections[idx].header, sections[idx].body);
+        }
+        win.text = chunkParts.join(QStringLiteral("\n\n")).trimmed();
+
+        QStringList ctxLines;
+        const int firstIdx = idxs.first();
+        const int lastIdx = idxs.last();
+        if (firstIdx > 0)
+        {
+            ctxLines << QStringLiteral("EARLIER PARTS ALREADY PLAYED (for continuity — do NOT repeat):");
+            for (int j = qMax(0, firstIdx - 3); j < firstIdx; ++j)
+            {
+                ctxLines << QStringLiteral("- %1").arg(summarizePartSection(sections[j]));
+            }
+        }
+        if (lastIdx + 1 < sections.size())
+        {
+            ctxLines << QStringLiteral("LATER PARTS COMING NEXT (do NOT spoil their reveals early):");
+            for (int j = lastIdx + 1; j <= qMin(sections.size() - 1, lastIdx + 3); ++j)
+            {
+                ctxLines << QStringLiteral("- %1").arg(summarizePartSection(sections[j]));
+            }
+        }
+        win.surroundingContext = ctxLines.join(QLatin1Char('\n'));
+        windows << win;
+    }
+    return windows;
+}
+
 QString formatCompactSceneOutline(const QList<World3dScene> &scenes)
 {
     QJsonArray arr;
@@ -620,7 +798,34 @@ QString openingIdeaBrief(const World3dConfig &config)
     const QString openingIdea = config.openingIdea.trimmed();
     const auto &need = socialNeedById(config.socialNeedId);
     const auto &mechanism = narrativeMechanismById(config.narrativeMechanismId);
-    if (!openingIdea.isEmpty())
+    const QString dnaBrief = config.storyTemplateDnaBrief.trimmed();
+    const bool dnaLeads = config.hasStoryTemplate() && !dnaBrief.isEmpty();
+
+    if (dnaLeads)
+    {
+        out += QStringLiteral(
+            "\n%1\n"
+            "STORY DNA PRIORITY (PRIMARY BLUEPRINT): Follow THIS Story DNA's actual opening hook style, emotional arc, escalation cadence, and tone "
+            "(minimum length: %2s across %3 part(s); treat target duration as a MINIMUM floor so clarity and motivations are never compressed) adapted completely to the USER IDEA. "
+            "Do NOT force a generic 'immediate ultimatum + explain the opponent's gain in 15s' template if THIS DNA opens differently (e.g., with a character-defining anecdote, quiet contrast, or mystery).\n"
+            "STRICT ORIGINALITY & ZERO SOURCE-PROP LEAKAGE (MANDATORY): NEVER copy source dialogue, character names, venues, clock times (such as 'five o'clock'), or concrete source plot objects/incidents "
+            "(such as a stolen seat/chair, place card, missed birthdays, given-away heirloom, courthouse oath, bracelet, black card, or boarding pass) unless the USER IDEA explicitly asks for them. "
+            "Every prop, proof, venue, and stake MUST be 100%% native to the USER IDEA and immediately self-explanatory in simple 3D staging.\n"
+            "CAST, TIMELINE & REACTION CLARITY (MANDATORY): Keep the speaking cast lean (3-4 clearly defined roles) and make every speaker's role unmistakable from their first line. "
+            "NEVER drop an unexplained mid-scene flash-forward that teleports characters to another time/location and snaps back without clear framing! "
+            "NEVER have a character react to a laugh, gasp, or remark that did not actually occur in the immediately preceding dialogue.\n"
+            "NATURAL SPEECH & SHOWABLE 3D STAGING (MANDATORY): Write natural, grammatically complete everyday speech (no clipped headline fragments, no clunky 'this makes X vice president so I keep the board' exposition dumps). "
+            "Every spoken dialogue line in a face-to-face shot is lip-synced OUT LOUD to the other person in the room, so NEVER put secret-identity '(V.O.)' spoilers inside a face-to-face conversation. "
+            "Land every turning point and part ending clearly through spoken dialogue or unmistakable grounded action rather than tiny unrendered text.\n")
+                   .arg(dnaBrief)
+                   .arg(config.targetDurationSec)
+                   .arg(qMax(1, config.totalParts));
+        if (config.hasCustomOpeningIdea())
+        {
+            out += QStringLiteral("\nADDITIONAL USER OPENING DIRECTION:\n%1\n").arg(openingIdea);
+        }
+    }
+    else if (!openingIdea.isEmpty())
     {
         out += QStringLiteral("\nSTORY AND OPENING DIRECTION:\n%1\n"
                               "Make the stakes specific to the selected main social need, %2, and its underlying fear: %3. "
@@ -628,27 +833,18 @@ QString openingIdeaBrief(const World3dConfig &config)
                               "Set up these stakes in Part 1 and all alternate openings. Each alternate must lead into the same shared consequences. Adapt examples to the story and keep lines short enough for their shots.\n")
                    .arg(openingIdea, need.label, need.underlyingFear, mechanism.label);
     }
-    const QString dnaBrief = config.storyTemplateDnaBrief.trimmed();
-    if (!dnaBrief.isEmpty())
-    {
-        out += QStringLiteral("\n%1\n"
-                              "STRICT ORIGINALITY & CLARITY RULE: Follow the emotional arc, beat pacing, silent-beat placement, and target length (%2s across %3 part(s)) "
-                              "from this Story DNA template for the USER's NEW IDEA — NEVER copy source dialogue, character names, or literal plot specifics.\n"
-                              "SETTING & PROOF CLARITY (MANDATORY): In the first 5 seconds of dialogue, explicitly name the exact venue/event so a viewer watching simple 3D staging IMMEDIATELY knows where the characters are and why access/status matters. "
-                              "NEVER use vague unexplained words like 'a pass', 'my pass', 'VIP pass', or 'credential' inherited from a boarding-pass source — ALWAYS use a concrete, self-explanatory, setting-native proof or stake that needs zero explanation (e.g. 'my wedding invitation', 'the signed restaurant lease', 'my private dining reservation', 'the charity auction bidder paddle', 'my hospital board appointment letter').\n"
-                              "CAST & REACTION CLARITY (MANDATORY): Keep the speaking cast lean (3-4 clearly defined roles) and make every speaker's role unmistakable from their first line — never drop an unexplained bystander mid-scene or introduce a named buyer for two lines who then vanishes without explanation. NEVER have a character react to a laugh, gasp, or remark that did not actually occur in the immediately preceding scene's spoken audio/dialogue!\n"
-                              "NO LIP-SYNCED V.O. SPOILERS (MANDATORY): Every spoken line in the 3D video is lip-synced OUT LOUD to the other character in the room. NEVER write opening '(V.O.)' inner-monologue lines where the protagonist reveals a hidden identity (e.g. 'I own this ship/company') while facing the antagonist — open with natural out-loud dialogue establishing the human stakes, and save the identity reveal for the turning point!\n"
-                              "NATURAL SPEECH, WORLD LOGIC & SHOWABLE 3D PAYOFF (MANDATORY): Write natural, grammatically complete everyday speech — NEVER clipped telegraphic fragments or stiff keyword-stuffed phrasing (no 'Past robot servants waits my booked seat', no 'No. Three hours saving our warp core'). Pick ONE consistent term for the contested seat/table/item throughout the story. Keep the setting's world logic self-consistent (e.g. on a deep-space starliner, use a space-native occasion like docking, nebula viewing, or a maiden voyage rather than mixing deep space with a ground rocket liftoff). Never depend on invisible stains, tiny unrendered props, or silent flashing console text for a twist — land every turning point and the FINAL CLIFFHANGER cleanly through out-loud spoken dialogue!\n")
-                   .arg(dnaBrief)
-                   .arg(config.targetDurationSec)
-                   .arg(qMax(1, config.totalParts));
-    }
     if (config.enableFlashForwardBegins)
     {
         out += QStringLiteral(
             "\nCHRONOLOGICAL BASE SCRIPT RULE (MANDATORY — Flash-Forward Begins are enabled):\n"
             "- Write the base script and scenes[0..N] in STRICT CHRONOLOGICAL ORDER starting from the TRUE BEGINNING of the story.\n"
-            "- Do NOT bake a flash-forward / cold-open preview into the start of the base script (Begin 1 must be the pure chronological start; Step 5 will automatically lift intense later scenes into Begin 2, Begin 3, ... so there is NEVER a double flash-forward).\n");
+            "- Do NOT bake a flash-forward / future preview jump into the start or middle of Part 1 (Begin 1 must be pure chronological flow; Step 5 will cleanly lift intense later scenes into Begin 2, Begin 3, ... so there is NEVER a double or mid-scene flash-forward).\n");
+    }
+    else if (dnaLeads)
+    {
+        out += QStringLiteral(
+            "\nCOLD-OPEN PLACEMENT RULE (MANDATORY):\n"
+            "- If you include a flash-forward cold open matching the DNA, place it ONLY at the very start of Part 1 (0:00) with a clear transition into the main timeline — NEVER insert an unexplained future jump halfway through an ongoing scene and snap back!\n");
     }
     return out;
 }
@@ -932,13 +1128,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     const NarrativeMechanismSpec &mech = narrativeMechanismById(m_state.config.narrativeMechanismId);
     const double targetMinutesExact = m_state.config.targetDurationSec / 60.0;
     const QString targetDurationLabel = m_state.config.hasStoryTemplate()
-        ? QStringLiteral("%1-second (~%2 min)").arg(m_state.config.targetDurationSec).arg(targetMinutesExact, 0, 'f', 1)
+        ? QStringLiteral("%1-second minimum (~%2+ min)").arg(m_state.config.targetDurationSec).arg(targetMinutesExact, 0, 'f', 1)
         : QStringLiteral("%1-minute (%2 seconds minimum)").arg(qMax(5, int(std::ceil(targetMinutesExact)))).arg(m_state.config.targetDurationSec);
     const int computedWords = int(std::round(m_state.config.targetDurationSec * (m_state.config.dialoguePct / 100.0) * 2.2));
     const int minWords = m_state.config.hasStoryTemplate()
         ? qMax(25, int(std::round(computedWords * 0.85)))
         : qMax(650, computedWords);
-    const int maxWords = qMax(minWords + 15, int(std::round(computedWords * 1.15)));
 
     QString fashionDirective;
     if (m_state.config.fashionUpgradeEnabled)
@@ -951,21 +1146,34 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     }
     if (m_state.config.totalParts > 1)
     {
-        fashionDirective += QStringLiteral(
-            "- Multi-Part Structure: Organize the script into %1 sequential parts (~%2 seconds per part). "
-            "Mark each section `=== PART 1 ===`, `=== PART 2 ===`, etc. Keep Part 1 tightly paced (~%2s of lean, propulsive conflict) "
-            "and deliver the concrete setup/trigger promised by the story hook before Part 1 ends. "
-            "End Parts 1..%3 on an ACTIVE point-of-no-return cliffhanger—the protagonist defies the threat on screen, "
-            "reveals/teases a specific smoking-gun clue without giving away the full payoff, or gets cornered by a sudden arrival—so viewers MUST watch the next part. "
-            "NEVER end a part on a predictable yes/no question (e.g. 'Are you willing to risk everything?') or a motionless object shot!\n")
-            .arg(m_state.config.totalParts)
-            .arg(qMax(15, m_state.config.targetDurationSec / m_state.config.totalParts))
-            .arg(m_state.config.totalParts - 1);
+        if (m_state.config.hasStoryTemplate())
+        {
+            fashionDirective += QStringLiteral(
+                "- Multi-Part Structure: Organize the script into %1 sequential parts (~%2 seconds average per part, letting hooks stay brisk and climaxes breathe naturally per the Story DNA). "
+                "Mark each section `=== PART 1 ===`, `=== PART 2 ===`, etc. End Parts 1..%3 on a compelling Story-DNA turning point, ironic reversal, or curiosity pull so viewers want the next part.\n")
+                .arg(m_state.config.totalParts)
+                .arg(qMax(15, m_state.config.targetDurationSec / m_state.config.totalParts))
+                .arg(m_state.config.totalParts - 1);
+        }
+        else
+        {
+            fashionDirective += QStringLiteral(
+                "- Multi-Part Structure: Organize the script into %1 sequential parts (~%2 seconds per part). "
+                "Mark each section `=== PART 1 ===`, `=== PART 2 ===`, etc. Keep Part 1 tightly paced (~%2s of lean, propulsive conflict) "
+                "and deliver the concrete setup/trigger promised by the story hook before Part 1 ends. "
+                "End Parts 1..%3 on an ACTIVE point-of-no-return cliffhanger—the protagonist defies the threat on screen, "
+                "reveals/teases a specific smoking-gun clue without giving away the full payoff, or gets cornered by a sudden arrival—so viewers MUST watch the next part. "
+                "NEVER end a part on a predictable yes/no question (e.g. 'Are you willing to risk everything?') or a motionless object shot!\n")
+                .arg(m_state.config.totalParts)
+                .arg(qMax(15, m_state.config.targetDurationSec / m_state.config.totalParts))
+                .arg(m_state.config.totalParts - 1);
+        }
     }
 
     const QString lengthRule = m_state.config.hasStoryTemplate()
-        ? QStringLiteral("- STRICT DURATION BUDGET: Write %1 to %2 spoken words total (~%3 seconds when spoken with pauses) — NEVER exceed %2 spoken words or pad with extra beats.\n")
-              .arg(minWords).arg(maxWords).arg(m_state.config.targetDurationSec)
+        ? QStringLiteral("- MINIMUM DURATION FLOOR: Write AT LEAST ~%1 spoken words total (~%2 seconds minimum when spoken with pauses). "
+                         "Target duration is a MINIMUM floor, NOT a strict ceiling — NEVER compress away causal clarity, character motivations, or earned turning points just to stay short.\n")
+              .arg(minWords).arg(m_state.config.targetDurationSec)
         : QStringLiteral("- Write an emotionally intense, dialogue-driven script with at least ~%1 spoken words so the film reaches at least %2 seconds.\n")
               .arg(minWords).arg(m_state.config.targetDurationSec);
 
@@ -992,7 +1200,8 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
              need.label, need.tier, need.underlyingFear, need.emotionalArc, need.reward,
              mech.label, mech.drivesEngagement, mech.femaleAudienceAngle,
              fashionDirective,
-             lengthRule) + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
+             lengthRule) + openingIdeaBrief(m_state.config)
+             + (m_state.config.hasStoryTemplate() ? QString{} : STAKES_DIRECTION);
 
     const CliRunResult res = co_await ctx.scriptCli->runPrompt(prompt, m_projectDir);
     if (m_cancelled)
@@ -1032,8 +1241,299 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     m_state.stage = QStringLiteral("SCRIPT");
     saveManifest();
     emit stateChanged();
-    emit logMessage(tr("[Step 1] Initial script ready (%1 chars).").arg(scriptText.size()));
+    emit logMessage(tr("[Step 1a] Initial script ready (%1 chars, ~%2 words).")
+                        .arg(scriptText.size()).arg(countSpokenWords(scriptText)));
+
+    // For Video Story DNA projects, automatically run Step 1b (Surgical Clarity & Motivation Completion)
+    // and Step 1c (Selective Dramatic Escalation) using the Step 1 CLI so target duration acts as a
+    // minimum floor and zero causal/motivation gaps survive into Step 2/3.
+    if (m_state.config.hasStoryTemplate() && !m_cancelled)
+    {
+        const StepResult r1b = co_await runStep1bClarityCompletion(ctx);
+        if (m_cancelled)
+        {
+            co_return StepResult{false, tr("Cancelled during Step 1b."), {}};
+        }
+        if (!r1b.ok)
+        {
+            emit logMessage(tr("[Step 1b] Warning: %1 — continuing with Step 1a script.").arg(r1b.message));
+        }
+        const StepResult r1c = co_await runStep1cSelectiveEscalation(ctx);
+        if (m_cancelled)
+        {
+            co_return StepResult{false, tr("Cancelled during Step 1c."), {}};
+        }
+        if (!r1c.ok)
+        {
+            emit logMessage(tr("[Step 1c] Warning: %1 — continuing with Step 1b script.").arg(r1c.message));
+        }
+    }
+
     co_return StepResult{true, tr("Initial script written."), {}};
+}
+
+QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::runStep1bClarityCompletion(RunContext ctx)
+{
+    if (!ctx.scriptCli)
+    {
+        co_return StepResult{false, tr("No CLI selected for Step 1b (Clarity Completion)."), {}};
+    }
+    const QString sourceScript = m_state.refinedScript.trimmed().isEmpty()
+        ? m_state.initialScript.trimmed()
+        : m_state.refinedScript.trimmed();
+    if (sourceScript.isEmpty())
+    {
+        co_return StepResult{false, tr("No script available for Step 1b clarity completion."), {}};
+    }
+
+    const QList<ScriptPartWindow> windows = splitScriptIntoPartWindows(sourceScript, 3, 1100);
+    if (windows.isEmpty())
+    {
+        co_return StepResult{true, tr("Empty script; skipped Step 1b."), {}};
+    }
+
+    const int wordsBefore = countSpokenWords(sourceScript);
+    int totalDiagnostics = 0;
+    int updatedWindows = 0;
+    QStringList assembledWindows;
+
+    const QString timelineDirective = m_state.config.enableFlashForwardBegins
+        ? QStringLiteral("- STRICT CHRONOLOGY (Flash-Forward Begins are enabled): Remove ANY unexplained mid-scene future jumps from Part 1 and keep the entire base script strictly chronological from start to finish.\n")
+        : QStringLiteral("- ZERO MID-SCENE TELEPORTATION: Never jump to a different time/room halfway through an ongoing scene and snap back without clear spoken setup.\n");
+
+    for (int w = 0; w < windows.size(); ++w)
+    {
+        if (m_cancelled)
+        {
+            co_return StepResult{false, tr("Cancelled during Step 1b (window %1/%2).").arg(w + 1).arg(windows.size()), {}};
+        }
+        const ScriptPartWindow &win = windows[w];
+        emit stageProgress(1, 9, tr("Step 1b/9: Completing script clarity & motivations (window %1/%2)…")
+                                     .arg(w + 1).arg(windows.size()));
+        emit logMessage(tr("[Step 1b] Clarity & motivation completion window %1/%2 via %3…")
+                            .arg(w + 1).arg(windows.size()).arg(ctx.scriptCli->getName()));
+
+        QString contextBlock;
+        if (!win.surroundingContext.isEmpty())
+        {
+            contextBlock = QStringLiteral("STORY-WIDE CONTINUITY CONTEXT:\n%1\n\n").arg(win.surroundingContext);
+        }
+
+        const QString prompt = QStringLiteral(
+            "DO NOT call any tools, DO NOT inspect files, and DO NOT run shell commands. Output ONLY raw JSON.\n\n"
+            "You are a Senior Drama Script Editor running a **SURGICAL CLARITY & MOTIVATION COMPLETION PASS** on a Step 1 first-draft script.\n\n"
+            "USER IDEA / CHARACTER CONTEXT:\n%1\n\n"
+            "%2"
+            "TARGET DURATION & PACING DISCIPLINE:\n"
+            "- Target duration (%3s minimum) is a MINIMUM floor, NEVER a ceiling — expand clipped dialogue or add missing bridge beats wherever a cold viewer would feel confused, rushed, or unconvinced.\n"
+            "- Keep revisions CRISP and 3D-filmable: target roughly 1.3x to 1.8x the draft's word count (fix every gap cleanly in 2-5 sharp spoken lines rather than inflating into long monologues). "
+            "Preserve the existing lean cast (do NOT invent extra unnamed minor speaking characters).\n\n"
+            "COLD-VIEWER CLARITY CHECKS (viewers CANNOT read bracketed `[stage directions]` like `[Later that evening]` or `[Two weeks later]` — they ONLY see people talking and simple grounded actions!):\n"
+            "1. UNDER-EXPLAINED CAUSAL RECEIPTS: Wherever dialogue references a past incident, financial/technical proof, or betrayal too cryptically, spell out the exact concrete cause and stakes in 2-4 crisp spoken lines so a cold viewer understands immediately.\n"
+            "2. ANTAGONIST VOICE INTEGRITY: An arrogant, entitled, or manipulative antagonist must NEVER meekly/submissively confess their own failure or embarrassment — let them deflect, sneer, shift blame, or play victim while the protagonist states the undeniable facts.\n"
+            "3. ZERO INVISIBLE STAGE-DIRECTION TELEPORTATION: Put essential time gaps and location shifts into natural spoken lines or visible grounded action rather than relying on unreadable `[Two weeks later]` notes.\n"
+            "%4"
+            "4. EARNED BREAKING POINTS BEFORE EXITS: Before a protagonist walks out of a family, job, or relationship, ensure a concrete on-screen provocation right beforehand plus an explicit spoken breaking-point declaration (`\"I'm done...\"`) so the exit feels deeply earned.\n"
+            "5. STRICT FORMAT & SIMPLE STAGING: Preserve every `=== PART N ===` header present in the excerpt and keep `CHARACTER: \"Dialogue\"` format with strictly simple grounded actions (zero fighting, brawls, chases, or stunts).\n\n"
+            "DRAFT SCRIPT EXCERPT TO COMPLETE (WINDOW %5/%6):\n%7\n\n"
+            "Reply ONLY with strict JSON:\n"
+            "{\n"
+            "  \"diagnostics\": [{\"part\": 1, \"issue\": \"...\", \"fix\": \"...\"}],\n"
+            "  \"summary\": \"...\",\n"
+            "  \"completedScript\": \"...\"\n"
+            "}\n")
+            .arg(m_state.config.idea.trimmed(),
+                 contextBlock)
+            .arg(m_state.config.targetDurationSec)
+            .arg(timelineDirective)
+            .arg(w + 1).arg(windows.size())
+            .arg(win.text);
+
+        const CliRunResult res = co_await ctx.scriptCli->runPrompt(prompt, m_projectDir);
+        if (m_cancelled)
+        {
+            co_return StepResult{false, tr("Cancelled during Step 1b."), {}};
+        }
+        QString finalWinText = win.text;
+        if (res.processStarted && res.exitCode == 0)
+        {
+            const QJsonObject obj = extractJsonObject(res.output);
+            const QString completed = obj.value(QStringLiteral("completedScript")).toString().trimmed();
+            const int diagCount = int(obj.value(QStringLiteral("diagnostics")).toArray().size());
+            // Guard against truncated/empty snippets: require meaningful length relative to original excerpt.
+            if (!completed.isEmpty() && completed.size() >= qMax(20, int(win.text.size() * 0.55)))
+            {
+                finalWinText = completed;
+                totalDiagnostics += diagCount;
+                ++updatedWindows;
+            }
+            else if (!completed.isEmpty())
+            {
+                emit logMessage(tr("[Step 1b] Window %1/%2 returned overly short text (%3 vs %4 chars); keeping original.")
+                                    .arg(w + 1).arg(windows.size()).arg(completed.size()).arg(win.text.size()));
+            }
+        }
+        else
+        {
+            emit logMessage(tr("[Step 1b] Window %1/%2 CLI error (%3); keeping original text.")
+                                .arg(w + 1).arg(windows.size()).arg(res.errorOutput.left(200)));
+        }
+        assembledWindows << finalWinText;
+    }
+
+    const QString mergedScript = assembledWindows.join(QStringLiteral("\n\n")).trimmed();
+    if (!mergedScript.isEmpty() && updatedWindows > 0)
+    {
+        m_state.refinedScript = mergedScript;
+        saveManifest();
+        emit stateChanged();
+    }
+    const int wordsAfter = countSpokenWords(m_state.refinedScript);
+    emit logMessage(tr("[Step 1b] Clarity completion finished: %1 issue(s) repaired across %2/%3 window(s) (%4 -> %5 words).")
+                        .arg(totalDiagnostics).arg(updatedWindows).arg(windows.size())
+                        .arg(wordsBefore).arg(wordsAfter));
+    co_return StepResult{true, tr("Clarity completion pass finished."), {}};
+}
+
+QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::runStep1cSelectiveEscalation(RunContext ctx)
+{
+    if (!ctx.scriptCli)
+    {
+        co_return StepResult{false, tr("No CLI selected for Step 1c (Selective Escalation)."), {}};
+    }
+    const QString sourceScript = m_state.refinedScript.trimmed().isEmpty()
+        ? m_state.initialScript.trimmed()
+        : m_state.refinedScript.trimmed();
+    if (sourceScript.isEmpty())
+    {
+        co_return StepResult{false, tr("No script available for Step 1c selective escalation."), {}};
+    }
+
+    const QList<ScriptPartWindow> windows = splitScriptIntoPartWindows(sourceScript, 3, 1200);
+    if (windows.isEmpty())
+    {
+        co_return StepResult{true, tr("Empty script; skipped Step 1c."), {}};
+    }
+
+    const int wordsBefore = countSpokenWords(sourceScript);
+    int totalKept = 0;
+    int totalRejected = 0;
+    int updatedWindows = 0;
+    QStringList assembledWindows;
+
+    for (int w = 0; w < windows.size(); ++w)
+    {
+        if (m_cancelled)
+        {
+            co_return StepResult{false, tr("Cancelled during Step 1c (window %1/%2).").arg(w + 1).arg(windows.size()), {}};
+        }
+        const ScriptPartWindow &win = windows[w];
+        emit stageProgress(1, 9, tr("Step 1c/9: Evaluating selective dramatic escalations (window %1/%2)…")
+                                     .arg(w + 1).arg(windows.size()));
+        emit logMessage(tr("[Step 1c] Selective dramatic escalation window %1/%2 via %3…")
+                            .arg(w + 1).arg(windows.size()).arg(ctx.scriptCli->getName()));
+
+        QString contextBlock;
+        if (!win.surroundingContext.isEmpty())
+        {
+            contextBlock = QStringLiteral("STORY-WIDE CONTINUITY CONTEXT:\n%1\n\n").arg(win.surroundingContext);
+        }
+
+        const QString prompt = QStringLiteral(
+            "DO NOT call any tools, DO NOT inspect files, and DO NOT run shell commands. Output ONLY raw JSON.\n\n"
+            "You are an elite Vertical-Drama Tension Architect running an **OPTIONAL SELECTIVE ESCALATION PASS** on a draft script.\n"
+            "Remember: target duration (%1s) is a MINIMUM floor, so adding 1-3 short, punchy scenes (30-60 words each) is welcome **ONLY** when they genuinely raise audience outrage, suspense, or payoff satisfaction.\n\n"
+            "USER IDEA / STORY CONTEXT:\n%2\n\n"
+            "%3"
+            "THREE HIGH-RETENTION ESCALATION MECHANICS (use ONLY where a beat is currently too easy, too abrupt, or resolves too quickly without friction):\n"
+            "1. `extra_humiliation` — **When to KEEP:** Right before a protagonist walks away or snaps, if the antagonist's insult feels mild or happens off-screen, add one sharp, concrete humiliation beat (e.g., an entitled slight, taking away a personal symbol, or public dismissal) so the audience *cheers* the protagonist's walkout. **When to REJECT:** If the scene already contains a devastating, concrete personal insult (adding a second one feels repetitive).\n"
+            "2. `disturbing_delay` — **When to KEEP:** When the protagonist is about to tell a hard truth or present decisive proof and delivers it too immediately with zero suspense, insert a brief, story-grounded interruption or disturbing development that cuts them off for a beat—forcing the viewer to lean in (\"Wait, tell them!\"). **When to REJECT:** If the beat's power relies on immediate surgical pacing or an interruption would break emotional momentum.\n"
+            "3. `excuse_needs_extra_proof` — **When to KEEP:** When the protagonist makes an accusation or shows a first clue and the antagonist/authority folds too easily or only gives a weak one-line brush-off, let the antagonist invent a slick, believable excuse that makes bystanders/family doubt the protagonist—forcing them to drop a sharper, undeniable second piece of proof. **When to REJECT:** If the truth is already undisputed or introducing proof would spoil a later part's climax.\n\n"
+            "STRICT DISCRIMINATION RUBRIC:\n"
+            "- Propose up to 4 candidate insertions across the excerpt.\n"
+            "- Score each candidate `1..10`:\n"
+            "  - `8..10 (KEEP)`: Fixes a real friction gap (too-easy confrontation, abrupt walkout lacking a final blow, or flat reveal with zero suspense/denial) without repeating an existing insult or spoiling later parts.\n"
+            "  - `1..7 (REJECT)`: Redundant with an already-devastating line, breaks tight rhythm, adds melodrama for its own sake, or weakens a later payoff.\n"
+            "- Cap kept scenes to **at most 2-3** per excerpt. If EVERY beat is already tight and devastating, **KEEP 0** (`\"changed\": false`) and return the script verbatim!\n"
+            "- Keep physical staging strictly simple and 3D-filmable (no fights/stunts, existing cast only) and preserve all `=== PART N ===` headers.\n\n"
+            "SCRIPT EXCERPT TO EVALUATE (WINDOW %4/%5):\n%6\n\n"
+            "Reply ONLY with strict JSON:\n"
+            "{\n"
+            "  \"changed\": true|false,\n"
+            "  \"candidates\": [\n"
+            "    {\"part\": 1, \"tool\": \"extra_humiliation|disturbing_delay|excuse_needs_extra_proof\", \"gapFound\": \"...\", \"whySkip\": \"...\", \"netValue\": 8, \"decision\": \"KEEP|REJECT\"}\n"
+            "  ],\n"
+            "  \"summary\": \"...\",\n"
+            "  \"enrichedScript\": \"...\"\n"
+            "}\n")
+            .arg(m_state.config.targetDurationSec)
+            .arg(m_state.config.idea.trimmed(),
+                 contextBlock)
+            .arg(w + 1).arg(windows.size())
+            .arg(win.text);
+
+        const CliRunResult res = co_await ctx.scriptCli->runPrompt(prompt, m_projectDir);
+        if (m_cancelled)
+        {
+            co_return StepResult{false, tr("Cancelled during Step 1c."), {}};
+        }
+        QString finalWinText = win.text;
+        if (res.processStarted && res.exitCode == 0)
+        {
+            const QJsonObject obj = extractJsonObject(res.output);
+            const QJsonArray cands = obj.value(QStringLiteral("candidates")).toArray();
+            int winKept = 0;
+            int winRejected = 0;
+            for (const QJsonValue &cv : cands)
+            {
+                const QJsonObject co = cv.toObject();
+                const QString dec = co.value(QStringLiteral("decision")).toString().trimmed().toUpper();
+                const int score = co.value(QStringLiteral("netValue")).toInt(0);
+                if (dec == QLatin1String("KEEP") && score >= 8)
+                {
+                    ++winKept;
+                }
+                else
+                {
+                    ++winRejected;
+                }
+            }
+            totalKept += winKept;
+            totalRejected += winRejected;
+
+            const bool changed = obj.value(QStringLiteral("changed")).toBool(false);
+            const QString enriched = obj.value(QStringLiteral("enrichedScript")).toString().trimmed();
+            if (changed && !enriched.isEmpty() && enriched.size() >= qMax(20, int(win.text.size() * 0.85)))
+            {
+                finalWinText = enriched;
+                ++updatedWindows;
+            }
+            else if (changed && !enriched.isEmpty())
+            {
+                emit logMessage(tr("[Step 1c] Window %1/%2 returned overly short text (%3 vs %4 chars); keeping previous version.")
+                                    .arg(w + 1).arg(windows.size()).arg(enriched.size()).arg(win.text.size()));
+            }
+        }
+        else
+        {
+            emit logMessage(tr("[Step 1c] Window %1/%2 CLI error (%3); keeping previous text.")
+                                .arg(w + 1).arg(windows.size()).arg(res.errorOutput.left(200)));
+        }
+        assembledWindows << finalWinText;
+    }
+
+    const QString mergedScript = assembledWindows.join(QStringLiteral("\n\n")).trimmed();
+    if (!mergedScript.isEmpty() && updatedWindows > 0)
+    {
+        m_state.refinedScript = mergedScript;
+        saveManifest();
+        emit stateChanged();
+    }
+    const int wordsAfter = countSpokenWords(m_state.refinedScript);
+    emit logMessage(tr("[Step 1c] Selective escalation finished: kept %1 / rejected %2 candidate(s) across %3 window(s) (%4 -> %5 words).")
+                        .arg(totalKept).arg(totalRejected).arg(windows.size())
+                        .arg(wordsBefore).arg(wordsAfter));
+    co_return StepResult{true, tr("Selective escalation pass finished."), {}};
 }
 
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::runStep2ScriptReviewLoop(RunContext ctx)
@@ -1063,26 +1563,40 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
         emit logMessage(tr("[Step 2] Script review round %1/%2 via %3…")
                             .arg(round).arg(maxRounds).arg(reviewer->getName()));
 
+        const QString reviewChecklist = m_state.config.hasStoryTemplate()
+            ? QStringLiteral(
+                "Evaluate every beat with STORY DNA FIDELITY as the #1 priority:\n"
+                "1. DNA OPENING FIDELITY: Does the opening genuinely match the Story DNA's `Opening hook mechanic` and tone rather than falling back to a generic 'immediate ultimatum + clunky opponent-gain exposition' formula?\n"
+                "2. ZERO SOURCE-PROP LEAKAGE: Remove or replace ANY concrete object, clock time, or domestic incident leaked from the DNA notes (such as a stolen seat/chair/place card, missed birthdays, given-away heirloom, courthouse oath, bracelet, 'five o'clock' deadline, or boarding pass) that does NOT belong to the USER IDEA!\n"
+                "3. TIMELINE & SCENE CONTINUITY: Eliminate ANY unexplained mid-scene flash-forward that abruptly teleports characters to another time/room and snaps back without framing (if Flash-Forward Begins are enabled, the entire base script MUST be strictly chronological!).\n"
+                "4. NATURAL HUMAN DIALOGUE & STAGING: Keep physical actions strictly SIMPLE (zero fighting/stunts). Rewrite stiff exposition dumps or clipped fragments into natural spoken sentences. Ensure no face-to-face '(V.O.)' secret-identity spoilers, no reactions to un-acted sounds, and clear spoken endings.\n"
+                "5. EMOTIONAL TENSION & MINIMUM DURATION FLOOR: Keep emotional curiosity sharp across parts following the DNA's escalation/cliffhanger cadence, treating %1 seconds as a MINIMUM floor (NEVER trim away concrete causal receipts, character motivations, or earned breaking points added for clarity!).\n\n")
+                  .arg(m_state.config.targetDurationSec)
+            : QStringLiteral(
+                "Evaluate every beat:\n"
+                "1. Does the opening hook immediately trigger the hidden fear?\n"
+                "2. Does every scene raise emotional tension and leave an open question pulling viewers forward?\n"
+                "3. Are all spoken lines sharp, emotionally charged, and free of filler?\n"
+                "4. Are physical actions strictly SIMPLE (zero fighting/combat/stunts)?\n"
+                "5. Where does the opening threat first cost the protagonist something, and how does that loss deepen "
+                "or come back into play in each part? Repair stretches where exposition takes over and the original stakes drop out.\n"
+                "Check only the first 30 spoken words for the specific loss to each person and the personal bond. "
+                "Then check Part 1 alone for the opponent’s gain, the guide or discovery and the hero’s first action. "
+                "Repair missing evidence in dialogue rather than relying on later parts or the synopsis.\n"
+                "6. Does every unresolved part end on an ACTIVE, high-suspense point-of-no-return beat (a defiant move taken, a concrete smoking-gun clue teased, or a sudden arrival)—NOT a predictable rhetorical yes/no question? Does Part 1 stay propulsive and deliver the hook's central turning point rather than stalling in one repetitive argument?\n"
+                "7. INSTANT SETTING CLARITY, REACTION CONTINUITY & DURATION BUDGET: Within the first 5 seconds, does a cold viewer in a plain room immediately understand the exact venue/event and what is at stake? Ensure every speaking character's role is immediately clear and NEVER reference an un-acted sound or laugh unless that character actually laughed or mocked aloud in the preceding dialogue. Keep total spoken words tightly aligned with the %1-second target.\n"
+                "8. NATURAL SPEECH, NO V.O. SPOILERS & SPOKEN ENDING: Verify there are ZERO '(V.O.)' lines that prematurely reveal a hidden identity in front of the antagonist (every line is lip-synced out loud in 3D!). Rewrite any stiff, clipped, or keyword-stuffed fragments into natural full spoken sentences using consistent terminology throughout the story. Verify the world logic is coherent and that every twist—especially the ending—lands through clear SPOKEN dialogue rather than unseen outfit stains, invisible tiny props, or silent flashing console text.\n\n")
+                  .arg(m_state.config.targetDurationSec);
+
         const QString prompt = QStringLiteral(
             "You are a ruthless script doctor optimizing a %1-second vertical drama for MAXIMUM EMOTION "
             "and relentless CURIOSITY ('I must see what happens next!').\n\n"
+            "USER IDEA:\n%11\n\n"
             "Target Social Need: %2 (Fear: %3 | Arc: %4 | Reward: %5).\n"
             "Target Narrative Mechanism: %6 (%7).\n"
             "Review Round: %8 of %9.\n\n"
             "CURRENT SCRIPT:\n%10\n\n"
-            "Evaluate every beat:\n"
-            "1. Does the opening hook immediately trigger the hidden fear?\n"
-            "2. Does every scene raise emotional tension and leave an open question pulling viewers forward?\n"
-            "3. Are all spoken lines sharp, emotionally charged, and free of filler?\n"
-            "4. Are physical actions strictly SIMPLE (zero fighting/combat/stunts)?\n"
-            "5. Where does the opening threat first cost the protagonist something, and how does that loss deepen "
-            "or come back into play in each part? Repair stretches where exposition takes over and the original stakes drop out.\n"
-            "Check only the first 30 spoken words for the specific loss to each person and the personal bond. "
-            "Then check Part 1 alone for the opponent’s gain, the guide or discovery and the hero’s first action. "
-            "Repair missing evidence in dialogue rather than relying on later parts or the synopsis.\n"
-            "6. Does every unresolved part end on an ACTIVE, high-suspense point-of-no-return beat (a defiant move taken, a concrete smoking-gun clue teased, or a sudden arrival)—NOT a predictable rhetorical yes/no question? Does Part 1 stay propulsive and deliver the hook's central turning point rather than stalling in one repetitive argument?\n"
-            "7. INSTANT SETTING CLARITY, REACTION CONTINUITY & DURATION BUDGET: Within the first 5 seconds, does a cold viewer in a plain room immediately understand the exact venue/event and what is at stake? Replace any vague unexplained 'pass', 'VIP pass', or 'credential' with a concrete, self-explanatory setting-native object. Ensure every speaking character's role is immediately clear and NEVER reference an un-acted sound or laugh (e.g., 'Even he's laughing!') unless that character actually laughed or mocked aloud in the preceding dialogue. Keep total spoken words tightly aligned with the %1-second target (do NOT bloat a short 45-60s script into 90s+!).\n"
-            "8. NATURAL SPEECH, NO V.O. SPOILERS & SPOKEN ENDING: Verify there are ZERO '(V.O.)' lines that prematurely reveal a hidden identity in front of the antagonist (every line is lip-synced out loud in 3D!). Rewrite any stiff, clipped, or keyword-stuffed fragments into natural full spoken sentences using ONE consistent term for the contested seat/table/item. Verify the world logic is coherent and that every twist—especially the ending—lands through clear SPOKEN dialogue rather than unseen outfit stains, invisible tiny props, or silent flashing console text.\n\n"
+            "%12"
             "If nothing meaningful remains to improve, set \"done\": true.\n"
             "Otherwise set \"done\": false and return the full improved script in \"improvedScript\".\n"
             "Reply ONLY with JSON:\n"
@@ -1091,7 +1605,10 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             .arg(need.label, need.underlyingFear, need.emotionalArc, need.reward,
                  mech.label, mech.drivesEngagement)
             .arg(round).arg(maxRounds)
-            .arg(m_state.refinedScript) + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
+            .arg(m_state.refinedScript,
+                 m_state.config.idea.trimmed(),
+                 reviewChecklist) + openingIdeaBrief(m_state.config)
+                 + (m_state.config.hasStoryTemplate() ? QString{} : STAKES_DIRECTION);
 
         const CliRunResult res = co_await reviewer->runPrompt(prompt, m_projectDir);
         if (m_cancelled)
@@ -1179,16 +1696,24 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                     "\nPREVIOUS ATTEMPT FAILED VALIDATION — FIX ALL OF THESE ISSUES:\n- %1\n")
                     .arg(repairIssues.join(QStringLiteral("\n- ")));
             }
+            const QString durationRule = m_state.config.hasStoryTemplate()
+                ? QStringLiteral("MINIMUM TOTAL DURATION: At least %1 seconds (~%2+ minutes). Treat %1 seconds as a MINIMUM floor — preserve EVERY spoken line, causal clarity beat, and dramatic escalation from the script without compressing away scenes.")
+                      .arg(m_state.config.targetDurationSec)
+                      .arg(m_state.config.targetDurationSec / 60.0, 0, 'f', 1)
+                : QStringLiteral("TARGET TOTAL DURATION: %1-%2 seconds (~%3 minutes). Keep total scene duration tightly within %1..%2 seconds — do NOT overshoot with extra filler scenes.")
+                      .arg(m_state.config.targetDurationSec)
+                      .arg(int(std::round(m_state.config.targetDurationSec * 1.25)))
+                      .arg(m_state.config.targetDurationSec / 60.0, 0, 'f', 1);
             const QString prompt = QStringLiteral(
                 "DO NOT call any tools, DO NOT inspect files, and DO NOT run shell commands. Output ONLY raw JSON.\n\n"
                 "Convert the script below into a COMPLETE production specification in strict JSON.\n\n"
                 "STYLE: %1 (%2)\n"
-                "TARGET TOTAL DURATION: %3-%12 seconds (~%4 minutes). Keep total scene duration tightly within %3..%12 seconds — do NOT overshoot with extra filler scenes.\n"
+                "%3\n"
                 "REQUIRED CLIP TYPE PROPORTIONS (by total duration):\n"
-                "- \"dialogue\": %5%% (2-5 sec clips advancing conflict; ALTERNATE speakerId and listenerId across consecutive shots!)\n"
-                "- \"silent_emotion\": %6%% (1-3 sec clips ONLY revealing an emotional shift without words; NEVER > 3.0s; dialogueText=\"\")\n"
-                "- \"env_product\": %7%% (1-3 sec clips establishing place, shoes, outfits and context; hasPeople=false or detail framing, dialogueText=\"\")\n"
-                "- \"other_action\": %8%% (1-3 sec clips ONLY showing a clear decision or meaningful simple movement; NEVER > 3.0s; dialogueText=\"\")\n\n"
+                "- \"dialogue\": %4%% (2-5 sec clips advancing conflict; ALTERNATE speakerId and listenerId across consecutive shots!)\n"
+                "- \"silent_emotion\": %5%% (1-3 sec clips ONLY revealing an emotional shift without words; NEVER > 3.0s; dialogueText=\"\")\n"
+                "- \"env_product\": %6%% (1-3 sec clips establishing place, shoes, outfits and context; hasPeople=false or detail framing, dialogueText=\"\")\n"
+                "- \"other_action\": %7%% (1-3 sec clips ONLY showing a clear decision or meaningful simple movement; NEVER > 3.0s; dialogueText=\"\")\n\n"
                 "HARD VISUAL RULES:\n"
                 "- Every character must have a full detailed appearance, gender, ageGroup, baseOutfit, outfitStates, primaryColorHex, accentColorHex, heightMeters.\n"
                 "- Every location must have full architectural description, lightingMood, floorColorHex, wallColorHex, keyProps.\n"
@@ -1199,9 +1724,9 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 "never end an unresolved part on a passive question followed by a motionless object/shoe shot or an unrendered flashing console/screen readout—end on a crisp SPOKEN turning-point/cliffhanger line or unmistakable active entrance.\n"
                 "- NO LIP-SYNCED V.O. SPOILERS: NEVER put secret-identity '(V.O.)' narration into on-camera dialogueText while facing the antagonist before the reveal scene; all dialogueText must be natural out-loud speech in complete sentences.\n"
                 "- NO PROP SPOILERS: Tabletop documents/phones must NEVER print text that reveals a later-part twist or contradicts the immediately following dialogue.\n"
-                "- MULTI-PART ASSIGNMENT: Set \"partNumber\" (integer 1..%11) on EVERY scene evenly across %11 sequential part(s).\n"
-                "%9\n"
-                "SCRIPT:\n%10\n\n"
+                "- MULTI-PART ASSIGNMENT: Set \"partNumber\" (integer 1..%10) on EVERY scene evenly across %10 sequential part(s).\n"
+                "%8\n"
+                "SCRIPT:\n%9\n\n"
                 "Reply ONLY with valid JSON:\n"
                 "{\n"
                 "  \"characters\": [{\"id\":\"claire\",\"name\":\"Claire\",\"role\":\"heroine\",\"gender\":\"female\",\"ageGroup\":\"adult\","
@@ -1213,18 +1738,13 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
                 "\"cameraShot\":\"medium close-up slow push-in\",\"actionSummary\":\"...\",\"visualDescription\":\"...\",\"videoPrompt\":\"...\","
                 "\"heroineOutfitChangesHere\":false,\"outfitStateAfter\":\"\"}]\n"
                 "}\n")
-                .arg(style.label, style.videoPromptHint)
-                .arg(m_state.config.targetDurationSec)
-                .arg(m_state.config.targetDurationSec / 60.0, 0, 'f', 1)
+                .arg(style.label, style.videoPromptHint, durationRule)
                 .arg(m_state.config.dialoguePct)
                 .arg(m_state.config.silentEmotionPct)
                 .arg(m_state.config.environmentDetailPct)
                 .arg(m_state.config.otherActionPct)
                 .arg(repairBlock, m_state.refinedScript)
-                .arg(m_state.config.totalParts)
-                .arg(m_state.config.hasStoryTemplate() && m_state.config.targetDurationSec <= 120
-                         ? int(std::round(m_state.config.targetDurationSec * 1.18))
-                         : int(std::round(m_state.config.targetDurationSec * 1.25))) + STAGING_DIRECTION + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
+                .arg(m_state.config.totalParts) + STAGING_DIRECTION + openingIdeaBrief(m_state.config) + STAKES_DIRECTION;
 
             CliRunResult res;
             for (AbstractCli *cand : cliFallbackOrder)
@@ -3280,9 +3800,16 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_c
                      << QStringLiteral("scale=720:1280:force_original_aspect_ratio=increase:flags=lanczos,crop=720:1280,setsar=1");
         }
         const double fadeOutStart = qMax(0.0, keepDur - 0.06);
-        prepArgs << QStringLiteral("-af")
-                 << QStringLiteral("aresample=48000,aformat=channel_layouts=stereo,afade=t=in:st=0:d=0.04,afade=t=out:st=%1:d=0.06")
-                        .arg(QString::number(fadeOutStart, 'f', 3))
+        const QString nativeAudioFilter = hasDialogue
+            ? QStringLiteral("highpass=f=75,loudnorm=I=-16:TP=-1.5:LRA=9,"
+                             "aresample=48000,aformat=channel_layouts=stereo,"
+                             "afade=t=in:st=0:d=0.04,afade=t=out:st=%1:d=0.06")
+                  .arg(QString::number(fadeOutStart, 'f', 3))
+            : QStringLiteral("highpass=f=85,lowpass=f=9000,volume=0.35,"
+                             "aresample=48000,aformat=channel_layouts=stereo,"
+                             "afade=t=in:st=0:d=0.04,afade=t=out:st=%1:d=0.06")
+                  .arg(QString::number(fadeOutStart, 'f', 3));
+        prepArgs << QStringLiteral("-af") << nativeAudioFilter
                  << QStringLiteral("-c:v") << QStringLiteral("libx264")
                  << QStringLiteral("-preset") << QStringLiteral("fast")
                  << QStringLiteral("-crf") << QStringLiteral("18")
@@ -4386,6 +4913,277 @@ QCoro::Task<bool> World3dProductionWorkflow::_waitUntilResetOrCancel(
     co_return false;
 }
 
+QCoro::Task<void> World3dProductionWorkflow::_ensureCharacterReferenceSheets(
+    const RunContext &ctx, int onlySceneIdx, int targetPartNumber)
+{
+    if (m_cancelled || m_state.config.effectiveThreeDOnly() || m_state.characters.isEmpty())
+    {
+        co_return;
+    }
+
+    AbstractImageGenerator *geminiWebGen = ctx.enableGeminiWebImageFallback
+        ? (ctx.geminiWebImageGeneratorOverride
+               ? ctx.geminiWebImageGeneratorOverride
+               : AbstractImageGenerator::ALL_IMAGE_GENERATORS().value(ImageGeneratorGeminiWeb::GENERATOR_ID))
+        : nullptr;
+    if (!ctx.imageRegenCli && !geminiWebGen)
+    {
+        co_return;
+    }
+
+    // Count appearances across all scenes (+ non-rejected alternate openings) so only recurring
+    // characters (>= 2 scenes) spend a dedicated canonical portrait+outfit reference sheet.
+    QMap<QString, int> totalAppearances;
+    auto countSceneChars = [&](const World3dScene &sc) {
+        if (!sc.hasPeople) return;
+        QSet<QString> ids;
+        for (const QString &cid : sc.characterIds)
+        {
+            if (!cid.trimmed().isEmpty()) ids.insert(cid.trimmed());
+        }
+        if (!sc.speakerId.trimmed().isEmpty()) ids.insert(sc.speakerId.trimmed());
+        if (!sc.listenerId.trimmed().isEmpty()) ids.insert(sc.listenerId.trimmed());
+        for (const QString &cid : ids)
+        {
+            totalAppearances[cid] = totalAppearances.value(cid, 0) + 1;
+        }
+    };
+    for (const auto &sc : m_state.scenes)
+    {
+        countSceneChars(sc);
+    }
+    for (int v = 1; v < m_state.beginVariants.size(); ++v)
+    {
+        if (m_state.beginVariants[v].decision == OpeningDecision::Rejected) continue;
+        for (const auto &bsc : m_state.beginVariants[v].scenes)
+        {
+            countSceneChars(bsc);
+        }
+    }
+
+    // Restrict generation to characters appearing in active scenes that still need styled Start frames
+    // (avoids burning extra image calls on already-styled resumptions or pre-populated test fixtures).
+    QSet<QString> pendingCharIds;
+    auto collectPending = [&](const World3dScene &sc) {
+        if (!sc.hasPeople || !needsStyledPass(sc)) return;
+        if (!sc.styledStartImagePath.isEmpty() && QFileInfo::exists(sc.styledStartImagePath)) return;
+        for (const QString &cid : sc.characterIds)
+        {
+            if (!cid.trimmed().isEmpty()) pendingCharIds.insert(cid.trimmed());
+        }
+        if (!sc.speakerId.trimmed().isEmpty()) pendingCharIds.insert(sc.speakerId.trimmed());
+        if (!sc.listenerId.trimmed().isEmpty()) pendingCharIds.insert(sc.listenerId.trimmed());
+    };
+    if (onlySceneIdx >= 0 && onlySceneIdx < m_state.scenes.size())
+    {
+        collectPending(m_state.scenes[onlySceneIdx]);
+    }
+    else
+    {
+        for (const auto &sc : m_state.scenes)
+        {
+            if (targetPartNumber <= 0 || sc.partNumber == targetPartNumber)
+            {
+                collectPending(sc);
+            }
+        }
+        if (targetPartNumber <= 1)
+        {
+            for (const auto &bv : m_state.beginVariants)
+            {
+                if (bv.decision == OpeningDecision::Rejected) continue;
+                for (const auto &bsc : bv.scenes)
+                {
+                    collectPending(bsc);
+                }
+            }
+        }
+    }
+
+    if (pendingCharIds.isEmpty())
+    {
+        co_return;
+    }
+
+    const StyleSpec &style = styleById(m_state.config.styleId);
+    const QDir fDir(_framesDir());
+    const QString marker = QString::fromLatin1(RASTER_IMAGE_PROMPT_MARKER) + QStringLiteral("\n");
+
+    QList<int> toGenerate;
+    for (int i = 0; i < m_state.characters.size(); ++i)
+    {
+        auto &ch = m_state.characters[i];
+        if (ch.id.trimmed().isEmpty()) continue;
+        if (!pendingCharIds.contains(ch.id) || totalAppearances.value(ch.id, 0) < 2) continue;
+        if (!ch.referenceImagePath.isEmpty() && QFileInfo::exists(ch.referenceImagePath)) continue;
+
+        // Adopt an existing canonical sheet in _framesDir() if present from an earlier run.
+        const QString expectedAbs = fDir.absoluteFilePath(QStringLiteral("char_ref_%1.png").arg(ch.id));
+        if (QFileInfo::exists(expectedAbs) && !QImage(expectedAbs).isNull())
+        {
+            ch.referenceImagePath = expectedAbs;
+            saveManifest();
+            continue;
+        }
+        toGenerate << i;
+    }
+
+    if (toGenerate.isEmpty())
+    {
+        co_return;
+    }
+
+    for (int idxPos = 0; idxPos < toGenerate.size() && !m_cancelled; ++idxPos)
+    {
+        World3dCharacter &ch = m_state.characters[toGenerate[idxPos]];
+        const QString outFileName = QStringLiteral("char_ref_%1.png").arg(ch.id);
+        const QString desiredAbs = fDir.absoluteFilePath(outFileName);
+
+        emit stageProgress(7, 9, tr("Step 7/9: Locking character reference sheet %1/%2 (%3)…")
+                                     .arg(idxPos + 1).arg(toGenerate.size()).arg(ch.name));
+        emit logMessage(tr("[Step 7] Generating locked canonical character reference sheet for %1 (%2)…")
+                            .arg(ch.name, outFileName));
+
+        const QString sheetBrief = QStringLiteral(
+            "Generate ONE clean %1 canonical character identity & wardrobe reference portrait (%2).\n"
+            "- Framing: Single person ONLY, centered head-to-mid-thigh vertical 9:16 portrait (720x1280), "
+            "facing gently toward camera with clear, unobstructed facial features, natural relaxed drama expression, "
+            "soft even neutral studio lighting, plain light neutral studio backdrop.\n"
+            "- Character: %3 (%4, %5, age group: %6, height ~%7m)\n"
+            "- Exact facial features, hair & build: %8\n"
+            "- Exact locked outfit: %9\n"
+            "- Strict rules: ONE single continuous portrait (NO split panels, NO turnaround sheets, NO multiple copies, "
+            "NO text, NO labels, NO watermarks, NO black bars or letterboxing).\n")
+            .arg(style.label, style.imageRegenPromptHint,
+                 ch.name, ch.role, ch.gender, ch.ageGroup)
+            .arg(ch.heightMeters, 0, 'f', 2)
+            .arg(ch.appearance.trimmed().isEmpty() ? QStringLiteral("Distinct natural cinematic appearance") : ch.appearance.trimmed(),
+                 ch.baseOutfit.trimmed().isEmpty() ? QStringLiteral("Tailored contemporary drama attire") : ch.baseOutfit.trimmed());
+
+        const QString cliPrompt = marker + sheetBrief
+            + QStringLiteral("Save the result in the current working directory as exactly '%1'. "
+                             "Reply with just the output file name.").arg(outFileName);
+
+        bool produced = false;
+        bool primaryFailedHard = false;
+        QString savedPath;
+
+        // Pool 1: Primary image CLI
+        if (ctx.imageRegenCli && !m_imageCliExhausted)
+        {
+            const QDateTime callStart = QDateTime::currentDateTime();
+            const CliRunResult res = co_await ctx.imageRegenCli->runPrompt(cliPrompt, fDir.absolutePath());
+            if (res.processStarted && res.exitCode == 0)
+            {
+                const QString found = findGeneratedOutputFile(
+                    fDir.absolutePath(), outFileName, ctx.imageRegenCli, callStart, res.output);
+                if (!found.isEmpty())
+                {
+                    savedPath = found;
+                    produced = true;
+                }
+            }
+            else
+            {
+                primaryFailedHard = true;
+                const QString combined = (res.errorOutput + QLatin1Char('\n') + res.output).trimmed();
+                const bool isCapacity503 = isTransientCapacityError(combined);
+                const CliErrorKind errKind = ctx.imageRegenCli->classifyError(combined);
+                if (!isCapacity503
+                    && ((errKind == CliErrorKind::QuotaExceeded || errKind == CliErrorKind::AuthRequired)
+                        || combined.contains(QLatin1String("RESOURCE_EXHAUSTED"), Qt::CaseInsensitive)))
+                {
+                    m_imageCliExhausted = true;
+                    m_imageCliResetAt = resolveQuotaResetUtc({}, -1, combined);
+                }
+            }
+        }
+
+        // Pool 2: Extra Gemini Web Ultra image quota (pure text-to-image, only when primary CLI is missing/failed)
+        if (!produced
+            && !m_cancelled
+            && geminiWebGen
+            && !m_geminiWebImageExhausted
+            && (!ctx.imageRegenCli || primaryFailedHard || ctx.geminiWebImageGeneratorOverride != nullptr))
+        {
+            QVariantMap webSettings;
+            if (ctx.generationSettings)
+            {
+                webSettings = ctx.generationSettings->settingsFor(geminiWebGen->getId());
+            }
+            if (!webSettings.contains(QStringLiteral("accountEmail")))
+            {
+                webSettings.insert(QStringLiteral("accountEmail"), QStringLiteral("cbettingerpro@gmail.com"));
+            }
+            if (!webSettings.contains(QStringLiteral("requireUltra")))
+            {
+                webSettings.insert(QStringLiteral("requireUltra"), true);
+            }
+            webSettings.insert(QStringLiteral("deleteChatOnFinish"), true);
+            webSettings.insert(QStringLiteral("outputFileName"), outFileName);
+
+            const AbstractImageGenerator::Result webRes = co_await geminiWebGen->generate(
+                sheetBrief, QStringList{}, 1, fDir.absolutePath(), webSettings, nullptr);
+            if (!webRes.imagePaths.isEmpty() && QFileInfo::exists(webRes.imagePaths.first()))
+            {
+                savedPath = webRes.imagePaths.first();
+                if (QFileInfo(savedPath).canonicalFilePath() != QFileInfo(desiredAbs).canonicalFilePath())
+                {
+                    QFile::remove(desiredAbs);
+                    if (QFile::copy(savedPath, desiredAbs))
+                    {
+                        savedPath = desiredAbs;
+                    }
+                }
+                produced = true;
+            }
+            else if (webRes.quotaExceeded)
+            {
+                m_geminiWebImageExhausted = true;
+                m_geminiWebImageResetAt = resolveQuotaResetUtc(
+                    webRes.quotaResetAtIso, webRes.retryAfterSec, webRes.errorMessage);
+            }
+        }
+
+        // Pool 3: Permissive fallback image CLI
+        if (!produced
+            && !m_cancelled
+            && ctx.policyFallbackCli
+            && ctx.policyFallbackCli != ctx.imageRegenCli
+            && ctx.policyFallbackCli->canGenImages()
+            && !m_policyFallbackExhausted)
+        {
+            const QDateTime fbStart = QDateTime::currentDateTime();
+            const CliRunResult fbRes = co_await ctx.policyFallbackCli->runPrompt(cliPrompt, fDir.absolutePath());
+            if (fbRes.processStarted && fbRes.exitCode == 0)
+            {
+                const QString found = findGeneratedOutputFile(
+                    fDir.absolutePath(), outFileName, ctx.policyFallbackCli, fbStart, fbRes.output);
+                if (!found.isEmpty())
+                {
+                    savedPath = found;
+                    produced = true;
+                }
+            }
+        }
+
+        if (produced && !savedPath.isEmpty() && QFileInfo::exists(savedPath))
+        {
+            ch.referenceImagePath = savedPath;
+            saveManifest();
+            emit stateChanged();
+            emit logMessage(tr("[Step 7] Locked canonical character reference sheet for %1 (%2).")
+                                .arg(ch.name, QFileInfo(savedPath).fileName()));
+        }
+        else
+        {
+            emit logMessage(tr("[Step 7] Character reference sheet skipped for %1; falling back to scene anchors.")
+                                .arg(ch.name));
+        }
+    }
+    co_return;
+}
+
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_regenerateStyledFrames(
     const RunContext &ctx,
     World3dScene &scene,
@@ -4460,6 +5258,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
     QStringList charLines;
     QStringList anchorRefs;
     QStringList anchorAbsPaths;
+    QStringList anchorMappingLines;
     for (const QString &cid : visibleIds)
     {
         if (const World3dCharacter *ch = m_state.findCharacter(cid))
@@ -4473,29 +5272,64 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
             {
                 posHint = QStringLiteral(" [BACKGROUND/MIDGROUND FOCUS SUBJECT facing camera]");
             }
+            const QString sceneOutfit = wardrobe.value(cid, ch->baseOutfit).trimmed();
             charLines << QStringLiteral("- %1 (%2, %3)%4: %5 | Outfit: %6")
-                             .arg(ch->name, ch->role, ch->gender, posHint, ch->appearance, wardrobe.value(cid, ch->baseOutfit));
-            if (anchorRefs.size() < 2)
+                             .arg(ch->name, ch->role, ch->gender, posHint, ch->appearance, sceneOutfit);
+            if (anchorRefs.size() < 4)
             {
-                for (const auto &prev : m_state.scenes)
+                // Priority 1: Use this character's locked canonical portrait+outfit reference sheet!
+                bool addedCanonical = false;
+                if (!ch->referenceImagePath.isEmpty() && QFileInfo::exists(ch->referenceImagePath))
                 {
-                    if (prev.sceneId != scene.sceneId
-                        && (prev.speakerId == cid || (prev.characterIds.size() == 1 && prev.characterIds.first() == cid))
-                        && !prev.styledStartImagePath.isEmpty()
-                        && QFileInfo::exists(prev.styledStartImagePath))
+                    const QString refFile = QStringLiteral("char_ref_%1.png").arg(cid);
+                    const QString refAbs = fDir.absoluteFilePath(refFile);
+                    if (QFileInfo(ch->referenceImagePath).canonicalFilePath() != QFileInfo(refAbs).canonicalFilePath()
+                        && !QFileInfo::exists(refAbs))
                     {
-                        const QString anchorFile = QStringLiteral("anchor_%1.png").arg(cid);
-                        const QString anchorAbs = fDir.absoluteFilePath(anchorFile);
-                        if (!QFileInfo::exists(anchorAbs))
+                        QFile::copy(ch->referenceImagePath, refAbs);
+                    }
+                    const QString effectiveAbs = QFileInfo::exists(refAbs) ? refAbs : ch->referenceImagePath;
+                    const QString effectiveName = QFileInfo(effectiveAbs).fileName();
+                    if (!anchorRefs.contains(effectiveName))
+                    {
+                        anchorRefs << effectiveName;
+                        anchorAbsPaths << effectiveAbs;
+                        const bool outfitChanged = !sceneOutfit.isEmpty()
+                            && !ch->baseOutfit.trimmed().isEmpty()
+                            && sceneOutfit.compare(ch->baseOutfit.trimmed(), Qt::CaseInsensitive) != 0;
+                        anchorMappingLines << (outfitChanged
+                            ? QStringLiteral("- '%1' -> %2 (STRICTLY match this exact face, ethnicity, age & hair; wear this scene's outfit: %3)")
+                                  .arg(effectiveName, ch->name, sceneOutfit)
+                            : QStringLiteral("- '%1' -> %2 (STRICTLY match this exact face, ethnicity, age, hair & outfit: %3)")
+                                  .arg(effectiveName, ch->name, sceneOutfit.isEmpty() ? ch->baseOutfit : sceneOutfit));
+                        addedCanonical = true;
+                    }
+                }
+                // Priority 2: Fallback to first prior styled frame of this character
+                if (!addedCanonical)
+                {
+                    for (const auto &prev : m_state.scenes)
+                    {
+                        if (prev.sceneId != scene.sceneId
+                            && (prev.speakerId == cid || (prev.characterIds.size() == 1 && prev.characterIds.first() == cid))
+                            && !prev.styledStartImagePath.isEmpty()
+                            && QFileInfo::exists(prev.styledStartImagePath))
                         {
-                            QFile::copy(prev.styledStartImagePath, anchorAbs);
+                            const QString anchorFile = QStringLiteral("anchor_%1.png").arg(cid);
+                            const QString anchorAbs = fDir.absoluteFilePath(anchorFile);
+                            if (!QFileInfo::exists(anchorAbs))
+                            {
+                                QFile::copy(prev.styledStartImagePath, anchorAbs);
+                            }
+                            if (QFileInfo::exists(anchorAbs) && !anchorRefs.contains(anchorFile))
+                            {
+                                anchorRefs << anchorFile;
+                                anchorAbsPaths << anchorAbs;
+                                anchorMappingLines << QStringLiteral("- '%1' -> %2 (keep the exact same face, hair & identity)")
+                                                          .arg(anchorFile, ch->name);
+                            }
+                            break;
                         }
-                        if (QFileInfo::exists(anchorAbs) && !anchorRefs.contains(anchorFile))
-                        {
-                            anchorRefs << anchorFile;
-                            anchorAbsPaths << anchorAbs;
-                        }
-                        break;
                     }
                 }
             }
@@ -4622,11 +5456,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 "transitioning cleanly to the ending pose shown in '%2'.\n")
                 .arg(startStyleRef, localRef);
         }
-        else if (!anchorRefs.isEmpty())
+        if (!anchorRefs.isEmpty())
         {
             cliPrompt += QStringLiteral(
-                "- Character identity reference(s) in current working directory: %1 (keep the exact same character faces and hair!).\n")
-                .arg(anchorRefs.join(QStringLiteral(", ")));
+                "- CHARACTER IDENTITY REFERENCE IMAGES in current working directory (STRICTLY MATCH THESE EXACT FACES, ETHNICITIES, HAIRSTYLES & OUTFITS — ZERO FACE/WARDROBE DRIFT):\n%1\n")
+                .arg(anchorMappingLines.isEmpty() ? anchorRefs.join(QStringLiteral(", "))
+                                                  : anchorMappingLines.join(QLatin1Char('\n')));
         }
         if (!productRef.isEmpty())
             cliPrompt += QStringLiteral("Feature the exact product shown in '%1'. Preserve its silhouette, material and color. The 3D frame guides camera placement.\n")
@@ -4721,17 +5556,19 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                     "- Match the EXACT same character faces, outfits, art style, and lighting as the attached styled Start frame, "
                     "transitioning cleanly to the ending pose shown in the 3D reference.\n");
             }
-            else if (!anchorAbsPaths.isEmpty())
+            if (!anchorAbsPaths.isEmpty())
             {
                 for (const QString &ap : anchorAbsPaths)
                 {
-                    if (QFileInfo::exists(ap))
+                    if (QFileInfo::exists(ap) && !webRefs.contains(ap))
                     {
                         webRefs << ap;
                     }
                 }
                 webPrompt += QStringLiteral(
-                    "- Match the exact same character faces and hairstyles as the attached character anchor reference photo(s).\n");
+                    "- CHARACTER IDENTITY REFERENCE IMAGES ATTACHED (STRICTLY MATCH THESE EXACT FACES, ETHNICITIES, HAIRSTYLES & OUTFITS — ZERO FACE/WARDROBE DRIFT):\n%1\n")
+                    .arg(anchorMappingLines.isEmpty() ? anchorRefs.join(QStringLiteral(", "))
+                                                      : anchorMappingLines.join(QLatin1Char('\n')));
             }
             if (!productRef.isEmpty())
             {
@@ -5336,7 +6173,8 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
     const QString &priorFailureCategory,
     const QString &priorFailureReason,
     QString *outErrorReason,
-    QString *outErrorCategory)
+    QString *outErrorCategory,
+    int maxFallbackAttempts)
 {
     if (m_cancelled || m_policyFallbackExhausted
         || (!ctx.policyFallbackCli && !ctx.policyFallbackVideoGeneratorOverride))
@@ -5344,6 +6182,7 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
         co_return false;
     }
 
+    const int tries = qMax(1, maxFallbackAttempts);
     const QString fbLabel = ctx.policyFallbackVideoGeneratorOverride
         ? ctx.policyFallbackVideoGeneratorOverride->getName()
         : ctx.policyFallbackCli->getName();
@@ -5373,148 +6212,156 @@ QCoro::Task<bool> World3dProductionWorkflow::_runPolicyFallbackVideoAttempt(
     {
         singleStart << startImagePath;
     }
-    const QString attemptOutDir = QDir(_videosDir()).absoluteFilePath(
-        QStringLiteral("%1_t%2_policy_fb").arg(scene.sceneId).arg(scene.escalationTier));
-    QDir{}.mkpath(attemptOutDir);
 
-    ++scene.videoAttemptsUsed;
-    emit logMessage(tr("[Step 7] %1 trying 1 permissive policy-fallback video retry via %2…")
-                        .arg(scene.sceneId, fbLabel));
+    QString lastErr;
+    QString lastCat;
+    for (int fbAttempt = 1; fbAttempt <= tries && !m_cancelled; ++fbAttempt)
+    {
+        const QString attemptOutDir = QDir(_videosDir()).absoluteFilePath(
+            QStringLiteral("%1_t%2_policy_fb_a%3").arg(scene.sceneId).arg(scene.escalationTier).arg(fbAttempt));
+        QDir{}.mkpath(attemptOutDir);
 
-    AbstractVideoGenerator::Result vres;
-    if (ctx.policyFallbackVideoGeneratorOverride)
-    {
-        vres = co_await ctx.policyFallbackVideoGeneratorOverride->generate(
-            videoPrompt, singleStart, attemptOutDir, fbSettings);
-    }
-    else
-    {
-        vres = co_await VideoGeneratorGrok::generateWithCli(
-            ctx.policyFallbackCli, videoPrompt, singleStart, attemptOutDir, fbSettings);
-    }
+        ++scene.videoAttemptsUsed;
+        emit logMessage(tr("[Step 7] %1 trying fallback video attempt %2/%3 via %4…")
+                            .arg(scene.sceneId).arg(fbAttempt).arg(tries).arg(fbLabel));
 
-    if (vres.quotaExceeded)
-    {
-        if (outErrorReason) *outErrorReason = tr("%1 reached its quota.").arg(fbLabel);
-        m_policyFallbackExhausted = true;
-        const QDateTime fbReset = resolveQuotaResetUtc(
-            vres.quotaResetAtIso, vres.retryAfterSec, vres.errorMessage);
-        m_policyFallbackResetAt = fbReset;
-        if (m_state.config.preferredFaceVideoGeneratorId == VideoGeneratorGrok::GENERATOR_ID
-            && (fbId == VideoGeneratorGrok::GENERATOR_ID || isGrokCliInstance(ctx.policyFallbackCli)))
+        AbstractVideoGenerator::Result vres;
+        if (ctx.policyFallbackVideoGeneratorOverride)
         {
-            m_preferredFaceGenExhausted = true;
-            m_preferredFaceGenResetAt = fbReset;
+            vres = co_await ctx.policyFallbackVideoGeneratorOverride->generate(
+                videoPrompt, singleStart, attemptOutDir, fbSettings);
         }
-        emit logMessage(tr("[Step 7] Policy-fallback (%1) reached its limit%2 — disabling policy fallback until reset.")
-                            .arg(fbLabel,
-                                 fbReset.isValid() ? tr(" (resets at %1)").arg(formatResetLocalLabel(fbReset)) : QString{}));
-        co_return false;
-    }
-
-    if (vres.videoPath.isEmpty() || !QFileInfo::exists(vres.videoPath))
-    {
-        const QString err = vres.errorMessage.isEmpty()
-            ? tr("Policy-fallback video generator returned no output file.")
-            : vres.errorMessage;
-        const QString cat = vres.rejected
-            ? QStringLiteral("policy_rejection")
-            : World3dLearningJournal::classifyFailure(err);
-        if (outErrorReason) *outErrorReason = err;
-        if (outErrorCategory) *outErrorCategory = cat;
-        emit logMessage(tr("[Step 7] %1 policy-fallback via %2 failed (%3): %4")
-                            .arg(scene.sceneId, fbLabel, cat, err.left(240)));
-        co_return false;
-    }
-
-    QString verdict, qaReason, qaCat;
-    double trimSec = 0.0;
-    int visualScore = -1;
-    co_await _inspectClipWithQa(ctx, scene, vres.videoPath, &verdict, &trimSec, &qaReason, &qaCat, &visualScore);
-    scene.qaVerdict = verdict;
-    scene.qaNotes = qaReason;
-
-    QString acceptedVideoPath = vres.videoPath;
-    if (verdict == QLatin1String("TRIM_END"))
-    {
-        const double minRequired = qMax(1.0, scene.voiceDurationSec + 0.15);
-        if (trimSec >= minRequired)
+        else
         {
-            const QString trimmedPath = QDir(_videosDir()).absoluteFilePath(
-                QStringLiteral("%1_trimmed.mp4").arg(scene.sceneId));
-            const auto sliceRes = co_await VideoClipProcessing::sliceClip(
-                vres.videoPath, 0.0, trimSec, trimmedPath);
-            if (sliceRes.error.isEmpty() && QFileInfo::exists(trimmedPath))
+            vres = co_await VideoGeneratorGrok::generateWithCli(
+                ctx.policyFallbackCli, videoPrompt, singleStart, attemptOutDir, fbSettings);
+        }
+
+        if (vres.quotaExceeded)
+        {
+            lastErr = tr("%1 reached its quota.").arg(fbLabel);
+            lastCat = QStringLiteral("quota_exceeded");
+            m_policyFallbackExhausted = true;
+            const QDateTime fbReset = resolveQuotaResetUtc(
+                vres.quotaResetAtIso, vres.retryAfterSec, vres.errorMessage);
+            m_policyFallbackResetAt = fbReset;
+            if (m_state.config.preferredFaceVideoGeneratorId == VideoGeneratorGrok::GENERATOR_ID
+                && (fbId == VideoGeneratorGrok::GENERATOR_ID || isGrokCliInstance(ctx.policyFallbackCli)))
             {
-                acceptedVideoPath = trimmedPath;
-                scene.trimToSec = trimSec;
-                verdict = QStringLiteral("PASS");
+                m_preferredFaceGenExhausted = true;
+                m_preferredFaceGenResetAt = fbReset;
+            }
+            emit logMessage(tr("[Step 7] Policy-fallback (%1) reached its limit%2 — disabling fallback until reset.")
+                                .arg(fbLabel,
+                                     fbReset.isValid() ? tr(" (resets at %1)").arg(formatResetLocalLabel(fbReset)) : QString{}));
+            break;
+        }
+
+        if (vres.videoPath.isEmpty() || !QFileInfo::exists(vres.videoPath))
+        {
+            lastErr = vres.errorMessage.isEmpty()
+                ? tr("Policy-fallback video generator returned no output file.")
+                : vres.errorMessage;
+            lastCat = vres.rejected
+                ? QStringLiteral("policy_rejection")
+                : World3dLearningJournal::classifyFailure(lastErr);
+            emit logMessage(tr("[Step 7] %1 fallback attempt %2/%3 via %4 failed (%5): %6")
+                                .arg(scene.sceneId).arg(fbAttempt).arg(tries).arg(fbLabel, lastCat, lastErr.left(240)));
+            continue;
+        }
+
+        QString verdict, qaReason, qaCat;
+        double trimSec = 0.0;
+        int visualScore = -1;
+        co_await _inspectClipWithQa(ctx, scene, vres.videoPath, &verdict, &trimSec, &qaReason, &qaCat, &visualScore);
+        scene.qaVerdict = verdict;
+        scene.qaNotes = qaReason;
+
+        QString acceptedVideoPath = vres.videoPath;
+        if (verdict == QLatin1String("TRIM_END"))
+        {
+            const double minRequired = qMax(1.0, scene.voiceDurationSec + 0.15);
+            if (trimSec >= minRequired)
+            {
+                const QString trimmedPath = QDir(_videosDir()).absoluteFilePath(
+                    QStringLiteral("%1_trimmed.mp4").arg(scene.sceneId));
+                const auto sliceRes = co_await VideoClipProcessing::sliceClip(
+                    vres.videoPath, 0.0, trimSec, trimmedPath);
+                if (sliceRes.error.isEmpty() && QFileInfo::exists(trimmedPath))
+                {
+                    acceptedVideoPath = trimmedPath;
+                    scene.trimToSec = trimSec;
+                    verdict = QStringLiteral("PASS");
+                }
             }
         }
-    }
 
-    if (verdict != QLatin1String("PASS") && verdict != QLatin1String("WARN"))
-    {
-        const QString reason = qaReason.isEmpty() ? tr("QA rejected policy-fallback clip.") : qaReason;
-        const QString cat = qaCat.isEmpty()
-            ? World3dLearningJournal::classifyFailure(reason)
-            : qaCat;
-        if (outErrorReason) *outErrorReason = tr("Video generated, but visual QA requested a retry. %1").arg(reason);
-        if (outErrorCategory) *outErrorCategory = cat;
-        emit logMessage(tr("[Step 9 QA] %1 policy-fallback via %2 rejected (%3): %4")
-                            .arg(scene.sceneId, fbLabel, cat, reason.left(200)));
-        co_return false;
-    }
-
-    const double rawDur = co_await VideoClipProcessing::durationSeconds(acceptedVideoPath);
-    const double desiredDur = qMax(scene.targetDurationSec, scene.voiceDurationSec + 0.40);
-    // Native dialogue is trimmed around actual speech by the composer. The
-    // duration of the synthetic preview could cut off the last spoken words.
-    if (!nativeDialogue && rawDur > desiredDur + 0.65 && desiredDur >= 1.2)
-    {
-        const QString pacedPath = QDir(_videosDir()).absoluteFilePath(
-            QStringLiteral("%1_paced.mp4").arg(scene.sceneId));
-        const auto paceRes = co_await VideoClipProcessing::sliceClip(
-            acceptedVideoPath, 0.0, desiredDur, pacedPath);
-        if (paceRes.error.isEmpty() && QFileInfo::exists(pacedPath))
+        if (verdict != QLatin1String("PASS") && verdict != QLatin1String("WARN"))
         {
-            acceptedVideoPath = pacedPath;
+            const QString reason = qaReason.isEmpty() ? tr("QA rejected policy-fallback clip.") : qaReason;
+            lastErr = tr("Video generated, but visual QA requested a retry. %1").arg(reason);
+            lastCat = qaCat.isEmpty() ? World3dLearningJournal::classifyFailure(reason) : qaCat;
+            emit logMessage(tr("[Step 9 QA] %1 fallback attempt %2/%3 via %4 rejected (%5): %6")
+                                .arg(scene.sceneId).arg(fbAttempt).arg(tries).arg(fbLabel, lastCat, reason.left(200)));
+            continue;
         }
+
+        const double rawDur = co_await VideoClipProcessing::durationSeconds(acceptedVideoPath);
+        const double desiredDur = qMax(scene.targetDurationSec, scene.voiceDurationSec + 0.40);
+        // Native dialogue is trimmed around actual speech by the composer. The
+        // duration of the synthetic preview could cut off the last spoken words.
+        if (!nativeDialogue && rawDur > desiredDur + 0.65 && desiredDur >= 1.2)
+        {
+            const QString pacedPath = QDir(_videosDir()).absoluteFilePath(
+                QStringLiteral("%1_paced.mp4").arg(scene.sceneId));
+            const auto paceRes = co_await VideoClipProcessing::sliceClip(
+                acceptedVideoPath, 0.0, desiredDur, pacedPath);
+            if (paceRes.error.isEmpty() && QFileInfo::exists(pacedPath))
+            {
+                acceptedVideoPath = pacedPath;
+            }
+        }
+
+        const QString finalScenePath = QDir(_videosDir()).absoluteFilePath(
+            QStringLiteral("%1_final.mp4").arg(scene.sceneId));
+        const StepResult muxRes = co_await _composeSceneAudioAndOverlay(
+            scene, startOffsetSec, acceptedVideoPath, finalScenePath, nativeDialogue);
+        if (!muxRes.ok)
+        {
+            lastErr = muxRes.message;
+            lastCat = QStringLiteral("general_generation_failure");
+            emit logMessage(tr("[Step 7] %1 fallback attempt %2/%3 via %4 audio/compose failed: %5")
+                                .arg(scene.sceneId).arg(fbAttempt).arg(tries).arg(fbLabel, lastErr.left(200)));
+            continue;
+        }
+
+        scene.rawVideoClipPath = acceptedVideoPath;
+        scene.finalClipPath = muxRes.outputPath;
+        scene.usedVideoGeneratorId = fbId;
+        scene.actualDurationSec = co_await VideoClipProcessing::durationSeconds(scene.finalClipPath);
+        scene.state = QStringLiteral("APPROVED");
+        scene.lastError.clear();
+        scene.queuedForFix = false;
+        co_await _compareWarningTakes(ctx, scene, visualScore, startOffsetSec, ctx.policyFallbackVideoGeneratorOverride,
+                                      videoPrompt, singleStart, attemptOutDir, fbSettings, nativeDialogue);
+
+        journal.recordAttempt(
+            priorFailureCategory.isEmpty() ? QStringLiteral("policy_rejection") : priorFailureCategory,
+            priorFailureReason.isEmpty() ? tr("Primary backend failed/blocked") : priorFailureReason,
+            qMax(1, scene.escalationTier),
+            tr("Resolved via fallback backend (%1, attempt %2/%3).").arg(fbLabel).arg(fbAttempt).arg(tries),
+            /*resolved=*/true,
+            m_state.config.styleId,
+            fbId);
+        emit logMessage(tr("[Step 9 QA] %1 PASSED via fallback (%2, attempt %3/%4, %5).")
+                            .arg(scene.sceneId, fbLabel).arg(fbAttempt).arg(tries)
+                            .arg(nativeDialogue ? tr("native dialogue preserved") : tr("locked voice remuxed")));
+        co_return true;
     }
 
-    const QString finalScenePath = QDir(_videosDir()).absoluteFilePath(
-        QStringLiteral("%1_final.mp4").arg(scene.sceneId));
-    const StepResult muxRes = co_await _composeSceneAudioAndOverlay(
-        scene, startOffsetSec, acceptedVideoPath, finalScenePath, nativeDialogue);
-    if (!muxRes.ok)
-    {
-        if (outErrorReason) *outErrorReason = muxRes.message;
-        if (outErrorCategory) *outErrorCategory = QStringLiteral("general_generation_failure");
-        co_return false;
-    }
-
-    scene.rawVideoClipPath = acceptedVideoPath;
-    scene.finalClipPath = muxRes.outputPath;
-    scene.usedVideoGeneratorId = fbId;
-    scene.actualDurationSec = co_await VideoClipProcessing::durationSeconds(scene.finalClipPath);
-    scene.state = QStringLiteral("APPROVED");
-    scene.lastError.clear();
-    scene.queuedForFix = false;
-    co_await _compareWarningTakes(ctx, scene, visualScore, startOffsetSec, ctx.policyFallbackVideoGeneratorOverride,
-                                  videoPrompt, singleStart, attemptOutDir, fbSettings, nativeDialogue);
-
-    journal.recordAttempt(
-        priorFailureCategory.isEmpty() ? QStringLiteral("policy_rejection") : priorFailureCategory,
-        priorFailureReason.isEmpty() ? tr("Primary backend failed/blocked") : priorFailureReason,
-        qMax(1, scene.escalationTier),
-        tr("Resolved via permissive policy-fallback backend (%1).").arg(fbLabel),
-        /*resolved=*/true,
-        m_state.config.styleId,
-        fbId);
-    emit logMessage(tr("[Step 9 QA] %1 PASSED via policy fallback (%2, %3).")
-                        .arg(scene.sceneId, fbLabel, nativeDialogue ? tr("native dialogue preserved")
-                                                                  : tr("locked voice remuxed")));
-    co_return true;
+    if (outErrorReason) *outErrorReason = lastErr;
+    if (outErrorCategory) *outErrorCategory = lastCat;
+    co_return false;
 }
 
 QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_runStyledVideoAndQaForScene(
@@ -5676,9 +6523,12 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
         bool triedEndFrameThisCycle = false;
         bool triedPolicyFallbackThisCycle = false;
         bool sawPolicyRejection = false;
+        bool sawAudibleQaRejection = false;
         int primaryFailedAttempts = 0;
         QString lastBuiltVideoPrompt;
         QVariantMap lastUsedSettings;
+        const bool canTryGrokFallback = (requireFlow ? grokFallbackSelected : hasPolicyFallbackBackend)
+            && !m_policyFallbackExhausted;
 
         const int cycleStart = firstAttempt;
         firstAttempt = 1;
@@ -5974,37 +6824,10 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 lastFailureReason = vres.errorMessage.isEmpty()
                     ? tr("Video generator returned no output file.")
                     : vres.errorMessage;
-                if (requireFlow)
-                {
-                    if (vres.failureKind == QLatin1String("audio") && vres.promptSubmitted
-                        && vres.videoPath.isEmpty() && !vres.rejected && !vres.browserLost)
-                    {
-                        flowRefusals = 0;
-                        ++audioFailures;
-                        if (attempt >= maxVideoTries)
-                            co_return pauseFlow(tr("Google Flow audio generation failed. Video attempt limit reached (%1/%2).")
-                                                    .arg(attempt).arg(maxVideoTries));
-                        emit logMessage(tr("[Step 7] %1 Flow confirmed audio generation failed. Retrying with speech only "
-                                           "and the same dialogue (attempt %2/%3).")
-                                            .arg(scene.sceneId).arg(attempt + 1).arg(maxVideoTries));
-                        continue;
-                    }
-                    if (!vres.rejected || !grokFallbackSelected || m_policyFallbackExhausted)
-                        co_return pauseFlow(lastFailureReason.simplified().left(280));
-                    ++flowRefusals;
-                    emit logMessage(tr("[Step 7] %1 Google Flow prompt refusal %2/%3 before Grok fallback.")
-                                        .arg(scene.sceneId).arg(flowRefusals).arg(policyFallbackThreshold));
-                    if (flowRefusals < policyFallbackThreshold && attempt == maxVideoTries)
-                        co_return pauseFlow(tr("Flow refused the prompt. The video retry limit was reached before Grok fallback."));
-                }
                 lastFailureCategory = vres.rejected
                     ? QStringLiteral("policy_rejection")
                     : World3dLearningJournal::classifyFailure(lastFailureReason);
                 scene.lastError = lastFailureReason;
-                emit logMessage(tr("[Step 7] %1 attempt %2/%3 via %4 failed (%5): %6")
-                                    .arg(scene.sceneId).arg(attempt).arg(maxVideoTries)
-                                    .arg(gen->getName(), lastFailureCategory, lastFailureReason.left(240)));
-
                 if (!usingPreferredFaceGen)
                 {
                     ++primaryFailedAttempts;
@@ -6013,29 +6836,48 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 {
                     sawPolicyRejection = true;
                 }
-                const bool fallbackDue = requireFlow
-                    ? flowRefusals >= policyFallbackThreshold
-                    : hasPolicyFallbackBackend && sawPolicyRejection && primaryFailedAttempts >= policyFallbackThreshold;
-                if (fallbackDue && !triedPolicyFallbackThisCycle && !m_policyFallbackExhausted && !m_cancelled)
+                emit logMessage(tr("[Step 7] %1 attempt %2/%3 via %4 failed (%5): %6")
+                                    .arg(scene.sceneId).arg(attempt).arg(maxVideoTries)
+                                    .arg(gen->getName(), lastFailureCategory, lastFailureReason.left(240)));
+
+                if (requireFlow)
                 {
-                    triedPolicyFallbackThisCycle = true;
-                    QString fbErr, fbCat;
-                    const bool fbOk = co_await _runPolicyFallbackVideoAttempt(
-                        ctx, scene, startOffsetSec, lastBuiltVideoPrompt, scene.styledStartImagePath,
-                        lastUsedSettings, journal, lastFailureCategory, lastFailureReason, &fbErr, &fbCat);
-                    if (fbOk)
+                    if (vres.failureKind == QLatin1String("audio") && vres.promptSubmitted
+                        && vres.videoPath.isEmpty() && !vres.rejected && !vres.browserLost)
                     {
-                        scenePassed = true;
+                        ++audioFailures;
+                        if (attempt < maxVideoTries)
+                        {
+                            emit logMessage(tr("[Step 7] %1 Flow audio generation failed. Retrying with speech-only "
+                                               "prompt (attempt %2/%3).")
+                                                .arg(scene.sceneId).arg(attempt + 1).arg(maxVideoTries));
+                        }
+                        continue;
+                    }
+                    if (vres.failureKind == QLatin1String("submission_uncertain"))
+                    {
+                        // Avoid double-spending a Flow credit on an unconfirmed submission; proceed directly to fallback phase.
                         break;
                     }
-                    if (requireFlow && !m_cancelled)
-                        co_return pauseFlow(tr("Grok fallback. %1").arg(fbErr.simplified().left(280)));
-                    if (!fbErr.isEmpty())
+                    if (vres.rejected)
                     {
-                        lastFailureReason = fbErr;
-                        if (!fbCat.isEmpty()) lastFailureCategory = fbCat;
-                        scene.lastError = fbErr;
+                        ++flowRefusals;
+                        emit logMessage(tr("[Step 7] %1 Google Flow prompt refusal %2/%3 (attempt %4/%5).")
+                                            .arg(scene.sceneId).arg(flowRefusals).arg(policyFallbackThreshold)
+                                            .arg(attempt).arg(maxVideoTries));
+                        if (canTryGrokFallback && flowRefusals >= policyFallbackThreshold)
+                        {
+                            break;
+                        }
                     }
+                    continue;
+                }
+
+                if (canTryGrokFallback && sawPolicyRejection
+                    && primaryFailedAttempts >= policyFallbackThreshold
+                    && !triedPolicyFallbackThisCycle && !m_cancelled)
+                {
+                    break;
                 }
                 continue;
             }
@@ -6097,9 +6939,20 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                     scene, startOffsetSec, acceptedVideoPath, finalScenePath, /*keepNativeAudio=*/isFlowNativeAudio);
                 if (!muxRes.ok)
                 {
-                    if (requireFlow) co_return pauseFlow(muxRes.message);
                     lastFailureReason = muxRes.message;
                     lastFailureCategory = QStringLiteral("general_generation_failure");
+                    scene.lastError = lastFailureReason;
+                    if (!usingPreferredFaceGen)
+                    {
+                        ++primaryFailedAttempts;
+                    }
+                    if (requireFlow)
+                    {
+                        ++audioFailures;
+                    }
+                    emit logMessage(tr("[Step 7] %1 attempt %2/%3 via %4 audio/compose failed: %5")
+                                        .arg(scene.sceneId).arg(attempt).arg(maxVideoTries)
+                                        .arg(gen->getName(), lastFailureReason.left(200)));
                     continue;
                 }
 
@@ -6126,12 +6979,25 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 break;
             }
 
-            // A visual rejection must not start another paid attempt on a mute take.
+            // Check speech presence on rejected Flow takes; if mute, simplify audio on next attempt instead of pausing before fallback.
             if (requireFlow)
             {
                 const auto bounds = co_await nativeSpeechBounds(vres.videoPath);
                 if (!bounds.value("speechDetected").toBool())
-                    co_return pauseFlow(tr("No verifiable speech in the Flow clip."));
+                {
+                    ++audioFailures;
+                    lastFailureReason = tr("No verifiable speech in the Flow clip.");
+                    lastFailureCategory = QStringLiteral("general_generation_failure");
+                    scene.lastError = lastFailureReason;
+                    if (!usingPreferredFaceGen)
+                    {
+                        ++primaryFailedAttempts;
+                    }
+                    emit logMessage(tr("[Step 9 QA] %1 attempt %2/%3 rejected (no speech detected in Flow clip).")
+                                        .arg(scene.sceneId).arg(attempt).arg(maxVideoTries));
+                    continue;
+                }
+                sawAudibleQaRejection = true;
             }
             lastFailureReason = qaReason.isEmpty() ? tr("QA rejected clip.") : qaReason;
             lastFailureCategory = qaCat.isEmpty()
@@ -6150,28 +7016,11 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
             {
                 sawPolicyRejection = true;
             }
-            if (sawPolicyRejection
+            if (canTryGrokFallback && sawPolicyRejection
                 && primaryFailedAttempts >= policyFallbackThreshold
-                && !triedPolicyFallbackThisCycle
-                && !m_policyFallbackExhausted
-                && hasPolicyFallbackBackend)
+                && !triedPolicyFallbackThisCycle && !m_cancelled)
             {
-                triedPolicyFallbackThisCycle = true;
-                QString fbErr, fbCat;
-                const bool fbOk = co_await _runPolicyFallbackVideoAttempt(
-                    ctx, scene, startOffsetSec, lastBuiltVideoPrompt, scene.styledStartImagePath,
-                    lastUsedSettings, journal, lastFailureCategory, lastFailureReason, &fbErr, &fbCat);
-                if (fbOk)
-                {
-                    scenePassed = true;
-                    break;
-                }
-                if (!fbErr.isEmpty())
-                {
-                    lastFailureReason = fbErr;
-                    if (!fbCat.isEmpty()) lastFailureCategory = fbCat;
-                    scene.lastError = fbErr;
-                }
+                break;
             }
         }
 
@@ -6205,20 +7054,19 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
             break;
         }
 
-        // Before giving up completely (or when a policy-blocked cycle finished without hitting threshold mid-loop),
-        // try 1 final permissive fallback video retry via the policy-fallback CLI (default: Grok).
+        // Phase 2: ALWAYS run up to maxVideoTries (X) attempts on Grok fallback after Phase 1 (Flow/Gemini)
+        // fails, before pausing or escalating — never stop before Grok gets its full X attempts!
         if (!triedPolicyFallbackThisCycle
             && !m_policyFallbackExhausted
-            && hasPolicyFallbackBackend
-            && !lastBuiltVideoPrompt.isEmpty()
-            && primaryFailedAttempts >= policyFallbackThreshold
-            && (sawPolicyRejection || m_state.totalTweaksUsed >= maxTweaks))
+            && canTryGrokFallback
+            && !lastBuiltVideoPrompt.isEmpty())
         {
             triedPolicyFallbackThisCycle = true;
             QString fbErr, fbCat;
             const bool fbOk = co_await _runPolicyFallbackVideoAttempt(
                 ctx, scene, startOffsetSec, lastBuiltVideoPrompt, scene.styledStartImagePath,
-                lastUsedSettings, journal, lastFailureCategory, lastFailureReason, &fbErr, &fbCat);
+                lastUsedSettings, journal, lastFailureCategory, lastFailureReason,
+                &fbErr, &fbCat, maxVideoTries);
             if (fbOk)
             {
                 scenePassed = true;
@@ -6230,6 +7078,16 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::_r
                 if (!fbCat.isEmpty()) lastFailureCategory = fbCat;
                 scene.lastError = fbErr;
             }
+        }
+
+        if (requireFlow && !sawAudibleQaRejection)
+        {
+            const QString pauseDetail = triedPolicyFallbackThisCycle
+                ? tr("Grok fallback (%1 attempts) also failed. %2")
+                      .arg(maxVideoTries)
+                      .arg(lastFailureReason.simplified().left(240))
+                : lastFailureReason.simplified().left(280);
+            co_return pauseFlow(pauseDetail);
         }
 
         if (lastFixTier > 0 && !lastAppliedFix.isEmpty())
@@ -6313,6 +7171,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     }
 
     World3dLearningJournal journal(_journalDir(ctx));
+    co_await _ensureCharacterReferenceSheets(ctx, -1, 1);
 
     // Keep Begin 1 mirrored from main opening scenes and immediately assemble Begin 1's styled
     // preview so clicking "Preview Begin" plays realistic Begin 1 while Begin 2..N are still generating!
@@ -6332,6 +7191,15 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
         const auto bm1 = co_await VideoClipProcessing::merge(b1Clips, b1Out);
         if (bm1.error.isEmpty() && !bm1.path.isEmpty())
         {
+            if (m_state.config.useNativeFlowAudio)
+            {
+                const auto mast = co_await VideoClipProcessing::masterDialogAudio(
+                    bm1.path, bm1.path, m_state.musicBedPath, 0.055);
+                if (!mast.error.isEmpty())
+                {
+                    emit logMessage(tr("[Assembly] Begin 1 audio mastering skipped: %1").arg(mast.error.left(180)));
+                }
+            }
             m_state.beginVariants[0].assembledPath = bm1.path;
             saveManifest();
             emit stateChanged();
@@ -6397,6 +7265,16 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
             const auto bm = co_await VideoClipProcessing::merge(bClips, bOut);
             if (!bm.error.isEmpty() || bm.path.isEmpty())
                 co_return StepResult{false, tr("Failed to assemble realistic opening %1. %2").arg(v + 1).arg(bm.error), {}};
+            if (m_state.config.useNativeFlowAudio)
+            {
+                const auto mast = co_await VideoClipProcessing::masterDialogAudio(
+                    bm.path, bm.path, m_state.musicBedPath, 0.055);
+                if (!mast.error.isEmpty())
+                {
+                    emit logMessage(tr("[Assembly] Begin %1 audio mastering skipped: %2")
+                                        .arg(m_state.beginVariants[v].variantIndex).arg(mast.error.left(180)));
+                }
+            }
             m_state.beginVariants[v].assembledPath = bm.path;
         }
     }
@@ -6466,6 +7344,7 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ru
     }
 
     World3dLearningJournal journal(_journalDir(ctx));
+    co_await _ensureCharacterReferenceSheets(ctx, onlySceneIdx, targetPartNumber);
 
     bool beginVariantsProcessed = false;
     const int beginTriggerIdx = (onlySceneIdx < 0 && (targetPartNumber <= 0 || targetPartNumber == 1)
@@ -6855,6 +7734,23 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::as
     {
         co_return StepResult{false, tr("Assembly failed: %1").arg(merged.error), {}};
     }
+    if (!force3dOnly && !m_state.config.effectiveThreeDOnly() && m_state.config.useNativeFlowAudio)
+    {
+        const auto mast = co_await VideoClipProcessing::masterDialogAudio(
+            merged.path, merged.path, m_state.musicBedPath, 0.055);
+        if (mast.error.isEmpty())
+        {
+            emit logMessage(tr("[Assembly] Applied uniform audio mastering (loudness normalization%1) to %2.")
+                                .arg(!m_state.musicBedPath.isEmpty() && QFileInfo::exists(m_state.musicBedPath)
+                                         ? tr(" + speech-ducked ambient score bed")
+                                         : QString{},
+                                     outName));
+        }
+        else
+        {
+            emit logMessage(tr("[Assembly] Audio mastering skipped for %1: %2").arg(outName, mast.error.left(180)));
+        }
+    }
     if (force3dOnly)
     {
         m_state.preview3dVideoPath = merged.path;
@@ -6964,6 +7860,16 @@ QCoro::Task<World3dProductionWorkflow::StepResult> World3dProductionWorkflow::ex
         if (error.isEmpty())
         {
             const auto merged = co_await VideoClipProcessing::merge(clips, staging.filePath(name + QStringLiteral(".mp4")));
+            if (merged.error.isEmpty() && !merged.path.isEmpty()
+                && !m_state.config.effectiveThreeDOnly() && m_state.config.useNativeFlowAudio)
+            {
+                const auto mast = co_await VideoClipProcessing::masterDialogAudio(
+                    merged.path, merged.path, m_state.musicBedPath, 0.055);
+                if (!mast.error.isEmpty())
+                {
+                    emit logMessage(tr("[Export] Audio mastering skipped for %1: %2").arg(name, mast.error.left(180)));
+                }
+            }
             QString path = output.filePath(name + QStringLiteral(".mp4"));
             for (int suffix = 2; QFileInfo::exists(path); ++suffix)
                 path = output.filePath(QStringLiteral("%1_%2.mp4").arg(name).arg(suffix));

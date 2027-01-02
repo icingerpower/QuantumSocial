@@ -150,7 +150,7 @@ struct VideoStoryTemplate
 
     // Builds an abstract, anti-copying Story DNA blueprint (no source dialogue/names)
     // ready for World3D Step 1-4 and Story Lab.
-    QString buildWorld3dStoryDnaBrief(int overridePartCount = 0) const;
+    QString buildWorld3dStoryDnaBrief(int overridePartCount = 0, int overrideTargetSec = 0) const;
 
     // Recomputes IDs (S01 / S01.1), scene time spans, and scene phrase transcripts.
     void reindexAndSyncBounds(bool refreshScenePhrases = false);

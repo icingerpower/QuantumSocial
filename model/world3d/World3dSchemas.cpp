@@ -543,6 +543,24 @@ void clampSilentSceneDuration(World3dScene &scene)
     scene.targetDurationSec = qBound(mn, scene.targetDurationSec, mx);
 }
 
+QString World3dConfig::defaultOpeningIdea()
+{
+    return QStringLiteral(
+        "Open with a credible ultimatum already in progress. Make the cost of refusing clear in five seconds. "
+        "In the first 15 seconds show who risks what and one personal reason the hero cannot walk away. "
+        "Let us understand what the opponent gains. Use concrete details and natural, short lines.\n\n"
+        "Make the threatened loss attack the selected social need. Carry out a threat early. In each part, "
+        "alternate mounting costs with real reasons for hope. Let a guide, ally or discovery give the hero "
+        "a plan. Show the hero risk something to act on it. End each unfinished part on a decision or discovery "
+        "that changes what is possible. Earn the selected narrative payoff by resolving the original danger.");
+}
+
+bool World3dConfig::hasCustomOpeningIdea() const
+{
+    const QString trimmed = openingIdea.trimmed();
+    return !trimmed.isEmpty() && trimmed != defaultOpeningIdea().trimmed();
+}
+
 QJsonObject World3dConfig::toJson() const
 {
     return QJsonObject{
@@ -671,7 +689,8 @@ QJsonObject World3dCharacter::toJson() const
         {QStringLiteral("voiceSpeed"), voiceSpeed},
         {QStringLiteral("primaryColorHex"), primaryColorHex},
         {QStringLiteral("accentColorHex"), accentColorHex},
-        {QStringLiteral("heightMeters"), heightMeters}
+        {QStringLiteral("heightMeters"), heightMeters},
+        {QStringLiteral("referenceImagePath"), referenceImagePath}
     };
 }
 
@@ -697,6 +716,7 @@ World3dCharacter World3dCharacter::fromJson(const QJsonObject &obj)
     ch.primaryColorHex = obj.value(QStringLiteral("primaryColorHex")).toString(QStringLiteral("#3b4a6b"));
     ch.accentColorHex = obj.value(QStringLiteral("accentColorHex")).toString(QStringLiteral("#c8a96a"));
     ch.heightMeters = qBound(1.2, obj.value(QStringLiteral("heightMeters")).toDouble(1.68), 2.1);
+    ch.referenceImagePath = obj.value(QStringLiteral("referenceImagePath")).toString().trimmed();
     return ch;
 }
 

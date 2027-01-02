@@ -110,6 +110,8 @@ public:
 
     // Individual stages (can also be triggered directly from Studio tabs)
     QCoro::Task<StepResult> runStep1InitialScript(RunContext ctx);
+    QCoro::Task<StepResult> runStep1bClarityCompletion(RunContext ctx);
+    QCoro::Task<StepResult> runStep1cSelectiveEscalation(RunContext ctx);
     QCoro::Task<StepResult> runStep2ScriptReviewLoop(RunContext ctx);
     QCoro::Task<StepResult> runStep3SceneBreakdown(RunContext ctx);
     QCoro::Task<StepResult> runStep4SceneReviewLoop(RunContext ctx);
@@ -196,7 +198,8 @@ private:
                                                      const QString &priorFailureCategory,
                                                      const QString &priorFailureReason,
                                                      QString *outErrorReason,
-                                                     QString *outErrorCategory);
+                                                     QString *outErrorCategory,
+                                                     int maxFallbackAttempts = 1);
     QCoro::Task<StepResult> _runStyledVideoAndQaForScene(const RunContext &ctx,
                                                          World3dScene &scene,
                                                          double startOffsetSec,
@@ -207,6 +210,9 @@ private:
                                               const QString &backendLabel,
                                               int maxWaitSec,
                                               int bufferSec);
+    QCoro::Task<void> _ensureCharacterReferenceSheets(const RunContext &ctx,
+                                                      int onlySceneIdx = -1,
+                                                      int targetPartNumber = 0);
     QCoro::Task<StepResult> _regenerateStyledFrames(const RunContext &ctx,
                                                     World3dScene &scene,
                                                     const QString &tweakGuidance,

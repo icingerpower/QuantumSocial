@@ -1100,3 +1100,101 @@ QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::extractAudio(
     const QString err = publish(output, destination);
     co_return Result{err.isEmpty() ? destination : QString{}, err};
 }
+
+QCoro::Task<VideoClipProcessing::Result> VideoClipProcessing::masterDialogAudio(
+    QString sourceVideo, QString destination, QString musicBedPath, double musicVolume)
+{
+    if (sourceVideo.isEmpty() || !QFileInfo::exists(sourceVideo))
+    {
+        co_return Result{{}, QObject::tr("Source video does not exist for audio mastering.")};
+    }
+    const auto info = co_await inspect(sourceVideo);
+    if (!info.error.isEmpty())
+    {
+        co_return Result{{}, info.error};
+    }
+    if (!info.audio)
+    {
+        co_return Result{{}, QObject::tr("Source video has no audio stream to master.")};
+    }
+
+    QDir().mkpath(QFileInfo(destination).absolutePath());
+    QTemporaryDir temp(QFileInfo(destination).absolutePath() + QStringLiteral("/.master-XXXXXX"));
+    if (!temp.isValid())
+    {
+        co_return Result{{}, QObject::tr("Could not create temporary audio mastering directory.")};
+    }
+    const QString output = temp.filePath(QStringLiteral("mastered.mp4"));
+
+    const bool useBed = !musicBedPath.trimmed().isEmpty()
+        && QFileInfo::exists(musicBedPath)
+        && QFileInfo(musicBedPath).size() > 1024;
+    const double bedVol = qBound(0.01, musicVolume, 0.25);
+
+    QStringList args{
+        QStringLiteral("-y"),
+        QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-i"), sourceVideo
+    };
+
+    if (useBed)
+    {
+        const double dur = qMax(0.5, info.duration);
+        const double fadeIn = qMin(0.4, dur * 0.15);
+        const double fadeOut = qMin(0.6, dur * 0.20);
+        const double fadeOutStart = qMax(0.0, dur - fadeOut);
+        const QString graph = QStringLiteral(
+            "[0:a:0]highpass=f=75,loudnorm=I=-16:TP=-1.5:LRA=8,"
+            "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[dlg][sc];"
+            "[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "atrim=duration=%1,asetpts=PTS-STARTPTS,volume=%2,"
+            "afade=t=in:st=0:d=%3,afade=t=out:st=%4:d=%5[bedraw];"
+            "[bedraw][sc]sidechaincompress=threshold=0.025:ratio=4:attack=25:release=250:makeup=1[bed];"
+            "[dlg][bed]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            "alimiter=limit=0.95[aout]")
+            .arg(QString::number(dur, 'f', 3))
+            .arg(QString::number(bedVol, 'f', 4))
+            .arg(QString::number(fadeIn, 'f', 3))
+            .arg(QString::number(fadeOutStart, 'f', 3))
+            .arg(QString::number(fadeOut, 'f', 3));
+
+        args << QStringLiteral("-stream_loop") << QStringLiteral("-1")
+             << QStringLiteral("-i") << musicBedPath
+             << QStringLiteral("-filter_complex_threads") << QStringLiteral("1")
+             << QStringLiteral("-filter_complex") << graph
+             << QStringLiteral("-map") << QStringLiteral("0:v:0")
+             << QStringLiteral("-map") << QStringLiteral("[aout]")
+             << QStringLiteral("-c:v") << QStringLiteral("copy")
+             << QStringLiteral("-c:a") << QStringLiteral("aac")
+             << QStringLiteral("-b:a") << QStringLiteral("192k")
+             << QStringLiteral("-ar") << QStringLiteral("48000")
+             << QStringLiteral("-ac") << QStringLiteral("2")
+             << QStringLiteral("-shortest")
+             << QStringLiteral("-movflags") << QStringLiteral("+faststart")
+             << output;
+    }
+    else
+    {
+        args << QStringLiteral("-map") << QStringLiteral("0:v:0")
+             << QStringLiteral("-map") << QStringLiteral("0:a:0")
+             << QStringLiteral("-c:v") << QStringLiteral("copy")
+             << QStringLiteral("-af")
+             << QStringLiteral("highpass=f=75,loudnorm=I=-16:TP=-1.5:LRA=8,"
+                               "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                               "alimiter=limit=0.95")
+             << QStringLiteral("-c:a") << QStringLiteral("aac")
+             << QStringLiteral("-b:a") << QStringLiteral("192k")
+             << QStringLiteral("-ar") << QStringLiteral("48000")
+             << QStringLiteral("-ac") << QStringLiteral("2")
+             << QStringLiteral("-movflags") << QStringLiteral("+faststart")
+             << output;
+    }
+
+    const auto res = co_await run(QStringLiteral("ffmpeg"), args, 300000);
+    if (!res.error.isEmpty())
+    {
+        co_return Result{{}, res.error};
+    }
+    const QString err = publish(output, destination);
+    co_return Result{err.isEmpty() ? destination : QString{}, err};
+}

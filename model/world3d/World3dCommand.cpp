@@ -50,11 +50,24 @@ QCoro::Task<void> runWorld3dTask(World3d::World3dProductionWorkflow *workflow,
                                  World3d::World3dProductionWorkflow::RunContext ctx,
                                  int partNumber,
                                  bool beginsOnly,
+                                 bool scriptOnly,
                                  int *outExitCode)
 {
-    const auto res = beginsOnly
-        ? co_await workflow->runStep7To9BeginVariantsOnly(ctx)
-        : co_await workflow->runFullPipeline(ctx, partNumber);
+    World3d::World3dProductionWorkflow::StepResult res;
+    if (scriptOnly)
+    {
+        res = co_await workflow->runStep1InitialScript(ctx);
+        if (res.ok && !workflow->isCancelled())
+        {
+            res = co_await workflow->runStep2ScriptReviewLoop(ctx);
+        }
+    }
+    else
+    {
+        res = beginsOnly
+            ? co_await workflow->runStep7To9BeginVariantsOnly(ctx)
+            : co_await workflow->runFullPipeline(ctx, partNumber);
+    }
     if (res.ok)
     {
         std::cout << "SUCCESS: " << res.message.toStdString()
@@ -102,6 +115,7 @@ int World3dCommand::run(const QStringList &arguments)
 
     const auto &cfg = workflow.state().config;
     const bool beginsOnly = arguments.contains(QStringLiteral("--begins-only"));
+    const bool scriptOnly = arguments.contains(QStringLiteral("--script-only"));
     if (arguments.contains(QStringLiteral("--approve-3d")))
     {
         if (beginsOnly || partNumber > cfg.totalParts || !cfg.humanValidate3dFirst || cfg.effectiveThreeDOnly())
@@ -158,7 +172,7 @@ int World3dCommand::run(const QStringList &arguments)
     std::unique_ptr<QCoro::Task<void>> activeTask;
     QTimer::singleShot(0, [&]() {
         activeTask = std::make_unique<QCoro::Task<void>>(
-            runWorld3dTask(&workflow, ctx, partNumber, beginsOnly, &exitCode));
+            runWorld3dTask(&workflow, ctx, partNumber, beginsOnly, scriptOnly, &exitCode));
     });
 
     return QCoreApplication::exec();

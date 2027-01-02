@@ -110,6 +110,13 @@ QCoro::Task<MotionGrade> gradeClipMotion(QString source, bool expectsMultipleAng
 // Normalize video/audio streams and concatenate in the supplied step order.
 QCoro::Task<Result> merge(QStringList sources, QString destination,
                          std::function<bool()> stillCurrent = {});
+// Uniform audio mastering for assembled native-audio videos (stream-copies video losslessly):
+// removes low rumble, normalizes dialogue loudness to EBU R128 (-16 LUFS), and optionally layers
+// a subtle speech-ducked continuous music/room-tone bed to smooth acoustic jumps across cuts.
+QCoro::Task<Result> masterDialogAudio(QString sourceVideo,
+                                      QString destination,
+                                      QString musicBedPath = {},
+                                      double musicVolume = 0.055);
 }
 
 #endif

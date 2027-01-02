@@ -694,6 +694,8 @@ QJsonObject stageShot(const World3dProductionState &state, const World3dScene &s
         if (const auto *person = state.findCharacter(id))
         {
             auto actor = person->toJson();
+            // Step 7 photorealistic reference sheets do not affect Step 6 3D staging/render revisions.
+            actor.remove(QStringLiteral("referenceImagePath"));
             const auto outfit = cues["outfits"].toObject()[id].toString();
             if (!outfit.isEmpty()) actor["baseOutfit"] = outfit;
             actor.insert("modelIndex", cast[id]);

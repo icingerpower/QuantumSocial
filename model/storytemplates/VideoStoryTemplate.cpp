@@ -364,6 +364,15 @@ VideoStoryTemplate::TemplateClipProportions VideoStoryTemplate::computeWorld3dPr
     {
         out.dialoguePct += (100 - fixSum);
     }
+    // Continuous subtitle-only transcripts (e.g. YouTube transcript panels with back-to-back cues)
+    // report 0s of silent gaps; fall back to a balanced visual mix instead of 100%/0%/0%/0%.
+    if (inputMode == QLatin1String("subtitles_only") && out.dialoguePct >= 95)
+    {
+        out.dialoguePct = 75;
+        out.silentEmotionPct = 10;
+        out.environmentDetailPct = 10;
+        out.otherActionPct = 5;
+    }
     return out;
 }
 
@@ -389,18 +398,33 @@ int VideoStoryTemplate::effectiveSuggestedPartCount() const
     return 1;
 }
 
-QString VideoStoryTemplate::buildWorld3dStoryDnaBrief(int overridePartCount) const
+QString VideoStoryTemplate::buildWorld3dStoryDnaBrief(int overridePartCount, int overrideTargetSec) const
 {
-    const int totalSec = qMax(15, int(std::lround(durationSec)));
+    const int sourceSec = qMax(15, int(std::lround(durationSec)));
+    const int totalSec = overrideTargetSec >= 15 ? overrideTargetSec : sourceSec;
     const int parts = overridePartCount > 0 ? qBound(1, overridePartCount, 60) : effectiveSuggestedPartCount();
     const TemplateClipProportions props = computeWorld3dProportions();
+    const double timeScale = double(totalSec) / double(qMax(1, sourceSec));
+    const bool compressed = (totalSec < int(std::lround(sourceSec * 0.72)));
 
     QStringList lines;
-    lines << QStringLiteral("STORY DNA TEMPLATE (ABSTRACT BLUEPRINT — MATCH LENGTH, PACING & EMOTIONAL ARC WITHOUT COPYING SOURCE PLOT/NAMES/DIALOGUE):");
-    lines << QStringLiteral("- Target total length: ~%1 seconds (%2), structured into %3 part(s).")
-                 .arg(totalSec)
-                 .arg(SrtParser::formatCompactTimestamp(totalSec))
-                 .arg(parts);
+    lines << QStringLiteral("STORY DNA TEMPLATE (PRIMARY STRUCTURAL BLUEPRINT — FOLLOW THIS OPENING STYLE, EMOTIONAL ARC & PACING FOR THE NEW USER IDEA; NEVER COPY CONCRETE SOURCE PROPS/PLOTS/NAMES/TIMES):");
+    if (compressed)
+    {
+        lines << QStringLiteral("- Target total length: ~%1 seconds (%2), structured into %3 part(s) (proportionally distilled from a %4s source arc — let the core dramatic beats breathe in full scenes instead of cramming every micro-beat into rushed summaries).")
+                     .arg(totalSec)
+                     .arg(SrtParser::formatCompactTimestamp(totalSec))
+                     .arg(parts)
+                     .arg(sourceSec);
+    }
+    else
+    {
+        lines << QStringLiteral("- Target total length: ~%1 seconds (%2), structured into %3 part(s).")
+                     .arg(totalSec)
+                     .arg(SrtParser::formatCompactTimestamp(totalSec))
+                     .arg(parts);
+    }
+    lines << QStringLiteral("- ZERO SOURCE-PROP LEAKAGE (CRITICAL): Treat every noun, event, or example in the DNA notes below as a PURELY ABSTRACT emotional function. NEVER borrow concrete source objects, venues, clock times, or incidents (such as a stolen seat/chair/place card, missed birthdays, given-away heirloom, courthouse oath, black card, five-o'clock deadline, or boarding pass) unless the USER IDEA itself explicitly asks for them.");
     const QString need = normalizeSocialNeedId(socialNeedId);
     const QString mech = normalizeNarrativeMechanismId(narrativeMechanismId);
     if (!need.isEmpty() || !mech.isEmpty())
@@ -470,19 +494,21 @@ QString VideoStoryTemplate::buildWorld3dStoryDnaBrief(int overridePartCount) con
                     shotKinds << sub.viewKind;
                 }
             }
+            const double scaledStart = sc.startSec * timeScale;
+            const double scaledEnd = sc.endSec * timeScale;
             const int mappedPart = (parts <= 1)
                 ? 1
                 : qBound(1,
-                         (sc.partNumber > 1 && sc.partNumber <= parts)
+                         (!compressed && sc.partNumber > 1 && sc.partNumber <= parts)
                              ? sc.partNumber
                              : (1 + int(std::floor((sc.startSec / qMax(1.0, durationSec)) * parts))),
                          parts);
             QString beatLine = QStringLiteral("  %1 [Part %2 | %3-%4 (%5s)] %6 | Goal: %7 | %8 spoken + %9 silent beat(s)")
                 .arg(sc.id.isEmpty() ? QStringLiteral("S%1").arg(i + 1, 2, 10, QLatin1Char('0')) : sc.id)
                 .arg(mappedPart)
-                .arg(SrtParser::formatCompactTimestamp(sc.startSec),
-                     SrtParser::formatCompactTimestamp(sc.endSec),
-                     QString::number(sc.durationSec(), 'f', 1),
+                .arg(SrtParser::formatCompactTimestamp(scaledStart),
+                     SrtParser::formatCompactTimestamp(scaledEnd),
+                     QString::number(qMax(1.0, scaledEnd - scaledStart), 'f', 1),
                      sc.sceneKind.isEmpty() ? QStringLiteral("Beat") : sc.sceneKind,
                      sc.emotionalGoal.isEmpty() ? QStringLiteral("Tension") : sc.emotionalGoal)
                 .arg(speechBeats)

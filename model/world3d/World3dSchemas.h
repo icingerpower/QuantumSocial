@@ -54,15 +54,11 @@ struct VoiceOption
 
 struct World3dConfig
 {
+    static QString defaultOpeningIdea();
+
     QString idea;                                           // Mandatory, empty by default
-    QString openingIdea = QStringLiteral(
-        "Open with a credible ultimatum already in progress. Make the cost of refusing clear in five seconds. "
-        "In the first 15 seconds show who risks what and one personal reason the hero cannot walk away. "
-        "Let us understand what the opponent gains. Use concrete details and natural, short lines.\n\n"
-        "Make the threatened loss attack the selected social need. Carry out a threat early. In each part, "
-        "alternate mounting costs with real reasons for hope. Let a guide, ally or discovery give the hero "
-        "a plan. Show the hero risk something to act on it. End each unfinished part on a decision or discovery "
-        "that changes what is possible. Earn the selected narrative payoff by resolving the original danger.");
+    QString openingIdea = defaultOpeningIdea();
+    bool hasCustomOpeningIdea() const;
     QString socialNeedId = QStringLiteral("significance");  // 1 of 6 PDF social needs
     QString narrativeMechanismId = QStringLiteral("status_reversal"); // 1 of 8 PDF mechanisms
     // Optional Story DNA template extracted from subtitles (or video + subtitles).
@@ -159,6 +155,10 @@ struct World3dCharacter
     QString primaryColorHex = QStringLiteral("#3b4a6b");
     QString accentColorHex = QStringLiteral("#c8a96a");
     double heightMeters = 1.68;
+
+    // Canonical photorealistic portrait + outfit reference sheet generated once before Step 7
+    // so every Start/End frame locks this exact face, ethnicity, hairstyle, and wardrobe.
+    QString referenceImagePath;
 
     QJsonObject toJson() const;
     static World3dCharacter fromJson(const QJsonObject &obj);

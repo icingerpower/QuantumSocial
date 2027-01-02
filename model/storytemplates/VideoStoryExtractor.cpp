@@ -1168,12 +1168,12 @@ QString VideoStoryExtractor::_buildSubtitleStage1ArchitectPrompt(
         "  \"socialNeedId\": \"one of [%7]\",\n"
         "  \"narrativeMechanismId\": \"one of [%8]\",\n"
         "  \"suggestedPartCount\": 1,\n"
-        "  \"hookMechanic\": \"Abstract first-15s/30-word hook formula: immediate threat/ultimatum, both sides' concrete risk, and personal bond (NO copied names/details)\",\n"
-        "  \"escalationPattern\": \"Abstract pattern of how costs escalate and how actionable clues/hope appear\",\n"
-        "  \"cliffhangerPattern\": \"Abstract turning-point or part-ending cliffhanger mechanic (active point-of-no-return move, not passive questions)\",\n"
+        "  \"hookMechanic\": \"Purely abstract description of how THIS source actually opens (e.g. character-defining micro-anecdote, highlight reel, ultimatum, confession, or mystery) — NEVER invent an ultimatum if the source opens differently, and NEVER include concrete source props/events (no 'stolen seat', 'missed birthdays', 'bracelet', 'courthouse', 'boarding pass')\",\n"
+        "  \"escalationPattern\": \"Purely abstract cadence of how tension/costs escalate and hope/reversals emerge (strictly structural — NO concrete source objects, venues, or domestic events such as 'stolen seat', 'missed birthdays', 'given-away heirloom', 'courthouse oath', 'black card')\",\n"
+        "  \"cliffhangerPattern\": \"Purely abstract description of how THIS source actually pivots between acts or ends parts (faithful to the source, with NO copied plot nouns, clock times like 'five o'clock', or props)\",\n"
         "  \"hasColdOpenPreview\": false,\n"
-        "  \"coldOpenPreviewPattern\": \"If the video opens with a flash-forward slice of a later intense scene (or which later intense scene makes the best spoiler-free preview), describe the abstract formula\",\n"
-        "  \"intensePreviewCandidates\": [\"1-2 abstract intense climax/twist beats from later in this arc that would make compelling flash-forward preview begins\"],\n"
+        "  \"coldOpenPreviewPattern\": \"If the video opens with a flash-forward slice of a later intense scene (or which later intense scene makes the best spoiler-free preview), describe the purely abstract structural formula without source plot nouns\",\n"
+        "  \"intensePreviewCandidates\": [\"1-2 purely abstract structural climax/twist archetypes from later in this arc (no copied venues/props/professions) that make compelling flash-forward preview begins\"],\n"
         "  \"castRoles\": [\n"
         "    {\"role\": \"Protagonist\", \"traits\": \"archetypal role description without proper names\"}\n"
         "  ],\n"
@@ -1208,8 +1208,9 @@ QString VideoStoryExtractor::_buildSubtitleStage1ArchitectPrompt(
         "3. Aim for cohesive dramatic scenes (~4-7 scenes for a 30-60s script, scaling naturally for longer pieces).\n"
         "4. For scripts >= 180s, set suggestedPartCount (~1 part per 75-110s) and assign partNumber (1..suggestedPartCount) so every unfinished part ends on an active point-of-no-return turning point; for scripts < 180s set suggestedPartCount=1.\n"
         "5. Account for EVERY timeline event E01..E%5 in strict order, covering 0.00 to %6s without gaps.\n"
-        "6. Keep castRoles, settingArchetype, hookMechanic, escalationPattern, and cliffhangerPattern strictly archetypal/reusable (NO copied proper names, cities, brands, or specific dollar figures). "
-        "When the source uses a venue-specific proof/entry item (like an airplane boarding pass), describe its functional role (e.g., 'venue-native booking/proof of rightful access') rather than leaving generic 'pass' jargon that would sound confusing in a different building.\n")
+        "6. Keep castRoles, settingArchetype, hookMechanic, escalationPattern, cliffhangerPattern, coldOpenPreviewPattern, intensePreviewCandidates, and emotionalGoalNote STRICTLY ARCHETYPAL & REUSABLE: "
+        "NEVER copy proper names, cities, brands, dollar figures, clock times (like 'five o'clock'), or concrete source plot objects/incidents (like 'stolen seat', 'place card', 'missed birthdays', 'bracelet', 'given-away heirloom', 'courthouse oath', 'black card', or 'boarding pass'). "
+        "Describe ONLY the transferable emotional & structural function (e.g., 'public status slight', 'appropriated personal token', 'forged authorization trap', 'hard remediation deadline') so any completely different story setting can adopt this DNA without leaking source tropes.\n")
         .arg(analysis.formatForPrompt(),
              replyFileName,
              VideoStoryTemplate::emotionalGoalPresets().join(QStringLiteral(", ")),
